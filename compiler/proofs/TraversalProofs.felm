@@ -1,0 +1,135 @@
+module TraversalProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+import ScopeProofs exposing (..)
+
+
+-- Two traversals agree on a scoped term when they agree at each
+-- in-scope variable and the relation survives crossing a binder.
+
+
+type Matches a b : Int -> Action a -> Action b -> Int -> a -> b -> Prop
+    = Match :
+        (limit : Int) -> (f : Action a) -> (action : Action b)
+        -> (d : Int) -> (k : a) -> (x : b)
+        -> (0 relates : (0 n : Int) -> (0 cut : a) -> (0 state : b) -> Prop)
+        -> (0 here : relates d k x)
+        -> (0 variable :
+            (n : Int) -> (cut : a) -> (state : b) -> relates n cut state
+            -> (i : Int) -> (0 <= i) == True -> (i < n) == True -> (n <= limit) == True
+            -> f.variable cut i == action.variable state i
+           )
+        -> (0 deeper :
+            (n : Int) -> (cut : a) -> (state : b) -> relates n cut state
+            -> (n < limit) == True
+            -> relates (n + 1) (f.under cut) (action.under state)
+           )
+        -> Matches a b limit f action d k x
+
+
+theorem atIndex :
+    (0 limit : Int) -> (0 d : Int)
+    -> (0 a : Type) -> (0 b : Type)
+    -> (0 f : Action a)
+    -> (0 action : Action b)
+    -> (0 k : a)
+    -> (0 x : b)
+    -> Matches a b limit f action d k x
+    -> (i : Int) -> (0 <= i) == True -> (i < d) == True -> (d <= limit) == True
+    -> f.variable k i == action.variable x i
+atIndex limit d a b f action k x law =
+    by
+        cases law
+        case Match cap change act n cut state rel here var step ->
+            exact (var n cut state here)
+
+
+theorem goUnder :
+    (0 limit : Int) -> (0 d : Int)
+    -> (0 a : Type) -> (0 b : Type)
+    -> (0 f : Action a)
+    -> (0 action : Action b)
+    -> (0 k : a)
+    -> (0 x : b)
+    -> Matches a b limit f action d k x
+    -> (d < limit) == True
+    -> Matches a b limit f action (d + 1) (f.under k) (action.under x)
+goUnder limit d a b f action k x law =
+    by
+        cases law
+        case Match cap change act n cut state rel here var step ->
+            intro room
+            exact
+                Match cap change act (n + 1) (change.under cut) (act.under state)
+                    rel (step n cut state here room) var step
+
+
+theorem agree :
+    Scoped limit d term
+    -> (0 a : Type) -> (0 b : Type)
+    -> (0 f : Action a)
+    -> (0 action : Action b)
+    -> (0 k : a)
+    -> (0 x : b)
+    -> Matches a b limit f action d k x
+    -> walk f k term == walk action x term
+agree scope law =
+    by
+        induction scope
+        case Index cap n i nonnegative below fits ->
+            exact (atIndex law i nonnegative below fits)
+
+        case Named cap n name ->
+            refl
+
+        case Universe cap n level ->
+            refl
+
+        case Product cap n a b q name room _ _ domain body ->
+            simp [ domain law, body (goUnder law room) ]
+
+        case Lambda cap n a b q name room _ _ domain body ->
+            simp [ domain law, body (goUnder law room) ]
+
+        case Apply cap n f a _ _ fn arg ->
+            simp [ fn law, arg law ]
+
+        case Bind cap n a v b name room _ _ _ ty value body ->
+            simp [ ty law, value law, body (goUnder law room) ]
+
+        case Recurse cap n ps m ms is t name level _ _ _ _ _ params motive minors indices major ->
+            simp [ walk, mapChildren, RecApp, params law, motive law, minors law, indices law, major law ]
+
+        case Quotient cap n a r _ _ ty rel ->
+            simp [ ty law, rel law ]
+
+        case Project cap n a r v _ _ _ ty rel value ->
+            simp [ ty law, rel law, value law ]
+
+        case Lift cap n a r b f h v _ _ _ _ _ _ ty rel out fn respects value ->
+            simp [ ty law, rel law, out law, fn law, respects law, value law ]
+
+        case Sound cap n a r x y p _ _ _ _ _ ty rel left right proof ->
+            simp [ ty law, rel law, left law, right law, proof law ]
+
+
+theorem agreeList :
+    (0 limit : Int) -> (0 d : Int) -> (0 terms : List Term)
+    -> ScopedList limit d terms
+    -> (0 a : Type) -> (0 b : Type)
+    -> (0 f : Action a)
+    -> (0 action : Action b)
+    -> (0 k : a)
+    -> (0 x : b)
+    -> Matches a b limit f action d k x
+    -> List.map (walk f k) terms == List.map (walk action x) terms
+agreeList limit d terms scope law =
+    by
+        induction scope
+        case EmptyList cap n ->
+            refl
+
+        case Prepend cap n t ts _ _ first rest ->
+            rewrite rest law
+            rewrite first law
+            refl

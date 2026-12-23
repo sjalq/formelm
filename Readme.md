@@ -126,13 +126,12 @@ theorem cancel :
 
 `CanWeaken` means every variable index is nonnegative and has room to
 grow by one. [Joint induction](docs/formelm-syntax-todo.md#joint-induction)
-covers binders, recursor records and their lists of subterms. The
-[composition proof](compiler/proofs/FusionProofs.felm) shows when two
-passes over a term can be combined into one.
+covers binders, recursor records and their lists of subterms.
 
-[Adding binders](compiler/proofs/WeakeningProofs.felm) and
-[substituting a term](compiler/proofs/SubstitutionProofs.felm) preserve
-scope within the kernel's index bounds. For [variables](compiler/proofs/VariableProofs.felm),
+Within the kernel's index bounds, [shifting](compiler/proofs/RenamingProofs.felm)
+and [substitution](compiler/proofs/InstantiationProofs.felm) agree with a
+simple rule. When a replacement crosses a binder, its free variables still
+refer to the same outer bindings. For [variables](compiler/proofs/VariableProofs.felm),
 the kernel infers exactly the types and linear uses allowed by the
 independent rules. Extending that guarantee to whole terms is ongoing.
 
@@ -141,7 +140,7 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **490 theorems in 21 suites** and independently replays
+The build checks **548 theorems in 25 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and

@@ -575,6 +575,11 @@ twice x y same =
 
 The longer `lift x y same` still works. When the shorter spelling
 already gives a valid partial application, it keeps that meaning.
+Erased arguments can also come after an explicit input or between
+proofs. In [`fuse term law`](../compiler/proofs/ParallelProofs.felm),
+`law` determines all three traversals and their initial states.
+In [`agree scope relation`](../compiler/proofs/RenamingProofs.felm),
+`scope` supplies the term and `relation` supplies both traversals.
 The compiler checks each inferred application before choosing it.
 
 The kernel checks even an unused fact. Put a hole like `?step` inside

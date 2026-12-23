@@ -166,3 +166,62 @@ test("letting the equation introduce changing parameters preserves the explicit 
   const explicit = app.certificate(file);
   assert.deepEqual(inferred.proof.declarations, explicit.proof.declarations);
 });
+
+test("evidence supplies erased arguments after an explicit term and between proofs", t => {
+  const files = suiteFiles("InstantiationProofs");
+  const file = "src/InstantiationProofs.felm";
+  const app = project(t, files);
+  const inferred = app.certificate(file);
+  assert.equal(inferred.proof.modules.at(-1).theorems.at(-1).name, "betaMeaning");
+
+  const expanded = {
+    "src/ParallelProofs.felm": files["src/ParallelProofs.felm"].replace("fuse term law",
+      "fuse term (Int -> Int) (Int -> Int) (Int -> Int) renaming renaming renaming f g h law"),
+    "src/RenamingProofs.felm": files["src/RenamingProofs.felm"].replace("agree scope relation",
+      "agree (9007199254740991 - amount) d term scope Int (Int -> Int) (Action (raise amount) depthUnder) renaming k f relation"),
+  };
+  for (const [path, source] of Object.entries(expanded)) {
+    assert.notEqual(source, files[path]);
+    app.write(path, source);
+  }
+  assert.deepEqual(app.certificate(file).proof.declarations, inferred.proof.declarations);
+});
+
+test("the parallel law detects capture in the kernel's insertion case", t => {
+  const files = suiteFiles("InstantiationProofs");
+  // Keep the arithmetic lemmas and drop the earlier tests of the same rule.
+  // Otherwise a dependency would fail before instantiateIndex could run.
+  const binding = "src/BindingProofs.felm";
+  files[binding] = files[binding].replace(/theorem noCapture :[\s\S]*?(?=theorem lastShift :)/, "");
+  const scope = "src/SubstitutionProofs.felm";
+  files[scope] = files[scope]
+    .replace(/theorem replaceIndex :[\s\S]*?(?=theorem enoughSpace :)/, "")
+    .split("theorem substituteScoped :")[0];
+  const app = project(t, files);
+  const file = "src/InstantiationProofs.felm";
+  app.certificate(file);
+  app.write(term, files[term].replace("shiftAbove 0 depth replacement", "replacement"));
+  const errors = app.verify(file);
+  assert.ok(errors.some(e => e.message.startsWith("theorem instantiateIndex proof error: refl")), JSON.stringify(errors));
+});
+
+test("an out of scope read breaks agreement on scoped variables", t => {
+  const files = suiteFiles("TraversalProofs");
+  const scope = "src/ScopeProofs.felm";
+  files[scope] = files[scope].split("type Frame :")[0];
+  const app = project(t, files);
+  const file = "src/TraversalProofs.felm";
+  app.certificate(file);
+  app.write(term, files[term].replace("action.variable state i", "action.variable state -1"));
+  const errors = app.verify(file);
+  assert.ok(errors.some(e => e.message.startsWith("theorem agree")), JSON.stringify(errors));
+});
+
+test("a parallel substitution has to lift under a binder", t => {
+  const files = suiteFiles("ParallelProofs");
+  const file = "src/ParallelProofs.felm";
+  files[file] = files[file].replace("rename skip (replace (prior i))", "replace (prior i)");
+  const app = project(t, files);
+  const errors = app.verify(file);
+  assert.ok(errors.some(e => e.message.startsWith("theorem extendOlder ")), JSON.stringify(errors));
+});

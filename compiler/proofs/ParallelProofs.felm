@@ -1,0 +1,572 @@
+module ParallelProofs exposing (..)
+
+import ContextProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import FusionProofs exposing (..)
+import IndexProofs exposing (..)
+
+
+-- An ideal index has room for one more binder. Negative indices are
+-- outside the context. Leave them outside even in a larger context.
+
+
+skip : (i : Int) -> Int
+skip i =
+    if i < 0 then
+        i
+
+    else
+        i + 1
+
+
+prior : (i : Int) -> Int
+prior i =
+    if i < 0 then
+        i
+
+    else
+        i - 1
+
+
+lift : (change : Int -> Int) -> Int -> Int
+lift change i =
+    if i == 0 then
+        0
+
+    else
+        skip (change (prior i))
+
+
+def renaming : Action (Int -> Int) =
+    Action (\r i -> Var (r i)) lift
+
+
+rename : (change : Int -> Int) -> Term -> Term
+rename change =
+    walk renaming change
+
+
+extend : (replace : Int -> Term) -> Int -> Term
+extend replace i =
+    if i == 0 then
+        Var 0
+
+    else
+        rename skip (replace (prior i))
+
+
+def replacing : Action (Int -> Term) =
+    Action (\s i -> s i) extend
+
+
+parallel : (replace : Int -> Term) -> Term -> Term
+parallel replace =
+    walk replacing replace
+
+
+theorem keepNew : (change : Int -> Int) -> lift change 0 == 0
+keepNew change =
+    by refl
+
+
+theorem skipPositive :
+    (i : Int)
+    -> (0 <= i) == True
+    -> skip i == i + 1
+skipPositive i ok =
+    by
+        simp [skip, notNegative i ok]
+
+
+theorem skipIsOld : (i : Int) -> Int.equal (skip i) 0 == False
+skipIsOld i =
+    by
+        cases i
+        case Int.ZeroInt -> refl
+        case Int.Negative d -> refl
+        case Int.Positive d ->
+            rewrite skipPositive (Int.Positive d) (Refl Bool True)
+            rewrite plusOne (Int.Positive d)
+            refl
+
+
+theorem undoSkip : (i : Int) -> prior (skip i) == i
+undoSkip i =
+    by
+        cases i
+        case Int.ZeroInt -> refl
+        case Int.Negative d -> refl
+        case Int.Positive d ->
+            rewrite skipPositive (Int.Positive d) (Refl Bool True)
+            rewrite plusOne (Int.Positive d)
+            simp [prior, minusOne, downUp]
+
+
+theorem liftOlder : (change : Int -> Int) -> (i : Int) -> lift change (skip i) == skip (change i)
+liftOlder change i =
+    by
+        simp [lift, skipIsOld i, undoSkip i]
+
+
+theorem extendOlder :
+    (replace : Int -> Term)
+    -> (i : Int)
+    -> extend replace (skip i) == rename skip (replace i)
+extendOlder replace i =
+    by
+        simp [extend, skipIsOld i, undoSkip i]
+
+
+theorem positiveIsOld :
+    (n : Int.Digits)
+    -> skip (Int.decrement n) == Int.Positive n
+positiveIsOld n =
+    by
+        cases n
+        case Int.One -> refl
+        case Int.Even d ->
+            simp [ Int.decrement, skip, plusOne, carryBorrow d ]
+
+        case Int.Odd d ->
+            simp [ Int.decrement, skip, plusOne ]
+
+
+theorem byPosition :
+    (0 property : Int -> Prop)
+    -> property 0
+    -> ((j : Int) -> property (skip j))
+    -> (i : Int)
+    -> property i
+byPosition property newest older i =
+    by
+        cases i
+        case Int.ZeroInt -> exact newest
+        case Int.Negative n -> exact (older (Int.Negative n))
+        case Int.Positive n ->
+            rewrite <- positiveIsOld n
+            exact (older (Int.decrement n))
+
+
+theorem liftTogether :
+    (f : Int -> Int)
+    -> (g : Int -> Int)
+    -> (h : Int -> Int)
+    -> ((i : Int) -> g (f i) == h i)
+    -> (i : Int)
+    -> lift g (lift f i) == lift h i
+liftTogether f g h same =
+    by
+        let
+            older : (j : Int) -> lift g (lift f (skip j)) == lift h (skip j)
+            older =
+                by
+                    intro j
+                    rewrite liftOlder f j
+                    rewrite liftOlder g (f j)
+                    rewrite liftOlder h j
+                    rewrite same j
+                    refl
+        in
+        exact (byPosition (\i -> lift g (lift f i) == lift h i) (Refl Int 0) older)
+
+
+theorem liftVar : (x : Int) -> (y : Int) -> x == y -> Var x == Var y
+liftVar x y same =
+    by
+        cong Var
+        exact same
+
+
+theorem renameTwice :
+    (f : Int -> Int)
+    -> (g : Int -> Int)
+    -> (h : Int -> Int)
+    -> ((i : Int) -> g (f i) == h i)
+    -> (term : Term)
+    -> rename g (rename f term) == rename h term
+renameTwice f g h same term =
+    by
+        let
+            law =
+                Fuse renaming renaming renaming f g h
+                    (\r s t -> (i : Int) -> s (r i) == t i)
+                    same
+                    (\r s t agree i -> liftVar (s (r i)) (t i) (agree i))
+                    liftTogether
+        in
+        exact (fuse term law)
+
+
+theorem extendLift :
+    (f : Int -> Int)
+    -> (g : Int -> Term)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> g (f i) == h i)
+    -> (i : Int)
+    -> extend g (lift f i) == extend h i
+extendLift f g h same =
+    by
+        let
+            older : (j : Int) -> extend g (lift f (skip j)) == extend h (skip j)
+            older =
+                by
+                    intro j
+                    rewrite liftOlder f j
+                    rewrite extendOlder g (f j)
+                    rewrite extendOlder h j
+                    rewrite same j
+                    refl
+        in
+        exact
+            byPosition (\i -> extend g (lift f i) == extend h i)
+                (Refl Term (Var 0))
+                older
+
+
+theorem subAfterRename :
+    (f : Int -> Int)
+    -> (g : Int -> Term)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> g (f i) == h i)
+    -> (term : Term)
+    -> parallel g (rename f term) == parallel h term
+subAfterRename f g h same term =
+    by
+        let
+            law =
+                Fuse renaming replacing replacing f g h
+                    (\r s t -> (i : Int) -> s (r i) == t i)
+                    same
+                    (\r s t agree i -> agree i)
+                    extendLift
+        in
+        exact (fuse term law)
+
+
+theorem renameSkip :
+    (g : Int -> Int)
+    -> (term : Term)
+    -> rename (lift g) (rename skip term) == rename skip (rename g term)
+renameSkip g term =
+    by
+        rewrite renameTwice skip (lift g) (\i -> skip (g i)) (liftOlder g) term
+        rewrite renameTwice g skip (\i -> skip (g i)) (\i -> Refl Int (skip (g i))) term
+        refl
+
+
+theorem liftExtend :
+    (f : Int -> Term)
+    -> (g : Int -> Int)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> rename g (f i) == h i)
+    -> (i : Int)
+    -> (rename (lift g) (extend f i)) == extend h i
+liftExtend f g h same =
+    by
+        let
+            older : (j : Int) -> (rename (lift g) (extend f (skip j))) == extend h (skip j)
+            older =
+                by
+                    intro j
+                    rewrite extendOlder f j
+                    rewrite renameSkip g (f j)
+                    rewrite extendOlder h j
+                    rewrite same j
+                    refl
+        in
+        exact
+            byPosition (\i -> (rename (lift g) (extend f i)) == extend h i)
+                (Refl Term (Var 0))
+                older
+
+
+theorem renameAfterSub :
+    (f : Int -> Term)
+    -> (g : Int -> Int)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> rename g (f i) == h i)
+    -> (term : Term)
+    -> rename g (parallel f term) == parallel h term
+renameAfterSub f g h same term =
+    by
+        let
+            law =
+                Fuse replacing renaming replacing f g h
+                    (\r s t -> (i : Int) -> rename s (r i) == t i)
+                    same
+                    (\r s t agree i -> agree i)
+                    liftExtend
+        in
+        exact (fuse term law)
+
+
+theorem parallelSkip :
+    (g : Int -> Term)
+    -> (term : Term)
+    -> parallel (extend g) (rename skip term) == rename skip (parallel g term)
+parallelSkip g term =
+    by
+        rewrite subAfterRename skip (extend g) (\i -> rename skip (g i)) (extendOlder g) term
+        rewrite renameAfterSub g skip (\i -> rename skip (g i)) (\i -> Refl Term (rename skip (g i))) term
+        refl
+
+
+theorem extendBoth :
+    (f : Int -> Term)
+    -> (g : Int -> Term)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> parallel g (f i) == h i)
+    -> (i : Int)
+    -> (parallel (extend g) (extend f i)) == extend h i
+extendBoth f g h same =
+    by
+        let
+            older : (j : Int) -> (parallel (extend g) (extend f (skip j))) == extend h (skip j)
+            older =
+                by
+                    intro j
+                    rewrite extendOlder f j
+                    rewrite parallelSkip g (f j)
+                    rewrite extendOlder h j
+                    rewrite same j
+                    refl
+        in
+        exact
+            byPosition (\i -> (parallel (extend g) (extend f i)) == extend h i)
+                (Refl Term (Var 0))
+                older
+
+
+theorem parallelTwice :
+    (f : Int -> Term)
+    -> (g : Int -> Term)
+    -> (h : Int -> Term)
+    -> ((i : Int) -> parallel g (f i) == h i)
+    -> (term : Term)
+    -> parallel g (parallel f term) == parallel h term
+parallelTwice f g h same term =
+    by
+        let
+            law =
+                Fuse replacing replacing replacing f g h
+                    (\r s t -> (i : Int) -> parallel s (r i) == t i)
+                    same
+                    (\r s t agree i -> agree i)
+                    extendBoth
+        in
+        exact (fuse term law)
+
+
+theorem liftPreserves :
+    (f : Int -> Int)
+    -> ((i : Int) -> f i == i)
+    -> (i : Int)
+    -> lift f i == i
+liftPreserves f unchanged =
+    by
+        let
+            older : (j : Int) -> lift f (skip j) == skip j
+            older =
+                by
+                    intro j
+                    rewrite liftOlder f j
+                    rewrite unchanged j
+                    refl
+        in
+        exact (byPosition (\i -> lift f i == i) (Refl Int 0) older)
+
+
+theorem renameIdentity :
+    (f : Int -> Int)
+    -> ((i : Int) -> f i == i)
+    -> (term : Term)
+    -> rename f term == term
+renameIdentity f unchanged term =
+    by
+        let
+            law =
+                Preserve renaming f
+                    (\g -> (i : Int) -> g i == i)
+                    unchanged
+                    (\g same i -> liftVar (g i) i (same i))
+                    liftPreserves
+        in
+        exact (preserve term law)
+
+
+theorem extendPreserves :
+    (f : Int -> Term)
+    -> ((i : Int) -> f i == Var i)
+    -> (i : Int)
+    -> extend f i == Var i
+extendPreserves f unchanged =
+    by
+        let
+            older : (j : Int) -> extend f (skip j) == Var (skip j)
+            older =
+                by
+                    intro j
+                    rewrite extendOlder f j
+                    rewrite unchanged j
+                    refl
+        in
+        exact (byPosition (\i -> extend f i == Var i) (Refl Term (Var 0)) older)
+
+
+theorem parallelIdentity :
+    (f : Int -> Term)
+    -> ((i : Int) -> f i == Var i)
+    -> (term : Term)
+    -> parallel f term == term
+parallelIdentity f unchanged term =
+    by
+        let
+            law =
+                Preserve replacing f
+                    (\g -> (i : Int) -> g i == Var i)
+                    unchanged
+                    (\g same -> same)
+                    extendPreserves
+        in
+        exact (preserve term law)
+
+
+above : (k : Int) -> Int -> Int -> Int
+above k amount i =
+    if i < k then
+        i
+
+    else
+        i + amount
+
+
+rise : (amount : Int) -> Int -> Int
+rise amount =
+    above 0 amount
+
+
+-- Replace the variable at k. Variables nearer than k stay put. Older
+-- variables move down one place. Lift the inserted term past k binders.
+
+
+slot : (x : Term) -> Int -> Int -> Term
+slot x k i =
+    if i < k then
+        Var i
+
+    else if k < i then
+        Var (i - 1)
+
+    else
+        rename (rise k) x
+
+
+single : (x : Term) -> Int -> Term
+single x i =
+    if i == 0 then
+        x
+
+    else
+        Var (prior i)
+
+
+theorem singleOlder :
+    (x : Term)
+    -> (i : Int)
+    -> single x (skip i) == Var i
+singleOlder x i =
+    by
+        simp [single, skipIsOld i, undoSkip i]
+
+
+theorem singleSkip :
+    (x : Term)
+    -> (term : Term)
+    -> parallel (single x) (rename skip term) == term
+singleSkip x term =
+    by
+        rewrite subAfterRename skip (single x) Var (singleOlder x) term
+        exact (parallelIdentity Var (\i -> Refl Term (Var i)) term)
+
+
+-- Applying a substitution to a dependent function result must agree
+-- with instantiating the transformed result at the transformed argument.
+
+
+theorem singleLift :
+    (f : Int -> Int)
+    -> (x : Term)
+    -> (i : Int)
+    -> single (rename f x) (lift f i) == rename f (single x i)
+singleLift f x =
+    by
+        let
+            older : (j : Int) -> single (rename f x) (lift f (skip j)) == rename f (single x (skip j))
+            older =
+                by
+                    intro j
+                    rewrite liftOlder f j
+                    rewrite singleOlder (rename f x) (f j)
+                    rewrite singleOlder x j
+                    refl
+        in
+        exact
+            byPosition (\i -> single (rename f x) (lift f i) == rename f (single x i))
+                (Refl Term (rename f x))
+                older
+
+
+theorem renameBeta :
+    (f : Int -> Int)
+    -> (x : Term)
+    -> (body : Term)
+    -> rename f (parallel (single x) body) == parallel (single (rename f x)) (rename (lift f) body)
+renameBeta f x body =
+    by
+        rewrite subAfterRename (lift f) (single (rename f x)) (\i -> rename f (single x i)) (singleLift f x) body
+        exact
+            renameAfterSub (single x) f (\i -> rename f (single x i))
+                (\i -> Refl Term (rename f (single x i)))
+                body
+
+
+theorem singleExtend :
+    (f : Int -> Term)
+    -> (x : Term)
+    -> (i : Int)
+    -> parallel (single (parallel f x)) (extend f i) == parallel f (single x i)
+singleExtend f x =
+    by
+        let
+            older :
+                (j : Int)
+                -> parallel (single (parallel f x)) (extend f (skip j)) == parallel f (single x (skip j))
+            older =
+                by
+                    intro j
+                    rewrite extendOlder f j
+                    rewrite singleSkip (parallel f x) (f j)
+                    rewrite singleOlder x j
+                    refl
+        in
+        exact
+            byPosition (\i -> parallel (single (parallel f x)) (extend f i) == parallel f (single x i))
+                (Refl Term (parallel f x))
+                older
+
+
+theorem parallelBeta :
+    (f : Int -> Term)
+    -> (x : Term)
+    -> (body : Term)
+    -> parallel f (parallel (single x) body) == parallel (single (parallel f x)) (parallel (extend f) body)
+parallelBeta f x body =
+    by
+        rewrite
+            parallelTwice (extend f) (single (parallel f x)) (\i -> parallel f (single x i))
+                (singleExtend f x)
+                body
+        exact
+            parallelTwice (single x) f (\i -> parallel f (single x i))
+                (\i -> Refl Term (parallel f (single x i)))
+                body

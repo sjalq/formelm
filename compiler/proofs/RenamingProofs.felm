@@ -1,0 +1,377 @@
+module RenamingProofs exposing (..)
+
+import CapacityProofs exposing (roomAfter)
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ParallelProofs exposing (..)
+import ScopeProofs exposing (Scoped)
+import TraversalProofs exposing (Matches(..), agree)
+import WeakeningProofs exposing (action, increment, raise)
+
+
+-- A renaming leaves the nearest k variables in place. It shifts the
+-- others by the size of the inserted segment.
+
+
+type Raises : Int -> Int -> Int -> (Int -> Int) -> Prop
+    = Raising :
+        (amount : Int) -> (d : Int) -> (k : Int) -> (change : Int -> Int)
+        -> Depth amount -> Depth d -> Depth k
+        -> (0 fits : (amount <= 9007199254740991) == True)
+        -> (0 within : (k <= d) == True)
+        -> (0 keep : (i : Int) -> Depth i -> (i < k) == True -> change i == i)
+        -> (0 move : (i : Int) -> Depth i -> (i < k) == False -> change i == i + amount)
+        -> Raises amount d k change
+
+
+theorem advanceBoth :
+    Depth k
+    -> Depth d
+    -> (k + 1 <= d + 1) == (k <= d)
+advanceBoth cut depth =
+    by
+        rewrite complement (k + 1) (d + 1)
+        rewrite lessBoth d k (nonnegative depth) (nonnegative cut)
+        rewrite complement k d
+        refl
+
+
+theorem advanceCutoff :
+    Depth k
+    -> Depth d
+    -> (cap : Int)
+    -> (k <= d) == True
+    -> (d < cap) == True
+    -> (cap <= 9007199254740991) == True
+    -> depthUnder k == k + 1
+advanceCutoff cut depth cap within room upper =
+    by
+        let
+            fits =
+                lessTransitive depth cap 9007199254740991 room upper
+
+            nearer : (k < d + 1) == True
+            nearer =
+                by
+                    rewrite stepAbove d k (nonnegative depth)
+                    exact within
+
+            next : (d + 1 <= 9007199254740991) == True
+            next =
+                by
+                    rewrite stepLess d 9007199254740991 (nonnegative depth)
+                    exact fits
+
+            safe =
+                lessTransitive cut (d + 1) 9007199254740991 nearer next
+        in
+        simp [depthUnder, safe]
+
+
+theorem keepNearer :
+    Depth k
+    -> (f : Int -> Int)
+    -> ((i : Int) -> Depth i -> (i < k) == True -> f i == i)
+    -> (i : Int)
+    -> Depth i
+    -> (i < k + 1) == True
+    -> lift f i == i
+keepNearer cut f fixed i index =
+    by
+        cases index
+        case Initial -> intro _; refl
+        case Deeper j valid ->
+            rewrite lessBoth j k (nonnegative valid) (nonnegative cut)
+            intro below
+            rewrite <- skipPositive j (nonnegative valid)
+            rewrite liftOlder f j
+            rewrite fixed j valid below
+            refl
+
+
+theorem moveOlder :
+    Depth k
+    -> Depth amount
+    -> (f : Int -> Int)
+    -> ((i : Int) -> Depth i -> (i < k) == False -> f i == i + amount)
+    -> (i : Int)
+    -> Depth i
+    -> (i < k + 1) == False
+    -> lift f i == i + amount
+moveOlder cut extra f moved i index =
+    by
+        cases index
+        case Initial ->
+            rewrite pastZero k (nonnegative cut)
+            intro impossible
+            discriminate impossible
+
+        case Deeper j valid ->
+            let
+                ok =
+                    nonnegative valid
+
+                count =
+                    nonnegative extra
+            in
+            rewrite lessBoth j k ok (nonnegative cut)
+            intro outside
+            rewrite addLeft j amount ok count
+            rewrite <- skipPositive j ok
+            rewrite liftOlder f j
+            rewrite moved j valid outside
+            exact (skipPositive (j + amount) (addNonnegative j amount ok count))
+
+
+theorem raiseDeeper :
+    (amount : Int)
+    -> (d : Int)
+    -> (k : Int)
+    -> (f : Int -> Int)
+    -> Raises amount d k f
+    -> (d < 9007199254740991 - amount) == True
+    -> Raises amount (d + 1) (depthUnder k) (lift f)
+raiseDeeper amount d k f law =
+    by
+        cases law
+        case Raising delta n cut move extra depth locals fits within keep shift ->
+            intro room
+            let
+                upper =
+                    roomAfter Initial extra 9007199254740991 (nonnegative extra) fits
+
+                inside : (cut + 1 <= n + 1) == True
+                inside =
+                    by
+                        rewrite advanceBoth locals depth
+                        exact within
+            in
+            rewrite advanceCutoff locals depth (9007199254740991 - delta) within room upper
+            exact
+                Raising delta (n + 1) (cut + 1) (lift move)
+                    extra (Deeper n depth) (Deeper cut locals)
+                    fits inside
+                    (keepNearer locals move keep)
+                    (moveOlder locals extra move shift)
+
+
+theorem raiseIndex :
+    (amount : Int)
+    -> (d : Int)
+    -> (k : Int)
+    -> (f : Int -> Int)
+    -> Raises amount d k f
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= 9007199254740991 - amount) == True
+    -> raise amount k i == Var (f i)
+raiseIndex amount d k f law =
+    by
+        cases law
+        case Raising delta n cut move extra depth locals fits within keep shift ->
+            intro i ok below room
+            let
+                index =
+                    asDepth i ok
+
+                small =
+                    lessTransitive index n (9007199254740991 - delta) below room
+
+                add =
+                    increment index extra (relax i (9007199254740991 - delta) small)
+
+                choose : (local : Bool) -> (i < cut) == local -> raise delta cut i == Var (move i)
+                choose =
+                    by
+                        intro local
+                        cases local
+                        case True ->
+                            intro inside
+                            rewrite keep i index inside
+                            simp [raise, complement cut i, inside]
+
+                        case False ->
+                            intro outside
+                            rewrite shift i index outside
+                            simp [raise, complement cut i, outside, add]
+            in
+            exact (choose (i < cut) (Refl Bool (i < cut)))
+
+
+theorem shiftedBy :
+    (amount : Int)
+    -> (d : Int)
+    -> (k : Int)
+    -> (f : Int -> Int)
+    -> Raises amount d k f
+    -> (term : Term)
+    -> Scoped (9007199254740991 - amount) d term
+    -> mapVariables (raise amount) k term == rename f term
+shiftedBy amount d k f law term scope =
+    by
+        let
+            relation =
+                Match (9007199254740991 - amount) (Action (raise amount) depthUnder) renaming d k f
+                    (Raises amount)
+                    law
+                    (raiseIndex amount)
+                    (raiseDeeper amount)
+        in
+        exact (agree scope relation)
+
+
+
+-- At the outermost cutoff, a renaming adds the same amount to every
+-- free variable. Each intervening binder lifts the renaming once.
+
+
+theorem riseAt :
+    (amount : Int)
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> rise amount i == i + amount
+riseAt amount i ok =
+    by
+        simp [rise, above, notNegative i ok]
+
+
+theorem riseZero : (i : Int) -> rise 0 i == i
+riseZero i =
+    by
+        cases i
+        case Int.ZeroInt -> refl
+        case Int.Positive n -> refl
+        case Int.Negative n -> refl
+
+
+theorem riseNext :
+    Depth n
+    -> (i : Int)
+    -> skip (rise n i) == rise (n + 1) i
+riseNext extra i =
+    by
+        let
+            move : (j : Int) -> (0 <= j) == True -> skip (rise n j) == rise (n + 1) j
+            move =
+                by
+                    intro j ok
+                    rewrite riseAt n j ok
+                    rewrite riseAt (n + 1) j ok
+                    rewrite addRight j n ok (nonnegative extra)
+                    exact (skipPositive (j + n) (addNonnegative j n ok (nonnegative extra)))
+        in
+        cases i
+        case Int.ZeroInt -> exact (move 0 (Refl Bool True))
+        case Int.Positive j -> exact (move (Int.Positive j) (Refl Bool True))
+        case Int.Negative j -> refl
+
+
+theorem renameRiseNext :
+    Depth n
+    -> (term : Term)
+    -> rename skip (rename (rise n) term) == rename (rise (n + 1)) term
+renameRiseNext extra term =
+    by
+        exact (renameTwice (rise n) skip (rise (n + 1)) (riseNext extra) term)
+
+
+theorem aboveZero :
+    (k : Int)
+    -> (i : Int)
+    -> above k 0 i == i
+aboveZero k i =
+    by
+        let
+            choose : (b : Bool) -> (i < k) == b -> above k 0 i == i
+            choose =
+                by
+                    intro b
+                    cases b
+                    case True -> intro below; simp [above, below]
+                    case False -> intro outside; simp [above, outside, addZero i]
+        in
+        exact (choose (i < k) (Refl Bool (i < k)))
+
+
+theorem raised :
+    Depth amount
+    -> Depth d
+    -> Depth k
+    -> (amount <= 9007199254740991) == True
+    -> (k <= d) == True
+    -> Raises amount d k (above k amount)
+raised extra depth locals fits within =
+    by
+        let
+            fixed : (i : Int) -> Depth i -> (i < k) == True -> above k amount i == i
+            fixed =
+                by
+                    intro i _ below
+                    simp [above, below]
+
+            moved : (i : Int) -> Depth i -> (i < k) == False -> above k amount i == i + amount
+            moved =
+                by
+                    intro i _ outside
+                    simp [above, outside]
+        in
+        exact
+            Raising amount d k (above k amount) extra depth locals fits within fixed moved
+
+
+theorem shiftAt :
+    (amount : Int)
+    -> Depth d
+    -> Depth k
+    -> Depth amount
+    -> (amount <= 9007199254740991) == True
+    -> (k <= d) == True
+    -> Scoped (9007199254740991 - amount) d term
+    -> shiftAbove k amount term == rename (above k amount) term
+shiftAt amount depth locals =
+    by
+        cases amount
+        case Int.ZeroInt ->
+            intro _ _ _ _
+            rewrite renameIdentity (above k 0) (aboveZero k) term
+            refl
+
+        case Int.Negative n ->
+            intro impossible
+            let
+                invalid =
+                    nonnegative impossible
+            in
+            discriminate invalid
+
+        case Int.Positive n ->
+            intro extra fits within scope
+            rewrite action n k term
+            exact
+                shiftedBy (Int.Positive n) d k (above k (Int.Positive n))
+                    (raised extra depth locals fits within)
+                    term scope
+
+
+theorem shiftMeaning :
+    (amount : Int)
+    -> Depth d
+    -> Depth amount
+    -> (amount <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - amount) d term
+    -> shiftAbove 0 amount term == rename (rise amount) term
+shiftMeaning amount depth extra fits scope =
+    by
+        exact (shiftAt amount depth Initial extra fits (nonnegative depth) scope)
+
+
+theorem weakenMeaning :
+    Depth d
+    -> Scoped 9007199254740990 d term
+    -> shiftAbove 0 1 term == rename skip term
+weakenMeaning depth scope =
+    by
+        exact (shiftMeaning 1 depth (Deeper 0 Initial) (Refl Bool True) scope)

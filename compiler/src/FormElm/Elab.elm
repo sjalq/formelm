@@ -1116,7 +1116,8 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
 For example, h : Represents z x y determines all three arguments in
 doubleBalance h. Preserve valid partial applications. Inspect only the
 types of evidence and check the completed application before choosing it.
-Induction hypotheses are local proofs and follow the same rule.
+Induction hypotheses are local proofs and follow the same rule. Erased
+arguments can also follow an explicit subject, as in fuse term law.
 -}
 applyEvidence : K.VerifiedEnv -> ElabCtx -> Term -> Term -> List STerm -> Result String Term -> Result String Term
 applyEvidence env ctx head signature supplied normal =
@@ -1144,32 +1145,58 @@ applyEvidence env ctx head signature supplied normal =
                             |> Result.map (always proof)
                     )
 
+        -- Number all binders from the outside. Each supplied proof can
+        -- determine earlier slots, even across ordinary arguments. The
+        -- completed application still goes through the kernel.
+        fill erasedOnly position gaps ty args known =
+            case ( ty, args ) of
+                ( Pi qty _ domain rest, arg :: more ) ->
+                    if gaps > 0 && (not erasedOnly || qty == QZero) then
+                        fill erasedOnly (position + 1) (gaps - 1) rest args known
+
+                    else
+                        let
+                            learned =
+                                case inferCoreInElabCtx env ctx arg of
+                                    Ok actual ->
+                                        if K.sortInCtx env ctx.locals actual == Ok LProp then
+                                            unifyTypeArgs env position 0 domain actual known
+
+                                        else
+                                            known
+
+                                    Err _ ->
+                                        known
+                        in
+                        fill erasedOnly (position + 1) gaps rest more (( position, arg ) :: learned)
+
+                ( _, [] ) ->
+                    if gaps == 0 then
+                        List.range 0 (position - 1)
+                            |> List.map (\i -> lookupAssoc i known)
+                            |> sequenceMaybes
+                            |> Maybe.map (List.foldl (\arg fn -> App fn arg) head)
+                            |> Maybe.map (specialize env ctx Nothing)
+                            |> Maybe.andThen (checked >> Result.toMaybe)
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
         infer values =
-            let
-                ( domains, _ ) =
-                    peelPiDomains (List.length supplied) (Tuple.second (peelPiDomains missing signature))
+            -- Keep the existing prefix convention for older proofs.
+            case fill False 0 missing signature values [] of
+                Just proof ->
+                    Just proof
 
-                learn ( ( prior, template ), arg ) known =
-                    case inferCoreInElabCtx env ctx arg of
-                        Ok actual ->
-                            if K.sortInCtx env ctx.locals actual == Ok LProp then
-                                unifyTypeArgs env missing prior template actual known
+                Nothing ->
+                    if missing <= Tuple.first (peelErased signature) then
+                        Nothing
 
-                            else
-                                known
-
-                        Err _ ->
-                            known
-
-                solutions =
-                    List.map2 Tuple.pair domains values |> List.foldl learn []
-            in
-            List.range 0 (missing - 1)
-                |> List.map (\i -> lookupAssoc i solutions)
-                |> sequenceMaybes
-                |> Maybe.map (\args -> List.foldl (\arg fn -> App fn arg) head (args ++ values))
-                |> Maybe.map (specialize env ctx Nothing)
-                |> Maybe.andThen (checked >> Result.toMaybe)
+                    else
+                        fill True 0 missing signature values []
     in
     if missing <= 0 || not (isProof head) then
         normal
@@ -1216,16 +1243,8 @@ implicitArguments env ctx signature args expected =
         missing =
             countPis signature - supplied
 
-        leading n t =
-            case t of
-                Pi QZero _ _ cod ->
-                    leading (n + 1) cod
-
-                _ ->
-                    n
-
         maxHidden =
-            min missing (leading 0 signature)
+            min missing (Tuple.first (peelErased signature))
 
         infer arg =
             if isAmbiguousEmpty arg then
@@ -1615,16 +1634,8 @@ The kernel checks the resulting full application, including quantities.
 instantiateTypes : K.VerifiedEnv -> Term -> Term -> Term -> List Term -> Maybe Term
 instantiateTypes env reference signature actual arguments =
     let
-        leading n ty =
-            case ty of
-                Pi QZero _ _ cod ->
-                    leading (n + 1) cod
-
-                _ ->
-                    ( n, ty )
-
         ( count, template ) =
-            leading 0 signature
+            peelErased signature
 
         ( domains, _ ) =
             peelPiDomains (List.length arguments) template
@@ -2067,6 +2078,20 @@ peelLeadingTypeImplicits ty =
                     ( List.reverse acc, t )
     in
     go ty []
+
+
+peelErased : Term -> ( Int, Term )
+peelErased =
+    let
+        go n ty =
+            case ty of
+                Pi QZero _ _ rest ->
+                    go (n + 1) rest
+
+                _ ->
+                    ( n, ty )
+    in
+    go 0
 
 
 countPis : Term -> Int

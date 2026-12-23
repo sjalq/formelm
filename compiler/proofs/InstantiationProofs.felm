@@ -1,0 +1,275 @@
+module InstantiationProofs exposing (..)
+
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ParallelProofs exposing (..)
+import RenamingProofs exposing (renameRiseNext, riseZero, shiftMeaning)
+import ScopeProofs exposing (Scoped)
+import SubstitutionProofs exposing (depthFits, enoughSpace, partBelow)
+import TraversalProofs exposing (Matches(..), agree)
+
+
+theorem slotZero :
+    (x : Term)
+    -> (i : Int)
+    -> Depth i
+    -> single x i == slot x 0 i
+slotZero x i index =
+    by
+        cases index
+        case Initial ->
+            rewrite renameIdentity (rise 0) riseZero x
+            refl
+
+        case Deeper j depth ->
+            let
+                ok =
+                    nonnegative depth
+            in
+            rewrite <- skipPositive j ok
+            rewrite singleOlder x j
+            rewrite skipPositive j ok
+            simp [slot, notNegative (j + 1) (nextNonnegative j ok), pastZero j ok, stepBack j]
+
+
+theorem skipEarlier :
+    Depth k
+    -> Depth i
+    -> (k < i) == True
+    -> skip (i - 1) == i
+skipEarlier cut index =
+    by
+        cases index
+        case Initial ->
+            rewrite notNegative k (nonnegative cut)
+            intro impossible
+            discriminate impossible
+
+        case Deeper j depth ->
+            intro _
+            rewrite stepBack j
+            exact (skipPositive j (nonnegative depth))
+
+
+theorem slotOlder :
+    (x : Term)
+    -> Depth k
+    -> Depth i
+    -> (before : Bool)
+    -> (after : Bool)
+    -> (i < k) == before
+    -> (k < i) == after
+    -> rename skip (slot x k i) == slot x (k + 1) (i + 1)
+slotOlder x cut index before after =
+    by
+        let
+            local =
+                lessBoth i k (nonnegative index) (nonnegative cut)
+
+            previous =
+                lessBoth k i (nonnegative cut) (nonnegative index)
+        in
+        cases before
+        case True ->
+            intro below _
+            simp [slot, local, below]
+            exact (liftVar (skip i) (i + 1) (skipPositive i (nonnegative index)))
+
+        case False ->
+            intro outside
+            cases after
+            case True ->
+                intro earlier
+                simp [slot, local, previous, outside, earlier, stepBack i]
+                exact (liftVar (skip (i - 1)) i (skipEarlier cut index earlier))
+
+            case False ->
+                intro same
+                simp [slot, local, previous, outside, same, renameRiseNext cut x]
+
+
+theorem slotDeeper :
+    (x : Term)
+    -> Depth k
+    -> (f : Int -> Term)
+    -> ((i : Int) -> Depth i -> f i == slot x k i)
+    -> (i : Int)
+    -> Depth i
+    -> extend f i == slot x (k + 1) i
+slotDeeper x cut f same i index =
+    by
+        cases index
+        case Initial ->
+            simp [slot, pastZero k (nonnegative cut)]
+
+        case Deeper j depth ->
+            rewrite <- skipPositive j (nonnegative depth)
+            rewrite extendOlder f j
+            rewrite same j depth
+            rewrite skipPositive j (nonnegative depth)
+            exact
+                slotOlder x cut depth (j < k) (k < j)
+                    (Refl Bool (j < k)) (Refl Bool (k < j))
+
+
+-- As the two walks pass under a binder, the kernel advances the cutoff
+-- and parallel substitution extends the environment. Both keep the same
+-- variable rule, now one step further from the replacement.
+
+
+type Replaces : Int -> Int -> Term -> Int -> Int -> (Int -> Term) -> Prop
+    = Replacement :
+        (limit : Int) -> (base : Int) -> (x : Term)
+        -> (k : Int) -> (f : Int -> Term)
+        -> Depth base -> Depth k
+        -> (0 maximum : (limit <= 9007199254740991) == True)
+        -> (0 ready :
+            (locals : Int) -> Depth locals -> (base + locals < limit) == True
+            -> Scoped (9007199254740991 - locals) base x
+           )
+        -> (0 same : (i : Int) -> Depth i -> f i == slot x k i)
+        -> Replaces limit base x (base + k + 1) k f
+
+
+theorem replaceDeeper :
+    (limit : Int) -> (base : Int) -> (x : Term)
+    -> (d : Int) -> (k : Int) -> (f : Int -> Term)
+    -> Replaces limit base x d k f
+    -> (d < limit) == True
+    -> Replaces limit base x (d + 1) (depthUnder k) (extend f)
+replaceDeeper limit base x d k f law =
+    by
+        cases law
+        case Replacement cap outer term cut env prefix locals maximum ready same ->
+            intro room
+            let
+                ok =
+                    addNonnegative outer cut (nonnegative prefix) (nonnegative locals)
+
+                inner =
+                    asDepth (outer + cut) ok
+
+                inside =
+                    depthFits inner cap maximum (relax (outer + cut + 1) cap room)
+
+                below =
+                    partBelow prefix locals inside
+            in
+            simp [depthUnder, below]
+            rewrite <- addRight outer cut (nonnegative prefix) (nonnegative locals)
+            exact
+                Replacement cap outer term (cut + 1) (extend env) prefix (Deeper cut locals)
+                    maximum ready (slotDeeper term locals env same)
+
+
+theorem instantiateIndex :
+    (limit : Int) -> (base : Int) -> (x : Term)
+    -> (d : Int) -> (k : Int) -> (f : Int -> Term)
+    -> Replaces limit base x d k f
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= limit) == True
+    -> instantiate x k i == f i
+instantiateIndex limit base x d k f law =
+    by
+        cases law
+        case Replacement cap outer term cut env prefix locals maximum ready same ->
+            intro i valid below fits
+            let
+                ok =
+                    addNonnegative outer cut (nonnegative prefix) (nonnegative locals)
+
+                inner =
+                    asDepth (outer + cut) ok
+
+                inside : (outer + cut < cap) == True
+                inside =
+                    by
+                        rewrite <- stepLess (outer + cut) cap ok
+                        exact fits
+
+                room =
+                    partBelow prefix locals (depthFits inner cap maximum fits)
+
+                safe =
+                    relax cut 9007199254740991 room
+
+                replacement =
+                    ready cut locals inside
+            in
+            rewrite same i (asDepth i valid)
+            simp [slot]
+            rewrite <- shiftMeaning cut prefix locals safe replacement
+            refl
+
+
+theorem substituteMeaning :
+    (base : Int)
+    -> (budget : Int)
+    -> (k : Int)
+    -> (x : Term)
+    -> (f : Int -> Term)
+    -> (body : Term)
+    -> Depth base
+    -> Depth budget
+    -> Depth k
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + k + 1) body
+    -> ((i : Int) -> Depth i -> f i == slot x k i)
+    -> substitute k [ x ] body == parallel f body
+substituteMeaning base budget k x f body outer reserve locals fits replacement scope same =
+    by
+        let
+            ready =
+                enoughSpace outer reserve fits replacement
+
+            law =
+                Replacement (base + budget + 1) base x k f outer locals fits ready same
+
+            relation =
+                Match (base + budget + 1) (Action (instantiate x) depthUnder) replacing (base + k + 1) k f
+                    (Replaces (base + budget + 1) base x) law
+                    (instantiateIndex (base + budget + 1) base x)
+                    (replaceDeeper (base + budget + 1) base x)
+        in
+        exact (agree scope relation)
+
+
+theorem substituteAt :
+    Depth base
+    -> Depth budget
+    -> Depth k
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + k + 1) body
+    -> substitute k [ x ] body == parallel (slot x k) body
+substituteAt outer reserve locals fits replacement scope =
+    by
+        exact
+            substituteMeaning base budget k x (slot x k) body outer reserve locals
+                fits replacement scope (\i depth -> Refl Term (slot x k i))
+
+
+theorem betaMeaning :
+    Depth base
+    -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> substitute 0 [ x ] body == parallel (single x) body
+betaMeaning depth reserve fits replacement scope =
+    by
+        let
+            entered : Scoped (base + budget + 1) (base + 0 + 1) body
+            entered =
+                by
+                    rewrite addZero base
+                    exact scope
+        in
+        exact
+            substituteMeaning base budget 0 x (single x) body depth reserve Initial
+                fits replacement entered (slotZero x)

@@ -1055,6 +1055,36 @@ The 21 suites check and replay 490 theorems without assumptions.
 All 136 Elm and 364 CLI tests passed. Queue and Multiverse verified and
 the final two JavaScript bootstrap stages matched byte for byte.
 
+### Substitution as a simultaneous replacement
+
+[ParallelProofs](../compiler/proofs/ParallelProofs.felm) gives a mathematical
+meaning to renaming and substitution using the same `walk` as the kernel.
+The equations fix the newest binder and lift older replacements. The four
+composition laws apply to arbitrary maps on indices or terms, plus every
+constructor of the production syntax. In particular `parallelBeta` proves
+that transforming a dependent result after application agrees with
+transforming both the result under its binder and the argument first.
+
+[TraversalProofs](../compiler/proofs/TraversalProofs.felm) proves agreement
+from the variable rule at each in-scope index and preservation of a relation
+across a binder. [RenamingProofs](../compiler/proofs/RenamingProofs.felm)
+uses it to identify `shiftAbove k n` with renaming for a nonnegative shift
+at a valid cutoff, provided the input fits below the machine limit minus
+`n`. [InstantiationProofs](../compiler/proofs/InstantiationProofs.felm)
+identifies `substitute k [ x ]` with a simultaneous substitution at any
+cutoff under the same headroom bounds as `substituteScoped`. At zero,
+`betaMeaning` gives the exact substitution used in the application law.
+The multi-element telescope case is separate.
+
+A change that inserts a replacement without shifting breaks
+`instantiateIndex`. Using an invalid index in `walk` breaks `agree`.
+Dropping the lift from the mathematical substitution breaks `extendOlder`.
+A real Elm project checks that omitting erased arguments after a subject or
+between proofs leaves the checked declarations identical. All 368 CLI
+and 136 Elm tests passed. Queue and Multiverse checked, the bootstrap
+stages matched byte for byte and all 548 theorems across 25 suites replayed
+without assumptions.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
