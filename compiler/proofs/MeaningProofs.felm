@@ -1,0 +1,849 @@
+module MeaningProofs exposing (..)
+
+import ApplicationProofs exposing (Applied, SoundBelow, applySound)
+import ContextProofs exposing (newestIndex, notNegative, reflect)
+import EnvironmentProofs as Env exposing (Environment)
+import FormElm.Kernel.Application exposing (apply)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Recursor exposing (Call, ComputeMinor, reduce)
+import FormElm.Kernel.Spine exposing (applyMany)
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import IndexProofs exposing (complement)
+import ParallelProofs exposing (extend, parallel, rename, single, skip)
+import PushProofs exposing (applyClosure, push)
+import RecursorProofs exposing (suspended)
+import SpineProofs exposing (AppliedMany, applyManySound)
+
+
+-- Reading back a closure substitutes its saved environment under the
+-- binder. The argument at index zero stays bound. These judgments cover
+-- the ordinary fragment, including neutral recursors.
+
+
+type Means : Int -> Value -> Term -> Prop
+    = Universe :
+        (d : Int) -> (u : Level)
+        -> Means d (VSort u) (Sort u)
+    | Product :
+        (d : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (a : Term) -> (captured : List Value)
+        -> (f : Int -> Term) -> (body : Term)
+        -> Means d domain a
+        -> Saved d captured f
+        -> Means d (VPi q name domain (Closure captured body))
+            (Pi q name a (parallel (extend f) body))
+    | Lambda :
+        (d : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (a : Term) -> (captured : List Value)
+        -> (f : Int -> Term) -> (body : Term)
+        -> Means d domain a
+        -> Saved d captured f
+        -> Means d (VLam q name domain (Closure captured body))
+            (Lam q name a (parallel (extend f) body))
+    | Family :
+        (d : Int) -> (name : String) -> (args : List Value) -> (xs : List Term)
+        -> Meanings d args xs
+        -> Means d (VInd name args) (List.foldl (\arg head -> App head arg) (Global name) xs)
+    | Construct :
+        (d : Int) -> (name : String) -> (args : List Value) -> (xs : List Term)
+        -> Meanings d args xs
+        -> Means d (VCtor name args) (List.foldl (\arg head -> App head arg) (Global name) xs)
+    | Stuck :
+        (d : Int) -> (neu : Neutral) -> (term : Term)
+        -> NeutralMeans d neu term
+        -> Means d (VNeutral neu) term
+
+
+type Meanings : Int -> List Value -> List Term -> Prop
+    = End : (d : Int) -> Meanings d [] []
+    | Add :
+        (d : Int) -> (value : Value) -> (term : Term) -> (rest : List Value) -> (terms : List Term)
+        -> Means d value term
+        -> Meanings d rest terms
+        -> Meanings d (value :: rest) (term :: terms)
+
+
+type Saved : Int -> List Value -> (Int -> Term) -> Prop
+    = Vacant : (d : Int) -> (f : Int -> Term) -> Saved d [] f
+    | Capture :
+        (d : Int) -> (values : List Value) -> (f : Int -> Term)
+        -> (value : Value) -> (x : Term)
+        -> Saved d values f
+        -> Means d value x
+        -> Saved d (value :: values) (push x f)
+
+
+type NeutralMeans : Int -> Neutral -> Term -> Prop
+    = LevelIndex :
+        (d : Int) -> (level : Int)
+        -> (0 valid : (0 <= level) == True)
+        -> (0 below : (level < d) == True)
+        -> (0 fits : (d <= 9007199254740991) == True)
+        -> NeutralMeans d (NVar level) (Var (reverseIndex d level))
+    | Named :
+        (d : Int) -> (name : String)
+        -> NeutralMeans d (NGlobal name) (Global name)
+    | Apply :
+        (d : Int) -> (fn : Neutral) -> (arg : Value) -> (head : Term) -> (x : Term)
+        -> NeutralMeans d fn head
+        -> Means d arg x
+        -> NeutralMeans d (NApp fn arg) (App head x)
+    | Recurse :
+        (d : Int) -> (name : String) -> (u : Level)
+        -> (params : List Value) -> (motive : Value) -> (minors : List Value)
+        -> (indices : List Value) -> (major : Neutral)
+        -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+        -> (ix : List Term) -> (t : Term)
+        -> Meanings d params ps
+        -> Means d motive m
+        -> Meanings d minors ms
+        -> Meanings d indices ix
+        -> NeutralMeans d major t
+        -> NeutralMeans d
+            (NRec
+                { indName = name
+                , motiveLevel = u
+                , params = params
+                , motive = motive
+                , minors = minors
+                , indices = indices
+                , major = major
+                }
+            )
+            (Rec (RecApp name u ps m ms ix t))
+
+
+theorem savedEnvironment :
+    Saved d values f
+    -> Environment (\value term -> Means d value term) values f
+savedEnvironment saved =
+    by induction saved
+
+
+theorem variableMeaning :
+    Saved d values f
+    -> (i : Int) -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> Variable.eval fuel values i == Ok ( value, left )
+    -> Means d value (f i) /\ (left == fuel) /\ (0 < left) == True
+variableMeaning saved =
+    Env.evalVariable (savedEnvironment saved)
+
+
+theorem appendArgument :
+    Meanings d args xs
+    -> (0 arg : Value) -> (0 x : Term)
+    -> Means d arg x
+    -> Meanings d (args ++ [ arg ]) (xs ++ [ x ])
+appendArgument earlier =
+    by induction earlier
+
+
+theorem appendSpine :
+    (xs : List Term) -> (fn : Term) -> (x : Term)
+    -> List.foldl (\arg head -> App head arg) fn (xs ++ [ x ])
+        == App (List.foldl (\arg head -> App head arg) fn xs) x
+appendSpine xs =
+    by
+        induction xs
+        case Nil -> auto
+        case Cons x rest ih ->
+            intro fn arg
+            exact (ih (App fn x) arg)
+
+
+theorem levelInBounds :
+    (d : Int) -> (level : Int)
+    -> (0 <= level) == True
+    -> (level < d) == True
+    -> (0 <= reverseIndex d level) == True
+levelInBounds d level valid below =
+    by
+        rewrite reflect d level valid below
+        omega
+
+
+theorem quotedLevel :
+    (d : Int) -> (level : Int) -> (fuel : Int) -> (term : Term)
+    -> (0 <= level) == True
+    -> (level < d) == True
+    -> (d <= 9007199254740991) == True
+    -> (0 < fuel) == True
+    -> Variable.quote fuel d level == Ok term
+    -> NeutralMeans d (NVar level) term
+quotedLevel d level fuel term valid below fits positive =
+    by
+        rewrite complement fuel 0
+        rewrite positive
+        rewrite notNegative (reverseIndex d level) (levelInBounds d level valid below)
+        intro success
+        injection success as same
+        rewrite <- same
+        exact (LevelIndex d level valid below fits)
+
+
+theorem fresh :
+    (d : Int)
+    -> (0 <= d) == True
+    -> (d < 9007199254740991) == True
+    -> Means (d + 1) (VNeutral (NVar d)) (Var 0)
+fresh d ok room =
+    by
+        rewrite <- newestIndex d ok
+        auto
+
+
+theorem sortMeaning :
+    (d : Int) -> (f : Int -> Term) -> (level : Level)
+    -> Means d (VSort level) (parallel f (Sort level))
+sortMeaning d f level =
+    by auto
+
+
+theorem lambdaMeaning :
+    Saved d values f
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> Means d domain (parallel f a)
+    -> Means d (VLam q name domain (Closure values body)) (parallel f (Lam q name a body))
+lambdaMeaning saved q name a body domainMeaning =
+    Lambda d q name domain (parallel f a) values f body domainMeaning saved
+
+
+theorem productMeaning :
+    Saved d values f
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> Means d domain (parallel f a)
+    -> Means d (VPi q name domain (Closure values body)) (parallel f (Pi q name a body))
+productMeaning saved q name a body domainMeaning =
+    Product d q name domain (parallel f a) values f body domainMeaning saved
+
+
+theorem applyFamily :
+    Means d fn term
+    -> (name : String) -> (args : List Value)
+    -> fn == VInd name args
+    -> (0 arg : Value) -> (0 x : Term)
+    -> Means d arg x
+    -> Means d (VInd name (args ++ [ arg ])) (App term x)
+applyFamily head =
+    by
+        cases head
+        case Family depth label fields xs arguments ->
+            intro name args same arg x supplied
+            injection same as tag values
+            rewrite <- tag
+            rewrite <- values
+            rewrite <- appendSpine xs (Global label) x
+            exact
+                Family depth label (fields ++ [ arg ]) (xs ++ [ x ])
+                    (appendArgument arguments supplied)
+
+        case _ -> auto
+
+
+theorem applyConstructor :
+    Means d fn term
+    -> (name : String) -> (args : List Value)
+    -> fn == VCtor name args
+    -> (0 arg : Value) -> (0 x : Term)
+    -> Means d arg x
+    -> Means d (VCtor name (args ++ [ arg ])) (App term x)
+applyConstructor head =
+    by
+        cases head
+        case Construct depth label fields xs arguments ->
+            intro name args same arg x supplied
+            injection same as tag values
+            rewrite <- tag
+            rewrite <- values
+            rewrite <- appendSpine xs (Global label) x
+            exact
+                Construct depth label (fields ++ [ arg ]) (xs ++ [ x ])
+                    (appendArgument arguments supplied)
+
+        case _ -> auto
+
+
+theorem applyNeutral :
+    Means d fn term
+    -> (neu : Neutral)
+    -> fn == VNeutral neu
+    -> (0 arg : Value) -> (0 x : Term)
+    -> Means d arg x
+    -> Means d (VNeutral (NApp neu arg)) (App term x)
+applyNeutral head =
+    by
+        cases head
+        case Stuck depth neutral function same ->
+            intro neu value
+            injection value as actual
+            rewrite <- actual
+            auto
+
+        case _ -> auto
+
+
+theorem neutral :
+    NeutralMeans d neu term
+    -> Means d (VNeutral neu) term
+neutral meaning =
+    by auto
+
+
+theorem stuckRecursor :
+    (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call) -> (neu : Neutral)
+    -> (d : Int)
+    -> (0 ps : List Term) -> (0 m : Term) -> (0 ms : List Term)
+    -> (0 ix : List Term) -> (0 t : Term)
+    -> Meanings d call.params ps
+    -> Means d call.motive m
+    -> Meanings d call.minors ms
+    -> Meanings d call.indices ix
+    -> NeutralMeans d neu t
+    -> (0 < fuel) == True
+    -> call.major == VNeutral neu
+    -> (value : Value) -> (left : Int)
+    -> reduce compute fuel call == Ok ( value, left )
+    -> Means d value (Rec (RecApp call.indName call.motiveLevel ps m ms ix t)) /\ (left == fuel)
+stuckRecursor compute fuel call neu d ps m ms ix t params motive minors indices major positive blocked value left =
+    by
+        rewrite suspended compute fuel call neu positive blocked
+        intro success
+        injection success as pair
+        injection pair as result kept
+        rewrite <- result
+        rewrite <- kept
+        split
+        case Left ->
+            exact
+                neutral
+                    (Recurse d call.indName call.motiveLevel
+                        call.params call.motive call.minors call.indices neu ps m ms ix t
+                        params motive minors indices major
+                    )
+
+        case Right -> refl
+
+
+-- Computations compose left to right. The caller can supply further
+-- steps such as recursor computations. Beta reduction and computation
+-- of both operands of an application are explicit here.
+
+
+type Computes : (Term -> Term -> Prop) -> Term -> Term -> Prop
+    = Same :
+        (0 step : Term -> Term -> Prop) -> (term : Term)
+        -> Computes step term term
+    | Further :
+        (0 step : Term -> Term -> Prop) -> (x : Term) -> (y : Term)
+        -> (0 rule : step x y)
+        -> Computes step x y
+    | Beta :
+        (0 step : Term -> Term -> Prop)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (x : Term)
+        -> Computes step (App (Lam q name a body) x) (parallel (single x) body)
+    | Zeta :
+        (0 step : Term -> Term -> Prop)
+        -> (name : String) -> (a : Term) -> (term : Term) -> (x : Term) -> (body : Term)
+        -> Computes step term x
+        -> Computes step (Let name a term body) (parallel (single x) body)
+    | Application :
+        (0 step : Term -> Term -> Prop)
+        -> (fn : Term) -> (head : Term) -> (arg : Term) -> (x : Term)
+        -> Computes step fn head
+        -> Computes step arg x
+        -> Computes step (App fn arg) (App head x)
+    | LambdaDomain :
+        (0 step : Term -> Term -> Prop)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term) -> (body : Term)
+        -> Computes step a b
+        -> Computes step (Lam q name a body) (Lam q name b body)
+    | ProductDomain :
+        (0 step : Term -> Term -> Prop)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term) -> (body : Term)
+        -> Computes step a b
+        -> Computes step (Pi q name a body) (Pi q name b body)
+    | Then :
+        (0 step : Term -> Term -> Prop) -> (a : Term) -> (b : Term) -> (c : Term)
+        -> Computes step a b
+        -> Computes step b c
+        -> Computes step a c
+
+
+type Represents : (Term -> Term -> Prop) -> Int -> Value -> Term -> Prop
+    = ByComputation :
+        (0 step : Term -> Term -> Prop) -> (d : Int) -> (value : Value)
+        -> (source : Term) -> (result : Term)
+        -> Computes step source result
+        -> Means d value result
+        -> Represents step d value source
+
+
+-- A body is interpreted in every environment that agrees on its saved
+-- variables. Its meaning makes no reference to application or fuel.
+
+
+type Body : (Term -> Term -> Prop) -> Int -> List Value -> Term -> Value -> Prop
+    = InEnvironment :
+        (0 step : Term -> Term -> Prop)
+        -> (d : Int) -> (values : List Value) -> (term : Term) -> (value : Value)
+        -> (0 represents :
+            (f : Int -> Term) -> Saved d values f
+            -> Represents step d value (parallel f term)
+           )
+        -> Body step d values term value
+
+
+theorem directly :
+    (step : Term -> Term -> Prop)
+    -> Means d value term
+    -> Represents step d value term
+directly step meaning =
+    ByComputation d value term term (Same step term) meaning
+
+
+theorem evaluatesBody :
+    Body step d values term value
+    -> Saved d values f
+    -> Represents step d value (parallel f term)
+evaluatesBody body =
+    by
+        cases body
+        case InEnvironment rule depth env t v represents ->
+            exact (represents f)
+
+
+theorem earlier :
+    Represents step d value result
+    -> (0 source : Term)
+    -> Computes step source result
+    -> Represents step d value source
+earlier meaning =
+    by
+        cases meaning
+        case ByComputation rule depth v term final later answer ->
+            intro source before
+            exact (ByComputation depth v source final (Then source term final before later) answer)
+
+
+theorem contract :
+    (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (x : Term)
+    -> Represents step d value (parallel (single x) body)
+    -> Represents step d value (App (Lam q name a body) x)
+contract q name a body x inner =
+    earlier inner (Beta step q name a body x)
+
+
+theorem applyLambda :
+    Means d fn term
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (captured : List Value) -> (body : Term)
+    -> fn == VLam q name domain (Closure captured body)
+    -> (0 arg : Value) -> (0 x : Term)
+    -> Means d arg x
+    -> (0 step : Term -> Term -> Prop) -> (0 value : Value)
+    -> Body step d (arg :: captured) body value
+    -> Represents step d value (App term x)
+applyLambda head =
+    by
+        cases head
+        case Lambda depth qty label input a saved f inner formed env ->
+            intro q name domain captured body same
+            injection same as quantity binder annotation closure
+            injection closure as values expression
+            rewrite <- values
+            rewrite <- expression
+            intro arg x supplied step value evaluated
+            let
+                result : Represents step depth value (parallel (single x) (parallel (extend f) inner))
+                result =
+                    by
+                        rewrite applyClosure x f inner
+                        exact (evaluatesBody evaluated (Capture depth saved f arg x env supplied))
+            in
+            exact (contract qty label a (parallel (extend f) inner) x result)
+
+        case _ -> auto
+
+
+theorem appliedMeaning :
+    Applied evaluates fn arg value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 bodies :
+        (env : List Value) -> (body : Term) -> (v : Value)
+        -> evaluates env body v -> Body step d env body v
+       )
+    -> (0 function : Term) -> (0 x : Term)
+    -> Means d fn function
+    -> Means d arg x
+    -> Represents step d value (App function x)
+appliedMeaning applied =
+    by
+        cases applied
+        case ApplicationProofs.Lambda evaluates q name domain captured body arg result child ->
+            intro step d bodies function x head supplied
+            exact
+                applyLambda head q name domain captured body
+                    (Refl Value (VLam q name domain (Closure captured body)))
+                    supplied (bodies (arg :: captured) body result child)
+
+        case ApplicationProofs.Inductive evaluates name args arg ->
+            intro step d _ function x head supplied
+            exact (directly step (applyFamily head name args (Refl Value (VInd name args)) supplied))
+
+        case ApplicationProofs.Constructor evaluates name args arg ->
+            intro step d _ function x head supplied
+            exact
+                directly step
+                    (applyConstructor head name args (Refl Value (VCtor name args)) supplied)
+
+        case ApplicationProofs.Stuck evaluates neu arg ->
+            intro step d _ function x head supplied
+            exact (directly step (applyNeutral head neu (Refl Value (VNeutral neu)) supplied))
+
+
+theorem resultOf :
+    Represents step d value term
+    -> (goal : Prop)
+    -> ((result : Term) -> Computes step term result -> Means d value result -> goal)
+    -> goal
+resultOf computed =
+    by
+        cases computed
+        case ByComputation rule depth v source result steps meaning ->
+            intro goal use
+            exact (use result steps meaning)
+
+
+-- Both operands can themselves have reduced to values before application.
+
+
+theorem eagerApplication :
+    Represents step d fn function
+    -> Represents step d arg x
+    -> Applied (\env term v -> Body step d env term v) fn arg value
+    -> Represents step d value (App function x)
+eagerApplication head argument applied =
+    by
+        apply resultOf head (Represents step d value (App function x))
+        intro fnTerm first readable
+        apply resultOf argument (Represents step d value (App function x))
+        intro argTerm second supplied
+        let
+            final =
+                appliedMeaning applied step d (\env term v proof -> proof) fnTerm argTerm readable supplied
+        in
+        exact (earlier final (Application function fnTerm x argTerm first second))
+
+
+theorem applicationSound :
+    SoundBelow evaluate (\env term v -> Body step d env term v) fuel
+    -> Represents step d fn function
+    -> Represents step d arg x
+    -> (value : Value) -> (left : Int)
+    -> apply evaluate fuel fn arg == Ok ( value, left )
+    -> Represents step d value (App function x) /\ (left <= fuel) == True
+applicationSound smaller head argument value left success =
+    by
+        let
+            checked =
+                applySound smaller fn arg value left success
+        in
+        destruct checked as applied bound
+        split
+        case Left -> exact (eagerApplication head argument applied)
+        case Right -> exact bound
+
+
+-- A spine of already interpreted arguments can consume a function
+-- that has itself reduced, with a beta step at any position.
+
+
+theorem emptyArguments :
+    Meanings d args xs
+    -> args == []
+    -> xs == []
+emptyArguments arguments =
+    by induction arguments
+
+
+theorem splitArguments :
+    Meanings d args xs
+    -> (arg : Value) -> (rest : List Value)
+    -> args == (arg :: rest)
+    -> (goal : List Term -> Prop)
+    -> ((x : Term) -> (terms : List Term)
+        -> Means d arg x -> Meanings d rest terms
+        -> goal (x :: terms)
+       )
+    -> goal xs
+splitArguments arguments =
+    by
+        cases arguments
+        case End depth -> auto
+        case Add depth a x tail terms supplied others ->
+            intro arg rest same
+            injection same as first later
+            rewrite <- first
+            rewrite <- later
+            intro goal use
+            exact (use x terms supplied others)
+
+
+theorem spineMeaning :
+    AppliedMany evaluates fn args value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 bodies :
+        (env : List Value) -> (body : Term) -> (v : Value)
+        -> evaluates env body v -> Body step d env body v
+       )
+    -> (0 function : Term) -> (0 xs : List Term)
+    -> Represents step d fn function
+    -> Meanings d args xs
+    -> Represents step d value (List.foldl (\arg head -> App head arg) function xs)
+spineMeaning applied =
+    by
+        induction applied
+        case SpineProofs.Done evaluates fn ->
+            intro step d bodies function xs head arguments
+            rewrite emptyArguments arguments (Refl (List Value) [])
+            exact head
+
+        case SpineProofs.More evaluates fn arg rest next result first later ih ->
+            intro step d bodies function xs head arguments
+            apply
+                splitArguments arguments arg rest (Refl (List Value) (arg :: rest))
+                    (\terms ->
+                        Represents step d result (List.foldl (\arg head -> App head arg) function terms)
+                    )
+            intro x terms supplied others
+            apply
+                resultOf head
+                    (Represents step d result
+                        (List.foldl (\arg head -> App head arg) (App function x) terms)
+                    )
+            intro fnTerm reduced readable
+            let
+                started =
+                    appliedMeaning first step d bodies fnTerm x readable supplied
+
+                advanced =
+                    earlier started (Application function fnTerm x x reduced (Same step x))
+            in
+            exact (ih step d bodies (App function x) terms advanced others)
+
+
+theorem spineSound :
+    SoundBelow evaluate (\env term v -> Body step d env term v) fuel
+    -> Represents step d fn function
+    -> Meanings d args xs
+    -> (value : Value) -> (left : Int)
+    -> applyMany (apply evaluate) fuel fn args == Ok ( value, left )
+    -> Represents step d value (List.foldl (\arg head -> App head arg) function xs) /\ (left <= fuel) == True
+spineSound smaller head arguments value left success =
+    by
+        let
+            checked =
+                applyManySound args smaller fn value left success
+        in
+        destruct checked as applied bound
+        split
+        case Left ->
+            exact (spineMeaning applied step d (\env term v child -> child) function xs head arguments)
+
+        case Right -> exact bound
+
+
+theorem bodyApplication :
+    SoundBelow evaluate (\env term v -> Body step d env term v) fuel
+    -> Body step d values function fn
+    -> Body step d values x arg
+    -> (value : Value) -> (left : Int)
+    -> apply evaluate fuel fn arg == Ok ( value, left )
+    -> Body step d values (App function x) value /\ (left <= fuel) == True
+bodyApplication smaller head argument value left success =
+    by
+        let
+            checked =
+                applySound smaller fn arg value left success
+        in
+        destruct checked as applied bound
+        split
+        case Left ->
+            exact
+                InEnvironment step d values (App function x) value
+                    (\f saved ->
+                        eagerApplication (evaluatesBody head saved) (evaluatesBody argument saved) applied
+                    )
+
+        case Right -> exact bound
+
+
+theorem variableBody :
+    (step : Term -> Term -> Prop) -> (d : Int) -> (values : List Value)
+    -> (i : Int) -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> Variable.eval fuel values i == Ok ( value, left )
+    -> Body step d values (Var i) value
+variableBody step d values i fuel value left success =
+    by
+        let
+            read : (f : Int -> Term) -> Saved d values f -> Represents step d value (f i)
+            read =
+                by
+                    intro f saved
+                    let
+                        checked =
+                            variableMeaning saved i fuel value left success
+                    in
+                    destruct checked as meaning kept
+                    exact (directly step meaning)
+        in
+        exact (InEnvironment step d values (Var i) value read)
+
+
+theorem sortBody :
+    (step : Term -> Term -> Prop) -> (d : Int) -> (values : List Value)
+    -> (level : Level)
+    -> Body step d values (Sort level) (VSort level)
+sortBody step d values level =
+    InEnvironment step d values (Sort level) (VSort level)
+        (\f _ -> directly step (sortMeaning d f level))
+
+
+theorem globalBody :
+    (step : Term -> Term -> Prop) -> (values : List Value)
+    -> Means d value (Global name)
+    -> Body step d values (Global name) value
+globalBody step values meaning =
+    InEnvironment step d values (Global name) value (\f _ -> directly step meaning)
+
+
+theorem letBody :
+    Body step d values term value
+    -> Body step d (value :: values) body result
+    -> (name : String) -> (a : Term)
+    -> Body step d values (Let name a term body) result
+letBody bound inner name a =
+    by
+        let
+            read :
+                (f : Int -> Term)
+                -> Saved d values f
+                -> Represents step d result (parallel f (Let name a term body))
+            read =
+                by
+                    intro f saved
+                    apply
+                        resultOf (evaluatesBody bound saved)
+                            (Represents step d result (parallel f (Let name a term body)))
+                    intro x reduced meaning
+                    let
+                        opened :
+                            Represents step d result (parallel (single x) (parallel (extend f) body))
+                        opened =
+                            by
+                                rewrite applyClosure x f body
+                                exact (evaluatesBody inner (Capture d values f value x saved meaning))
+                    in
+                    exact
+                        earlier opened
+                            (Zeta name (parallel f a) (parallel f term) x (parallel (extend f) body) reduced)
+        in
+        exact (InEnvironment step d values (Let name a term body) result read)
+
+
+theorem lambdaBody :
+    Body step d values a domain
+    -> (q : Quantity) -> (name : String) -> (body : Term)
+    -> Body step d values (Lam q name a body) (VLam q name domain (Closure values body))
+lambdaBody formed q name body =
+    by
+        let
+            read :
+                (f : Int -> Term)
+                -> Saved d values f
+                -> Represents step d (VLam q name domain (Closure values body))
+                    (parallel f (Lam q name a body))
+            read =
+                by
+                    intro f saved
+                    apply
+                        resultOf (evaluatesBody formed saved)
+                            (Represents step d (VLam q name domain (Closure values body))
+                                (parallel f (Lam q name a body))
+                            )
+                    intro b reduced actual
+                    exact
+                        ByComputation d (VLam q name domain (Closure values body))
+                            (parallel f (Lam q name a body))
+                            (Lam q name b (parallel (extend f) body))
+                            (LambdaDomain q name (parallel f a) b (parallel (extend f) body) reduced)
+                            (Lambda d q name domain b values f body actual saved)
+        in
+        exact
+            InEnvironment step d values (Lam q name a body)
+                (VLam q name domain (Closure values body)) read
+
+
+theorem productBody :
+    Body step d values a domain
+    -> (q : Quantity) -> (name : String) -> (body : Term)
+    -> Body step d values (Pi q name a body) (VPi q name domain (Closure values body))
+productBody formed q name body =
+    by
+        let
+            read :
+                (f : Int -> Term)
+                -> Saved d values f
+                -> Represents step d (VPi q name domain (Closure values body))
+                    (parallel f (Pi q name a body))
+            read =
+                by
+                    intro f saved
+                    apply
+                        resultOf (evaluatesBody formed saved)
+                            (Represents step d (VPi q name domain (Closure values body))
+                                (parallel f (Pi q name a body))
+                            )
+                    intro b reduced actual
+                    exact
+                        ByComputation d (VPi q name domain (Closure values body))
+                            (parallel f (Pi q name a body))
+                            (Pi q name b (parallel (extend f) body))
+                            (ProductDomain q name (parallel f a) b (parallel (extend f) body) reduced)
+                            (Product d q name domain b values f body actual saved)
+        in
+        exact
+            InEnvironment step d values (Pi q name a body)
+                (VPi q name domain (Closure values body)) read
+
+
+-- The body reads the saved variable at index one. Evaluating it after
+-- application recovers the original value even when the argument differs.
+
+
+theorem captured :
+    (step : Term -> Term -> Prop)
+    -> Means d value term
+    -> Means d arg x
+    -> Represents step d value (App (Lam QMany "x" (Sort LProp) (rename skip term)) x)
+captured step kept supplied =
+    by
+        let
+            env =
+                Capture d [] Var value term (Vacant d Var) kept
+
+            head =
+                Lambda d QMany "x" (VSort LProp) (Sort LProp) [ value ] (push term Var)
+                    (Var 1) (Universe d LProp) env
+
+            read =
+                variableBody step d [ arg, value ] 1 1 value 1
+                    (Refl (Result KernelError (Pair Value Int)) (Ok ( value, 1 )))
+        in
+        exact
+            applyLambda head QMany "x" (VSort LProp) [ value ] (Var 1)
+                (Refl Value (VLam QMany "x" (VSort LProp) (Closure [ value ] (Var 1))))
+                supplied read

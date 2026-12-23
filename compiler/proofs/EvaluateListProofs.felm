@@ -1,0 +1,351 @@
+module EvaluateListProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator, collect, evaluate)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Sequence exposing (append, reverse)
+import LinearProofs as Linear
+import SequenceProofs exposing (appendAssociative, appendEmpty, reverseCons)
+
+
+theorem empty :
+    (step : Evaluator)
+    -> (fuel : Int) -> (env : List Value)
+    -> evaluate step fuel env [] == Ok ( [], fuel )
+empty step fuel env =
+    by auto
+
+
+theorem failedStep :
+    (step : Evaluator)
+    -> (env : List Value) -> (term : Term) -> (rest : List Term)
+    -> (fuel : Int) -> (prefix : List Value) -> (error : KernelError)
+    -> step fuel env term == Err error
+    -> collect step env (term :: rest) fuel prefix == Err error
+failedStep step env term rest fuel prefix error failed =
+    by simp [failed]
+
+
+theorem successfulStep :
+    (step : Evaluator)
+    -> (env : List Value) -> (term : Term) -> (rest : List Term)
+    -> (fuel : Int) -> (prefix : List Value) -> (value : Value) -> (left : Int)
+    -> step fuel env term == Ok ( value, left )
+    -> collect step env (term :: rest) fuel prefix == collect step env rest left (value :: prefix)
+successfulStep step env term rest fuel prefix value left success =
+    by simp [success]
+
+
+-- The judgment pairs every term with one value in source order.
+-- Its meaning is independent of the traversal and fuel bookkeeping.
+
+
+type EvaluatesList : (List Value -> Term -> Value -> Prop) -> List Value -> List Term -> List Value -> Prop
+    = NoValues :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value)
+        -> EvaluatesList relates env [] []
+
+    | NextValue :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value)
+        -> (term : Term) -> (terms : List Term)
+        -> (value : Value) -> (values : List Value)
+        -> (0 first : relates env term value)
+        -> EvaluatesList relates env terms values
+        -> EvaluatesList relates env (term :: terms) (value :: values)
+
+
+-- The accumulator holds the already evaluated prefix backwards.
+
+
+type Collected :
+    (List Value -> Term -> Value -> Prop)
+    -> List Value -> List Value -> List Term -> List Value -> Prop
+    = Gathered :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value) -> (prefix : List Value)
+        -> (terms : List Term) -> (values : List Value)
+        -> EvaluatesList relates env terms values
+        -> Collected relates env prefix terms (append (reverse prefix) values)
+
+
+theorem gatherEmpty :
+    (0 relates : List Value -> Term -> Value -> Prop)
+    -> (env : List Value) -> (prefix : List Value)
+    -> Collected relates env prefix [] (reverse prefix)
+gatherEmpty relates env prefix =
+    by
+        rewrite <- appendEmpty (reverse prefix)
+        exact (Gathered relates env prefix [] [] (NoValues relates env))
+
+
+theorem gatherHead :
+    Collected relates env done terms values
+    -> (value : Value) -> (prefix : List Value)
+    -> done == value :: prefix
+    -> (term : Term)
+    -> relates env term value
+    -> Collected relates env prefix (term :: terms) values
+gatherHead collected =
+    by
+        cases collected
+        case Gathered relation context earlier ts vs tail ->
+            intro value prefix same term first
+            rewrite same
+            rewrite reverseCons value prefix
+            rewrite appendAssociative (reverse prefix) [ value ] vs
+            exact
+                Gathered relation context prefix (term :: ts) (value :: vs)
+                    (NextValue relation context term ts value vs first tail)
+
+
+theorem allGathered :
+    Collected relates env prefix terms values
+    -> prefix == []
+    -> EvaluatesList relates env terms values
+allGathered collected =
+    by
+        cases collected
+        case Gathered relation context earlier ts vs all ->
+            intro none
+            rewrite none
+            exact all
+
+
+-- Only successfully evaluated children precede the first error.
+-- No later child can replace it or turn the result into a success.
+
+
+type Stops :
+    Evaluator
+    -> List Value -> Int -> List Term -> KernelError -> Prop
+    = ChildFailed :
+        (step : Evaluator)
+        -> (env : List Value) -> (fuel : Int)
+        -> (term : Term) -> (rest : List Term) -> (error : KernelError)
+        -> (0 failed : step fuel env term == Err error)
+        -> Stops step env fuel (term :: rest) error
+
+    | FailedLater :
+        (step : Evaluator)
+        -> (env : List Value) -> (fuel : Int)
+        -> (term : Term) -> (rest : List Term) -> (error : KernelError)
+        -> (value : Value) -> (left : Int)
+        -> (0 success : step fuel env term == Ok ( value, left ))
+        -> Stops step env left rest error
+        -> Stops step env fuel (term :: rest) error
+
+
+theorem collectFails :
+    Stops step env fuel terms error
+    -> (prefix : List Value)
+    -> collect step env terms fuel prefix == Err error
+collectFails failed =
+    by
+        induction failed
+        case ChildFailed run context initial term rest reason errorAt ->
+            intro prefix
+            exact (failedStep run context term rest initial prefix reason errorAt)
+
+        case FailedLater run context initial term rest reason value left success _ ih ->
+            intro prefix
+            rewrite successfulStep run context term rest initial prefix value left success
+            exact (ih (value :: prefix))
+
+
+theorem firstError :
+    Stops step env fuel terms error
+    -> evaluate step fuel env terms == Err error
+firstError failed =
+    collectFails failed []
+
+
+theorem cannotSucceed :
+    Stops step env fuel terms error
+    -> (values : List Value) -> (left : Int)
+    -> evaluate step fuel env terms == Ok ( values, left )
+    -> Empty
+cannotSucceed failed values left =
+    by
+        rewrite firstError failed
+        auto
+
+
+theorem inspect :
+    (x : a)
+    -> (0 claim : Prop)
+    -> ((y : a) -> x == y -> claim)
+    -> claim
+inspect x claim prove =
+    prove x (Refl a x)
+
+
+theorem traceError :
+    (step : Evaluator)
+    -> (env : List Value) -> (terms : List Term)
+    -> (fuel : Int) -> (prefix : List Value) -> (reason : KernelError)
+    -> collect step env terms fuel prefix == Err reason
+    -> Stops step env fuel terms reason
+traceError step env terms =
+    by
+        induction terms
+        case Nil -> auto
+        case Cons term rest ih ->
+            intro fuel prefix reason
+            apply
+                inspect (step fuel env term)
+                    (collect step env (term :: rest) fuel prefix == Err reason
+                        -> Stops step env fuel (term :: rest) reason)
+            intro answer
+            cases answer
+            case Err error ->
+                intro failed
+                rewrite failedStep step env term rest fuel prefix error failed
+                intro outcome
+                injection outcome as same
+                rewrite <- same
+                exact (ChildFailed step env fuel term rest error failed)
+
+            case Ok pair ->
+                destruct pair as value next
+                intro evaluated
+                rewrite successfulStep step env term rest fuel prefix value next evaluated
+                intro failed
+                exact
+                    FailedLater step env fuel term rest reason value next evaluated
+                        (ih next (value :: prefix) reason failed)
+
+
+theorem errorSource :
+    (step : Evaluator)
+    -> (fuel : Int) -> (env : List Value) -> (terms : List Term)
+    -> (reason : KernelError)
+    -> evaluate step fuel env terms == Err reason
+    -> Stops step env fuel terms reason
+errorSource step fuel env terms reason =
+    traceError step env terms fuel [] reason
+
+
+-- The caller supplies only the induction hypothesis available to a
+-- fuel-bounded evaluator. A later child never needs a larger allowance.
+
+
+theorem collectSound :
+    (step : Evaluator)
+    -> (env : List Value) -> (limit : Int)
+    -> (0 relates : List Value -> Term -> Value -> Prop)
+    -> (0 child :
+            (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+            -> (fuel <= limit) == True
+            -> step fuel env term == Ok ( value, left )
+            -> relates env term value /\ ((left <= fuel) == True)
+       )
+    -> (terms : List Term)
+    -> (fuel : Int) -> (prefix : List Value)
+    -> (values : List Value) -> (left : Int)
+    -> (fuel <= limit) == True
+    -> collect step env terms fuel prefix == Ok ( values, left )
+    -> Collected relates env prefix terms values /\ ((left <= fuel) == True)
+collectSound step env limit relates child terms =
+    by
+        induction terms
+        case Nil ->
+            intro fuel prefix values left _ success
+            injection success as answer
+            injection answer as same kept
+            rewrite <- same
+            rewrite <- kept
+            split
+            case Left -> exact (gatherEmpty relates env prefix)
+            case Right -> omega
+
+        case Cons term rest ih ->
+            intro fuel prefix values left within
+            apply
+                inspect (step fuel env term)
+                    (collect step env (term :: rest) fuel prefix == Ok ( values, left )
+                        -> Collected relates env prefix (term :: rest) values /\ ((left <= fuel) == True))
+            intro answer
+            cases answer
+            case Err error ->
+                intro failed
+                rewrite failedStep step env term rest fuel prefix error failed
+                auto
+
+            case Ok pair ->
+                destruct pair as value next
+                intro evaluated
+                rewrite successfulStep step env term rest fuel prefix value next evaluated
+                intro success
+                destruct child fuel term value next within evaluated as first spent
+                let
+                    available : (next <= limit) == True
+                    available =
+                        by omega
+
+                    remaining =
+                        ih next (value :: prefix) values left available success
+                in
+                destruct remaining as tail spentRest
+                split
+                case Left ->
+                    exact
+                        gatherHead tail value prefix (Refl (List Value) (value :: prefix))
+                            term first
+
+                case Right -> omega
+
+
+theorem evaluateSound :
+    (step : Evaluator)
+    -> (fuel : Int) -> (env : List Value) -> (terms : List Term)
+    -> (0 relates : List Value -> Term -> Value -> Prop)
+    -> (0 child :
+            (available : Int) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> step available env term == Ok ( value, remaining )
+            -> relates env term value /\ ((remaining <= available) == True)
+       )
+    -> (values : List Value) -> (left : Int)
+    -> evaluate step fuel env terms == Ok ( values, left )
+    -> EvaluatesList relates env terms values /\ ((left <= fuel) == True)
+evaluateSound step fuel env terms relates child values left success =
+    by
+        let
+            enough : (fuel <= fuel) == True
+            enough =
+                by omega
+
+            collected =
+                collectSound step env fuel relates child terms fuel [] values left enough success
+        in
+        destruct collected as gathered spent
+        split
+        case Left -> exact (allGathered gathered (Refl (List Value) []))
+        case Right -> exact spent
+
+
+theorem noGrowth :
+    (step : Evaluator)
+    -> (fuel : Int) -> (env : List Value) -> (terms : List Term)
+    -> (0 bounded :
+            (available : Int) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> step available env term == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (values : List Value) -> (left : Int)
+    -> evaluate step fuel env terms == Ok ( values, left )
+    -> (left <= fuel) == True
+noGrowth step fuel env terms bounded values left success =
+    by
+        destruct
+            evaluateSound step fuel env terms (\_ _ _ -> TrueProp)
+                (\available term value remaining enough evaluated ->
+                    MkAnd Triv (bounded available term value remaining enough evaluated)
+                )
+                values left success
+            as _ spent
+        exact spent

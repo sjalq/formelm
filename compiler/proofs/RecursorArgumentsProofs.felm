@@ -1,0 +1,332 @@
+module RecursorArgumentsProofs exposing (..)
+
+import EvaluateListProofs as Lists exposing (EvaluatesList)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.EvaluationList as EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer, evaluate)
+import FormElm.Kernel.Term exposing (RecApp, Term)
+import LinearProofs as Linear
+
+
+-- Each list and each term has its own derivation. Reduction receives
+-- exactly those values at the original family and universe.
+
+
+type Evaluated :
+    (List Value -> Term -> Value -> Prop)
+    -> (Call -> Value -> Prop)
+    -> List Value -> RecApp -> Value -> Prop
+    = Reduced :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (0 computes : Call -> Value -> Prop)
+        -> (env : List Value) -> (r : RecApp)
+        -> (params : List Value) -> (motive : Value) -> (minors : List Value)
+        -> (indices : List Value) -> (major : Value) -> (value : Value)
+        -> EvaluatesList relates env r.params params
+        -> (0 family : relates env r.motive motive)
+        -> EvaluatesList relates env r.minors minors
+        -> EvaluatesList relates env r.indices indices
+        -> (0 target : relates env r.major major)
+        -> (0 result : computes (Call r.indName r.motiveLevel params motive minors indices major) value)
+        -> Evaluated relates computes env r value
+
+
+theorem failedParams :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (reason : KernelError)
+    -> EvaluationList.evaluate step fuel env r.params == Err reason
+    -> evaluate step reduce fuel env r == Err reason
+failedParams step reduce fuel env r reason failed =
+    by simp [evaluate, Result.andThen, failed]
+
+
+theorem failedMotive :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (ps : List Value) -> (f1 : Int)
+    -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+    -> (reason : KernelError)
+    -> step f1 env r.motive == Err reason
+    -> evaluate step reduce fuel env r == Err reason
+failedMotive step reduce fuel env r ps f1 params reason failed =
+    by simp [evaluate, Result.andThen, params, failed]
+
+
+theorem failedMinors :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (ps : List Value) -> (f1 : Int)
+    -> (m : Value) -> (f2 : Int)
+    -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+    -> step f1 env r.motive == Ok ( m, f2 )
+    -> (reason : KernelError)
+    -> EvaluationList.evaluate step f2 env r.minors == Err reason
+    -> evaluate step reduce fuel env r == Err reason
+failedMinors step reduce fuel env r ps f1 m f2 params motive reason failed =
+    by simp [evaluate, Result.andThen, params, motive, failed]
+
+
+theorem failedIndices :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (ps : List Value) -> (f1 : Int)
+    -> (m : Value) -> (f2 : Int)
+    -> (ms : List Value) -> (f3 : Int)
+    -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+    -> step f1 env r.motive == Ok ( m, f2 )
+    -> EvaluationList.evaluate step f2 env r.minors == Ok ( ms, f3 )
+    -> (reason : KernelError)
+    -> EvaluationList.evaluate step f3 env r.indices == Err reason
+    -> evaluate step reduce fuel env r == Err reason
+failedIndices step reduce fuel env r ps f1 m f2 ms f3 params motive minors reason failed =
+    by simp [evaluate, Result.andThen, params, motive, minors, failed]
+
+
+theorem failedMajor :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (ps : List Value) -> (f1 : Int)
+    -> (m : Value) -> (f2 : Int)
+    -> (ms : List Value) -> (f3 : Int)
+    -> (ix : List Value) -> (f4 : Int)
+    -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+    -> step f1 env r.motive == Ok ( m, f2 )
+    -> EvaluationList.evaluate step f2 env r.minors == Ok ( ms, f3 )
+    -> EvaluationList.evaluate step f3 env r.indices == Ok ( ix, f4 )
+    -> (reason : KernelError)
+    -> step f4 env r.major == Err reason
+    -> evaluate step reduce fuel env r == Err reason
+failedMajor step reduce fuel env r ps f1 m f2 ms f3 ix f4 params motive minors indices reason failed =
+    by simp [evaluate, Result.andThen, params, motive, minors, indices, failed]
+
+
+theorem assembled :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (ps : List Value) -> (f1 : Int)
+    -> (m : Value) -> (f2 : Int)
+    -> (ms : List Value) -> (f3 : Int)
+    -> (ix : List Value) -> (f4 : Int)
+    -> (t : Value) -> (f5 : Int)
+    -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+    -> step f1 env r.motive == Ok ( m, f2 )
+    -> EvaluationList.evaluate step f2 env r.minors == Ok ( ms, f3 )
+    -> EvaluationList.evaluate step f3 env r.indices == Ok ( ix, f4 )
+    -> step f4 env r.major == Ok ( t, f5 )
+    -> evaluate step reduce fuel env r == reduce f5 (Call r.indName r.motiveLevel ps m ms ix t)
+assembled step reduce fuel env r ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major =
+    by simp [evaluate, Result.andThen, params, motive, minors, indices, major]
+
+
+-- If a stage propagates every error and the whole computation
+-- succeeded, the stage itself returned a value and a fuel count.
+
+
+theorem passed :
+    (0 result : Result e b)
+    -> (0 answer : b)
+    -> (0 current : Result e ( a, Int ))
+    -> ((reason : e) -> current == Err reason -> result == Err reason)
+    -> result == Ok answer
+    -> (0 claim : Prop)
+    -> ((item : a) -> (remaining : Int) -> current == Ok ( item, remaining ) -> claim)
+    -> claim
+passed result answer current =
+    by
+        cases current
+        case Err reason ->
+            intro failure
+            rewrite failure reason (Refl (Result e ( a, Int )) (Err reason))
+            auto
+
+        case Ok pair ->
+            destruct pair as item left
+            intro _ _ claim finish
+            exact (finish item left (Refl (Result e ( a, Int )) (Ok ( item, left ))))
+
+
+-- Recover the actual values and fuel at every step of a successful call.
+
+
+theorem withArguments :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (value : Value) -> (left : Int)
+    -> evaluate step reduce fuel env r == Ok ( value, left )
+    -> (0 claim : Prop)
+    -> ((ps : List Value) -> (f1 : Int)
+        -> (m : Value) -> (f2 : Int)
+        -> (ms : List Value) -> (f3 : Int)
+        -> (ix : List Value) -> (f4 : Int)
+        -> (t : Value) -> (f5 : Int)
+        -> EvaluationList.evaluate step fuel env r.params == Ok ( ps, f1 )
+        -> step f1 env r.motive == Ok ( m, f2 )
+        -> EvaluationList.evaluate step f2 env r.minors == Ok ( ms, f3 )
+        -> EvaluationList.evaluate step f3 env r.indices == Ok ( ix, f4 )
+        -> step f4 env r.major == Ok ( t, f5 )
+        -> reduce f5 (Call r.indName r.motiveLevel ps m ms ix t) == Ok ( value, left )
+        -> claim)
+    -> claim
+withArguments step reduce fuel env r value left success claim finish =
+    by
+        apply passed (failedParams step reduce fuel env r) success claim
+        intro ps f1 params
+        apply passed (failedMotive step reduce fuel env r ps f1 params) success claim
+        intro m f2 motive
+        apply passed (failedMinors step reduce fuel env r ps f1 m f2 params motive) success claim
+        intro ms f3 minors
+        apply
+            passed (failedIndices step reduce fuel env r ps f1 m f2 ms f3 params motive minors)
+                success claim
+        intro ix f4 indices
+        apply
+            passed
+                (failedMajor step reduce fuel env r ps f1 m f2 ms f3 ix f4 params motive minors indices)
+                success claim
+        intro t f5 major
+        apply finish ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major
+        rewrite <- assembled step reduce fuel env r ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major
+        exact success
+
+
+-- Each hypothesis is needed only below the fuel supplied to the
+-- recursor. Keep this bound when passing from one child to the next.
+
+
+theorem within :
+    (0 remaining : Int) -> (0 available : Int) -> (0 fuel : Int)
+    -> (remaining <= available) == True
+    -> (available <= fuel) == True
+    -> (remaining <= fuel) == True
+within smaller enough =
+    by omega
+
+
+theorem bounded :
+    (0 property : Prop)
+    -> (0 remaining : Int) -> (0 available : Int) -> (0 fuel : Int)
+    -> (available <= fuel) == True
+    -> property /\ ((remaining <= available) == True)
+    -> property /\ ((remaining <= fuel) == True)
+bounded enough checked =
+    by
+        destruct checked as fact smaller
+        split
+        case Left -> exact fact
+        case Right -> omega
+
+
+theorem listAt :
+    (step : Evaluator) -> (fuel : Int) -> (env : List Value)
+    -> (0 relates : List Value -> Term -> Value -> Prop)
+    -> (0 child :
+            (available : Int) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> step available env term == Ok ( value, remaining )
+            -> relates env term value /\ ((remaining <= available) == True)
+       )
+    -> (available : Int) -> (terms : List Term) -> (values : List Value) -> (left : Int)
+    -> (available <= fuel) == True
+    -> EvaluationList.evaluate step available env terms == Ok ( values, left )
+    -> EvaluatesList relates env terms values /\ ((left <= fuel) == True)
+listAt step fuel env relates child available terms values left enough success =
+    by
+        let
+            result =
+                Lists.evaluateSound step available env terms relates
+                    (\start term value remaining smaller ->
+                        child start term value remaining (within smaller enough)
+                    )
+                    values left success
+        in
+        exact (bounded enough result)
+
+
+theorem evaluateSound :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (0 relates : List Value -> Term -> Value -> Prop)
+    -> (0 computes : Call -> Value -> Prop)
+    -> (0 child :
+            (available : Int) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> step available env term == Ok ( value, remaining )
+            -> relates env term value /\ ((remaining <= available) == True)
+       )
+    -> (0 rule :
+            (available : Int) -> (call : Call) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> reduce available call == Ok ( value, remaining )
+            -> computes call value /\ ((remaining <= available) == True)
+       )
+    -> (value : Value) -> (left : Int)
+    -> evaluate step reduce fuel env r == Ok ( value, left )
+    -> Evaluated relates computes env r value /\ ((left <= fuel) == True)
+evaluateSound step reduce fuel env r relates computes child rule value left success =
+    by
+        apply
+            withArguments step reduce fuel env r value left success
+                (Evaluated relates computes env r value /\ ((left <= fuel) == True))
+        intro ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major result
+        destruct
+            Lists.evaluateSound step fuel env r.params relates child ps f1 params
+            as gotParams afterParams
+        destruct
+            bounded afterParams (child f1 r.motive m f2 afterParams motive)
+            as gotMotive afterMotive
+        destruct
+            listAt step fuel env relates child f2 r.minors ms f3 afterMotive minors
+            as gotMinors afterMinors
+        destruct
+            listAt step fuel env relates child f3 r.indices ix f4 afterMinors indices
+            as gotIndices afterIndices
+        destruct
+            bounded afterIndices (child f4 r.major t f5 afterIndices major)
+            as gotMajor afterMajor
+        destruct
+            bounded afterMajor
+                (rule f5 (Call r.indName r.motiveLevel ps m ms ix t) value left afterMajor result)
+            as reduced spent
+        split
+        case Left ->
+            exact
+                Reduced relates computes env r ps m ms ix t value
+                    gotParams gotMotive gotMinors gotIndices gotMajor reduced
+
+        case Right -> exact spent
+
+
+theorem noGrowth :
+    (step : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> (0 child :
+            (available : Int) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> step available env term == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 rule :
+            (available : Int) -> (call : Call) -> (value : Value) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> reduce available call == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> evaluate step reduce fuel env r == Ok ( value, left )
+    -> (left <= fuel) == True
+noGrowth step reduce fuel env r child rule value left success =
+    by
+        destruct
+            evaluateSound step reduce fuel env r (\_ _ _ -> TrueProp) (\_ _ -> TrueProp)
+                (\available term v remaining enough evaluated ->
+                    MkAnd Triv (child available term v remaining enough evaluated)
+                )
+                (\available call v remaining enough evaluated ->
+                    MkAnd Triv (rule available call v remaining enough evaluated)
+                )
+                value left success
+            as _ spent
+        exact spent

@@ -83,10 +83,15 @@ Soundness invariants enforced here:
 
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
+import FormElm.Kernel.Application as Application
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
 import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList as EvaluationList
 import FormElm.Kernel.Quotation as Quotation
+import FormElm.Kernel.Recursor as Recursor
+import FormElm.Kernel.RecursorArguments as RecursorArguments
 import FormElm.Kernel.Scheme as Scheme
+import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
@@ -1614,35 +1619,12 @@ evalWithFuel fuel env envVals term =
                     |> Result.andThen (\( v, f1 ) -> evalWithFuel f1 env (v :: envVals) body)
 
             Rec r ->
-                evalListWithFuel (fuel - 1) env envVals r.params
-                    |> Result.andThen
-                        (\( pVals, f1 ) ->
-                            evalWithFuel f1 env envVals r.motive
-                                |> Result.andThen
-                                    (\( mVal, f2 ) ->
-                                        evalListWithFuel f2 env envVals r.minors
-                                            |> Result.andThen
-                                                (\( minVals, f3 ) ->
-                                                    evalListWithFuel f3 env envVals r.indices
-                                                        |> Result.andThen
-                                                            (\( idxVals, f4 ) ->
-                                                                evalWithFuel f4 env envVals r.major
-                                                                    |> Result.andThen
-                                                                        (\( majVal, f5 ) ->
-                                                                            evalRec f5 env
-                                                                                { indName = r.indName
-                                                                                , motiveLevel = r.motiveLevel
-                                                                                , params = pVals
-                                                                                , motive = mVal
-                                                                                , minors = minVals
-                                                                                , indices = idxVals
-                                                                                , major = majVal
-                                                                                }
-                                                                        )
-                                                            )
-                                                )
-                                    )
-                        )
+                RecursorArguments.evaluate
+                    (\next -> evalWithFuel next env)
+                    (\next -> evalRec next env)
+                    (fuel - 1)
+                    envVals
+                    r
 
             QuotType a r ->
                 evalWithFuel (fuel - 1) env envVals a
@@ -1746,18 +1728,8 @@ evalWithFuel fuel env envVals term =
 
 
 evalListWithFuel : Int -> VerifiedEnv -> List Value -> List Term -> Result KernelError ( List Value, Int )
-evalListWithFuel fuel env envVals terms =
-    let
-        go f ts acc =
-            case ts of
-                [] ->
-                    Ok ( List.reverse acc, f )
-
-                t :: rest ->
-                    evalWithFuel f env envVals t
-                        |> Result.andThen (\( v, f1 ) -> go f1 rest (v :: acc))
-    in
-    go fuel terms []
+evalListWithFuel fuel env =
+    EvaluationList.evaluate (\next -> evalWithFuel next env) fuel
 
 
 evalGlobal : VerifiedEnv -> String -> Value
@@ -1776,42 +1748,18 @@ evalGlobal env name =
 
 
 vApp : Int -> VerifiedEnv -> Value -> Value -> Result KernelError ( Value, Int )
-vApp fuel env fn arg =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case fn of
-            VLam _ _ _ (Closure clEnv body) ->
-                evalWithFuel (fuel - 1) env (arg :: clEnv) body
-
-            VInd name args ->
-                Ok ( VInd name (args ++ [ arg ]), fuel )
-
-            VCtor name args ->
-                Ok ( VCtor name (args ++ [ arg ]), fuel )
-
-            VNeutral neu ->
-                Ok ( VNeutral (NApp neu arg), fuel )
-
-            _ ->
-                Err (ExpectedPi "cannot apply non-function value")
+vApp fuel env =
+    Application.apply (\next -> evalWithFuel next env) fuel
 
 
 vAppMany : Int -> VerifiedEnv -> Value -> List Value -> Result KernelError ( Value, Int )
-vAppMany fuel env fn args =
-    case args of
-        [] ->
-            Ok ( fn, fuel )
-
-        a :: rest ->
-            vApp fuel env fn a
-                |> Result.andThen (\( nextFn, f1 ) -> vAppMany f1 env nextFn rest)
+vAppMany fuel env =
+    Spine.applyMany (\next -> vApp next env) fuel
 
 
 evalClosure : Int -> VerifiedEnv -> Closure -> Value -> Result KernelError ( Value, Int )
-evalClosure fuel env (Closure clEnv body) arg =
-    evalWithFuel (fuel - 1) env (arg :: clEnv) body
+evalClosure fuel env =
+    Application.openClosure (\next -> evalWithFuel next env) fuel
 
 
 {-| Weak-head normal form with explicit fuel, unfolding transparent `DefDecl`s
@@ -2055,68 +2003,36 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                 Ok ( VNeutral neu, fuel )
 
 
-evalRec :
-    Int
-    -> VerifiedEnv
-    ->
-        { indName : String
-        , motiveLevel : Level
-        , params : List Value
-        , motive : Value
-        , minors : List Value
-        , indices : List Value
-        , major : Value
-        }
-    -> Result KernelError ( Value, Int )
-evalRec fuel env r =
-    if fuel <= 0 then
-        Err OutOfFuel
+evalRec : Int -> VerifiedEnv -> Recursor.Call -> Result KernelError ( Value, Int )
+evalRec fuel env =
+    Recursor.reduce (computeMinor env) fuel
 
-    else
-        case r.major of
-            VCtor ctorName ctorAllArgs ->
-                case ( lookupChecked r.indName env, lookupCtor ctorName env ) of
-                    ( Just checkedInd, Just ctorInfo ) ->
-                        if ctorInfo.indName /= r.indName then
-                            Err (InvalidRecursorArity ("constructor '" ++ ctorName ++ "' does not belong to '" ++ r.indName ++ "'"))
 
-                        else
-                            case listGet ctorInfo.ctorIndex r.minors of
-                                Nothing ->
-                                    Err (InvalidRecursorArity ("missing minor branch for '" ++ ctorName ++ "'"))
+computeMinor : VerifiedEnv -> Recursor.ComputeMinor
+computeMinor env fuel r ctorName ctorAllArgs =
+    case ( lookupChecked r.indName env, lookupCtor ctorName env ) of
+        ( Just checkedInd, Just ctorInfo ) ->
+            if ctorInfo.indName /= r.indName then
+                Err (InvalidRecursorArity ("constructor '" ++ ctorName ++ "' does not belong to '" ++ r.indName ++ "'"))
 
-                                Just minorFn ->
-                                    let
-                                        numParams =
-                                            List.length checkedInd.decl.params
+            else
+                case listGet ctorInfo.ctorIndex r.minors of
+                    Nothing ->
+                        Err (InvalidRecursorArity ("missing minor branch for '" ++ ctorName ++ "'"))
 
-                                        fieldVals =
-                                            List.drop numParams ctorAllArgs
-                                    in
-                                    vAppMany (fuel - 1) env minorFn fieldVals
-                                        |> Result.andThen (applyRecursiveIHs env checkedInd.decl r ctorInfo.ctor.args fieldVals)
+                    Just minorFn ->
+                        let
+                            numParams =
+                                List.length checkedInd.decl.params
 
-                    _ ->
-                        Err (UnknownGlobal ctorName)
+                            fieldVals =
+                                List.drop numParams ctorAllArgs
+                        in
+                        vAppMany fuel env minorFn fieldVals
+                            |> Result.andThen (applyRecursiveIHs env checkedInd.decl r ctorInfo.ctor.args fieldVals)
 
-            VNeutral neu ->
-                Ok
-                    ( VNeutral
-                        (NRec
-                            { indName = r.indName
-                            , motiveLevel = r.motiveLevel
-                            , params = r.params
-                            , motive = r.motive
-                            , minors = r.minors
-                            , indices = r.indices
-                            , major = neu
-                            }
-                        )
-                    , fuel
-                    )
-
-            _ ->
-                Err (InvalidRecursorArity ("major premise of '" ++ r.indName ++ ".rec' is not a constructor or neutral"))
+        _ ->
+            Err (UnknownGlobal ctorName)
 
 
 {-| A plain case analysis has the same eliminator as induction, but
@@ -2127,15 +2043,7 @@ original closure. No placeholder value enters the evaluator.
 applyRecursiveIHs :
     VerifiedEnv
     -> IndDecl
-    ->
-        { indName : String
-        , motiveLevel : Level
-        , params : List Value
-        , motive : Value
-        , minors : List Value
-        , indices : List Value
-        , major : Value
-        }
+    -> Recursor.Call
     -> List ( Quantity, String, Term )
     -> List Value
     -> ( Value, Int )

@@ -1,0 +1,257 @@
+module RecursorProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Recursor exposing (Call, ComputeMinor, reduce)
+import FormElm.Kernel.Term exposing (Level, Quantity)
+
+
+-- The constructor rule delegates the minor and recursive hypotheses.
+-- A stuck major keeps its full elimination context for later quotation.
+
+
+type Reduces : (Call -> String -> List Value -> Value -> Prop) -> Call -> Value -> Prop
+    = Compute :
+        (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> (call : Call) -> (name : String) -> (args : List Value) -> (result : Value)
+        -> (0 active : call.major == VCtor name args)
+        -> (0 child : computes call name args result)
+        -> Reduces computes call result
+    | Stuck :
+        (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> (call : Call) -> (neu : Neutral)
+        -> (0 blocked : call.major == VNeutral neu)
+        -> Reduces computes call
+            (VNeutral
+                (NRec
+                    { indName = call.indName
+                    , motiveLevel = call.motiveLevel
+                    , params = call.params
+                    , motive = call.motive
+                    , minors = call.minors
+                    , indices = call.indices
+                    , major = neu
+                    }
+                )
+            )
+
+
+theorem exhausted :
+    (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call)
+    -> (fuel <= 0) == True
+    -> reduce compute fuel call == Err OutOfFuel
+exhausted compute fuel call =
+    by induction fuel
+
+
+theorem available :
+    (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+available fuel positive =
+    by omega
+
+
+theorem selects :
+    (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (0 < fuel) == True
+    -> call.major == VCtor name args
+    -> reduce compute fuel call == compute (fuel - 1) call name args
+selects compute fuel call name args positive active =
+    by
+        rewrite available fuel positive
+        rewrite active
+        refl
+
+
+theorem childFailure :
+    (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (error : KernelError) -> (0 < fuel) == True
+    -> call.major == VCtor name args
+    -> compute (fuel - 1) call name args == Err error
+    -> reduce compute fuel call == Err error
+childFailure compute fuel call name args error positive active failed =
+    by
+        rewrite selects compute fuel call name args positive active
+        exact failed
+
+
+theorem suspended :
+    (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call) -> (neu : Neutral)
+    -> (0 < fuel) == True
+    -> call.major == VNeutral neu
+    -> reduce compute fuel call
+        == Ok
+            ( VNeutral
+                (NRec
+                    { indName = call.indName
+                    , motiveLevel = call.motiveLevel
+                    , params = call.params
+                    , motive = call.motive
+                    , minors = call.minors
+                    , indices = call.indices
+                    , major = neu
+                    }
+                )
+            , fuel
+            )
+suspended compute fuel call neu positive blocked =
+    by
+        rewrite available fuel positive
+        rewrite blocked
+        refl
+
+
+type InvalidMajor : Value -> Prop
+    = Sort : (level : Level) -> InvalidMajor (VSort level)
+    | Product :
+        (q : Quantity) -> (name : String) -> (a : Value) -> (b : Closure)
+        -> InvalidMajor (VPi q name a b)
+    | Lambda :
+        (q : Quantity) -> (name : String) -> (a : Value) -> (body : Closure)
+        -> InvalidMajor (VLam q name a body)
+    | Family : (name : String) -> (args : List Value) -> InvalidMajor (VInd name args)
+    | Quotient : (a : Value) -> (r : Value) -> InvalidMajor (VQuotType a r)
+    | Project : (a : Value) -> (r : Value) -> (x : Value) -> InvalidMajor (VQuotMk a r x)
+
+
+theorem invalid :
+    InvalidMajor major
+    -> (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call)
+    -> (0 < fuel) == True
+    -> call.major == major
+    -> reduce compute fuel call
+        == Err (InvalidRecursorArity ("major premise of '" ++ call.indName ++ ".rec' is not a constructor or neutral"))
+invalid wrong =
+    by
+        cases wrong
+        case _ ->
+            intro compute fuel call positive actual
+            rewrite available fuel positive
+            rewrite actual
+            refl
+
+
+theorem reject :
+    (0 major : Value)
+    -> (compute : ComputeMinor)
+    -> (fuel : Int) -> (call : Call)
+    -> (0 < fuel) == True
+    -> call.major == major
+    -> (value : Value) -> (left : Int)
+    -> (goal : Prop)
+    -> InvalidMajor major
+    -> reduce compute fuel call == Ok ( value, left )
+    -> goal
+reject major compute fuel call positive actual value left goal wrong =
+    by
+        rewrite invalid wrong compute fuel call positive actual
+        auto
+
+
+-- A constructor computation receives one fewer unit of fuel. It is
+-- called only for arguments drawn from this particular major premise.
+
+
+type ComputesBelow :
+    ComputeMinor
+    -> (Call -> String -> List Value -> Value -> Prop)
+    -> Int -> Prop
+    = Smaller :
+        (0 compute : ComputeMinor)
+        -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> (0 fuel : Int)
+        -> (0 sound :
+            (f : Int) -> (f < fuel) == True
+            -> (call : Call) -> (name : String) -> (args : List Value)
+            -> call.major == VCtor name args
+            -> (result : Value) -> (left : Int)
+            -> compute f call name args == Ok ( result, left )
+            -> computes call name args result /\ (left <= f) == True
+           )
+        -> ComputesBelow compute computes fuel
+
+
+theorem constructorSound :
+    ComputesBelow compute computes fuel
+    -> (0 < fuel) == True
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> call.major == VCtor name args
+    -> (value : Value) -> (left : Int)
+    -> reduce compute fuel call == Ok ( value, left )
+    -> Reduces computes call value /\ (left < fuel) == True
+constructorSound smaller =
+    by
+        cases smaller
+        case Smaller run describes f sound ->
+            intro positive call name args active value left
+            rewrite selects run f call name args positive active
+            intro success
+            let
+                decreases : (f - 1 < f) == True
+                decreases =
+                    by omega
+
+                child =
+                    sound (f - 1) decreases call name args active value left success
+            in
+            destruct child as result bound
+            auto
+
+
+theorem reduceMajor :
+    ComputesBelow compute computes fuel
+    -> (0 < fuel) == True
+    -> (call : Call) -> (major : Value)
+    -> call.major == major
+    -> (value : Value) -> (left : Int)
+    -> reduce compute fuel call == Ok ( value, left )
+    -> Reduces computes call value /\ (left <= fuel) == True
+reduceMajor smaller positive call major =
+    by
+        cases major
+        case VCtor name args ->
+            intro active value left success
+            let
+                checked =
+                    constructorSound smaller positive call name args active value left success
+            in
+            destruct checked as reduced bound
+            auto
+
+        case VNeutral neu ->
+            intro blocked value left
+            rewrite suspended compute fuel call neu positive blocked
+            intro success
+            injection success as pair
+            injection pair as result kept
+            rewrite <- result
+            rewrite <- kept
+            split
+            case Left -> exact (Stuck call neu blocked)
+            case Right -> omega
+
+        case _ ->
+            intro actual value left
+            apply
+                reject compute fuel call positive actual value left
+                    (Reduces computes call value /\ (left <= fuel) == True)
+            auto
+
+
+theorem reduceSound :
+    ComputesBelow compute computes fuel
+    -> (call : Call) -> (value : Value) -> (left : Int)
+    -> reduce compute fuel call == Ok ( value, left )
+    -> Reduces computes call value /\ (left <= fuel) == True
+reduceSound =
+    by
+        cases fuel
+        case Int.Positive n ->
+            intro smaller call
+            exact (reduceMajor smaller (Refl Bool True) call call.major (Refl Value call.major))
+
+        case _ -> auto

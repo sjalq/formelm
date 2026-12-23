@@ -1,0 +1,52 @@
+module FuelProofs exposing (..)
+
+import LinearProofs exposing (plusOne, positiveInduction)
+
+
+-- At a given bound, prove every case up to and including it.
+-- To reach n + 1, any strictly smaller integer is already covered by n.
+
+
+theorem strong :
+    (0 property : Int -> Prop)
+    -> ((fuel : Int) -> (fuel <= 0) == True -> property fuel)
+    -> ((fuel : Int) -> (0 < fuel) == True
+        -> ((less : Int) -> (less < fuel) == True -> property less)
+        -> property fuel
+       )
+    -> (fuel : Int)
+    -> property fuel
+strong property base step fuel =
+    by
+        let
+            grow :
+                (n : Int)
+                -> ((k : Int) -> (k <= n) == True -> property k)
+                -> (k : Int) -> (k <= Int.next n) == True -> property k
+            grow n known current =
+                by
+                    rewrite <- plusOne n
+                    cases current
+                    case Int.ZeroInt -> auto
+                    case Int.Negative _ -> auto
+                    case Int.Positive k ->
+                        intro within
+                        apply step (Int.Positive k) (Refl Bool True)
+                        intro less smaller
+                        apply known less
+                        omega
+        in
+        cases fuel
+        case Int.ZeroInt -> auto
+        case Int.Negative _ -> auto
+        case Int.Positive d ->
+            let
+                covered : (k : Int) -> (k <= Int.Positive d) == True -> property k
+                covered =
+                    positiveInduction d
+                        (\(n : Int) -> (k : Int) -> (k <= n) == True -> property k)
+                        base
+                        grow
+            in
+            apply covered (Int.Positive d)
+            omega

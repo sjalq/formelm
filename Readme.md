@@ -145,14 +145,17 @@ covers binders, recursor records and their lists of subterms.
 In the [scope proofs](compiler/proofs/ScopeProofs.felm), two lines of
 `by induction scope` cover all 14 cases for terms and lists.
 
-For dependent functions, [typed substitution](compiler/proofs/TypedTelescopeProofs.felm)
-works for a whole list of arguments. Supply a type `a`, then a value
-`x : a`. Inside `\y -> x`, the new name `y` can never capture `x`.
-[Applying a lambda or reducing a let](compiler/proofs/ReductionProofs.felm)
-preserves the type in this fragment. The kernel's
-[argument checker](compiler/proofs/TelescopeSoundnessProofs.felm) uses the
-earlier values to determine the next expected type. Its proof depends on
-the evaluator and type checker satisfying their stated rules.
+Supply a type `a`, then a value `x : a`. Inside `\y -> x`, the new name
+`y` can never capture `x`. [Typed substitution](compiler/proofs/TypedTelescopeProofs.felm)
+and [closure application](compiler/proofs/MeaningProofs.felm) explain
+why. The [argument checker](compiler/proofs/TelescopeSoundnessProofs.felm)
+uses earlier values to determine later types. The proofs state what
+checking and evaluating each smaller expression must guarantee.
+
+When a case expression is waiting for an unknown value, the evaluator
+[keeps all its branches](compiler/proofs/RecursorProofs.felm).
+[Quotation](compiler/proofs/QuotationProofs.felm) rebuilds the expression
+in order, passing the fuel left by each child to the next.
 
 The [typing rules](compiler/proofs/TypingProofs.felm) are independent of
 the checker. [Adding a theorem](compiler/proofs/SignatureProofs.felm)
@@ -164,7 +167,7 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **763 theorems in 44 suites** and independently replays
+The build checks **882 theorems in 53 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and

@@ -1,0 +1,201 @@
+module ApplicationProofs exposing (..)
+
+import FormElm.Kernel.Application exposing (apply, openClosure)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Term exposing (Quantity, Term)
+
+
+-- The body relation describes the mathematical result of evaluating
+-- a term in a local environment. It mentions neither fuel nor errors.
+
+
+type Applied : (List Value -> Term -> Value -> Prop) -> Value -> Value -> Value -> Prop
+    = Lambda :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (q : Quantity) -> (name : String) -> (domain : Value)
+        -> (captured : List Value) -> (body : Term) -> (arg : Value) -> (result : Value)
+        -> (0 success : evaluates (arg :: captured) body result)
+        -> Applied evaluates (VLam q name domain (Closure captured body)) arg result
+    | Stuck :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (fn : Neutral) -> (arg : Value)
+        -> Applied evaluates (VNeutral fn) arg (VNeutral (NApp fn arg))
+    | Inductive :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (name : String) -> (args : List Value) -> (arg : Value)
+        -> Applied evaluates (VInd name args) arg (VInd name (args ++ [ arg ]))
+    | Constructor :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (name : String) -> (args : List Value) -> (arg : Value)
+        -> Applied evaluates (VCtor name args) arg (VCtor name (args ++ [ arg ]))
+
+
+theorem exhausted :
+    (evaluate : Evaluator)
+    -> (fuel : Int) -> (fn : Value) -> (closure : Closure) -> (arg : Value)
+    -> (fuel <= 0) == True
+    -> (apply evaluate fuel fn arg == Err OutOfFuel)
+        /\ (openClosure evaluate fuel closure arg == Err OutOfFuel)
+exhausted evaluate fuel fn closure arg =
+    by induction fuel
+
+
+theorem available :
+    (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+available fuel positive =
+    by omega
+
+
+theorem opens :
+    (evaluate : Evaluator)
+    -> (fuel : Int) -> (captured : List Value) -> (body : Term) -> (arg : Value)
+    -> (0 < fuel) == True
+    -> openClosure evaluate fuel (Closure captured body) arg
+        == evaluate (fuel - 1) (arg :: captured) body
+opens evaluate fuel captured body arg positive =
+    by
+        rewrite available fuel positive
+        refl
+
+
+theorem appliesLambda :
+    (evaluate : Evaluator)
+    -> (fuel : Int) -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> apply evaluate fuel (VLam q name domain closure) arg
+        == openClosure evaluate fuel closure arg
+appliesLambda evaluate fuel q name domain closure arg =
+    by induction fuel
+
+
+theorem childFailure :
+    (evaluate : Evaluator)
+    -> (fuel : Int) -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (captured : List Value) -> (body : Term) -> (arg : Value) -> (error : KernelError)
+    -> (0 < fuel) == True
+    -> evaluate (fuel - 1) (arg :: captured) body == Err error
+    -> apply evaluate fuel (VLam q name domain (Closure captured body)) arg == Err error
+childFailure evaluate fuel q name domain captured body arg error positive failed =
+    by
+        rewrite appliesLambda evaluate fuel q name domain (Closure captured body) arg
+        rewrite opens evaluate fuel captured body arg positive
+        exact failed
+
+
+-- Only successful evaluations at strictly smaller fuel require an
+-- induction hypothesis. No premise is needed about the other outcomes.
+
+
+type SoundBelow :
+    Evaluator
+    -> (List Value -> Term -> Value -> Prop)
+    -> Int -> Prop
+    = Smaller :
+        (0 evaluate : Evaluator)
+        -> (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 fuel : Int)
+        -> (0 sound :
+            (f : Int) -> (f < fuel) == True -> (env : List Value) -> (term : Term)
+            -> (value : Value) -> (left : Int)
+            -> evaluate f env term == Ok ( value, left )
+            -> evaluates env term value /\ (left <= f) == True
+           )
+        -> SoundBelow evaluate evaluates fuel
+
+
+theorem openingAt :
+    SoundBelow evaluate evaluates fuel
+    -> (0 < fuel) == True
+    -> (captured : List Value) -> (body : Term) -> (arg : Value)
+    -> (value : Value) -> (left : Int)
+    -> openClosure evaluate fuel (Closure captured body) arg == Ok ( value, left )
+    -> evaluates (arg :: captured) body value /\ (left < fuel) == True
+openingAt smaller =
+    by
+        cases smaller
+        case Smaller run describes f sound ->
+            intro positive captured body arg value left
+            rewrite opens run f captured body arg positive
+            intro success
+            let
+                decreases : (f - 1 < f) == True
+                decreases =
+                    by omega
+
+                child =
+                    sound (f - 1) decreases (arg :: captured) body value left success
+            in
+            destruct child as result bound
+            auto
+
+
+theorem openingSound :
+    SoundBelow evaluate evaluates fuel
+    -> (captured : List Value) -> (body : Term) -> (arg : Value)
+    -> (value : Value) -> (left : Int)
+    -> openClosure evaluate fuel (Closure captured body) arg == Ok ( value, left )
+    -> evaluates (arg :: captured) body value /\ (left < fuel) == True
+openingSound =
+    by induction fuel
+
+
+theorem unchanged :
+    Applied evaluates fn arg answer
+    -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> Ok KernelError (Pair Value Int) ( answer, fuel ) == Ok ( value, left )
+    -> Applied evaluates fn arg value /\ (left <= fuel) == True
+unchanged applied fuel value left success =
+    by
+        injection success as pair
+        injection pair as result kept
+        rewrite <- result
+        rewrite <- kept
+        auto
+
+
+theorem applyAt :
+    SoundBelow evaluate evaluates fuel
+    -> (0 < fuel) == True
+    -> (fn : Value) -> (arg : Value) -> (value : Value) -> (left : Int)
+    -> apply evaluate fuel fn arg == Ok ( value, left )
+    -> Applied evaluates fn arg value /\ (left <= fuel) == True
+applyAt smaller positive fn arg value left =
+    by
+        cases fn
+        case VLam q name domain closure ->
+            rewrite appliesLambda evaluate fuel q name domain closure arg
+            cases closure
+            case Closure captured body ->
+                intro success
+                let
+                    checked =
+                        openingAt smaller positive captured body arg value left success
+                in
+                destruct checked as result bound
+                auto
+
+        case VInd name args ->
+            rewrite available fuel positive
+            exact (unchanged (Inductive evaluates name args arg) fuel value left)
+
+        case VCtor name args ->
+            rewrite available fuel positive
+            exact (unchanged (Constructor evaluates name args arg) fuel value left)
+
+        case VNeutral neu ->
+            rewrite available fuel positive
+            exact (unchanged (Stuck evaluates neu arg) fuel value left)
+
+        case _ ->
+            induction fuel
+
+
+theorem applySound :
+    SoundBelow evaluate evaluates fuel
+    -> (fn : Value) -> (arg : Value) -> (value : Value) -> (left : Int)
+    -> apply evaluate fuel fn arg == Ok ( value, left )
+    -> Applied evaluates fn arg value /\ (left <= fuel) == True
+applySound =
+    by induction fuel

@@ -304,3 +304,32 @@ mutation("TelescopeCheckProofs", "Err (InvalidRecursorArity \"telescope length m
   "Ok prefix", "extraArgument", telescope);
 changedLaw("TelescopeSoundnessProofs", "relates expected (parallel f a)\n           )",
   "relates expected a\n           )", "domainValue");
+
+const application = "src/FormElm/Kernel/Application.elm";
+const spine = "src/FormElm/Kernel/Spine.elm";
+const recursor = "src/FormElm/Kernel/Recursor.elm";
+const evaluationList = "src/FormElm/Kernel/EvaluationList.elm";
+const recursorArguments = "src/FormElm/Kernel/RecursorArguments.elm";
+const quotation = "src/FormElm/Kernel/Quotation.elm";
+
+mutation("ApplicationProofs", "(arg :: captured)", "(captured ++ [ arg ])", "opens", application);
+mutation("ApplicationProofs", "if fuel <= 0 then", "if fuel < 0 then", "exhausted", application);
+mutation("ApplicationProofs", "NApp neu arg", "neu", "applyAt", application);
+mutation("SpineProofs", "step left next rest", "step fuel next rest", "continues", spine);
+mutation("RecursorProofs", "compute (fuel - 1)", "compute fuel", "selects", recursor);
+mutation("RecursorProofs", "indices = call.indices", "indices = call.minors", "suspended", recursor);
+mutation("EvaluateListProofs", "List.reverse reversed", "reversed", "collectSound", evaluationList);
+mutation("EvaluateListProofs", "collect step env rest left", "collect step env rest fuel",
+  "successfulStep", evaluationList);
+mutation("RecursorArgumentsProofs", "afterMinors env rec.indices", "afterMinors env rec.minors",
+  "failedIndices", recursorArguments);
+mutation("RecursorArgumentsProofs", "reduce remaining", "reduce fuel", "assembled", recursorArguments);
+mutation("QuotationProofs", "afterMinors rec.indices", "afterMinors rec.minors",
+  "failedIndices", quotation);
+mutation("QuotationProofs", "params motive minors indices major", "params motive indices minors major",
+  "reconstructed", quotation);
+mutation("QuotationProofs", "collect quote left rest", "collect quote fuel rest", "quoteStep", quotation);
+changedLaw("FuelProofs", "less < fuel", "less <= fuel", "strong");
+changedLaw("ApplyFuelProofs", "less < fuel", "less + 1 < fuel", "earlier");
+changedLaw("MeaningProofs", "variableBody step d [ arg, value ] 1 1 value",
+  "variableBody step d [ arg, value ] 0 1 value", "captured");

@@ -1,0 +1,148 @@
+module SpineProofs exposing (..)
+
+import ApplicationProofs exposing (Applied, SoundBelow, applySound)
+import FormElm.Kernel.Application exposing (apply)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Spine exposing (Apply, applyMany)
+import FormElm.Kernel.Term exposing (Term)
+
+
+type AppliedMany : (List Value -> Term -> Value -> Prop) -> Value -> List Value -> Value -> Prop
+    = Done :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (fn : Value)
+        -> AppliedMany evaluates fn [] fn
+    | More :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (fn : Value) -> (arg : Value) -> (rest : List Value)
+        -> (next : Value) -> (result : Value)
+        -> Applied evaluates fn arg next
+        -> AppliedMany evaluates next rest result
+        -> AppliedMany evaluates fn (arg :: rest) result
+
+
+theorem empty :
+    (step : Apply)
+    -> (fuel : Int) -> (fn : Value)
+    -> applyMany step fuel fn [] == Ok ( fn, fuel )
+empty step fuel fn =
+    by refl
+
+
+theorem failed :
+    (step : Apply)
+    -> (fuel : Int) -> (fn : Value) -> (arg : Value) -> (rest : List Value)
+    -> (error : KernelError)
+    -> step fuel fn arg == Err error
+    -> applyMany step fuel fn (arg :: rest) == Err error
+failed step fuel fn arg rest error failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem continues :
+    (step : Apply)
+    -> (fuel : Int) -> (fn : Value) -> (arg : Value) -> (rest : List Value)
+    -> (next : Value) -> (left : Int)
+    -> step fuel fn arg == Ok ( next, left )
+    -> applyMany step fuel fn (arg :: rest) == applyMany step left next rest
+continues step fuel fn arg rest next left success =
+    by
+        rewrite success
+        refl
+
+
+theorem exhausted :
+    (evaluate : Evaluator)
+    -> (fuel : Int) -> (fn : Value) -> (arg : Value) -> (rest : List Value)
+    -> (fuel <= 0) == True
+    -> applyMany (apply evaluate) fuel fn (arg :: rest) == Err OutOfFuel
+exhausted evaluate fuel fn arg rest =
+    by induction fuel
+
+
+theorem before :
+    (i : Int) -> (j : Int) -> (k : Int)
+    -> (i < j) == True -> (j <= k) == True
+    -> (i < k) == True
+before i j k lower bound =
+    by omega
+
+
+theorem restrict :
+    SoundBelow evaluate evaluates fuel
+    -> (left : Int)
+    -> (left <= fuel) == True
+    -> SoundBelow evaluate evaluates left
+restrict smaller =
+    by
+        cases smaller
+        case ApplicationProofs.Smaller run describes f sound ->
+            intro left bound
+            exact
+                ApplicationProofs.Smaller run describes left
+                    (\i lower env term value rest success ->
+                        sound i (before i left f lower bound) env term value rest success
+                    )
+
+
+theorem applyManySound :
+    (args : List Value)
+    -> (0 evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 fuel : Int)
+    -> SoundBelow evaluate evaluates fuel
+    -> (fn : Value) -> (value : Value) -> (left : Int)
+    -> applyMany (apply evaluate) fuel fn args == Ok ( value, left )
+    -> AppliedMany evaluates fn args value /\ (left <= fuel) == True
+applyManySound args =
+    by
+        induction args
+        case Nil ->
+            intro run describes f _ fn value left success
+            injection success as pair
+            injection pair as result kept
+            rewrite <- result
+            rewrite <- kept
+            auto
+
+        case Cons arg rest ih ->
+            intro run describes f smaller fn value left
+            let
+                more :
+                    (output : Result KernelError ( Value, Int ))
+                    -> apply run f fn arg == output
+                    -> applyMany (apply run) f fn (arg :: rest) == Ok ( value, left )
+                    -> AppliedMany describes fn (arg :: rest) value /\ (left <= f) == True
+                more =
+                    by
+                        intro output
+                        cases output
+                        case Err error ->
+                            intro failure
+                            rewrite failed (apply run) f fn arg rest error failure
+                            auto
+
+                        case Ok pair ->
+                            destruct pair as next remaining
+                            intro first
+                            rewrite continues (apply run) f fn arg rest next remaining first
+                            intro later
+                            let
+                                step =
+                                    applySound smaller fn arg next remaining first
+                            in
+                            destruct step as result bound
+                            let
+                                tail =
+                                    ih (restrict smaller remaining bound) next value left later
+                            in
+                            destruct tail as applied within
+                            auto
+            in
+            exact
+                more (apply run f fn arg)
+                    (Refl (Result KernelError (Pair Value Int)) (apply run f fn arg))

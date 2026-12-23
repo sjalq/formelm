@@ -1216,6 +1216,37 @@ congruence. A computed single-constructor proof can go straight into
 `destruct`. The generated recursor still goes through ordinary checking
 and replay.
 
+### Closures, recursors and quotation
+
+The kernel now uses the imported [application](../compiler/src/FormElm/Kernel/Application.elm),
+argument list, spine, recursor and quotation code from the next nine suites.
+The 119 new claims bring the total to 882. They cover closure opening,
+left-to-right application, threading fuel through all recursor arguments,
+constructor dispatch and retention of every field of a stuck recursor.
+Quotation checks the corresponding order, first failure and fuel paths.
+[ApplyFuelProofs](../compiler/proofs/ApplyFuelProofs.felm) proves a mutual
+induction principle with two strictly smaller callback hypotheses and
+an explicit nonpositive case.
+
+[MeaningProofs](../compiler/proofs/MeaningProofs.felm) relates values
+and saved environments to syntax. In `captured`, the argument and saved
+value are arbitrary. The kernel reads the saved variable, which represents
+the original term after opening the lambda. Application, let, lambda and
+product cases use the stated smaller evaluations. The step relation is
+a parameter for additional computations. The remaining work includes
+proving the full evaluator dispatch, constructor computation, readback
+under binders, conversion and the connection to environment lookup.
+The wrapper functions in `Kernel.elm` still require a formal connection
+to the imported code.
+
+All four JavaScript compilers checked the 53 suites. The final two
+outputs were byte identical. Ninja recorded 173.407 seconds for the
+stock build and gate, then 361.123, 187.745 and 145.877 seconds for
+the optimized stages including proof checks, and 0.094 seconds for
+the comparison. The stock build was a separate invocation. Other tests
+and proofs were running on the same machine. Use the paired performance
+runs for speed comparisons.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

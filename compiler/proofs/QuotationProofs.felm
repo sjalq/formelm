@@ -1,0 +1,621 @@
+module QuotationProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Quotation exposing (Quote, Stuck, collect, quoteList, quoteRec)
+import FormElm.Kernel.Term exposing (RecApp, Term(..))
+import FormElm.Sequence exposing (append, reverse)
+import LinearProofs as Linear
+import RecursorArgumentsProofs exposing (bounded, passed, within)
+import SequenceProofs exposing (appendAssociative, appendEmpty, reverseCons)
+
+
+-- Every value contributes exactly one term, at the same position.
+
+
+type QuotesList : (Value -> Term -> Prop) -> List Value -> List Term -> Prop
+    = NoTerms :
+        (0 relates : Value -> Term -> Prop)
+        -> QuotesList relates [] []
+
+    | NextTerm :
+        (0 relates : Value -> Term -> Prop)
+        -> (value : Value) -> (values : List Value)
+        -> (term : Term) -> (terms : List Term)
+        -> (0 first : relates value term)
+        -> QuotesList relates values terms
+        -> QuotesList relates (value :: values) (term :: terms)
+
+
+theorem empty :
+    (quote : Quote Value) -> (fuel : Int)
+    -> quoteList quote fuel [] == Ok ( [], fuel )
+empty quote fuel =
+    by auto
+
+
+theorem quoteStep :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (value : Value) -> (values : List Value) -> (prefix : List Term)
+    -> (term : Term) -> (left : Int)
+    -> quote fuel value == Ok ( term, left )
+    -> collect quote fuel (value :: values) prefix == collect quote left values (term :: prefix)
+quoteStep quote fuel value values prefix term left success =
+    by simp [success]
+
+
+theorem quoteFailed :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (value : Value) -> (values : List Value) -> (prefix : List Term)
+    -> (reason : KernelError)
+    -> quote fuel value == Err reason
+    -> collect quote fuel (value :: values) prefix == Err reason
+quoteFailed quote fuel value values prefix reason failed =
+    by simp [failed]
+
+
+-- The prefix in the accumulator is reversed. A successful run returns
+-- it in source order followed by the quoted input.
+
+
+theorem collectSound :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> relates v t /\ ((remaining <= available) == True)
+       )
+    -> (values : List Value)
+    -> (available : Int) -> (prefix : List Term) -> (terms : List Term) -> (left : Int)
+    -> (available <= fuel) == True
+    -> collect quote available values prefix == Ok ( terms, left )
+    -> (0 claim : Prop)
+    -> ((suffix : List Term) -> QuotesList relates values suffix
+        -> append (reverse prefix) suffix == terms -> (left <= available) == True -> claim)
+    -> claim
+collectSound quote fuel relates sound values =
+    by
+        induction values
+        case Nil ->
+            intro available prefix terms left _ success claim finish
+            injection success as answer
+            injection answer as same kept
+            let
+                ordered : append (reverse prefix) [] == terms
+                ordered =
+                    by
+                        rewrite appendEmpty (reverse prefix)
+                        exact same
+            in
+            apply finish [] (NoTerms relates) ordered
+            rewrite <- kept
+            omega
+
+        case Cons value rest ih ->
+            intro available prefix terms left enough success claim finish
+            apply passed (quoteFailed quote available value rest prefix) success claim
+            intro term next evaluated
+            let
+                remaining : collect quote next rest (term :: prefix) == Ok ( terms, left )
+                remaining =
+                    by
+                        rewrite <- quoteStep quote available value rest prefix term next evaluated
+                        exact success
+
+                child =
+                    sound available value term next enough evaluated
+            in
+            destruct child as first spent
+            apply ih next (term :: prefix) terms left (within spent enough) remaining claim
+            intro suffix tail same spentRest
+            let
+                ordered : append (reverse prefix) (term :: suffix) == terms
+                ordered =
+                    by
+                        rewrite <- same
+                        rewrite reverseCons term prefix
+                        rewrite appendAssociative (reverse prefix) [ term ] suffix
+                        refl
+            in
+            apply finish (term :: suffix) (NextTerm relates value rest term suffix first tail) ordered
+            omega
+
+
+theorem quoteListSound :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> relates v t /\ ((remaining <= available) == True)
+       )
+    -> (values : List Value) -> (terms : List Term) -> (left : Int)
+    -> quoteList quote fuel values == Ok ( terms, left )
+    -> QuotesList relates values terms /\ ((left <= fuel) == True)
+quoteListSound quote fuel relates sound values terms left success =
+    by
+        let
+            enough : (fuel <= fuel) == True
+            enough =
+                by omega
+        in
+        apply
+            collectSound quote fuel relates sound values fuel [] terms left enough success
+                (QuotesList relates values terms /\ ((left <= fuel) == True))
+        intro suffix quoted same spent
+        rewrite <- same
+        auto
+
+
+type Stops : Quote Value -> Int -> List Value -> KernelError -> Prop
+    = Failed :
+        (quote : Quote Value) -> (fuel : Int)
+        -> (value : Value) -> (rest : List Value) -> (reason : KernelError)
+        -> (0 failed : quote fuel value == Err reason)
+        -> Stops quote fuel (value :: rest) reason
+
+    | Passed :
+        (quote : Quote Value) -> (fuel : Int)
+        -> (value : Value) -> (rest : List Value) -> (reason : KernelError)
+        -> (term : Term) -> (left : Int)
+        -> (0 quoted : quote fuel value == Ok ( term, left ))
+        -> Stops quote left rest reason
+        -> Stops quote fuel (value :: rest) reason
+
+
+theorem collectFails :
+    Stops quote fuel values reason
+    -> (prefix : List Term)
+    -> collect quote fuel values prefix == Err reason
+collectFails stopped =
+    by
+        induction stopped
+        case Failed run start value rest error failed ->
+            intro prefix
+            exact (quoteFailed run start value rest prefix error failed)
+
+        case Passed run start value rest error term left quoted _ ih ->
+            intro prefix
+            rewrite quoteStep run start value rest prefix term left quoted
+            exact (ih (term :: prefix))
+
+
+theorem quoteListFails :
+    Stops quote fuel values reason
+    -> quoteList quote fuel values == Err reason
+quoteListFails stopped =
+    collectFails stopped []
+
+
+-- A stuck recursor keeps its family and universe. Its major premise
+-- remains neutral. Each list of fields has its own pointwise derivation.
+
+
+type QuotesRec : (Value -> Term -> Prop) -> (Neutral -> Term -> Prop) -> Neutral -> Term -> Prop
+    = StuckAt :
+        (0 relates : Value -> Term -> Prop)
+        -> (0 neutral : Neutral -> Term -> Prop)
+        -> (r : Stuck)
+        -> (params : List Term) -> (motive : Term) -> (minors : List Term)
+        -> (indices : List Term) -> (major : Term)
+        -> QuotesList relates r.params params
+        -> (0 family : relates r.motive motive)
+        -> QuotesList relates r.minors minors
+        -> QuotesList relates r.indices indices
+        -> (0 target : neutral r.major major)
+        -> QuotesRec relates neutral (NRec r)
+            (Rec (RecApp r.indName r.motiveLevel params motive minors indices major))
+
+
+theorem failedParams :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (reason : KernelError)
+    -> quoteList quote fuel r.params == Err reason
+    -> quoteRec quote head fuel r == Err reason
+failedParams quote head fuel r reason failed =
+    by simp [quoteRec, Result.andThen, Result.map, failed]
+
+
+theorem failedMotive :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (ps : List Term) -> (f1 : Int)
+    -> quoteList quote fuel r.params == Ok ( ps, f1 )
+    -> (reason : KernelError)
+    -> quote f1 r.motive == Err reason
+    -> quoteRec quote head fuel r == Err reason
+failedMotive quote head fuel r ps f1 params reason failed =
+    by simp [quoteRec, Result.andThen, Result.map, params, failed]
+
+
+theorem failedMinors :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (ps : List Term) -> (f1 : Int)
+    -> (m : Term) -> (f2 : Int)
+    -> quoteList quote fuel r.params == Ok ( ps, f1 )
+    -> quote f1 r.motive == Ok ( m, f2 )
+    -> (reason : KernelError)
+    -> quoteList quote f2 r.minors == Err reason
+    -> quoteRec quote head fuel r == Err reason
+failedMinors quote head fuel r ps f1 m f2 params motive reason failed =
+    by simp [quoteRec, Result.andThen, Result.map, params, motive, failed]
+
+
+theorem failedIndices :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (ps : List Term) -> (f1 : Int)
+    -> (m : Term) -> (f2 : Int)
+    -> (ms : List Term) -> (f3 : Int)
+    -> quoteList quote fuel r.params == Ok ( ps, f1 )
+    -> quote f1 r.motive == Ok ( m, f2 )
+    -> quoteList quote f2 r.minors == Ok ( ms, f3 )
+    -> (reason : KernelError)
+    -> quoteList quote f3 r.indices == Err reason
+    -> quoteRec quote head fuel r == Err reason
+failedIndices quote head fuel r ps f1 m f2 ms f3 params motive minors reason failed =
+    by simp [quoteRec, Result.andThen, Result.map, params, motive, minors, failed]
+
+
+theorem failedMajor :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (ps : List Term) -> (f1 : Int)
+    -> (m : Term) -> (f2 : Int)
+    -> (ms : List Term) -> (f3 : Int)
+    -> (ix : List Term) -> (f4 : Int)
+    -> quoteList quote fuel r.params == Ok ( ps, f1 )
+    -> quote f1 r.motive == Ok ( m, f2 )
+    -> quoteList quote f2 r.minors == Ok ( ms, f3 )
+    -> quoteList quote f3 r.indices == Ok ( ix, f4 )
+    -> (reason : KernelError)
+    -> head f4 r.major == Err reason
+    -> quoteRec quote head fuel r == Err reason
+failedMajor quote head fuel r ps f1 m f2 ms f3 ix f4 params motive minors indices reason failed =
+    by simp [quoteRec, Result.andThen, Result.map, params, motive, minors, indices, failed]
+
+
+theorem reconstructed :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (ps : List Term) -> (f1 : Int)
+    -> (m : Term) -> (f2 : Int)
+    -> (ms : List Term) -> (f3 : Int)
+    -> (ix : List Term) -> (f4 : Int)
+    -> (t : Term) -> (f5 : Int)
+    -> quoteList quote fuel r.params == Ok ( ps, f1 )
+    -> quote f1 r.motive == Ok ( m, f2 )
+    -> quoteList quote f2 r.minors == Ok ( ms, f3 )
+    -> quoteList quote f3 r.indices == Ok ( ix, f4 )
+    -> head f4 r.major == Ok ( t, f5 )
+    -> quoteRec quote head fuel r == Ok ( Rec (RecApp r.indName r.motiveLevel ps m ms ix t), f5 )
+reconstructed quote head fuel r ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major =
+    by simp [quoteRec, Result.andThen, Result.map, params, motive, minors, indices, major]
+
+
+theorem quoteParts :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int) -> (r : Stuck)
+    -> (term : Term) -> (left : Int)
+    -> quoteRec quote head fuel r == Ok ( term, left )
+    -> (0 claim : Prop)
+    -> ((ps : List Term) -> (f1 : Int)
+        -> (m : Term) -> (f2 : Int)
+        -> (ms : List Term) -> (f3 : Int)
+        -> (ix : List Term) -> (f4 : Int)
+        -> (t : Term) -> (f5 : Int)
+        -> quoteList quote fuel r.params == Ok ( ps, f1 )
+        -> quote f1 r.motive == Ok ( m, f2 )
+        -> quoteList quote f2 r.minors == Ok ( ms, f3 )
+        -> quoteList quote f3 r.indices == Ok ( ix, f4 )
+        -> head f4 r.major == Ok ( t, f5 )
+        -> Rec (RecApp r.indName r.motiveLevel ps m ms ix t) == term
+        -> f5 == left
+        -> claim)
+    -> claim
+quoteParts quote head fuel r term left success claim finish =
+    by
+        apply passed (failedParams quote head fuel r) success claim
+        intro ps f1 params
+        apply passed (failedMotive quote head fuel r ps f1 params) success claim
+        intro m f2 motive
+        apply passed (failedMinors quote head fuel r ps f1 m f2 params motive) success claim
+        intro ms f3 minors
+        apply
+            passed (failedIndices quote head fuel r ps f1 m f2 ms f3 params motive minors)
+                success claim
+        intro ix f4 indices
+        apply
+            passed
+                (failedMajor quote head fuel r ps f1 m f2 ms f3 ix f4 params motive minors indices)
+                success claim
+        intro t f5 major
+        let
+            arrive : quoteRec quote head fuel r == Ok ( term, left ) -> claim
+            arrive =
+                by
+                    rewrite
+                        reconstructed quote head fuel r ps f1 m f2 ms f3 ix f4 t f5
+                            params motive minors indices major
+                    intro answer
+                    injection answer as pair
+                    injection pair as same kept
+                    exact
+                        finish ps f1 m f2 ms f3 ix f4 t f5
+                            params motive minors indices major same kept
+        in
+        exact (arrive success)
+
+
+theorem listAt :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> relates v t /\ ((remaining <= available) == True)
+       )
+    -> (available : Int) -> (values : List Value) -> (terms : List Term) -> (left : Int)
+    -> (available <= fuel) == True
+    -> quoteList quote available values == Ok ( terms, left )
+    -> QuotesList relates values terms /\ ((left <= fuel) == True)
+listAt quote fuel relates sound available values terms left enough success =
+    by
+        let
+            result =
+                quoteListSound quote available relates
+                    (\start v t remaining smaller ->
+                        sound start v t remaining (within smaller enough)
+                    )
+                    values terms left success
+        in
+        exact (bounded enough result)
+
+
+theorem quoteRecSound :
+    (quote : Quote Value) -> (head : Quote Neutral)
+    -> (fuel : Int)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 neutral : Neutral -> Term -> Prop)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> relates v t /\ ((remaining <= available) == True)
+       )
+    -> (0 headSound :
+            (available : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> head available v == Ok ( t, remaining )
+            -> neutral v t /\ ((remaining <= available) == True)
+       )
+    -> (r : Stuck) -> (term : Term) -> (left : Int)
+    -> quoteRec quote head fuel r == Ok ( term, left )
+    -> QuotesRec relates neutral (NRec r) term /\ ((left <= fuel) == True)
+quoteRecSound quote head fuel relates neutral sound headSound r term left success =
+    by
+        apply
+            quoteParts quote head fuel r term left success
+                (QuotesRec relates neutral (NRec r) term /\ ((left <= fuel) == True))
+        intro ps f1 m f2 ms f3 ix f4 t f5 params motive minors indices major same kept
+        rewrite <- same
+        rewrite <- kept
+        destruct
+            quoteListSound quote fuel relates sound r.params ps f1 params
+            as gotParams afterParams
+        destruct
+            bounded afterParams (sound f1 r.motive m f2 afterParams motive)
+            as gotMotive afterMotive
+        destruct
+            listAt quote fuel relates sound f2 r.minors ms f3 afterMotive minors
+            as gotMinors afterMinors
+        destruct
+            listAt quote fuel relates sound f3 r.indices ix f4 afterMinors indices
+            as gotIndices afterIndices
+        destruct
+            bounded afterIndices (headSound f4 r.major t f5 afterIndices major)
+            as gotMajor spent
+        split
+        case Left ->
+            exact
+                StuckAt relates neutral r ps m ms ix t
+                    gotParams gotMotive gotMinors gotIndices gotMajor
+
+        case Right -> exact spent
+
+
+theorem quoteListNoGrowth :
+    (quote : Quote Value) -> (fuel : Int)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (values : List Value) -> (terms : List Term) -> (left : Int)
+    -> quoteList quote fuel values == Ok ( terms, left )
+    -> (left <= fuel) == True
+quoteListNoGrowth quote fuel sound values terms left success =
+    by
+        destruct
+            quoteListSound quote fuel (\_ _ -> TrueProp)
+                (\start v t remaining enough done -> MkAnd Triv (sound start v t remaining enough done))
+                values terms left success
+            as _ spent
+        exact spent
+
+
+theorem quoteRecNoGrowth :
+    (quote : Quote Value) -> (head : Quote Neutral) -> (fuel : Int)
+    -> (0 sound :
+            (available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> quote available v == Ok ( t, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 headSound :
+            (available : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+            -> (available <= fuel) == True
+            -> head available v == Ok ( t, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (r : Stuck) -> (term : Term) -> (left : Int)
+    -> quoteRec quote head fuel r == Ok ( term, left )
+    -> (left <= fuel) == True
+quoteRecNoGrowth quote head fuel sound headSound r term left success =
+    by
+        destruct
+            quoteRecSound quote head fuel (\_ _ -> TrueProp) (\_ _ -> TrueProp)
+                (\start v t remaining enough done -> MkAnd Triv (sound start v t remaining enough done))
+                (\start n t remaining enough done ->
+                    MkAnd Triv (headSound start n t remaining enough done)
+                )
+                r term left success
+            as _ spent
+        exact spent
+
+
+-- Completeness needs enough fuel for every child. A path records
+-- successive allowances separately from what each value means. This
+-- avoids assuming that a callback can succeed at zero fuel.
+
+
+type FuelPath : (Int -> Value -> Int -> Prop) -> Int -> List Value -> Int -> Prop
+    = NoSteps :
+        (0 permits : Int -> Value -> Int -> Prop) -> (fuel : Int)
+        -> FuelPath permits fuel [] fuel
+
+    | Step :
+        (0 permits : Int -> Value -> Int -> Prop)
+        -> (fuel : Int) -> (value : Value) -> (next : Int)
+        -> (rest : List Value) -> (left : Int)
+        -> (0 allowed : permits fuel value next)
+        -> FuelPath permits next rest left
+        -> FuelPath permits fuel (value :: rest) left
+
+
+theorem emptyPath :
+    FuelPath permits fuel values left
+    -> values == []
+    -> left == fuel
+emptyPath path =
+    by
+        cases path
+        case NoSteps allowed start -> auto
+        case Step allowed start value next rest end used tail -> auto
+
+
+theorem nextStep :
+    FuelPath permits fuel values left
+    -> (value : Value) -> (rest : List Value)
+    -> values == value :: rest
+    -> (0 claim : Prop)
+    -> ((next : Int) -> permits fuel value next -> FuelPath permits next rest left -> claim)
+    -> claim
+nextStep path =
+    by
+        cases path
+        case NoSteps allowed start -> auto
+        case Step allowed start item next items end used tail ->
+            intro value rest same
+            injection same as first remaining
+            rewrite <- first
+            rewrite <- remaining
+            intro claim finish
+            exact (finish next used tail)
+
+
+theorem collectComplete :
+    QuotesList relates values terms
+    -> (quote : Quote Value)
+    -> (0 permits : Int -> Value -> Int -> Prop)
+    -> (0 complete :
+            (start : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> relates v t -> permits start v remaining -> quote start v == Ok ( t, remaining )
+       )
+    -> (fuel : Int) -> (left : Int)
+    -> FuelPath permits fuel values left
+    -> (prefix : List Term)
+    -> collect quote fuel values prefix == Ok ( append (reverse prefix) terms, left )
+collectComplete quoted =
+    by
+        induction quoted
+        case NoTerms relation ->
+            intro quote permits complete fuel left path prefix
+            rewrite emptyPath path (Refl (List Value) [])
+            rewrite appendEmpty (reverse prefix)
+            refl
+
+        case NextTerm relation value rest term terms first _ ih ->
+            intro quote permits complete fuel left path prefix
+            apply
+                nextStep path value rest (Refl (List Value) (value :: rest))
+                    (collect quote fuel (value :: rest) prefix
+                        == Ok ( append (reverse prefix) (term :: terms), left ))
+            intro next used tail
+            rewrite
+                quoteStep quote fuel value rest prefix term next
+                    (complete fuel value term next first used)
+            rewrite ih quote permits complete next left tail (term :: prefix)
+            rewrite reverseCons term prefix
+            rewrite appendAssociative (reverse prefix) [ term ] terms
+            refl
+
+
+theorem quoteListComplete :
+    QuotesList relates values terms
+    -> (quote : Quote Value)
+    -> (0 permits : Int -> Value -> Int -> Prop)
+    -> (0 complete :
+            (start : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> relates v t -> permits start v remaining -> quote start v == Ok ( t, remaining )
+       )
+    -> (fuel : Int) -> (left : Int)
+    -> FuelPath permits fuel values left
+    -> quoteList quote fuel values == Ok ( terms, left )
+quoteListComplete quoted quote permits complete fuel left path =
+    collectComplete quoted quote permits complete fuel left path []
+
+
+theorem quoteRecComplete :
+    QuotesRec relates neutral source term
+    -> (quote : Quote Value) -> (head : Quote Neutral)
+    -> (0 permits : Int -> Value -> Int -> Prop)
+    -> (0 allowed : Int -> Neutral -> Int -> Prop)
+    -> (0 complete :
+            (start : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+            -> relates v t -> permits start v remaining -> quote start v == Ok ( t, remaining )
+       )
+    -> (0 headComplete :
+            (start : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+            -> neutral v t -> allowed start v remaining -> head start v == Ok ( t, remaining )
+       )
+    -> (r : Stuck) -> source == NRec r
+    -> (fuel : Int) -> (f1 : Int) -> (f2 : Int) -> (f3 : Int) -> (f4 : Int) -> (left : Int)
+    -> FuelPath permits fuel r.params f1
+    -> permits f1 r.motive f2
+    -> FuelPath permits f2 r.minors f3
+    -> FuelPath permits f3 r.indices f4
+    -> allowed f4 r.major left
+    -> quoteRec quote head fuel r == Ok ( term, left )
+quoteRecComplete quoted =
+    by
+        cases quoted
+        case StuckAt relation stuck record ps m ms ix t params motive minors indices major ->
+            intro quote head permits allowed complete headComplete r same
+            injection same as fields
+            rewrite <- fields
+            intro fuel f1 f2 f3 f4 left first second third fourth fifth
+            exact
+                reconstructed quote head fuel record ps f1 m f2 ms f3 ix f4 t left
+                    (quoteListComplete params quote permits complete fuel f1 first)
+                    (complete f1 record.motive m f2 motive second)
+                    (quoteListComplete minors quote permits complete f2 f3 third)
+                    (quoteListComplete indices quote permits complete f3 f4 fourth)
+                    (headComplete f4 record.major t left major fifth)

@@ -1,0 +1,120 @@
+module ApplyFuelProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow)
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Recursor exposing (Call, ComputeMinor)
+import FormElm.Kernel.Term exposing (Term)
+import FuelProofs exposing (strong)
+import RecursorProofs exposing (ComputesBelow)
+
+
+-- The evaluator can reach a recursor. A recursor can in turn evaluate
+-- a closure. Both judgments need the other's result at smaller fuel.
+-- Success also bounds the fuel left for subsequent evaluations.
+
+
+type AtFuel :
+    Evaluator
+    -> (List Value -> Term -> Value -> Prop)
+    -> ComputeMinor
+    -> (Call -> String -> List Value -> Value -> Prop)
+    -> Int -> Prop
+    = Together :
+        (0 evaluate : Evaluator)
+        -> (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 compute : ComputeMinor)
+        -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> (0 fuel : Int)
+        -> (0 evaluation :
+            (env : List Value) -> (term : Term)
+            -> (value : Value) -> (left : Int)
+            -> evaluate fuel env term == Ok ( value, left )
+            -> evaluates env term value /\ (left <= fuel) == True
+           )
+        -> (0 computation :
+            (call : Call) -> (name : String) -> (args : List Value)
+            -> call.major == VCtor name args
+            -> (value : Value) -> (left : Int)
+            -> compute fuel call name args == Ok ( value, left )
+            -> computes call name args value /\ (left <= fuel) == True
+           )
+        -> AtFuel evaluate evaluates compute computes fuel
+
+
+theorem evaluation :
+    AtFuel evaluate evaluates compute computes fuel
+    -> (env : List Value) -> (term : Term)
+    -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> evaluates env term value /\ (left <= fuel) == True
+evaluation both =
+    by
+        cases both
+        case Together _ _ _ _ _ evaluateAt _ -> exact evaluateAt
+
+
+theorem computation :
+    AtFuel evaluate evaluates compute computes fuel
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> call.major == VCtor name args
+    -> (value : Value) -> (left : Int)
+    -> compute fuel call name args == Ok ( value, left )
+    -> computes call name args value /\ (left <= fuel) == True
+computation both =
+    by
+        cases both
+        case Together _ _ _ _ _ _ computeAt -> exact computeAt
+
+
+theorem earlier :
+    (0 evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 compute : ComputeMinor)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> (fuel : Int)
+    -> ((less : Int) -> (less < fuel) == True -> AtFuel evaluate evaluates compute computes less)
+    -> SoundBelow evaluate evaluates fuel /\ ComputesBelow compute computes fuel
+earlier evaluate evaluates compute computes fuel known =
+    by
+        split
+        case Left ->
+            exact
+                ApplicationProofs.Smaller evaluate evaluates fuel
+                    (\less smaller -> evaluation (known less smaller))
+
+        case Right ->
+            exact
+                RecursorProofs.Smaller compute computes fuel
+                    (\less smaller -> computation (known less smaller))
+
+
+-- Keep the base explicit. For a constructor with no fields, the
+-- compute callback can return its minor even at zero fuel.
+
+
+theorem mutual :
+    (0 evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 compute : ComputeMinor)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> ((fuel : Int) -> (fuel <= 0) == True
+        -> AtFuel evaluate evaluates compute computes fuel
+       )
+    -> ((fuel : Int) -> (0 < fuel) == True
+        -> SoundBelow evaluate evaluates fuel
+        -> ComputesBelow compute computes fuel
+        -> AtFuel evaluate evaluates compute computes fuel
+       )
+    -> (fuel : Int)
+    -> AtFuel evaluate evaluates compute computes fuel
+mutual evaluate evaluates compute computes base step =
+    by
+        apply strong (\n -> AtFuel evaluate evaluates compute computes n) base
+        intro fuel positive known
+        let
+            prior =
+                earlier evaluate evaluates compute computes fuel known
+        in
+        destruct prior as evalIH computeIH
+        exact (step fuel positive evalIH computeIH)
