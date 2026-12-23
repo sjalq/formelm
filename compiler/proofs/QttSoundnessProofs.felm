@@ -1,0 +1,115 @@
+module QttSoundnessProofs exposing (..)
+
+{-| Self-verification of FormElm's QTT Relevance, Linearity, and
+Large-Elimination Soundness Guards (`FormElm.CoreRules`).
+
+All theorems below are checked directly against the production Elm functions
+in `compiler/src/FormElm/CoreRules.elm` with 0 axioms.
+-}
+
+import FormElm.CoreRules
+    exposing
+        ( CheckMode(..)
+        , Qty(..)
+        , UseStatus(..)
+        , allowLargeElimRule
+        , argCheckMode
+        , canUseVar
+        , combineBranch
+        , combineSeq
+        , dischargeLin
+        )
+
+
+-- 1. QTT Erasure Soundness
+
+
+theorem erasedVarBlockedInComp : canUseVar CompMode Q0 == False =
+    by
+        refl
+
+
+theorem erasedModeAllowsAll : (q : Qty) -> canUseVar ErasedMode q == True =
+    by
+        decide
+
+
+theorem qZeroArgAlwaysErased : (m : CheckMode) -> (isP : Bool) -> argCheckMode m Q0 isP == ErasedMode =
+    by
+        decide
+
+
+theorem propArgAlwaysErased : (m : CheckMode) -> (q : Qty) -> argCheckMode m q True == ErasedMode =
+    by
+        decide
+
+
+-- 2. QTT Linear (Q1) Usage Algebra
+
+
+theorem combineSeqComm : (a : UseStatus) -> (b : UseStatus) -> combineSeq a b == combineSeq b a =
+    by
+        decide
+
+
+theorem combineSeqUnusedLeft : (u : UseStatus) -> combineSeq Unused u == u =
+    by
+        decide
+
+
+theorem doubleUseAlwaysMany : combineSeq UsedOnce UsedOnce == UsedMany =
+    by
+        refl
+
+
+theorem dischargeRequiresExactlyOnce : (dischargeLin Unused == False) /\ ((dischargeLin UsedOnce == True) /\ (dischargeLin UsedMany == False)) =
+    by
+        split
+        case Left -> refl
+        case Right ->
+            split
+            case Left -> refl
+            case Right -> refl
+
+
+theorem branchMismatchRejected : (combineBranch Unused UsedOnce == Nothing) /\ (combineBranch UsedOnce Unused == Nothing) =
+    by
+        split
+        case Left -> refl
+        case Right -> refl
+
+
+theorem branchAgreePreserves : (combineBranch Unused Unused == Just Unused) /\ (combineBranch UsedOnce UsedOnce == Just UsedOnce) =
+    by
+        split
+        case Left -> refl
+        case Right -> refl
+
+
+-- 3. Large-Elimination Soundness Guard
+
+
+theorem typeIndAlwaysAllowsElim : (mIsP : Bool) -> (isSub : Bool) -> allowLargeElimRule False mIsP isSub == True =
+    by
+        decide
+
+
+theorem propToPropAlwaysAllowed : (isSub : Bool) -> allowLargeElimRule True True isSub == True =
+    by
+        decide
+
+
+theorem nonSubsingletonPropForbidsLargeElim : allowLargeElimRule True False False == False =
+    by
+        refl
+
+
+-- 4. Top-level QTT Linear Function Verified by Kernel's Own Linearity Checker
+
+
+def consumeLinearBool : (1 b : Bool) -> Bool = \(1 b : Bool) -> b
+
+
+theorem linearDefPreservesValue : (b : Bool) -> consumeLinearBool b == b =
+    by
+        decide

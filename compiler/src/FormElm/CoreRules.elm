@@ -1,0 +1,241 @@
+module FormElm.CoreRules exposing
+    ( CheckMode(..)
+    , Nat(..)
+    , Qty(..)
+    , ULevel(..)
+    , UseStatus(..)
+    , allowLargeElimRule
+    , argCheckMode
+    , canUseVar
+    , combineBranch
+    , combineSeq
+    , dischargeLin
+    , natLeq
+    , natMax
+    , uImax
+    , uLeq
+    , uSucc
+    )
+
+{-| Pure, self-verifiable core soundness rules of FormElm:
+
+1.  Universe hierarchy arithmetic (`ULevel`, `uImax`, `uSucc`, `uLeq`)
+2.  QTT relevance & linearity algebra (`Qty`, `CheckMode`, `UseStatus`,
+    `canUseVar`, `combineSeq`, `combineBranch`, `dischargeLin`, `argCheckMode`)
+3.  Large-elimination guard (`allowLargeElimRule`)
+
+This module is 100% ordinary Elm. Its formal soundness theorems live in
+`compiler/proofs/UniverseProofs.felm`, `compiler/proofs/QttSoundnessProofs.felm`,
+and `compiler/proofs/ScopedTermGadtProofs.felm`.
+
+-}
+
+-- ====== 1. UNIVERSE HIERARCHY ======
+
+
+type Nat
+    = Zero
+    | Succ Nat
+
+
+type ULevel
+    = UProp
+    | UType Nat
+
+
+natMax : Nat -> Nat -> Nat
+natMax a b =
+    case a of
+        Zero ->
+            b
+
+        Succ a1 ->
+            case b of
+                Zero ->
+                    Succ a1
+
+                Succ b1 ->
+                    Succ (natMax a1 b1)
+
+
+natLeq : Nat -> Nat -> Bool
+natLeq a b =
+    case a of
+        Zero ->
+            True
+
+        Succ a1 ->
+            case b of
+                Zero ->
+                    False
+
+                Succ b1 ->
+                    natLeq a1 b1
+
+
+{-| Lean / FormElm `imax` rule for dependent `Pi` types:
+`imax u Prop == Prop` (impredicative Prop), otherwise `Type (max u v)`.
+-}
+uImax : ULevel -> ULevel -> ULevel
+uImax u v =
+    case v of
+        UProp ->
+            UProp
+
+        UType vn ->
+            case u of
+                UProp ->
+                    UType vn
+
+                UType un ->
+                    UType (natMax un vn)
+
+
+uSucc : ULevel -> ULevel
+uSucc lvl =
+    case lvl of
+        UProp ->
+            UType Zero
+
+        UType n ->
+            UType (Succ n)
+
+
+uLeq : ULevel -> ULevel -> Bool
+uLeq a b =
+    case a of
+        UProp ->
+            True
+
+        UType an ->
+            case b of
+                UProp ->
+                    False
+
+                UType bn ->
+                    natLeq an bn
+
+
+
+-- ====== 2. QTT RELEVANCE & LINEARITY ALGEBRA ======
+
+
+type Qty
+    = Q0
+    | Q1
+    | QOmega
+
+
+type CheckMode
+    = CompMode
+    | ErasedMode
+
+
+type UseStatus
+    = Unused
+    | UsedOnce
+    | UsedMany
+
+
+{-| Erased (`Q0`) variables are strictly forbidden in `CompMode`;
+`ErasedMode` permits all quantities freely.
+-}
+canUseVar : CheckMode -> Qty -> Bool
+canUseVar mode qty =
+    case mode of
+        ErasedMode ->
+            True
+
+        CompMode ->
+            case qty of
+                Q0 ->
+                    False
+
+                Q1 ->
+                    True
+
+                QOmega ->
+                    True
+
+
+{-| Argument checking mode for `App fn arg` where `fn : Pi q _ dom cod`.
+-}
+argCheckMode : CheckMode -> Qty -> Bool -> CheckMode
+argCheckMode parentMode paramQty domIsProp =
+    if domIsProp then
+        ErasedMode
+
+    else
+        case paramQty of
+            Q0 ->
+                ErasedMode
+
+            _ ->
+                parentMode
+
+
+{-| Multiplicative combination of a single linear variable's usage across `fn` and `arg`.
+-}
+combineSeq : UseStatus -> UseStatus -> UseStatus
+combineSeq u1 u2 =
+    case ( u1, u2 ) of
+        ( Unused, u ) ->
+            u
+
+        ( u, Unused ) ->
+            u
+
+        _ ->
+            UsedMany
+
+
+{-| Additive branch combination across non-recursive case branches:
+both branches must consume the linear variable identically.
+-}
+combineBranch : UseStatus -> UseStatus -> Maybe UseStatus
+combineBranch u1 u2 =
+    case ( u1, u2 ) of
+        ( Unused, Unused ) ->
+            Just Unused
+
+        ( UsedOnce, UsedOnce ) ->
+            Just UsedOnce
+
+        _ ->
+            Nothing
+
+
+{-| At `Lam Q1 x` exit: linear variable MUST have been consumed exactly once.
+-}
+dischargeLin : UseStatus -> Bool
+dischargeLin status =
+    case status of
+        UsedOnce ->
+            True
+
+        _ ->
+            False
+
+
+
+-- ====== 3. LARGE-ELIMINATION GUARD ======
+
+
+{-| Determines whether eliminating an inductive into `motiveIsProp` is permitted:
+
+  - Eliminating any `Type` inductive (`indIsProp == False`) is always allowed.
+  - Eliminating a `Prop` inductive into `Prop` (`motiveIsProp == True`) is always allowed.
+  - Eliminating a `Prop` inductive into `Type` (`motiveIsProp == False`) is ONLY allowed
+    for subsingleton `Prop` inductives (`isSubsingleton == True`, i.e., `Empty` and `Eq`).
+
+-}
+allowLargeElimRule : Bool -> Bool -> Bool -> Bool
+allowLargeElimRule indIsProp motiveIsProp isSubsingleton =
+    if not indIsProp then
+        True
+
+    else if motiveIsProp then
+        True
+
+    else
+        isSubsingleton

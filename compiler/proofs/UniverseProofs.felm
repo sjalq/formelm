@@ -1,0 +1,74 @@
+module UniverseProofs exposing (..)
+
+{-| Self-verification of FormElm's Universe Hierarchy (`FormElm.CoreRules`).
+
+All theorems below are checked directly against the production Elm functions
+in `compiler/src/FormElm/CoreRules.elm` with 0 axioms.
+-}
+
+import FormElm.CoreRules
+    exposing
+        ( Nat(..)
+        , ULevel(..)
+        , natLeq
+        , natMax
+        , uImax
+        , uLeq
+        , uSucc
+        )
+
+
+theorem natLeqZeroLeft : (n : Nat) -> natLeq Zero n == True =
+    by
+        intro n
+        refl
+
+
+theorem natLeqRefl : (n : Nat) -> natLeq n n == True =
+    by
+        intro n
+        induction n
+        case Zero -> refl
+        case Succ k ih -> exact ih
+
+
+theorem uLeqPropBottom : (l : ULevel) -> uLeq UProp l == True =
+    by
+        intro l
+        refl
+
+
+theorem uLeqRefl : (l : ULevel) -> uLeq l l == True =
+    by
+        intro l
+        cases l
+        case UProp -> refl
+        case UType n -> exact (natLeqRefl n)
+
+
+theorem uImaxPropRight : (u : ULevel) -> uImax u UProp == UProp =
+    by
+        intro u
+        refl
+
+
+theorem uImaxPropLeft : (v : ULevel) -> uImax UProp v == v =
+    by
+        intro v
+        cases v
+        case UProp -> refl
+        case UType n -> refl
+
+
+theorem uSuccNeverProp : (l : ULevel) -> (uSucc l == UProp) -> Empty =
+    by
+        intro l
+        cases l
+        case UProp -> intro h; discriminate h
+        case UType n -> intro h; discriminate h
+
+
+theorem uTypeNeverLeqProp : (n : Nat) -> uLeq (UType n) UProp == False =
+    by
+        intro n
+        refl

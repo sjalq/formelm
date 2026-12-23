@@ -380,18 +380,31 @@ Eco's parser and canonicalizer succeed cleanly.
 ensureHasElmDecl : String -> String
 ensureHasElmDecl src =
     let
-        isDeclLine line =
-            not (String.isEmpty line)
-                && not (String.startsWith " " line)
-                && not (String.startsWith "\t" line)
-                && not (String.startsWith "--" line)
-                && not (String.startsWith "{-" line)
-                && not (String.startsWith "module " line)
-                && not (String.startsWith "port module " line)
-                && not (String.startsWith "effect module " line)
-                && not (String.startsWith "import " line)
+        go lexSt lines =
+            case lines of
+                [] ->
+                    False
+
+                line :: rest ->
+                    let
+                        nextSt =
+                            advanceLexLine lexSt line
+
+                        isDecl =
+                            lexSt == LexNormal
+                                && not (String.isEmpty line)
+                                && not (String.startsWith " " line)
+                                && not (String.startsWith "\t" line)
+                                && not (String.startsWith "--" line)
+                                && not (String.startsWith "{-" line)
+                                && not (String.startsWith "module " line)
+                                && not (String.startsWith "port module " line)
+                                && not (String.startsWith "effect module " line)
+                                && not (String.startsWith "import " line)
+                    in
+                    isDecl || go nextSt rest
     in
-    if List.any isDeclLine (String.lines src) then
+    if go LexNormal (String.lines src) then
         src
 
     else
@@ -679,6 +692,14 @@ eraseTypeToElm typeName paramNames term =
     let
         ( head, args ) =
             unrollSApp term
+
+        isKeptArg a =
+            case a of
+                SVar v ->
+                    List.member v paramNames || not (isLowerIdent v)
+
+                _ ->
+                    True
     in
     case head of
         SVar h ->
@@ -694,11 +715,17 @@ eraseTypeToElm typeName paramNames term =
                 else
                     "(" ++ String.join " " (h :: keptParams) ++ ")"
 
-            else if List.isEmpty args then
-                h
-
             else
-                "(" ++ String.join " " (h :: List.map (eraseTypeToElm typeName paramNames) args) ++ ")"
+                let
+                    keptArgs =
+                        List.filter isKeptArg args
+                            |> List.map (eraseTypeToElm typeName paramNames)
+                in
+                if List.isEmpty keptArgs then
+                    h
+
+                else
+                    "(" ++ String.join " " (h :: keptArgs) ++ ")"
 
         _ ->
             "()"
