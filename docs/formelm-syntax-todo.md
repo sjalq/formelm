@@ -35,7 +35,7 @@ marks an argument that disappears at runtime. Put quantities only in the
 signature. A name in the equation can differ from its name in the signature.
 
 ```elm
-keep : (0 a : Type) -> (1 x : a) -> a
+keep : (1 x : a) -> a
 keep value =
     value
 
@@ -49,6 +49,8 @@ keepsValue b =
     Refl Bool b
 ```
 
+Here `a` occupies a type position. FormElm inserts `(0 a : Type)` at
+the front of the signature. You can still write that binder yourself.
 An equation may bind all parameters, or omit the leading erased parameters
 when it names all remaining arguments. A lambda such as `\x -> x` uses the
 same rule for the expected argument type. A theorem equation introduces its
@@ -126,16 +128,38 @@ type Vec a : Nat -> Type
     | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
 
 
-singleton : (0 a : Type) -> (x : a) -> Vec a (Succ Zero)
+singleton : a -> Vec a (Succ Zero)
 singleton x =
     VCons x VNil
 
 
-theorem onlyEmpty : (0 a : Type) -> (xs : Vec a Zero) -> xs == VNil
+theorem onlyEmpty : (xs : Vec a Zero) -> xs == VNil
 onlyEmpty xs =
     by
         cases xs
         case VNil -> refl
+
+
+map : (a -> b) -> Vec a n -> Vec b n
+map f xs =
+    case xs of
+        VNil ->
+            VNil
+
+        VCons x rest ->
+            VCons (f x) (map f rest)
+
+
+theorem mapIdentity :
+    (xs : Vec a n)
+    -> map identity xs == xs
+mapIdentity xs =
+    by
+        induction xs
+        case VNil -> refl
+        case VCons x rest ih ->
+            rewrite ih
+            refl
 ```
 
 The parameter `a` remains the same across constructors. The length after
@@ -146,6 +170,19 @@ still work. In `onlyEmpty` the compiler constructs a proof that the
 `VCons` case would require a successor to equal zero. Omitting a reachable
 branch fails. In an induction step, each recursive hypothesis has the
 index of the field it describes. A hole shows that specialized goal.
+
+Read `map` from left to right. The first `Vec` tells the compiler that
+`n` is a natural number. The second promises the same length. In the
+`VCons` branch, the length of `rest` is one smaller. Calling `map f xs`
+there fails the termination check. Returning `VNil` fails the length
+check. Recursive calls must use a direct recursive field and keep the
+other runtime arguments fixed.
+
+Use ordinary Elm layout for `case`, `if`, `let` and pipes. Constructor
+patterns can leave erased fields unnamed. Use a name or `_` for each
+remaining field. The compiler generalizes free type variables and indices
+whose domains follow from the family declaration, including imported
+families. Bind ordinary values and hypotheses explicitly.
 
 ## Acceptance checks
 

@@ -356,3 +356,163 @@ successorPreservesOrder a b ordered =
         induction ordered
         case LeRefl -> exact (LeRefl (Succ a))
         case LeSucc k previous ih -> exact (LeSucc (Succ a) (Succ k) ih)
+
+-- 5. Connect indexed variables and entries to the lookup used by the
+-- compiler. The representation of an index or context cannot change its
+-- bound, and looking up an in-scope variable must succeed.
+
+
+position : Fin n -> Nat
+position i =
+    case i of
+        FZ -> Zero
+        FS previous -> Succ (position previous)
+
+
+theorem inScope : (i : Fin n) -> Succ (position i) <= n
+inScope i =
+    by
+        induction i
+        case FZ k -> omega
+        case FS j ih -> omega
+
+
+entries : Vec a n -> List a
+entries xs =
+    case xs of
+        VNil -> []
+        VCons x rest -> x :: entries rest
+
+
+theorem entriesHaveDepth :
+    (xs : Vec a n)
+    -> ctxDepth (entries xs) == n
+entriesHaveDepth xs =
+    by
+        induction xs
+        case VNil -> refl
+        case VCons x rest ih ->
+            cong Succ
+            exact ih
+
+
+theorem predecessorBound :
+    (i : Nat)
+    -> (n : Nat)
+    -> Succ i <= n
+    -> i <= predNat n
+predecessorBound i n ordered =
+    by
+        induction ordered
+        case LeRefl -> exact (LeRefl i)
+        case LeSucc k previous _ ->
+            exact (shiftDepthTransitive i (Succ i) k (depthWeakeningMonotone i) previous)
+
+
+theorem lookupInside :
+    (0 a : Type)
+    -> (xs : List a)
+    -> (i : Nat)
+    -> Succ i <= ctxDepth xs
+    -> ctxLookup i xs /= Nothing =
+    by
+        intro a xs
+        induction xs
+        case Nil ->
+            intro i bound
+            contradiction
+        case Cons x rest ih ->
+            intro i
+            cases i
+            case Zero ->
+                intro bound missing
+                discriminate missing
+            case Succ k ->
+                intro bound
+                exact (ih k (predecessorBound (Succ k) (Succ (ctxDepth rest)) bound))
+
+
+theorem entriesContainIndex :
+    (xs : Vec a n)
+    -> (i : Fin n)
+    -> Succ (position i) <= ctxDepth (entries xs)
+entriesContainIndex xs i =
+    by
+        rewrite (entriesHaveDepth xs)
+        exact (inScope i)
+
+
+theorem scopedLookupSucceeds :
+    (xs : Vec a n)
+    -> (i : Fin n)
+    -> ctxLookup (position i) (entries xs) /= Nothing
+scopedLookupSucceeds xs i =
+    lookupInside (entries xs) (position i) (entriesContainIndex xs i)
+
+
+-- Only the predecessor steps through this particular index are needed.
+-- A finite machine representation need not represent every natural.
+
+
+theorem lookupEncoding :
+    (0 a : Type)
+    -> (0 index : Type)
+    -> (previous : index -> Maybe index)
+    -> (encode : Nat -> index)
+    -> (xs : List a)
+    -> (i : Nat)
+    -> previous (encode Zero) == Nothing
+    -> ((j : Nat) -> Succ j <= i -> previous (encode (Succ j)) == Just (encode j))
+    -> ctxLookupWith previous (encode i) xs == ctxLookup i xs =
+    by
+        intro a index previous encode xs
+        induction xs
+        case Nil ->
+            intro i base step
+            refl
+        case Cons x rest ih ->
+            intro i
+            cases i
+            case Zero ->
+                intro base step
+                rewrite base
+                refl
+            case Succ k ->
+                intro base step
+                rewrite (step k (LeRefl (Succ k)))
+                exact (ih k base (\j bound -> step j (LeSucc (Succ j) k bound)))
+
+
+theorem scopedLookupWith :
+    (0 a : Type)
+    -> (0 index : Type)
+    -> (0 n : Nat)
+    -> (previous : index -> Maybe index)
+    -> (encode : Nat -> index)
+    -> (xs : Vec a n)
+    -> (i : Fin n)
+    -> previous (encode Zero) == Nothing
+    -> ((j : Nat) -> Succ j <= position i -> previous (encode (Succ j)) == Just (encode j))
+    -> ctxLookupWith previous (encode (position i)) (entries xs) /= Nothing
+scopedLookupWith previous encode xs i base step =
+    by
+        rewrite (lookupEncoding previous encode (entries xs) (position i) base step)
+        exact (scopedLookupSucceeds xs i)
+
+
+theorem weakenIndex :
+    (i : Fin n)
+    -> position (FS i) == shiftIdx Zero (Succ Zero) (position i)
+weakenIndex i =
+    by
+        rewrite (shiftOne (position i))
+        refl
+
+
+theorem weakenLookup :
+    (x : a)
+    -> (xs : Vec a n)
+    -> (i : Fin n)
+    -> ctxLookup (position (FS i)) (entries (VCons x xs)) == ctxLookup (position i) (entries xs)
+weakenLookup x xs i =
+    by refl

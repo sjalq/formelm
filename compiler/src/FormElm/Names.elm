@@ -5,6 +5,7 @@ module FormElm.Names exposing
     , empty
     , fromDependency
     , fromSource
+    , importedFamilies
     , local
     , matchesBuiltinNat
     , resolve
@@ -307,6 +308,27 @@ type alias Scope =
 empty : Scope
 empty =
     Scope Dict.empty Dict.empty
+
+
+importedFamilies : K.VerifiedEnv -> Canonical -> Dict String Interface -> List Src.Import -> Dict String Int
+importedFamilies env home dependencies imports =
+    let
+        visible =
+            scope False dependencies imports (Interface home [] [] Set.empty)
+
+        indexed name key acc =
+            case Result.toMaybe key |> Maybe.andThen (\k -> K.lookupInd k env) of
+                Just ind ->
+                    if List.isEmpty ind.indices then
+                        acc
+
+                    else
+                        Dict.insert name (List.length ind.params) acc
+
+                Nothing ->
+                    acc
+    in
+    Dict.foldl indexed Dict.empty visible.types
 
 
 scope : Bool -> Dict String Interface -> List Src.Import -> Interface -> Scope

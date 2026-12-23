@@ -451,6 +451,18 @@ replayed in all four JS stages. Both final artifacts matched, and 94 Elm
 tests and 138 CLI tests passed. This step covers elimination in proofs.
 Computational matching and executable erasure follow.
 
+Equations now use the Elm expression parser for cases, lets, conditions
+and pipelines. Recursive calls on a direct field become the corresponding
+induction hypothesis. The other arguments stay fixed. The checked family
+determines each free index's domain. Replacing explicit binders in two
+compiler definitions and six proofs kept the entire certificate identical.
+The ten new theorems include lookup on the actual generic context helper
+with entries from an indexed vector and positions from a bounded index.
+This still needs a correspondence result for machine integers. All 119
+theorems replayed in each JS stage. The two final artifacts matched,
+94 Elm and 158 CLI tests passed. Equations are checked in the core here.
+The next step is to expose computational definitions to ordinary callers.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

@@ -43,3 +43,8 @@ mutation("PositivityProofs", "arityMatches && parametersMatch", "arityMatches", 
 mutation("PositivityProofs", "if nested then", "if False then", "nestedSelfApplicationFails");
 mutation("PositivityProofs", "True :: _ ->\n                            StrictPos",
   "_ :: _ ->\n                            StrictPos", "invariantParameterRejectsRecursion");
+
+mutation("ScopedTermGadtProofs", "resolveIndex previous (\\_ -> Nothing) Just",
+  "resolveIndex previous (\\_ -> Nothing) (\\_ -> Nothing)", "lookupInside");
+mutation("ScopedTermGadtProofs", "ctxLookupWith predecessor", "ctxLookupWith (\\_ -> Nothing)", "lookupEncoding");
+mutation("ScopedTermGadtProofs", "Succ (ctxDepth rest)", "ctxDepth rest", "entriesHaveDepth");

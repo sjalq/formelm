@@ -70,7 +70,7 @@ Ordinary Elm builds keep their incremental cache.
 Put the extra information in the signature. The equation can read like Elm.
 
 ```elm
-keep : (0 a : Type) -> (1 x : a) -> a
+keep : (1 x : a) -> a
 keep x =
     x
 
@@ -81,6 +81,9 @@ keepsValue b =
 ```
 
 The compiler checks that `x` is used once. The type parameter `a` is erased.
+For an indexed type like `Vec a n`, the compiler can also infer the
+length parameter. A recursive equation with the signature
+`map : (a -> b) -> Vec a n -> Vec b n` promises to preserve length.
 Explicit `def` and direct proof terms still work. See the
 [syntax examples](docs/formelm-syntax-todo.md) and
 [verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm).

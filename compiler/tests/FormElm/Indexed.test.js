@@ -209,3 +209,138 @@ for (const [name, body, reason] of [
     assert.match(errors[0].message, reason);
   });
 }
+
+const map = `map : (0 a : Type) -> (0 b : Type) -> (0 n : Nat) -> (a -> b) -> Vec a n -> Vec b n
+map f xs =
+    case xs of
+        VNil ->
+            VNil
+
+        VCons x rest ->
+            VCons (f x) (map f rest)
+
+
+theorem mapIdentity :
+    (0 a : Type)
+    -> (0 n : Nat)
+    -> (xs : Vec a n)
+    -> map identity xs == xs
+mapIdentity xs =
+    by
+        induction xs
+        case VNil -> refl
+        case VCons x rest ih ->
+            rewrite ih
+            refl
+`;
+
+test("a recursive Elm equation preserves length and map identity", t => {
+  const proof = checked(t, map);
+  const explicit = checked(t, map.replace("VCons x rest ->", "VCons k x rest ->")
+    .replace("map f rest", "map a b k f rest"));
+  assert.deepEqual(proof.declarations, explicit.declarations);
+});
+
+test("if, let and nested pattern matches use ordinary Elm layout", t => {
+  checked(t, `choose : (1 x : Bool) -> Bool -> Bool
+choose x b =
+    if b then
+        x
+    else
+        x
+
+negate : (b : Bool) -> Bool
+negate b =
+    let
+        yes = True
+    in
+    case b of
+        True -> False
+        False -> yes
+
+theorem test : negate True == False = by refl
+
+
+detect : (b : Bool) -> List Bool -> Bool
+detect b list =
+    case list of
+        [] -> False
+        x :: xs ->
+            case x of
+                True -> b |> not
+                _ -> False
+
+theorem detects : detect False [True] == True = by refl
+`);
+});
+
+for (const [name, body, msg] of [
+  ["recursing on the original vector", map.replace("map f rest", "map f xs"), /direct recursive field/],
+  ["changing the function", map.replace("map f rest", "map identity rest"), /other arguments unchanged/],
+  ["an incorrect explicit index", map.replace("map f rest", "map a b n f rest"), /direct recursive field/],
+  ["a missing computational branch", map.replace("VNil ->\n            VNil", ""), /Missing case/],
+  ["a duplicated branch", map.replace("VNil ->", "VNil -> VNil\n        VNil ->"), /Duplicate case/],
+  ["a misplaced wildcard", map.replace("VNil ->", "_ ->"), /wildcard last/],
+  ["an unknown constructor", map.replace("VNil ->", "FZ ->"), /constructor/],
+  ["a missing field", map.replace("VCons x rest ->", "VCons rest ->"), /field names/],
+  ["a dropped linear argument", "keep : (1 x : Bool) -> Bool -> Bool\nkeep x b = if b then x else False\n", /linear/i],
+  ["matching on an erased value", "leak : (0 x : Bool) -> Bool\nleak x = if x then True else False\n", /erased/i],
+  ["a hole in a case", map.replace("VCons (f x) (map f rest)", "?branch"), /Hole \?branch/],
+]) {
+  test("dependent case rejects " + name, t => {
+    const { errors } = verify(t, body.split("theorem mapIdentity")[0]);
+    assert.ok(errors.some(e => msg.test(e.message)), JSON.stringify(errors));
+  });
+}
+
+const compact = `map : (a -> b) -> Vec a n -> Vec b n
+map f xs =
+    case xs of
+        VNil ->
+            VNil
+
+        VCons x rest ->
+            VCons (f x) (map f rest)
+
+
+theorem mapIdentity :
+    (xs : Vec a n)
+    -> map identity xs == xs
+mapIdentity xs =
+    by
+        induction xs
+        case VNil -> refl
+        case VCons x rest ih ->
+            rewrite ih
+            refl
+`;
+
+test("the shortest Elm signature has the same quantities, branches and derivation", t => {
+  assert.deepEqual(checked(t, compact), checked(t, map));
+  assert.deepEqual(checked(t, "keep : (1 x : a) -> a\nkeep x = x\n"),
+    checked(t, "keep : (0 a : Type) -> (1 x : a) -> a\nkeep a x = x\n"));
+});
+
+test("an import gives a qualified family its checked arity", t => {
+  const app = project(t, {
+    "src/Data.felm": header.replace("module Indexed", "module Data"),
+    "src/Use.felm": "module Use exposing (..)\nimport Data as D exposing (Vec(..))\n" +
+      compact.replaceAll("Vec a n", "D.Vec a n"),
+  });
+  assert.deepEqual(app.verify("src/Use.felm", "--certificate=use.json"), []);
+  const cert = JSON.parse(fs.readFileSync(path.join(app.dir, "use.json"), "utf8"));
+  assert.equal(replay(cert), cert.declarations.length);
+  assert.deepEqual(cert.modules.at(-1).definitions, ["map"]);
+});
+
+test("implicit names cannot change kinds or absorb a typo in a proof", t => {
+  const clash = verify(t, "bad : Vec n n -> Bool\nbad xs = True\n");
+  assert.match(clash.errors[0].message, /disagree/);
+  const typo = verify(t, "theorem missing : (x : Bool) -> x == typo\nmissing x = by refl\n");
+  assert.match(typo.errors[0].message, /typo/);
+});
+
+test("the index of a nonempty family can be inferred through Succ", t => {
+  checked(t, "weaken : Fin n -> Fin (Succ n)\nweaken i = FS i\n" +
+    "first : Fin (Succ n)\nfirst = FZ\n");
+});

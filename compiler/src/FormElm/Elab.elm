@@ -6,6 +6,8 @@ module FormElm.Elab exposing
     , elabType
     , scoped
     , elabTermWithExpected
+    , elabDefinition
+    , elabSignature
     , elabIndexedType
     , instantiateTypes
     , inferCoreInElabCtx
@@ -33,13 +35,19 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 
 -}
 
+import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Match as Match
 import FormElm.Names as Names
+import FormElm.Signature as Signature
 import FormElm.Surface as S exposing (STerm(..))
 
 
 type alias ElabCtx =
-    { locals : List ( String, Quantity, Term ), names : Names.Scope }
+    { locals : List ( String, Quantity, Term )
+    , names : Names.Scope
+    , definition : Maybe Match.Definition
+    }
 
 
 emptyElabCtx : ElabCtx
@@ -49,7 +57,7 @@ emptyElabCtx =
 
 scoped : Names.Scope -> ElabCtx
 scoped names =
-    { names = names, locals = [] }
+    { names = names, locals = [], definition = Nothing }
 
 
 extendElabCtx : String -> Quantity -> Term -> ElabCtx -> ElabCtx
@@ -80,6 +88,25 @@ recordCtorName sortedFields =
 elabTerm : K.VerifiedEnv -> ElabCtx -> STerm -> Result String Term
 elabTerm env ctx sterm =
     elabTermWithExpected env ctx Nothing sterm
+
+
+elabSignature : K.VerifiedEnv -> ElabCtx -> Signature.Kind -> STerm -> Result String ( List String, Term )
+elabSignature env ctx kind surface =
+    Signature.infer env ctx.names kind surface
+        |> Result.andThen
+            (\binders ->
+                let
+                    extended =
+                        List.foldl (\( q, n, t ) -> extendElabCtx n q t) ctx binders
+                in
+                elabType env extended surface
+                    |> Result.map (\ty -> ( List.map (\( _, n, _ ) -> n) binders, Eliminate.wrap Pi binders ty ))
+            )
+
+
+elabDefinition : K.VerifiedEnv -> ElabCtx -> String -> Term -> STerm -> Result String Term
+elabDefinition env ctx name ty body =
+    elabTermWithExpected env { ctx | definition = Just (Match.definition name ty body) } (Just ty) body
 
 
 elabTermWithExpected : K.VerifiedEnv -> ElabCtx -> Maybe Term -> STerm -> Result String Term
@@ -166,6 +193,26 @@ elabAs asType env ctx maybeExpected sterm =
                         in
                         elabTermWithExpected env (extendElabCtx name q cTy ctx) expectedBody body
                             |> Result.map (\cBody -> Lam q name cTy cBody)
+                    )
+
+        SCase scrutinee arms ->
+            case maybeExpected of
+                Just target ->
+                    elabCase env ctx target scrutinee arms
+
+                Nothing ->
+                    Err "A dependent case needs a result type. Put it in a signed equation or supply the expected type."
+
+        SBind name val body ->
+            elabTerm env ctx val
+                |> Result.andThen
+                    (\value ->
+                        inferCoreInElabCtx env ctx value
+                            |> Result.andThen
+                                (\ty ->
+                                    elabTermWithExpected env (extendElabCtx name QMany ty ctx) (Maybe.map (shiftCore 0 1) maybeExpected) body
+                                        |> Result.map (Let name ty value)
+                                )
                     )
 
         SLet name ty val body ->
@@ -478,7 +525,20 @@ elabAs asType env ctx maybeExpected sterm =
                                 |> Result.andThen (\ty -> elabArguments env ctx (Var idx) ty args)
 
                         Nothing ->
-                            global fnName |> Result.andThen (\g -> elabGlobalApp env ctx maybeExpected g args)
+                            case ctx.definition of
+                                Just def ->
+                                    if fnName == def.name then
+                                        Match.arguments env ctx.locals
+                                            (inferCoreInElabCtx env ctx)
+                                            (\ty -> elabTermWithExpected env ctx (Just ty))
+                                            def
+                                            args
+
+                                    else
+                                        global fnName |> Result.andThen (\g -> elabGlobalApp env ctx maybeExpected g args)
+
+                                Nothing ->
+                                    global fnName |> Result.andThen (\g -> elabGlobalApp env ctx maybeExpected g args)
 
                 _ ->
                     elabTerm env ctx head
@@ -487,6 +547,66 @@ elabAs asType env ctx maybeExpected sterm =
                                 traverseResult (elabTerm env ctx) args
                                     |> Result.map (\cArgs -> List.foldl (\a f -> App f a) cHead cArgs)
                             )
+
+
+elabCase : K.VerifiedEnv -> ElabCtx -> Term -> STerm -> List S.Branch -> Result String Term
+elabCase env ctx expected scrutinee arms =
+    let
+        prepare value =
+            inferCoreInElabCtx env ctx value
+                |> Result.andThen
+                    (\ty ->
+                        K.normalizeInCtx K.defaultFuel env ctx.locals ty
+                            |> Result.mapError K.errorToString
+                            |> Result.andThen
+                                (\canonical ->
+                                    case unrollCoreApp canonical of
+                                        ( Global name, args ) ->
+                                            K.lookupInd name env
+                                                |> Result.fromMaybe ("I cannot match the type " ++ Names.display name ++ ".")
+                                                |> Result.map (\family -> ( value, family, args ))
+
+                                        _ ->
+                                            Err "I expected a value of an inductive type after case."
+                                )
+                    )
+
+        build split ( ctor, arm ) =
+            let
+                branch =
+                    Eliminate.branch split ctor
+
+                introduce ( q, name, ty ) =
+                    extendElabCtx name q ty
+            in
+            Match.bind arm branch
+                |> Result.andThen
+                    (\binders ->
+                        let
+                            inner =
+                                List.foldl introduce ctx binders
+
+                            next =
+                                { inner | definition = Maybe.map (Match.enter (List.length inner.locals) split branch) ctx.definition }
+                        in
+                        elabTermWithExpected env next (Just branch.target) arm.body
+                            |> Result.map (Eliminate.wrap Lam binders)
+                    )
+                |> Result.mapError (\e -> "In the " ++ Names.local ctor.name ++ " branch. " ++ e)
+
+        elaborate ( ( value, family, args ), level ) =
+            let
+                split =
+                    Eliminate.plan env family args value level expected
+            in
+            Match.select ctx.names family arms
+                |> Result.andThen (traverseResult (build split))
+                |> Result.map (Eliminate.finish split)
+    in
+    Result.map2 Tuple.pair
+        (elabTerm env ctx scrutinee |> Result.andThen prepare)
+        (K.sortInCtx env ctx.locals expected |> Result.mapError K.errorToString)
+        |> Result.andThen elaborate
 
 
 {-| A signature has already bound its dependencies to de Bruijn indices.

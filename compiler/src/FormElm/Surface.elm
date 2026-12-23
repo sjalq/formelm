@@ -5,6 +5,7 @@ module FormElm.Surface exposing
     , ProofBody(..)
     , STerm(..)
     , Tactic(..)
+    , Branch
     , CaseArm
     , emptyModule
     )
@@ -74,6 +75,8 @@ type STerm
     | SFunction (List String) STerm
     | SApp STerm STerm
     | SLet String STerm STerm STerm
+    | SBind String STerm STerm
+    | SCase STerm (List Branch)
     | SList (List STerm)
     | SCons STerm STerm
     | SPair STerm STerm
@@ -85,6 +88,10 @@ type STerm
     | SFieldAccess STerm String
     | SRecordUpdate STerm (List ( String, STerm ))
     | SHole String
+
+
+type alias Branch =
+    { ctor : String, names : List String, body : STerm }
 
 
 type alias CaseArm =

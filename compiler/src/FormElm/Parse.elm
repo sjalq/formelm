@@ -2,6 +2,7 @@ module FormElm.Parse exposing
     ( ParsedSource
     , ParseError
     , parseSource
+    , parseWithFamilies
     , parseFile
     , parseTermString
     , parseTacticsString
@@ -14,6 +15,8 @@ Signatures with named binders supply the types and quantities for Elm-style
 equations. Ordinary Elm files bypass this grammar entirely.
 -}
 
+import Dict exposing (Dict)
+import FormElm.Equation as Equation
 import FormElm.Kernel as K
 import FormElm.Surface as S exposing (CaseArm, Decl(..), ProofBody(..), SCtor, STerm(..), Tactic(..))
 import Set exposing (Set)
@@ -190,19 +193,47 @@ plainSource src =
 
 
 parseSource : String -> Result ParseError ParsedSource
-parseSource src =
+parseSource =
+    parseWithFamilies Dict.empty
+
+
+{-| A family applied to more arguments than its ordinary Elm parameter
+count is unambiguously indexed. Plain Elm applications keep their meaning.
+-}
+parseWithFamilies : Dict String Int -> String -> Result ParseError ParsedSource
+parseWithFamilies imported src =
     let
         ( blocks, finalState ) =
             splitTopLevelBlocks src
+
+        local block found =
+            case List.head block.lines of
+                Just line ->
+                    if isIndexedTypeHeader line then
+                        case splitOnce ":" line |> Maybe.map (Tuple.first >> String.words) of
+                            Just ("type" :: name :: params) ->
+                                Dict.insert name (List.length params) found
+
+                            _ ->
+                                found
+
+                    else
+                        found
+
+                Nothing ->
+                    found
+
+        families =
+            List.foldl local imported blocks
     in
     if finalState /= LexNormal then
         Err { line = 1 + newlineCount src, message = "I reached the end of the file inside a comment or a multiline string." }
 
-    else if not (List.any isProofBlock blocks) then
+    else if not (List.any (\block -> isProofBlock block || usesIndices families block) blocks) then
         Ok (plainSource src)
 
     else
-        processBlocks blocks [] [] Set.empty
+        processBlocks families blocks [] [] Set.empty
             |> Result.map
                 (\( declsRev, erasedBlocksRev, thmNames ) ->
                     let
@@ -218,6 +249,51 @@ parseSource src =
                     , hasFormElm = True
                     }
                 )
+
+
+usesIndices : Dict String Int -> RawBlock -> Bool
+usesIndices families block =
+    let
+        indexed term =
+            case term of
+                SPi _ _ domain codomain ->
+                    indexed domain || indexed codomain
+
+                SApp _ _ ->
+                    case unrollSApp term of
+                        ( SVar name, args ) ->
+                            (case Dict.get name families of
+                                Just count ->
+                                    List.length args > count
+
+                                Nothing ->
+                                    False
+                            )
+                                || List.any indexed args
+
+                        _ ->
+                            False
+
+                SPair a b ->
+                    indexed a || indexed b
+
+                SRecord fields ->
+                    List.any (Tuple.second >> indexed) fields
+
+                _ ->
+                    False
+    in
+    if Dict.isEmpty families then
+        False
+
+    else
+        case splitOnce ":" (stripComments (String.join "\n" block.lines)) of
+            Just ( name, ty ) ->
+                isValueName (String.trim name)
+                    && (parseTermString block.startLine ty |> Result.map indexed |> Result.withDefault False)
+
+            Nothing ->
+                False
 
 
 type alias RawBlock =
@@ -362,12 +438,13 @@ blankLinesFor lines =
 
 
 processBlocks :
-    List RawBlock
+    Dict String Int
+    -> List RawBlock
     -> List Decl
     -> List String
     -> Set String
     -> Result ParseError ( List Decl, List String, Set String )
-processBlocks blocks declsAcc erasedAcc thmNames =
+processBlocks families blocks declsAcc erasedAcc thmNames =
     case blocks of
         [] ->
             Ok ( declsAcc, erasedAcc, thmNames )
@@ -378,13 +455,13 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     List.head block.lines |> Maybe.withDefault ""
             in
             if isKeywordDeclHeader "theorem" firstLine then
-                processEquation Claim block rest declsAcc erasedAcc thmNames
+                processEquation families Claim block rest declsAcc erasedAcc thmNames
 
             else if isKeywordDeclHeader "refine" firstLine || isContract block then
                 parseRefineBlock block
                     |> Result.andThen
                         (\decl ->
-                            processBlocks rest
+                            processBlocks families rest
                                 (decl :: declsAcc)
                                 (blankLinesFor block.lines :: erasedAcc)
                                 thmNames
@@ -401,29 +478,29 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     erasedBlock =
                         String.join "\n" (strippedFirst :: List.drop 1 block.lines)
                 in
-                processBlocks rest
+                processBlocks families rest
                     (TotalDecl { name = name } :: declsAcc)
                     (erasedBlock :: erasedAcc)
                     thmNames
 
             else if isKeywordDeclHeader "def" firstLine then
-                processEquation ExplicitDefinition block rest declsAcc erasedAcc thmNames
+                processEquation families ExplicitDefinition block rest declsAcc erasedAcc thmNames
 
-            else if hasDependentSignature block then
-                processEquation Equation block rest declsAcc erasedAcc thmNames
+            else if hasDependentSignature block || usesIndices families block then
+                processEquation families Equation block rest declsAcc erasedAcc thmNames
 
             else if isIndexedTypeHeader firstLine then
                 parseIndexedTypeBlock block
                     |> Result.andThen
                         (\( decl, erasedBlock ) ->
-                            processBlocks rest
+                            processBlocks families rest
                                 (decl :: declsAcc)
                                 (erasedBlock :: erasedAcc)
                                 thmNames
                         )
 
             else
-                processBlocks rest
+                processBlocks families rest
                     declsAcc
                     (String.join "\n" block.lines :: erasedAcc)
                     thmNames
@@ -484,14 +561,15 @@ type alias EquationBody =
 
 
 processEquation :
-    EquationKind
+    Dict String Int
+    -> EquationKind
     -> RawBlock
     -> List RawBlock
     -> List Decl
     -> List String
     -> Set String
     -> Result ParseError ( List Decl, List String, Set String )
-processEquation kind block rest declsAcc erasedAcc thmNames =
+processEquation families kind block rest declsAcc erasedAcc thmNames =
     let
         text =
             stripComments (String.join "\n" block.lines)
@@ -542,7 +620,7 @@ processEquation kind block rest declsAcc erasedAcc thmNames =
                             |> Result.andThen (\_ -> parseEquationBody kind name ty eq)
                             |> Result.andThen
                                 (\decl ->
-                                    processBlocks eq.rest
+                                    processBlocks families eq.rest
                                         (decl :: declsAcc)
                                         (eq.erased :: erasedAcc)
                                         (if kind == Claim then
@@ -700,7 +778,7 @@ parseEquationBody kind name ty eq =
                 )
 
     else
-        parseTermString line body
+        parseBody line body
             |> Result.map
                 (\term ->
                     if kind == Claim then
@@ -709,6 +787,15 @@ parseEquationBody kind name ty eq =
                     else
                         DepDefDecl { name = name, ty = ty, body = withArguments term }
                 )
+
+
+parseBody : Int -> String -> Result ParseError STerm
+parseBody line text =
+    if List.any (\kw -> List.member kw (String.words text)) [ "case", "if", "let", "|>", "<|" ] then
+        Equation.parse line text
+
+    else
+        parseTermString line text
 
 
 {-| An equation may name all the binders, or just the runtime arguments
@@ -2122,6 +2209,9 @@ splitTopLevelEquals str =
                                 go r parenDepth (max 0 (braceDepth - 1)) False (idx + 1)
 
                             '=' :: '=' :: r ->
+                                go r parenDepth braceDepth False (idx + 2)
+
+                            '/' :: '=' :: r ->
                                 go r parenDepth braceDepth False (idx + 2)
 
                             '<' :: '=' :: r ->

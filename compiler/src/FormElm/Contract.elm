@@ -10,6 +10,7 @@ import Dict
 import FormElm.Elab as Elab
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
+import FormElm.Signature as Signature
 import FormElm.Surface as S exposing (STerm(..), Tactic(..))
 import FormElm.Tactic as Tactic
 import Set
@@ -125,7 +126,7 @@ elaborate env scope decl =
                                             )
                                 )
     in
-    Result.map2 Tuple.pair target (Elab.elabType env scope decl.ty)
+    Result.map2 Tuple.pair target (Elab.elabSignature env scope Signature.Contract decl.ty |> Result.map Tuple.second)
         |> Result.andThen (\( def, ty ) -> signature def ty)
 
 

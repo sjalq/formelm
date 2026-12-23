@@ -65,6 +65,7 @@ import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Parse as FParse
 import FormElm.Refine as Refine
+import FormElm.Signature as Signature
 import FormElm.Surface as S
 import FormElm.Tactic as Tactic
 
@@ -254,6 +255,15 @@ verifyProject pkg initialIfaces modules =
             )
 
 
+type alias CheckedSource =
+    { report : VerifyReport
+    , source : Refine.Source
+    , iface : I.Interface
+    , scope : Names.Interface
+    , refines : Dict String Contract.Spec
+    }
+
+
 verifySourceIn :
     Pkg.Name
     -> Dict ModuleName.Raw I.Interface
@@ -261,8 +271,52 @@ verifySourceIn :
     -> K.VerifiedEnv
     -> Dict String Contract.Spec
     -> Input
-    -> Result (List String) { report : VerifyReport, source : Refine.Source, iface : I.Interface, scope : Names.Interface, refines : Dict String Contract.Spec }
-verifySourceIn pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
+    -> Result (List String) CheckedSource
+verifySourceIn pkg ifaces scopes env0 refines0 input =
+    let
+        (Src.Module data) =
+            input.modul
+
+        imported =
+            if String.endsWith ".elm" input.label then
+                Dict.empty
+
+            else
+                Names.importedFamilies env0 (ModuleName.Canonical pkg (Src.getName input.modul)) scopes data.imports
+
+        resolve =
+            if Dict.isEmpty imported then
+                Ok input
+
+            else
+                -- The header pass discovers imports before their indexed
+                -- arities are known. Reuse the same source snapshot.
+                FParse.parseWithFamilies imported input.source
+                    |> Result.mapError FParse.errorToString
+                    |> Result.andThen
+                        (\parsed ->
+                            if parsed.erasedElm == input.parsed.erasedElm then
+                                Ok { input | parsed = parsed }
+
+                            else
+                                parseRuntime input.projectType parsed.erasedElm
+                                    |> Result.map (\modul -> { input | parsed = parsed, modul = modul })
+                        )
+    in
+    resolve
+        |> Result.mapError List.singleton
+        |> Result.andThen (verifyResolved pkg ifaces scopes env0 refines0)
+
+
+verifyResolved :
+    Pkg.Name
+    -> Dict ModuleName.Raw I.Interface
+    -> Dict ModuleName.Raw Names.Interface
+    -> K.VerifiedEnv
+    -> Dict String Contract.Spec
+    -> Input
+    -> Result (List String) CheckedSource
+verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
     let
         (Src.Module data) =
             modul
@@ -533,31 +587,31 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
 
                         S.TheoremDecl { name, ty, proof } ->
                             let
-                                checkStatement t =
+                                checkStatement ( hidden, t ) =
                                     K.sortInCtx st.env [] t
                                         |> Result.andThen
                                             (\level ->
                                                 if level == K.LProp then
-                                                    Ok t
+                                                    Ok ( hidden, t )
 
                                                 else
                                                     Err (K.TheoremMustBeProp name)
                                             )
                                         |> Result.mapError K.errorToString
                             in
-                            case Elab.elabType st.env proofCtx ty |> Result.andThen checkStatement of
+                            case Elab.elabSignature st.env proofCtx Signature.Theorem ty |> Result.andThen checkStatement of
                                 Err e ->
                                     { st | errs = ("theorem " ++ name ++ " type error: " ++ e) :: st.errs }
 
-                                Ok coreTy ->
+                                Ok ( hidden, coreTy ) ->
                                     let
                                         proofTermResult =
                                             case proof of
                                                 S.TermProof sProof ->
-                                                    Elab.elabTermWithExpected st.env proofCtx (Just coreTy) sProof
+                                                    Elab.elabTermWithExpected st.env proofCtx (Just coreTy) (S.SFunction hidden sProof)
 
                                                 S.TacticProof tactics ->
-                                                    Tactic.runInCtx st.env proofCtx coreTy tactics
+                                                    Tactic.runInCtx st.env proofCtx coreTy (S.TIntro hidden :: tactics)
                                     in
                                     case proofTermResult of
                                         Err e ->
@@ -572,12 +626,12 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                                                     { st | errs = ("theorem " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
 
                         S.DepDefDecl { name, ty, body } ->
-                            case Elab.elabType st.env ctx ty of
+                            case Elab.elabSignature st.env ctx Signature.Function ty of
                                 Err e ->
                                     { st | errs = ("def " ++ name ++ " type error: " ++ e) :: st.errs }
 
-                                Ok coreTy ->
-                                    case Elab.elabTermWithExpected st.env ctx (Just coreTy) body of
+                                Ok ( hidden, coreTy ) ->
+                                    case Elab.elabDefinition st.env ctx name coreTy (S.SFunction hidden body) of
                                         Err e ->
                                             { st | errs = ("def " ++ name ++ " body error: " ++ e) :: st.errs }
 
