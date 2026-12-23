@@ -2,7 +2,8 @@ module FormElm.BindingTest exposing (suite)
 
 import Expect
 import FormElm.CoreRules as Rules exposing (Nat(..))
-import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 import Fuzz
 import Test exposing (Test, describe, fuzz, fuzz2, fuzz3, test)

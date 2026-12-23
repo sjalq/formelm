@@ -953,6 +953,37 @@ The build verified and independently replayed 399 theorems in 14 suites
 with no assumptions. All 136 Elm and 340 CLI tests passed. Queue and
 Multiverse verified and the JavaScript bootstrap matched byte for byte.
 
+### The variable case of the independent rules
+
+[VariableProofs](../compiler/proofs/VariableProofs.felm) defines three
+typing rules for a variable. Proof use accepts any quantity without
+consuming resources. Computational use accepts an unrestricted variable
+with no consumption or a linear variable with exactly one use. The rules
+use `At` and the quantity on the entry. They do not call the checker.
+`inferSound` proves that each successful variable inference in an aligned
+context derives one of these rules. `inferComplete` proves the converse.
+The resource representation is a type parameter. The rules and proof work
+for any empty value and singleton function. The caller uses Elm's `Set`.
+Laws of that implementation and combining usages are separate obligations.
+
+The [production variable cases](../compiler/src/FormElm/Kernel/Variable.elm)
+also handle evaluation, neutral inference and quotation. Their three
+success theorems start with an aligned context. They characterize the
+results by derivations and account for returned fuel. Nonpositive fuel
+returns `OutOfFuel`. For a parameter, evaluating and quoting recover the
+original variable, and neutral inference recovers its type. A let evaluates
+to the stored value instead. The index coverage proof includes negative
+and out-of-range inputs. These results assume the alignment invariant,
+including its depth bounds. Establishing that invariant at every call site
+and typing all stored values remain part of the kernel theorem.
+
+Mutations permitting erased computational use, assigning the wrong
+linear level, returning different fuel, ignoring index reflection in
+inference or quotation and accepting zero fuel all break the checked claims.
+The build independently replayed all 425 claims across 15 suites without
+assumptions. Queue and Multiverse and all 136 Elm and 347 CLI tests passed.
+The final two JavaScript bootstrap stages matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

@@ -32,6 +32,7 @@ Supported tactics:
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Sort as Sorts
 import FormElm.Names as Names
@@ -362,8 +363,8 @@ proveReflexive env ctx normGoal =
                 Ok () ->
                     Ok (App (App (Global witness) eqTy) lhs)
 
-                Err K.OutOfFuel ->
-                    Err (reductionError ctx K.OutOfFuel)
+                Err OutOfFuel ->
+                    Err (reductionError ctx OutOfFuel)
 
                 Err _ ->
                     let
@@ -536,7 +537,7 @@ runSimp env ctx goalTy entries rest =
                             1 + List.length (collectSubterms step.newGoal)
                     in
                     if cost > fuel then
-                        Err (reductionError ctx K.OutOfFuel)
+                        Err (reductionError ctx OutOfFuel)
 
                     else if List.member step.newGoal seen then
                         Err "The simp lemmas rewrite in a cycle. Pick one direction, or use rewrite for a single step."
@@ -2218,10 +2219,10 @@ buildCongProof env ctx tyA tyB fn x y eqProof =
 -- ====== TERM NORMALIZATION & ABSTRACTION FOR REWRITE ======
 
 
-reductionError : ElabCtx -> K.KernelError -> String
+reductionError : ElabCtx -> KernelError -> String
 reductionError ctx error =
     case error of
-        K.OutOfFuel ->
+        OutOfFuel ->
             "Tactic reduction exhausted its budget of " ++ String.fromInt ctx.proofFuel ++ ". Use simp [name] to open fewer definitions or increase --proof-fuel."
 
         _ ->

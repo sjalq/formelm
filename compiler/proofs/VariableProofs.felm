@@ -1,0 +1,635 @@
+module VariableProofs exposing (..)
+
+import ContextProofs exposing (..)
+import FormElm.CoreRules exposing (CheckMode(..), Usage(..))
+import FormElm.Kernel.Context exposing (..)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import IndexProofs exposing (..)
+import LookupProofs exposing (..)
+
+
+-- The rules assign a type and a set of linear uses to a variable.
+-- Only computational use of a linear entry consumes a resource.
+
+
+type HasVariable set : set -> (Int -> set) -> Ctx -> CheckMode -> Term -> ( Value, Usage set ) -> Prop
+    = InProof :
+        (empty : set) -> (single : Int -> set)
+        -> (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry
+        -> HasVariable set empty single ctx ErasedMode (Var i) ( entry.ty, ExactUsage empty )
+
+    | Reusable :
+        (empty : set) -> (single : Int -> set)
+        -> (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry
+        -> (0 many : entry.qty == QMany)
+        -> HasVariable set empty single ctx CompMode (Var i) ( entry.ty, ExactUsage empty )
+
+    | Linear :
+        (empty : set) -> (single : Int -> set)
+        -> (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry
+        -> (0 once : entry.qty == QOne)
+        -> HasVariable set empty single ctx CompMode (Var i) ( entry.ty, ExactUsage (single level) )
+
+
+type Location : Ctx -> Int -> Prop
+    = Outside :
+        (ctx : Ctx) -> (i : Int)
+        -> Aligned ctx
+        -> (0 missing : listGet i ctx.entries == Nothing)
+        -> Location ctx i
+
+    | Located :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry
+        -> Location ctx i
+
+
+theorem locateResult :
+    Aligned ctx
+    -> (i : Int)
+    -> (result : Maybe CtxEntry)
+    -> listGet i ctx.entries == result
+    -> Location ctx i
+locateResult valid i result =
+    by
+        cases result
+        case Nothing ->
+            intro missing
+            exact (Outside ctx i valid missing)
+
+        case Just entry ->
+            intro hit
+            exact (Located ctx i (reverseIndex ctx.depth i) entry (lookupSound ctx valid i entry hit))
+
+
+theorem locate : Aligned ctx -> (i : Int) -> Location ctx i
+locate valid i =
+    by
+        apply locateResult valid i (listGet i ctx.entries)
+        refl
+
+
+theorem entrySound :
+    At ctx i level entry
+    -> (empty : set)
+    -> (single : Int -> set)
+    -> (mode : CheckMode)
+    -> (answer : ( Value, Usage set ))
+    -> (q : Quantity)
+    -> entry.qty == q
+    -> Variable.inferEntry empty single mode level entry == Ok answer
+    -> HasVariable set empty single ctx mode (Var i) answer
+entrySound found empty single mode answer q =
+    by
+        cases mode
+        case ErasedMode ->
+            intro actual
+            intro success
+            injection success as result
+            rewrite <- result
+            exact (InProof empty single ctx i level entry found)
+
+        case CompMode ->
+            cases q
+            case QZero ->
+                intro erased
+                rewrite erased
+                intro impossible
+                discriminate impossible
+
+            case QMany ->
+                intro many
+                rewrite many
+                intro success
+                injection success as result
+                rewrite <- result
+                exact (Reusable empty single ctx i level entry found many)
+
+            case QOne ->
+                intro once
+                rewrite once
+                intro success
+                injection success as result
+                rewrite <- result
+                exact (Linear empty single ctx i level entry found once)
+
+
+theorem inferSound :
+    Aligned ctx
+    -> (empty : set)
+    -> (single : Int -> set)
+    -> (mode : CheckMode)
+    -> (i : Int)
+    -> (answer : ( Value, Usage set ))
+    -> Variable.infer empty single ctx mode i == Ok answer
+    -> HasVariable set empty single ctx mode (Var i) answer
+inferSound valid empty single mode i answer =
+    by
+        let
+            whereAt =
+                locate valid i
+        in
+        cases whereAt
+        case Outside context index aligned missing ->
+            rewrite missing
+            intro impossible
+            discriminate impossible
+
+        case Located context index level entry found ->
+            rewrite entryAt found
+            rewrite levelFor found
+            intro success
+            exact (entrySound found empty single mode answer entry.qty (Refl Quantity entry.qty) success)
+
+
+theorem evalAt :
+    At ctx i level entry
+    -> (fuel : Int)
+    -> (0 < fuel) == True
+    -> Variable.eval fuel ctx.envVals i == Ok ( stored entry level, fuel )
+evalAt found fuel available =
+    by
+        rewrite complement fuel 0
+        rewrite available
+        rewrite valueAt found
+        refl
+
+
+theorem inferAt :
+    At ctx i level entry
+    -> (fuel : Int)
+    -> (0 < fuel) == True
+    -> Variable.inferNeutral fuel ctx level == Ok ( entry.ty, fuel )
+inferAt found fuel available =
+    by
+        rewrite complement fuel 0
+        rewrite available
+        rewrite indexFor found
+        rewrite entryAt found
+        refl
+
+
+theorem quoteAt :
+    At ctx i level entry
+    -> (fuel : Int)
+    -> (0 < fuel) == True
+    -> Variable.quote fuel ctx.depth level == Ok (Var i)
+quoteAt found fuel available =
+    by
+        rewrite complement fuel 0
+        rewrite available
+        rewrite indexFor found
+        rewrite notNegative i (indexNonnegative found)
+        refl
+
+
+theorem exhausted :
+    (ctx : Ctx)
+    -> (i : Int)
+    -> (fuel : Int)
+    -> (fuel <= 0) == True
+    -> (Variable.eval fuel ctx.envVals i == Err OutOfFuel)
+        /\ (Variable.inferNeutral fuel ctx i == Err OutOfFuel)
+        /\ (Variable.quote fuel ctx.depth i == Err OutOfFuel)
+exhausted ctx i fuel empty =
+    by
+        rewrite empty
+        split
+        case Left -> refl
+        case Right ->
+            split
+            case Left -> refl
+            case Right -> refl
+
+
+theorem absent :
+    Aligned ctx
+    -> (i : Int)
+    -> listGet i ctx.entries == Nothing
+    -> listGet i ctx.envVals == Nothing
+absent valid =
+    by
+        induction valid
+        case Base ->
+            intro i
+            cases i
+            case Int.ZeroInt -> intro _; refl
+            case Int.Negative d -> intro _; refl
+            case Int.Positive d -> intro _; refl
+
+        case Extend prior entry room aligned ih ->
+            intro i
+            cases i
+            case Int.ZeroInt ->
+                intro impossible
+                discriminate impossible
+
+            case Int.Negative d ->
+                intro missing
+                refl
+
+            case Int.Positive d ->
+                rewrite <- addAfterSubtract (Int.Positive d)
+                let
+                    ok =
+                        previousNonnegative d
+                in
+                rewrite lookupFurther (Int.Positive d - 1) entry prior.entries ok
+                rewrite lookupFurther (Int.Positive d - 1) (stored entry prior.depth) prior.envVals ok
+                exact (ih (Int.Positive d - 1))
+
+
+type Evaluates : Ctx -> Term -> Value -> Prop
+    = FromEntry :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry
+        -> Evaluates ctx (Var i) (stored entry level)
+
+
+theorem evaluated :
+    Aligned ctx
+    -> (i : Int)
+    -> (fuel : Int)
+    -> (value : Value)
+    -> (left : Int)
+    -> (0 < fuel) == True
+    -> Variable.eval fuel ctx.envVals i == Ok ( value, left )
+    -> Evaluates ctx (Var i) value /\ (left == fuel)
+evaluated valid i fuel value left available =
+    by
+        let
+            whereAt =
+                locate valid i
+        in
+        cases whereAt
+        case Outside context index aligned missing ->
+            rewrite complement fuel 0
+            rewrite available
+            rewrite absent aligned index missing
+            intro impossible
+            discriminate impossible
+
+        case Located context index level entry found ->
+            rewrite evalAt found fuel available
+            intro success
+            injection success as answer
+            injection answer as same kept
+            rewrite <- same
+            rewrite <- kept
+            split
+            case Left -> exact (FromEntry context index level entry found)
+            case Right -> refl
+
+
+theorem evalSound :
+    Aligned ctx
+    -> (i : Int)
+    -> (fuel : Int)
+    -> (value : Value)
+    -> (left : Int)
+    -> Variable.eval fuel ctx.envVals i == Ok ( value, left )
+    -> Evaluates ctx (Var i) value /\ (left == fuel)
+evalSound valid i fuel value left =
+    by
+        cases fuel
+        case Int.ZeroInt -> intro impossible; discriminate impossible
+        case Int.Negative d -> intro impossible; discriminate impossible
+        case Int.Positive d ->
+            exact (evaluated valid i (Int.Positive d) value left (Refl Bool True))
+
+
+theorem inferComplete :
+    (empty : set)
+    -> (single : Int -> set)
+    -> (ctx : Ctx)
+    -> (mode : CheckMode)
+    -> (term : Term)
+    -> (answer : ( Value, Usage set ))
+    -> HasVariable set empty single ctx mode term answer
+    -> (i : Int)
+    -> term == Var i
+    -> Variable.infer empty single ctx mode i == Ok answer
+inferComplete empty single ctx mode term answer derivation =
+    by
+        cases derivation
+        case InProof none one context index level entry found ->
+            intro indexOf same
+            injection same as equalIndex
+            rewrite <- equalIndex
+            rewrite entryAt found
+            refl
+
+        case Reusable none one context index level entry found many ->
+            intro indexOf same
+            injection same as equalIndex
+            rewrite <- equalIndex
+            rewrite entryAt found
+            rewrite many
+            refl
+
+        case Linear none one context index level entry found once ->
+            intro indexOf same
+            injection same as equalIndex
+            rewrite <- equalIndex
+            rewrite entryAt found
+            rewrite levelFor found
+            rewrite once
+            refl
+
+
+-- Coverage is needed when starting with a level in an open value.
+-- An index within the depth always refers to an actual entry.
+
+
+type Bound : Ctx -> Int -> Prop
+    = AtIndex :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry -> Bound ctx i
+
+
+theorem furtherBound :
+    Bound ctx i
+    -> (new : CtxEntry)
+    -> (ctx.depth < 9007199254740991) == True
+    -> Bound (bind new ctx) (i + 1)
+furtherBound present new =
+    by
+        cases present
+        case AtIndex prior index level entry found ->
+            intro room
+            exact (AtIndex (bind new prior) (index + 1) level entry (weakenEntry found new room))
+
+
+theorem covered :
+    Aligned ctx
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < ctx.depth) == True
+    -> Bound ctx i
+covered valid =
+    by
+        induction valid
+        case Base ->
+            intro i
+            cases i
+            case Int.ZeroInt -> intro ok impossible; discriminate impossible
+            case Int.Negative d -> intro impossible; discriminate impossible
+            case Int.Positive d -> intro ok impossible; discriminate impossible
+
+        case Extend prior entry room aligned ih ->
+            intro i
+            cases i
+            case Int.ZeroInt ->
+                intro ok below
+                exact (AtIndex (bind entry prior) 0 prior.depth entry (Here prior entry room aligned))
+
+            case Int.Negative d ->
+                intro impossible
+                discriminate impossible
+
+            case Int.Positive d ->
+                intro ok
+                rewrite <- addAfterSubtract (Int.Positive d)
+                rewrite lessBoth (Int.Positive d - 1) prior.depth (previousNonnegative d) (depthNonnegative aligned)
+                intro below
+                exact (furtherBound (ih (Int.Positive d - 1) (previousNonnegative d) below) entry room)
+
+
+theorem involution :
+    Bound ctx i
+    -> reverseIndex ctx.depth (reverseIndex ctx.depth i) == i
+involution inside =
+    by
+        cases inside
+        case AtIndex context index level entry found ->
+            rewrite levelFor found
+            exact (indexFor found)
+
+
+theorem reflectedBound :
+    Bound ctx i
+    -> Bound ctx (reverseIndex ctx.depth i)
+reflectedBound inside =
+    by
+        cases inside
+        case AtIndex context index level entry found ->
+            rewrite levelFor found
+            exact (covered (atAligned found) level (levelNonnegative found) (levelBelow found))
+
+
+type ByLevel : Ctx -> Int -> Prop
+    = Invalid :
+        (ctx : Ctx) -> (level : Int)
+        -> (0 missing : reverseIndex ctx.depth level == -1)
+        -> ByLevel ctx level
+
+    | Resolved :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry -> ByLevel ctx level
+
+
+theorem byIndex : Bound ctx i -> ByLevel ctx (reverseIndex ctx.depth i)
+byIndex inside =
+    by
+        cases inside
+        case AtIndex context index level entry found ->
+            rewrite levelFor found
+            exact (Resolved context index level entry found)
+
+
+theorem boundLevel : Bound ctx level -> ByLevel ctx level
+boundLevel inside =
+    by
+        rewrite <- involution inside
+        exact (byIndex (reflectedBound inside))
+
+
+theorem strict :
+    (a : Int) -> (b : Int) -> (b <= a) == False -> (a < b) == True
+strict a b =
+    by
+        rewrite complement b a
+        generalize (a < b) as smaller
+        intro smaller
+        cases smaller
+        case True -> intro _; refl
+        case False -> intro impossible; discriminate impossible
+
+
+theorem locateLevel :
+    Aligned ctx
+    -> (level : Int)
+    -> (negative : Bool)
+    -> (past : Bool)
+    -> (level < 0) == negative
+    -> (ctx.depth <= level) == past
+    -> ByLevel ctx level
+locateLevel valid level negative past =
+    by
+        cases negative
+        case True ->
+            intro outside _
+            apply Invalid ctx level
+            rewrite outside
+            refl
+
+        case False ->
+            intro positive
+            cases past
+            case True ->
+                intro outside
+                apply Invalid ctx level
+                rewrite positive
+                rewrite outside
+                refl
+
+            case False ->
+                intro within
+                let
+                    ok : (0 <= level) == True
+                    ok =
+                        by
+                            rewrite complement 0 level
+                            rewrite positive
+                            refl
+
+                    below =
+                        strict level ctx.depth within
+                in
+                exact (boundLevel (covered valid level ok below))
+
+
+theorem resolve : Aligned ctx -> (level : Int) -> ByLevel ctx level
+resolve valid level =
+    locateLevel valid level (level < 0) (ctx.depth <= level) (Refl Bool (level < 0)) (Refl Bool (ctx.depth <= level))
+
+
+type Quotes : Ctx -> Int -> Term -> Prop
+    = ByEntry :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry -> Quotes ctx level (Var i)
+
+
+type NeutralType : Ctx -> Int -> Value -> Prop
+    = EntryType :
+        (ctx : Ctx) -> (i : Int) -> (level : Int) -> (entry : CtxEntry)
+        -> At ctx i level entry -> NeutralType ctx level entry.ty
+
+
+theorem quoted :
+    ByLevel ctx level
+    -> (fuel : Int)
+    -> (term : Term)
+    -> (0 < fuel) == True
+    -> Variable.quote fuel ctx.depth level == Ok term
+    -> Quotes ctx level term
+quoted located fuel term available =
+    by
+        cases located
+        case Invalid context l missing ->
+            rewrite complement fuel 0
+            rewrite available
+            rewrite missing
+            intro impossible
+            discriminate impossible
+
+        case Resolved context i l entry found ->
+            rewrite quoteAt found fuel available
+            intro ok
+            injection ok as same
+            rewrite <- same
+            exact (ByEntry context i l entry found)
+
+
+theorem quoteSound :
+    Aligned ctx
+    -> (level : Int)
+    -> (fuel : Int)
+    -> (term : Term)
+    -> Variable.quote fuel ctx.depth level == Ok term
+    -> Quotes ctx level term
+quoteSound valid level fuel term =
+    by
+        cases fuel
+        case Int.ZeroInt -> intro impossible; discriminate impossible
+        case Int.Negative d -> intro impossible; discriminate impossible
+        case Int.Positive d ->
+            exact (quoted (resolve valid level) (Int.Positive d) term (Refl Bool True))
+
+
+theorem inferred :
+    ByLevel ctx level
+    -> (fuel : Int)
+    -> (ty : Value)
+    -> (left : Int)
+    -> (0 < fuel) == True
+    -> Variable.inferNeutral fuel ctx level == Ok ( ty, left )
+    -> NeutralType ctx level ty /\ (left == fuel)
+inferred located fuel ty left available =
+    by
+        cases located
+        case Invalid context l missing ->
+            rewrite complement fuel 0
+            rewrite available
+            rewrite missing
+            intro impossible
+            discriminate impossible
+
+        case Resolved context i l entry found ->
+            rewrite inferAt found fuel available
+            intro ok
+            injection ok as answer
+            injection answer as same kept
+            rewrite <- same
+            rewrite <- kept
+            split
+            case Left -> exact (EntryType context i l entry found)
+            case Right -> refl
+
+
+theorem neutralSound :
+    Aligned ctx
+    -> (level : Int)
+    -> (fuel : Int)
+    -> (ty : Value)
+    -> (left : Int)
+    -> Variable.inferNeutral fuel ctx level == Ok ( ty, left )
+    -> NeutralType ctx level ty /\ (left == fuel)
+neutralSound valid level fuel ty left =
+    by
+        cases fuel
+        case Int.ZeroInt -> intro impossible; discriminate impossible
+        case Int.Negative d -> intro impossible; discriminate impossible
+        case Int.Positive d ->
+            exact (inferred (resolve valid level) (Int.Positive d) ty left (Refl Bool True))
+
+
+-- Reading and quoting a free variable reconstructs its syntax.
+-- A let does not take this path since it evaluates to its definition.
+
+
+theorem parameterRoundTrip :
+    At ctx i level entry
+    -> entry.defVal == Nothing
+    -> (fuel : Int)
+    -> (0 < fuel) == True
+    -> (Variable.eval fuel ctx.envVals i == Ok ( VNeutral (NVar level), fuel ))
+        /\ (Variable.quote fuel ctx.depth level == Ok (Var i))
+        /\ (Variable.inferNeutral fuel ctx level == Ok ( entry.ty, fuel ))
+parameterRoundTrip found parameter fuel available =
+    by
+        split
+        case Left ->
+            rewrite evalAt found fuel available
+            rewrite parameter
+            refl
+
+        case Right ->
+            split
+            case Left -> exact (quoteAt found fuel available)
+            case Right -> exact (inferAt found fuel available)

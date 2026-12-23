@@ -42,6 +42,7 @@ import FormElm.Equality as Equality
 import FormElm.Interfaces as Interfaces
 import FormElm.Machine as Machine
 import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError)
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Names as Names
 import Set exposing (Set)
@@ -54,7 +55,7 @@ type UncertifiedReason
     | UsesDebug String
     | UsesUncertified String
     | UnsupportedConstruct String
-    | KernelRejected K.KernelError
+    | KernelRejected KernelError
 
 
 type Certification

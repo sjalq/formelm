@@ -94,3 +94,12 @@ mutation("ContextProofs", "Just val ->\n                    val",
 mutation("ContextProofs", "Rules.ctxExtend v ctx.envVals", "ctx.envVals", "extension", context);
 mutation("ContextProofs", "depth - position - 1", "depth - position", "reflect", context);
 mutation("ContextProofs", "Just (index - 1)", "Just index", "lookupFurther", term);
+
+const variable = "src/FormElm/Kernel/Variable.elm";
+mutation("VariableProofs", "Rules.canUseVar mode (toRuleQty entry.qty)", "True", "entrySound", variable);
+mutation("VariableProofs", "singleton level", "singleton 0", "entrySound", variable);
+mutation("VariableProofs", "(reverseIndex ctx.depth index)", "index", "inferSound", variable);
+mutation("VariableProofs", "Ok ( value, fuel )", "Ok ( value, 0 )", "evalAt", variable);
+mutation("VariableProofs", "Ok (Var index)", "Ok (Var level)", "quoteAt", variable);
+mutation("VariableProofs", "reverseIndex ctx.depth level", "level", "inferAt", variable);
+mutation("VariableProofs", "if fuel <= 0 then", "if fuel < 0 then", "exhausted", variable);

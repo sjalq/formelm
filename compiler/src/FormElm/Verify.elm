@@ -66,6 +66,7 @@ import FormElm.Fibre as Fibre
 import FormElm.Interfaces as Interfaces
 import FormElm.Joint as Joint
 import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term
 import FormElm.Names as Names
 import FormElm.Parse as FParse
@@ -854,7 +855,7 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                                                     Ok ( hidden, t )
 
                                                 else
-                                                    Err (K.TheoremMustBeProp name)
+                                                    Err (TheoremMustBeProp name)
                                             )
                                         |> Result.mapError K.errorToString
                             in

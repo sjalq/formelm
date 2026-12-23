@@ -6,7 +6,6 @@ module FormElm.Kernel exposing
     , VerifiedEnv
     , Declaration(..)
     , declarations
-    , KernelError(..)
     , emptyEnv
     , initEnv
     , usesQuotient
@@ -74,7 +73,7 @@ Soundness invariants enforced here:
   3. `Prop` proof irrelevance ONLY at inhabited `Prop` types (never equating
      two distinct propositions `P, Q : Prop`) plus the large-elimination
      restriction (only `Empty` and `Eq` eliminate from `Prop` into `Type`).
-  4. QTT `0` relevance checking (`Computational` vs `Erased` modes) including
+  4. QTT `0` relevance checking (`CompMode` vs `ErasedMode` modes) including
      preserving recursive-field quantity on IH binders (so `QZero` fields
      produce `QZero` IHs).
   5. Fuel-propagating, Result-returning evaluation and type-directed WHNF
@@ -83,11 +82,13 @@ Soundness invariants enforced here:
 -}
 
 import Dict exposing (Dict)
-import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
+import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
+import FormElm.Kernel.Variable as Variable
 import FormElm.Sort as Sorts
 import Set exposing (Set)
 
@@ -186,38 +187,8 @@ usesQuotient (VerifiedEnv envData) =
     not (Set.isEmpty envData.quotientUsers)
 
 
-type Mode
-    = Computational
-    | Erased
-
 
 -- ====== ERRORS ======
-
-
-type KernelError
-    = DuplicateGlobal String
-    | UnknownGlobal String
-    | UnboundVar Int
-    | InvalidUniverseLevel Int
-    | ExpectedSort String
-    | ExpectedPi String
-    | TypeMismatch String
-    | QuantityMismatch String
-    | ErasedVarUsedInComputational String
-    | LinearVarNotUsed String
-    | LinearVarUsedMultipleTimes String
-    | LinearVarPassedToUnrestricted String
-    | LinearUsageMismatchAcrossBranches
-    | LinearCapturedInRecursiveMinor
-    | LinearRecursiveField String String
-    | NonPositiveOccurrence String String
-    | NonUniformRecursiveParam String String
-    | ConstructorUniverseTooLarge String String
-    | LargeEliminationForbidden String
-    | InvalidRecursorArity String
-    | InvalidDescent String
-    | TheoremMustBeProp String
-    | OutOfFuel
 
 
 errorToString : KernelError -> String
@@ -314,39 +285,6 @@ validateLevel level =
 
             _ ->
                 Err (ExpectedSort "non-canonical or out-of-range symbolic universe")
-
-
-toRuleQty : Quantity -> Rules.Qty
-toRuleQty q =
-    case q of
-        QZero ->
-            Rules.Q0
-
-        QOne ->
-            Rules.Q1
-
-        QMany ->
-            Rules.QOmega
-
-
-toRuleMode : Mode -> Rules.CheckMode
-toRuleMode m =
-    case m of
-        Computational ->
-            Rules.CompMode
-
-        Erased ->
-            Rules.ErasedMode
-
-
-fromRuleMode : Rules.CheckMode -> Mode
-fromRuleMode m =
-    case m of
-        Rules.CompMode ->
-            Computational
-
-        Rules.ErasedMode ->
-            Erased
 
 
 imax : Level -> Level -> Level
@@ -1645,12 +1583,7 @@ evalWithFuel fuel env envVals term =
     else
         case term of
             Var idx ->
-                case listGet idx envVals of
-                    Just v ->
-                        Ok ( v, fuel )
-
-                    Nothing ->
-                        Err (UnboundVar idx)
+                Variable.eval fuel envVals idx
 
             Global name ->
                 Ok ( evalGlobal env name, fuel )
@@ -2800,9 +2733,9 @@ dischargeLinearVar name lvl usage =
         |> Result.fromMaybe (LinearVarNotUsed name)
 
 
-leaveLambda : Int -> Mode -> Quantity -> String -> Int -> LinearUsage -> Result KernelError LinearUsage
+leaveLambda : Int -> CheckMode -> Quantity -> String -> Int -> LinearUsage -> Result KernelError LinearUsage
 leaveLambda applied mode qty name level usage =
-    if mode == Erased then
+    if mode == ErasedMode then
         Ok emptyUsage
 
     else if qty == QOne then
@@ -2855,38 +2788,14 @@ lookupLevelName ctx lvl =
 
 infer : VerifiedEnv -> Term -> Result KernelError Value
 infer env term =
-    inferIn env emptyCtx Computational term |> Result.map Tuple.first
+    inferIn env emptyCtx CompMode term |> Result.map Tuple.first
 
 
-inferIn : VerifiedEnv -> Ctx -> Mode -> Term -> Result KernelError ( Value, LinearUsage )
+inferIn : VerifiedEnv -> Ctx -> CheckMode -> Term -> Result KernelError ( Value, LinearUsage )
 inferIn env ctx mode term =
     case term of
         Var idx ->
-            case listGet idx ctx.entries of
-                Nothing ->
-                    Err (UnboundVar idx)
-
-                Just entry ->
-                    if not (Rules.canUseVar (toRuleMode mode) (toRuleQty entry.qty)) then
-                        Err (ErasedVarUsedInComputational entry.name)
-
-                    else if mode == Erased then
-                        Ok ( entry.ty, emptyUsage )
-
-                    else
-                        case entry.qty of
-                            QZero ->
-                                Err (ErasedVarUsedInComputational entry.name)
-
-                            QOne ->
-                                let
-                                    lvl =
-                                        reverseIndex ctx.depth idx
-                                in
-                                Ok ( entry.ty, ExactUsage (Set.singleton lvl) )
-
-                            QMany ->
-                                Ok ( entry.ty, emptyUsage )
+            Variable.infer Set.empty Set.singleton ctx mode idx
 
         Global name ->
             inferGlobal (reductionFuel env) env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
@@ -2951,14 +2860,14 @@ inferIn env ctx mode term =
                                                     (\domIsProp ->
                                                         let
                                                             argMode =
-                                                                fromRuleMode (Rules.argCheckMode (toRuleMode mode) (toRuleQty q) domIsProp)
+                                                                Rules.argCheckMode mode (Variable.toRuleQty q) domIsProp
                                                         in
                                                         checkIn env ctx argMode arg dom
                                                             |> Result.andThen
                                                                 (\uArg ->
                                                                     let
                                                                         mergedUsageRes =
-                                                                            if mode == Erased || argMode == Erased then
+                                                                            if mode == ErasedMode || argMode == ErasedMode then
                                                                                 Ok uFn
 
                                                                             else
@@ -3003,7 +2912,7 @@ inferIn env ctx mode term =
                                                 let
                                                     valMode =
                                                         if tyIsProp then
-                                                            Erased
+                                                            ErasedMode
 
                                                         else
                                                             mode
@@ -3016,7 +2925,7 @@ inferIn env ctx mode term =
                                                                     (\v ->
                                                                         let
                                                                             valUsesLinear =
-                                                                                mode == Computational && valMode == Computational && not (Set.isEmpty (usageSet uVal))
+                                                                                mode == CompMode && valMode == CompMode && not (Set.isEmpty (usageSet uVal))
 
                                                                             letQty =
                                                                                 if valUsesLinear then
@@ -3052,7 +2961,7 @@ inferIn env ctx mode term =
             inferRec env ctx mode r
 
         QuotType a r ->
-            checkIn env ctx Erased a (VSort (LType 0))
+            checkIn env ctx ErasedMode a (VSort (LType 0))
                 |> Result.andThen
                     (\_ ->
                         eval env ctx.envVals a
@@ -3062,13 +2971,13 @@ inferIn env ctx mode term =
                                         relExpectedTy =
                                             VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
                                     in
-                                    checkIn env ctx Erased r relExpectedTy
+                                    checkIn env ctx ErasedMode r relExpectedTy
                                         |> Result.map (\_ -> ( VSort (LType 0), emptyUsage ))
                                 )
                     )
 
         QuotMk a r x ->
-            checkIn env ctx Erased a (VSort (LType 0))
+            checkIn env ctx ErasedMode a (VSort (LType 0))
                 |> Result.andThen
                     (\_ ->
                         eval env ctx.envVals a
@@ -3078,7 +2987,7 @@ inferIn env ctx mode term =
                                         relExpectedTy =
                                             VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
                                     in
-                                    checkIn env ctx Erased r relExpectedTy
+                                    checkIn env ctx ErasedMode r relExpectedTy
                                         |> Result.andThen
                                             (\_ ->
                                                 eval env ctx.envVals r
@@ -3089,7 +2998,7 @@ inferIn env ctx mode term =
                                                                     (\uX ->
                                                                         let
                                                                             linCheck =
-                                                                                if mode == Computational then
+                                                                                if mode == CompMode then
                                                                                     mustBeEmpty ctx uX
 
                                                                                 else
@@ -3103,7 +3012,7 @@ inferIn env ctx mode term =
                     )
 
         QuotLift a r b f h q ->
-            checkIn env ctx Erased a (VSort (LType 0))
+            checkIn env ctx ErasedMode a (VSort (LType 0))
                 |> Result.andThen
                     (\_ ->
                         eval env ctx.envVals a
@@ -3113,13 +3022,13 @@ inferIn env ctx mode term =
                                         relExpectedTy =
                                             VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
                                     in
-                                    checkIn env ctx Erased r relExpectedTy
+                                    checkIn env ctx ErasedMode r relExpectedTy
                                         |> Result.andThen
                                             (\_ ->
                                                 eval env ctx.envVals r
                                                     |> Result.andThen
                                                         (\rVal ->
-                                                            checkIn env ctx Erased b (VSort (LType 0))
+                                                            checkIn env ctx ErasedMode b (VSort (LType 0))
                                                                 |> Result.andThen
                                                                     (\_ ->
                                                                         eval env ctx.envVals b
@@ -3134,7 +3043,7 @@ inferIn env ctx mode term =
                                                                                             (\uF ->
                                                                                                 let
                                                                                                     linF =
-                                                                                                        if mode == Computational then
+                                                                                                        if mode == CompMode then
                                                                                                             mustBeEmpty ctx uF
 
                                                                                                         else
@@ -3166,7 +3075,7 @@ inferIn env ctx mode term =
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                         in
-                                                                                                                        checkIn env ctx Erased h hExpectedTy
+                                                                                                                        checkIn env ctx ErasedMode h hExpectedTy
                                                                                                                             |> Result.andThen
                                                                                                                                 (\_ ->
                                                                                                                                     checkIn env ctx mode q (VQuotType aVal rVal)
@@ -3174,7 +3083,7 @@ inferIn env ctx mode term =
                                                                                                                                             (\uQ ->
                                                                                                                                                 let
                                                                                                                                                     linQ =
-                                                                                                                                                        if mode == Computational then
+                                                                                                                                                        if mode == CompMode then
                                                                                                                                                             mustBeEmpty ctx uQ
 
                                                                                                                                                         else
@@ -3194,7 +3103,7 @@ inferIn env ctx mode term =
                     )
 
         QuotSound a r x y rxy ->
-            checkIn env ctx Erased a (VSort (LType 0))
+            checkIn env ctx ErasedMode a (VSort (LType 0))
                 |> Result.andThen
                     (\_ ->
                         eval env ctx.envVals a
@@ -3204,16 +3113,16 @@ inferIn env ctx mode term =
                                         relExpectedTy =
                                             VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
                                     in
-                                    checkIn env ctx Erased r relExpectedTy
+                                    checkIn env ctx ErasedMode r relExpectedTy
                                         |> Result.andThen
                                             (\_ ->
                                                 eval env ctx.envVals r
                                                     |> Result.andThen
                                                         (\rVal ->
-                                                            checkIn env ctx Erased x aVal
+                                                            checkIn env ctx ErasedMode x aVal
                                                                 |> Result.andThen
                                                                     (\_ ->
-                                                                        checkIn env ctx Erased y aVal
+                                                                        checkIn env ctx ErasedMode y aVal
                                                                             |> Result.andThen
                                                                                 (\_ ->
                                                                                     eval env ctx.envVals x
@@ -3225,7 +3134,7 @@ inferIn env ctx mode term =
                                                                                                             vAppMany (reductionFuel env) env rVal [ xVal, yVal ]
                                                                                                                 |> Result.andThen
                                                                                                                     (\( rxyExpected, _ ) ->
-                                                                                                                        checkIn env ctx Erased rxy rxyExpected
+                                                                                                                        checkIn env ctx ErasedMode rxy rxyExpected
                                                                                                                             |> Result.map
                                                                                                                                 (\_ ->
                                                                                                                                     ( VInd "Eq" [ VQuotType aVal rVal, VQuotMk aVal rVal xVal, VQuotMk aVal rVal yVal ]
@@ -3243,7 +3152,7 @@ inferIn env ctx mode term =
                     )
 
 
-checkIn : VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
+checkIn : VerifiedEnv -> Ctx -> CheckMode -> Term -> Value -> Result KernelError LinearUsage
 checkIn =
     checkApplied 0
 
@@ -3251,7 +3160,7 @@ checkIn =
 {-| Only the prefix explicitly supplied by a recursor is entered when
 the branch runs. Any further lambda belongs to its returned value.
 -}
-checkApplied : Int -> VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
+checkApplied : Int -> VerifiedEnv -> Ctx -> CheckMode -> Term -> Value -> Result KernelError LinearUsage
 checkApplied applied env ctx mode term expectedTy =
     isPropType (reductionFuel env) env ctx expectedTy
         |> Result.andThen
@@ -3259,7 +3168,7 @@ checkApplied applied env ctx mode term expectedTy =
                 let
                     effectiveMode =
                         if expIsProp then
-                            Erased
+                            ErasedMode
 
                         else
                             mode
@@ -3317,7 +3226,7 @@ checkApplied applied env ctx mode term expectedTy =
 
 inferSort : VerifiedEnv -> Ctx -> Term -> Result KernelError Level
 inferSort env ctx term =
-    inferIn env ctx Erased term
+    inferIn env ctx ErasedMode term
         |> Result.andThen
             (\( ty, _ ) ->
                 whnfIn (reductionFuel env) env ctx ty
@@ -3379,16 +3288,7 @@ inferNeutral fuel env ctx neu =
     else
         case neu of
             NVar lvl ->
-                let
-                    idx =
-                        reverseIndex ctx.depth lvl
-                in
-                case listGet idx ctx.entries of
-                    Just entry ->
-                        Ok ( entry.ty, fuel )
-
-                    Nothing ->
-                        Err (UnboundVar idx)
+                Variable.inferNeutral fuel ctx lvl
 
             NGlobal name ->
                 inferGlobal fuel env name
@@ -3407,7 +3307,7 @@ inferNeutral fuel env ctx neu =
                 Ok ( VInd "Eq" [ VQuotType qs.a qs.r, VQuotMk qs.a qs.r qs.x, VQuotMk qs.a qs.r qs.y ], fuel )
 
 
-inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError ( Value, LinearUsage )
+inferRec : VerifiedEnv -> Ctx -> CheckMode -> RecApp -> Result KernelError ( Value, LinearUsage )
 inferRec env ctx mode r =
     case lookupChecked r.indName env of
         Nothing ->
@@ -3439,7 +3339,7 @@ inferRec env ctx mode r =
                 Err (InvalidRecursorArity (ind.name ++ ".rec expects " ++ String.fromInt (List.length ind.indices) ++ " indices"))
 
             else
-                checkTelescope env ctx Erased ind.params r.params []
+                checkTelescope env ctx ErasedMode ind.params r.params []
                     |> Result.andThen
                         (\paramValsRev ->
                             let
@@ -3452,7 +3352,7 @@ inferRec env ctx mode r =
                             eval env paramValsRev motiveTyTerm
                                 |> Result.andThen
                                     (\motiveTyVal ->
-                                        checkIn env ctx Erased r.motive motiveTyVal
+                                        checkIn env ctx ErasedMode r.motive motiveTyVal
                                             |> Result.andThen
                                                 (\_ ->
                                                     eval env ctx.envVals r.motive
@@ -3461,7 +3361,7 @@ inferRec env ctx mode r =
                                                                 let
                                                                     minorMode =
                                                                         if r.motiveLevel == LProp then
-                                                                            Erased
+                                                                            ErasedMode
 
                                                                         else
                                                                             mode
@@ -3469,7 +3369,7 @@ inferRec env ctx mode r =
                                                                 checkMinors env ctx minorMode ind paramValsRev motiveVal ind.ctors r.minors []
                                                                     |> Result.andThen
                                                                         (\minorUsages ->
-                                                                            checkTelescope env ctx Erased ind.indices r.indices paramValsRev
+                                                                            checkTelescope env ctx ErasedMode ind.indices r.indices paramValsRev
                                                                                 |> Result.andThen
                                                                                     (\idxAndParamValsRev ->
                                                                                         let
@@ -3481,7 +3381,7 @@ inferRec env ctx mode r =
 
                                                                                             majorMode =
                                                                                                 if checkedInd.erasedMajor || r.motiveLevel == LProp then
-                                                                                                    Erased
+                                                                                                    ErasedMode
 
                                                                                                 else
                                                                                                     mode
@@ -3491,7 +3391,7 @@ inferRec env ctx mode r =
                                                                                                 (\uMajor ->
                                                                                                     let
                                                                                                         totalUsageRes =
-                                                                                                            if mode == Erased || r.motiveLevel == LProp then
+                                                                                                            if mode == ErasedMode || r.motiveLevel == LProp then
                                                                                                                 Ok emptyUsage
 
                                                                                                             else if List.isEmpty ind.ctors then
@@ -3533,7 +3433,7 @@ inferRec env ctx mode r =
 checkTelescope :
     VerifiedEnv
     -> Ctx
-    -> Mode
+    -> CheckMode
     -> List ( Quantity, String, Term )
     -> List Term
     -> List Value
@@ -3550,7 +3450,7 @@ checkTelescope env ctx mode binders terms envSoFar =
                         let
                             tMode =
                                 if q == QZero then
-                                    Erased
+                                    ErasedMode
 
                                 else
                                     mode
@@ -3615,7 +3515,7 @@ buildMotiveType ind erasedMajor motiveLevel =
 checkMinors :
     VerifiedEnv
     -> Ctx
-    -> Mode
+    -> CheckMode
     -> IndDecl
     -> List Value
     -> Value
@@ -4050,7 +3950,7 @@ checkOneCtor env ctxParams group decl ctor =
                     Err (NonPositiveOccurrence decl.name ctor.name)
 
                 else
-                    checkTelescope env ctxAfterArgs Erased decl.indices ctor.indexArgs ctxParams.envVals
+                    checkTelescope env ctxAfterArgs ErasedMode decl.indices ctor.indexArgs ctxParams.envVals
                         |> Result.map (\_ -> ())
             )
 
@@ -4378,7 +4278,7 @@ checkBody : VerifiedEnv -> Term -> Term -> Result KernelError ()
 checkBody env ty body =
     inferSort env emptyCtx ty
         |> Result.andThen (\_ -> eval env [] ty)
-        |> Result.andThen (checkIn env emptyCtx Computational body)
+        |> Result.andThen (checkIn env emptyCtx CompMode body)
         |> Result.map (always ())
 
 
@@ -4398,7 +4298,7 @@ checkProposition env ctx name ty proof =
 
                 else
                     eval env ctx.envVals ty
-                        |> Result.andThen (checkIn env ctx Erased proof)
+                        |> Result.andThen (checkIn env ctx ErasedMode proof)
                         |> Result.map (always ())
             )
 
@@ -4581,15 +4481,7 @@ quoteNeutral mode fuel env ctx neu =
     else
         case neu of
             NVar lvl ->
-                let
-                    idx =
-                        reverseIndex ctx.depth lvl
-                in
-                if idx < 0 then
-                    Err (UnboundVar idx)
-
-                else
-                    Ok (Var idx)
+                Variable.quote fuel ctx.depth lvl
 
             NGlobal name ->
                 Ok (Global name)

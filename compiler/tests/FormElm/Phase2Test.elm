@@ -23,7 +23,8 @@ import Compiler.Elm.Interface.Basic as Basic
 import Compiler.Elm.Package as Pkg
 import Expect
 import FormElm.Interfaces as Interfaces
-import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Parse as FParse
 import FormElm.Verify as Verify

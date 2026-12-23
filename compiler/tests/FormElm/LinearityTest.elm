@@ -1,7 +1,8 @@
 module FormElm.LinearityTest exposing (suite)
 
 import Expect
-import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import Test exposing (Test, describe, test)
 
