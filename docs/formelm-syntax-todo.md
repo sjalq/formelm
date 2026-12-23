@@ -206,6 +206,35 @@ by `List.map`. A call on the original list in both branches would fail.
 The kernel and the independent checker each reconstruct these calls.
 Neither needs a new declaration or a termination annotation.
 
+## Induction
+
+Start with the value you want to take apart. This is the complete
+[`appendEmpty` proof](../compiler/proofs/SequenceProofs.felm).
+
+```elm
+theorem appendEmpty : (xs : List a) -> append xs [] == xs
+appendEmpty xs =
+    by induction xs
+```
+
+The empty list reduces to itself. In the other branch, the two lists
+have the same head. The induction hypothesis equates their tails.
+You can still write both cases yourself.
+
+```elm
+appendEmpty xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons x)
+            exact ih
+```
+
+If FormElm gets stuck, it shows the first unsolved case, what you know
+there, and a case split you can edit. Once you supply a case, cover every
+possible constructor. A missing case needs a proof that it is impossible.
+
 ## Joint induction
 
 A recursive field can contain a list of smaller values. For instance,

@@ -1705,11 +1705,22 @@ casesUsing env ctx goalTy varName withIH arms varIdx varTy =
                                     intro arm =
                                         { arm | tactics = TIntro reintroduce :: arm.tactics }
                                 in
-                                buildInductionMinor env ctx current ctor (Maybe.map intro selected) withIH
+                                if withIH && List.isEmpty arms then
+                                    buildInductionMinor env ctx current ctor Infer True
+
+                                else
+                                    buildInductionMinor env ctx current ctor (selected |> Maybe.map (intro >> Written) |> Maybe.withDefault Omitted) withIH
 
                             normal =
                                 traverseResult (buildArm [] split) indDecl.ctors
                                     |> Result.map (Eliminate.finish split)
+                                    |> Result.mapError
+                                        (if withIH && List.isEmpty arms then
+                                            inductionHelp ctx varName split
+
+                                         else
+                                            identity
+                                        )
 
                             specialized reintroduce possible current ctor =
                                 if ctor.name == possible.name then
@@ -1868,7 +1879,7 @@ decideNormal budget env ctx ( normGoal, locals ) =
                                                 Eliminate.plan env cand.indDecl cand.paramTerms (Var cand.varIdx) LProp normGoal
 
                                             buildFiniteMinor ctor =
-                                                buildInductionMinor env { ctx | decisionBudget = subBudget } split ctor (Just { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
+                                                buildInductionMinor env { ctx | decisionBudget = subBudget } split ctor (Written { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
                                         in
                                         traverseResult buildFiniteMinor cand.indDecl.ctors
                                             |> Result.map (Eliminate.finish split)
@@ -1994,12 +2005,200 @@ childHypotheses ctx split fields count =
     List.indexedMap child fields |> List.filterMap identity
 
 
+{-| Only a completely armless induction asks for inference. An omitted
+arm in a written case split still needs an impossibility proof.
+-}
+type Minor
+    = Written CaseArm
+    | Infer
+    | Omitted
+
+
+freshNames : ElabCtx -> List String -> List String
+freshNames ctx hints =
+    let
+        choose used base n =
+            let
+                candidate =
+                    if n == 0 then
+                        base
+
+                    else
+                        base ++ String.fromInt n
+            in
+            if Set.member candidate used then
+                choose used base (n + 1)
+
+            else
+                candidate
+
+        fresh hint ( used, names ) =
+            let
+                base =
+                    case String.uncons hint of
+                        Just ( c, _ ) ->
+                            if Char.isLower c && String.all (\x -> Char.isAlphaNum x || x == '_') hint then
+                                hint
+
+                            else
+                                "arg"
+
+                        Nothing ->
+                            "arg"
+
+                name =
+                    choose used base 0
+            in
+            ( Set.insert name used, name :: names )
+
+        occupied =
+            Set.fromList (List.map (\( name, _, _ ) -> name) ctx.locals)
+    in
+    List.foldl fresh ( occupied, [] ) hints |> Tuple.second |> List.reverse
+
+
+branchNames : ElabCtx -> List Eliminate.Binder -> Int -> List String
+branchNames ctx fields count =
+    freshNames ctx (List.map (\( _, name, _ ) -> name) fields ++ List.repeat count "ih")
+
+
+inductionHelp : ElabCtx -> String -> Eliminate.Plan -> String -> String
+inductionHelp ctx subject split problem =
+    let
+        arm ctor =
+            let
+                { fields, hypotheses } =
+                    Eliminate.branch split ctor
+
+                args =
+                    branchNames ctx fields (List.length hypotheses)
+
+                name =
+                    Names.valueSpelling ctx.names ctor.name
+            in
+            "        case " ++ String.join " " (name :: args) ++ " -> ?step"
+    in
+    problem
+        ++ "\n\nYou can fill in these cases:\n\n    by\n        induction "
+        ++ subject
+        ++ "\n"
+        ++ String.join "\n" (List.map arm split.family.ctors)
+
+
+{-| Do not substitute a term that merely prints like the target. In
+particular, the induction hypothesis may still contain a motive applied
+to a field. Conversion checks that application in the extended context.
+-}
+localEvidence : K.VerifiedEnv -> ElabCtx -> Term -> Maybe Term
+localEvidence env ctx goal =
+    let
+        find remaining =
+            case remaining of
+                [] ->
+                    Nothing
+
+                ( proof, ty ) :: more ->
+                    if Eliminate.sameTerm ty goal || K.compareInCtx ctx.proofFuel env ctx.locals ty goal == Ok () then
+                        Just proof
+
+                    else
+                        find more
+    in
+    find (Facts.locals ctx)
+
+
+{-| Try one application of congruence at the exposed outer constructor.
+This keeps a blocked recursive call intact for the induction hypothesis.
+-}
+congruent : K.VerifiedEnv -> ElabCtx -> Term -> Maybe Term
+congruent env ctx goal =
+    let
+        congruence carrier left right =
+            case ( left, right ) of
+                ( App fn x, App other y ) ->
+                    if K.compareInCtx ctx.proofFuel env ctx.locals fn other == Ok () then
+                        let
+                            use domain =
+                                let
+                                    equality =
+                                        App (App (App (Global (Elab.instanceName env ctx "Eq" [ domain ])) domain) x) y
+                                in
+                                localEvidence env ctx equality
+                                    |> Maybe.map (buildCongProof env ctx domain carrier fn x y)
+                        in
+                        Elab.inferCoreInElabCtx env ctx x |> Result.toMaybe |> Maybe.andThen use
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+    in
+    case extractEq goal of
+        Just ( carrier, left, right ) ->
+            case congruence carrier left right of
+                Just proof ->
+                    Just proof
+
+                Nothing ->
+                    Maybe.map2 (congruence carrier)
+                        (expose env ctx left |> Result.toMaybe)
+                        (expose env ctx right |> Result.toMaybe)
+                        |> Maybe.andThen identity
+
+        Nothing ->
+            Nothing
+
+
+routine : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+routine env ctx goal =
+    let
+        ( binders, body ) =
+            Eliminate.telescope goal
+
+        names =
+            freshNames ctx (List.map (\( _, n, _ ) -> n) binders)
+
+        named =
+            List.map2 (\n ( q, _, ty ) -> ( q, n, ty )) names binders
+
+        inner =
+            List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) ctx named
+
+        solve () =
+            case localEvidence env inner body of
+                Just proof ->
+                    Ok proof
+
+                Nothing ->
+                    case runRefl env inner body of
+                        Ok proof ->
+                            Ok proof
+
+                        Err _ ->
+                            case congruent env inner body of
+                                Just proof ->
+                                    Ok proof
+
+                                Nothing ->
+                                    runSimp env inner body [] []
+    in
+    solve ()
+        |> Result.andThen
+            (\proof ->
+                K.checkFactInCtx env inner.locals "induction" body proof
+                    |> Result.mapError (reductionError inner)
+                    |> Result.map (\() -> Eliminate.wrap Lam named proof)
+            )
+        |> Result.mapError (\reason -> reason ++ "\n\n" ++ Elab.formatGoal inner body)
+
+
 buildInductionMinor :
     K.VerifiedEnv
     -> ElabCtx
     -> Eliminate.Plan
     -> K.CtorDecl
-    -> Maybe CaseArm
+    -> Minor
     -> Bool
     -> Result String Term
 buildInductionMinor env ctx split ctor selected withIH =
@@ -2008,7 +2207,15 @@ buildInductionMinor env ctx split ctor selected withIH =
             Eliminate.branch split ctor
 
         names =
-            Maybe.map .binders selected |> Maybe.withDefault []
+            case selected of
+                Written arm ->
+                    arm.binders
+
+                Infer ->
+                    branchNames ctx fields (List.length hypotheses)
+
+                Omitted ->
+                    []
 
         visible =
             List.length (List.filter (\( q, _, _ ) -> q /= QZero) fields)
@@ -2093,28 +2300,37 @@ buildInductionMinor env ctx split ctor selected withIH =
 
         -- Each additional hypothesis is a checked local binding. The
         -- enclosing recursor still has its original minor telescope.
-        introduce inner offset rest tactics =
+        introduce inner offset rest solve =
             case rest of
                 [] ->
-                    runInCtx env inner (Term.shiftAbove 0 offset target) tactics
+                    solve inner (Term.shiftAbove 0 offset target)
 
                 ( _, Direct ) :: more ->
-                    introduce inner offset more tactics
+                    introduce inner offset more solve
 
                 ( n, Related ty proof ) :: more ->
                     let
                         domain =
                             Term.shiftAbove 0 offset ty
                     in
-                    introduce (Elab.extendElabCtx n QMany domain inner) (offset + 1) more tactics
+                    introduce (Elab.extendElabCtx n QMany domain inner) (offset + 1) more solve
                         |> Result.map (Let n domain (Term.shiftAbove 0 offset proof))
 
         result =
             case selected of
-                Just arm ->
-                    introduce extended 0 steps arm.tactics
+                Written arm ->
+                    introduce extended 0 steps (\inner goal -> runInCtx env inner goal arm.tactics)
 
-                Nothing ->
+                Infer ->
+                    case missing assumptions of
+                        Ok proof ->
+                            Ok proof
+
+                        Err _ ->
+                            introduce extended 0 steps (routine env)
+                                |> Result.mapError (\reason -> "I could not finish the " ++ Names.valueSpelling ctx.names ctor.name ++ " case.\n" ++ reason)
+
+                Omitted ->
                     missing assumptions
     in
     if List.length remaining > List.length children then

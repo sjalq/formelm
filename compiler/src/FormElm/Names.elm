@@ -12,6 +12,7 @@ module FormElm.Names exposing
     , sameAlias
     , proofNames
     , scope
+    , valueSpelling
     , typeKey
     , typeName
     , valueKey
@@ -440,6 +441,27 @@ scope inProof dependencies imports self =
             { empty | integerModel = inProof && not (List.any usesInt imports) }
     in
     List.foldl (insert True "") (List.foldl addImport initial imports) self.all
+
+
+{-| Prefer a short constructor name in an editable proof. A qualified
+import may be the only unambiguous way to refer to it here.
+-}
+valueSpelling : Scope -> String -> String
+valueSpelling names key =
+    let
+        short =
+            local key
+    in
+    if resolve names False short == Ok (Sorts.base key) then
+        short
+
+    else
+        names.values
+            |> Dict.toList
+            |> List.filter (\( _, value ) -> value == Ok (Sorts.base key))
+            |> List.head
+            |> Maybe.map Tuple.first
+            |> Maybe.withDefault short
 
 
 resolve : Scope -> Bool -> String -> Result String String

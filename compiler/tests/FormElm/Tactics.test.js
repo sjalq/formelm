@@ -271,3 +271,51 @@ pointwise f x atOnePoint =
     by simp`;
   assert.match(check(t, "Local", source).errors[0].message, /theorem pointwise proof error: refl/);
 });
+
+const induction = `module Induction exposing (..)
+
+
+theorem appendRight : (xs : List a) -> xs ++ [] == xs
+appendRight xs =
+    by induction xs
+
+
+theorem nested : (n : Nat) -> (x : Nat) -> x == x
+nested n =
+    by induction n`;
+
+test("induction synthesizes ordinary recursors and replay checks their branches", t => {
+  const file = "src/Induction.felm";
+  const app = project(t, { [file]: induction });
+  const { proof } = app.certificate(file);
+  const law = proof.declarations.find(d => d[1] === "author/project:Induction:value:appendRight");
+  const rec = law[3][3][3];
+  assert.equal(rec[0], "rec");
+  assert.equal(rec[1], "List");
+  rec[5][1] = rec[5][0];
+  assert.throws(() => audit(proof), /mismatch|expected|wrong/i);
+});
+
+test("failed induction displays the first unsolved goal and an editable case split", t => {
+  const wrong = induction.replace("xs ++ [] == xs", "xs == []");
+  const err = check(t, "Induction", wrong).errors[0];
+  assert.equal(err.line, wrong.split("\n").indexOf("    by induction xs") + 1);
+  assert.match(err.message, /could not finish the Cons case/);
+  assert.match(err.message, /ih : .*t ==/);
+  assert.match(err.message, /\|- .*Cons/);
+  const skeleton = err.message.split("You can fill in these cases:\n\n")[1].split(" (line ")[0];
+  assert.match(skeleton, /case Nil -> \?step\n +case Cons h t ih -> \?step/);
+  const edited = skeleton.replace("?step", "refl").replace("?step", "simp");
+  const fixed = induction.replace("    by induction xs", edited);
+  assert.deepEqual(check(t, "Induction", fixed).errors, []);
+});
+
+test("a partial list of cases still requires each possible arm", t => {
+  const partial = induction.replace("    by induction xs", "    by\n        induction xs\n        case Nil -> refl");
+  assert.match(check(t, "Induction", partial).errors[0].message, /missing 'case Cons/);
+});
+
+test("an induction cannot manufacture a missing premise", t => {
+  const wrong = induction.replace("(x : Nat) -> x == x", "(p : Prop) -> p");
+  assert.match(check(t, "Induction", wrong).errors[0].message, /could not finish the Zero case/);
+});

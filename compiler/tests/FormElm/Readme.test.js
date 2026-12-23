@@ -19,7 +19,7 @@ test("the README companion checks the stack implementation and catches the docum
     "src/Main.elm": worker("[ pop (push True [ False ]) == Just ( True, [ False ] ) ]", "import Stack exposing (..)"),
   });
   const { proof } = app.certificate(file);
-  assert.deepEqual(proof.modules.at(-1).theorems.map(thm => thm.name), ["roundTrip"]);
+  assert.deepEqual(proof.modules.at(-1).theorems.map(thm => thm.name), ["roundTrip", "appendEmpty"]);
   assert.deepEqual(await app.output(), [true]);
   app.write("src/Stack.elm", stack.replace("Just ( x, rest )", "Just ( x, [] )"));
   assert.match(JSON.stringify(app.verify(file)), /roundTrip/);

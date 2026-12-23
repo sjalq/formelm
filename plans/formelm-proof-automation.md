@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Automatic induction, arithmetic, bounded search, structural proofs and editor suggestions."
+remaining: "Arithmetic, bounded search, structural proofs and editor suggestions."
 updated: 2026-12-23
 ---
 
@@ -160,3 +160,17 @@ A closing `simp` first respects the named rules and definitions. It can
 then use smaller rewrites from local facts and visible checked theorems.
 A following tactic still sees the goal produced by the explicit script.
 A provisional signature from a joint proof is excluded from search.
+
+### Induction without arms
+
+`appendEmpty` and `mapIdentity` now use one line each, down from 13 to 2
+for the pair (85% fewer lines). All four branches closed without helpers
+or hints. The run solved all 30 sequence theorems with the same claims
+and zero assumptions. Verification took 489 ms, replay took 136 ms and
+the certificate used 322,238 bytes. The initial implementation took
+1 min 53 s to the first measured run, with one failed compilation.
+
+Dropping the first element in the production `append` or `map` breaks
+the corresponding proof in a project. Replacing the checked cons branch
+with the empty branch also fails independent replay. The explicit case
+form remains available, including when editing a generated skeleton.

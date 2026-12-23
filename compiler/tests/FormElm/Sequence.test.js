@@ -140,6 +140,7 @@ for (const [name, from, to, reason] of [
   ["reversal", "foldl (\\x acc -> x :: acc) [] xs", "xs", "reverseOnto"],
   ["filtering", "y :: filterMap choose rest", "filterMap choose rest", "keepEveryResult"],
   ["append", "x :: append rest ys", "append rest ys", "appendEmpty"],
+  ["map", "f x :: map f rest", "map f rest", "mapIdentity"],
 ]) {
   test("a changed " + name + " breaks a universal proof", t => {
     const source = fs.readFileSync(path.resolve(__dirname, "../../src/FormElm/Sequence.elm"), "utf8");
@@ -149,6 +150,12 @@ for (const [name, from, to, reason] of [
       "src/FormElm/Sequence.elm": source.replace(from, to),
       "src/SequenceProofs.felm": suite,
     });
-    assert.match(JSON.stringify(app.verify("src/SequenceProofs.felm")), new RegExp(reason));
+    const errors = app.verify("src/SequenceProofs.felm");
+    const failure = errors.find(e => e.message.startsWith("theorem " + reason + " "));
+    assert.ok(failure, JSON.stringify(errors));
+    if (name === "append" || name === "map") {
+      assert.match(failure.message, /could not finish the Cons case/);
+      assert.match(failure.message, /ih : .*==/);
+    }
   });
 }

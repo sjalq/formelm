@@ -5,14 +5,7 @@ import FormElm.Sequence exposing (..)
 
 theorem appendEmpty : (xs : List a) -> append xs [] == xs
 appendEmpty xs =
-    by
-        induction xs
-        case Nil ->
-            refl
-
-        case Cons x rest ih ->
-            cong (Cons x)
-            exact ih
+    by induction xs
 
 
 theorem appendAssociative :
@@ -31,12 +24,7 @@ appendAssociative xs ys zs =
 
 theorem mapIdentity : (xs : List a) -> map identity xs == xs
 mapIdentity xs =
-    by
-        induction xs
-        case Nil -> refl
-        case Cons x rest ih ->
-            cong (Cons x)
-            exact ih
+    by induction xs
 
 
 theorem mapAppend :
