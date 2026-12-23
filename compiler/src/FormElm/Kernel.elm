@@ -65,6 +65,7 @@ Soundness invariants enforced here:
 -}
 
 import Dict exposing (Dict)
+import FormElm.CoreRules as Rules
 import Set exposing (Set)
 
 
@@ -396,42 +397,118 @@ validateLevel l =
                 Ok l
 
 
-imax : Level -> Level -> Level
-imax u v =
-    case v of
+toRuleQty : Quantity -> Rules.Qty
+toRuleQty q =
+    case q of
+        QZero ->
+            Rules.Q0
+
+        QOne ->
+            Rules.Q1
+
+        QMany ->
+            Rules.QOmega
+
+
+toRuleMode : Mode -> Rules.CheckMode
+toRuleMode m =
+    case m of
+        Computational ->
+            Rules.CompMode
+
+        Erased ->
+            Rules.ErasedMode
+
+
+fromRuleMode : Rules.CheckMode -> Mode
+fromRuleMode m =
+    case m of
+        Rules.CompMode ->
+            Computational
+
+        Rules.ErasedMode ->
+            Erased
+
+
+toRuleNat : Int -> Rules.Nat
+toRuleNat n =
+    if n <= 0 then
+        Rules.Zero
+
+    else
+        Rules.Succ (toRuleNat (n - 1))
+
+
+fromRuleNat : Rules.Nat -> Int
+fromRuleNat n =
+    case n of
+        Rules.Zero ->
+            0
+
+        Rules.Succ k ->
+            1 + fromRuleNat k
+
+
+toRuleLevel : Level -> Rules.ULevel
+toRuleLevel l =
+    case l of
         LProp ->
+            Rules.UProp
+
+        LType n ->
+            Rules.UType (toRuleNat n)
+
+
+fromRuleLevel : Rules.ULevel -> Level
+fromRuleLevel l =
+    case l of
+        Rules.UProp ->
             LProp
 
-        LType vn ->
-            case u of
-                LProp ->
-                    LType vn
+        Rules.UType n ->
+            LType (fromRuleNat n)
 
-                LType un ->
-                    LType (max un vn)
+
+imax : Level -> Level -> Level
+imax u v =
+    case ( u, v ) of
+        ( LType un, LType vn ) ->
+            if un <= 64 && vn <= 64 then
+                fromRuleLevel (Rules.uImax (toRuleLevel u) (toRuleLevel v))
+
+            else
+                LType (max un vn)
+
+        _ ->
+            fromRuleLevel (Rules.uImax (toRuleLevel u) (toRuleLevel v))
 
 
 levelSucc : Level -> Level
 levelSucc l =
     case l of
         LProp ->
-            LType 0
+            fromRuleLevel (Rules.uSucc Rules.UProp)
 
         LType n ->
-            LType (n + 1)
+            if n <= 64 then
+                fromRuleLevel (Rules.uSucc (toRuleLevel l))
+
+            else
+                LType (n + 1)
 
 
 levelLeq : Level -> Level -> Bool
 levelLeq a b =
     case ( a, b ) of
-        ( LProp, _ ) ->
-            True
-
-        ( LType _, LProp ) ->
-            False
-
         ( LType x, LType y ) ->
-            x <= y
+            if x <= 64 && y <= 64 then
+                Rules.uLeq (toRuleLevel a) (toRuleLevel b)
+
+            else
+                x <= y
+
+        _ ->
+            Rules.uLeq (toRuleLevel a) (toRuleLevel b)
 
 
 levelToString : Level -> String
@@ -2525,7 +2602,15 @@ dischargeLinearVar : String -> Int -> LinearUsage -> Result KernelError LinearUs
 dischargeLinearVar name lvl u =
     case u of
         ExactUsage s ->
-            if Set.member lvl s then
+            let
+                status =
+                    if Set.member lvl s then
+                        Rules.UsedOnce
+
+                    else
+                        Rules.Unused
+            in
+            if Rules.dischargeLin status then
                 Ok (ExactUsage (Set.remove lvl s))
 
             else
@@ -2608,7 +2693,10 @@ inferIn env ctx mode term =
                     Err (UnboundVar idx)
 
                 Just entry ->
-                    if mode == Erased then
+                    if not (Rules.canUseVar (toRuleMode mode) (toRuleQty entry.qty)) then
+                        Err (ErasedVarUsedInComputational entry.name)
+
+                    else if mode == Erased then
                         Ok ( entry.ty, emptyUsage )
 
                     else
@@ -2705,11 +2793,7 @@ inferIn env ctx mode term =
                                                     (\domIsProp ->
                                                         let
                                                             argMode =
-                                                                if q == QZero || domIsProp then
-                                                                    Erased
-
-                                                                else
-                                                                    mode
+                                                                fromRuleMode (Rules.argCheckMode (toRuleMode mode) (toRuleQty q) domIsProp)
                                                         in
                                                         checkIn env ctx argMode arg dom
                                                             |> Result.andThen
@@ -3188,7 +3272,7 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                     Ok _ ->
                         Err (InvalidUniverseLevel -1)
 
-            else if ind.resultLevel == LProp && r.motiveLevel /= LProp && not checkedInd.allowLargeElim then
+            else if not (Rules.allowLargeElimRule (ind.resultLevel == LProp) (r.motiveLevel == LProp) checkedInd.allowLargeElim) then
                 Err (LargeEliminationForbidden ind.name)
 
             else if List.length r.params /= List.length ind.params then
