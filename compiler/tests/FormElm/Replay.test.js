@@ -140,3 +140,25 @@ reject("a nonuniform recursive parameter", (_, named) => {
 reject("a constructor with missing result indices", (_, named) => {
   named("Fin")[5][0][2] = [];
 }, /argument count/, "ScopedTermGadtProofs");
+
+test("replay validates proof indices in the type and in stuck eliminations", () => {
+  const c = getProof("ScopedTermGadtProofs");
+  const mod = c.modules.at(-1);
+  const app = (fn, ...args) => args.reduce((f, x) => ["app", f, x], fn);
+  const tagged = h => app("Tagged", "TrueProp", h);
+  const under = (tag, body) => [tag, 0, "TrueProp", [tag, 0, "TrueProp", [tag, "many", tagged(1), body]]];
+  const eliminate = h => ["rec", "Tagged", 0, ["TrueProp"],
+    ["lam", 0, "TrueProp", ["lam", "many", tagged(0), "Bool"]],
+    [["lam", 0, "TrueProp", "True"]], [h], 0];
+  const claim = under("pi", app("Eq", "Bool", eliminate(2), eliminate(1)));
+  const term = under("lam", app("Refl", "Bool", eliminate(2)));
+  c.declarations.push(["ind", "Tagged", [[0, ["sort", "Prop"]]], [[0, 0]], 0,
+    [["Tag", [[0, 0]], [0]]]], ["theorem", "proofIndices", claim, term]);
+  mod.through += 2;
+  mod.indexed.push("Tagged");
+  mod.theorems.push({ name: "proofIndices", type: claim });
+  assert.equal(replay(c), c.declarations.length);
+  // Changing the data computed by a minor is observable.
+  claim[3][3][3][2][5][0][3] = "False";
+  assert.throws(() => replay(c), /Type mismatch/);
+});

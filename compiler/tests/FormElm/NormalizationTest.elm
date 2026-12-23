@@ -91,6 +91,150 @@ suite =
                 K.checkDef K.emptyEnv constant
                     |> Result.andThen (\env -> K.convertInCtx env [] (applied QOne) (applied QMany))
                     |> Expect.equal (Ok ())
+        , test "eta preserves a neutral function's argument quantity in both directions" <|
+            \_ ->
+                let
+                    f =
+                        Var 0
+
+                    expand q =
+                        Lam q "x" (Global "Bool") (App (Var 1) (Var 0))
+
+                    equal =
+                        K.convertInCtx K.emptyEnv [ ( "f", QMany, Pi QZero "b" (Global "Bool") (Global "Bool") ) ]
+                in
+                case ( equal f (expand QZero), equal f (expand QMany), equal (expand QMany) f ) of
+                    ( Ok (), Err (QuantityMismatch _), Err (QuantityMismatch _) ) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "Eta must not turn a runtime argument into an erased argument."
+        , test "eta instantiates the domain of partially applied constructors" <|
+            \_ ->
+                let
+                    just =
+                        App (Global "Just") (Global "Bool")
+
+                    expand ty =
+                        Lam QMany "x" (Global ty) (App just (Var 0))
+
+                    equal =
+                        K.convertInCtx K.emptyEnv []
+                in
+                case ( equal just (expand "Bool"), equal just (expand "Nat") ) of
+                    ( Ok (), Err (TypeMismatch _) ) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "Just Bool accepts Bool."
+        , test "eta expansion of a type constructor retains its erased type argument" <|
+            \_ ->
+                let
+                    expand q =
+                        Lam q "t" (Sort (LType 0)) (App (Global "List") (Var 0))
+
+                    equal =
+                        K.convertInCtx K.emptyEnv [] (Global "List")
+                in
+                case ( equal (expand QZero), equal (expand QMany) ) of
+                    ( Ok (), Err (QuantityMismatch _) ) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "List's parameter is erased."
+        , test "two constant lambdas with different domain types are distinct" <|
+            \_ ->
+                let
+                    alwaysTrue ty =
+                        Lam QMany "x" (Global ty) (Global "True")
+                in
+                case K.convertInCtx K.emptyEnv [] (alwaysTrue "Nat") (alwaysTrue "Bool") of
+                    Err (TypeMismatch _) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "The lambda's domain is part of its type."
+        , test "proof irrelevance extends through a family, its constructor and a stuck recursor" <|
+            \_ ->
+                let
+                    proof =
+                        Global "TrueProp"
+
+                    family =
+                        { name = "Tagged"
+                        , params = [ ( QZero, "p", Sort LProp ) ]
+                        , indices = [ ( QZero, "h", Var 0 ) ]
+                        , resultLevel = LType 0
+                        , ctors = [ { name = "Tag", args = [ ( QZero, "h", Var 0 ) ], indexArgs = [ Var 0 ] } ]
+                        }
+
+                    at name h =
+                        App (App (Global name) proof) h
+
+                    eliminate h =
+                        Rec
+                            { indName = "Tagged"
+                            , motiveLevel = LType 0
+                            , params = [ proof ]
+                            , indices = [ h ]
+                            , motive = Lam QZero "p" proof (Lam QMany "x" (at "Tagged" (Var 0)) (Global "Bool"))
+                            , minors = [ Lam QZero "h" proof (Global "True") ]
+                            , major = Var 0
+                            }
+
+                    abstract body =
+                        Lam QZero "p" proof (Lam QZero "q" proof (Lam QMany "z" (at "Tagged" (Var 1)) body))
+
+                    check env make =
+                        let
+                            t =
+                                abstract (make (Var 2))
+
+                            u =
+                                abstract (make (Var 1))
+                        in
+                        K.infer env t
+                            |> Result.andThen (\_ -> K.infer env u)
+                            |> Result.andThen (\_ -> K.convertInCtx env [] t u)
+                in
+                K.checkInductive K.emptyEnv family
+                    |> Result.andThen
+                        (\env ->
+                            check env (at "Tagged")
+                                |> Result.andThen (\() -> check env (at "Tag"))
+                                |> Result.andThen (\() -> check env eliminate)
+                        )
+                    |> Expect.equal (Ok ())
+        , test "propositions passed as erased parameters are still distinct" <|
+            \_ ->
+                let
+                    both name =
+                        App (App (Global "And") (Global name)) (Global "TrueProp")
+                in
+                case K.convertInCtx K.emptyEnv [] (both "TrueProp") (both "Empty") of
+                    Err (TypeMismatch _) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "Proof irrelevance never identifies propositions."
+        , test "the domain of a later parameter is not a positive use" <|
+            \_ ->
+                let
+                    declaration =
+                        { name = "Dependent"
+                        , params =
+                            [ ( QZero, "a", Sort (LType 0) )
+                            , ( QZero, "b", Sort (LType 0) )
+                            , ( QZero, "f", Pi QMany "x" (Var 1) (Var 1) )
+                            ]
+                        , indices = []
+                        , resultLevel = LType 0
+                        , ctors = [ { name = "MkDependent", args = [], indexArgs = [] } ]
+                        }
+                in
+                K.checkInductive K.emptyEnv declaration
+                    |> Result.map (K.parameterPositivity "Dependent")
+                    |> Expect.equal (Ok (Just [ False, True, True ]))
         , test "normalization propagates exhausted fuel" <|
             \_ ->
                 K.normalizeInCtx 1 K.emptyEnv [] (Lam QMany "x" (Global "Bool") (Var 0))

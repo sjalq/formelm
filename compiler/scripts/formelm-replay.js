@@ -262,10 +262,14 @@ class Checker {
         const fnTy = this.reduce(ctx, this.infer(ctx, a[1], true).type);
         return is(fnTy, "pi") && this.sortOf(ctx, fnTy[2]) === PROP;
       }
-      case "rec":
-        return a[1] === b[1] && a[2] === b[2] && same(a[3], b[3]) && eq(a[4], b[4]) &&
-          same(a[5], b[5]) && same(a[6], b[6]) &&
+      case "rec": {
+        // Comparing the applied family preserves the dependent domains of
+        // proof arguments. A branch returning a proof is itself a proof.
+        const family = r => apply(r[1], r[3].concat(r[6]));
+        return a[1] === b[1] && a[2] === b[2] && eq(family(a), family(b)) &&
+          eq(a[4], b[4]) && (a[2] === PROP || same(a[5], b[5])) &&
           (this.families.get(a[1]).level === PROP || eq(a[7], b[7]));
+      }
       default:
         return false;
     }

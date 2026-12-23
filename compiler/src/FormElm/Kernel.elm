@@ -22,6 +22,7 @@ module FormElm.Kernel exposing
     , checkDef
     , checkTheorem
     , lookupInd
+    , parameterPositivity
     , lookupOpaque
     , lookupCtor
     , lookupDef
@@ -548,6 +549,12 @@ levelToString l =
 lookupInd : String -> VerifiedEnv -> Maybe IndDecl
 lookupInd name (VerifiedEnv env) =
     Dict.get name env.inductives |> Maybe.map .decl
+
+
+{-| Which parameters can safely contain a recursive occurrence? -}
+parameterPositivity : String -> VerifiedEnv -> Maybe (List Bool)
+parameterPositivity name (VerifiedEnv env) =
+    Dict.get name env.inductives |> Maybe.map .paramStrictlyPositive
 
 
 lookupOpaque : String -> VerifiedEnv -> Maybe OpaqueDecl
@@ -2337,69 +2344,25 @@ convertWhnf fuel env ctx w1 w2 =
                                         )
                             )
 
-            ( VLam q1 name1 ty1 cl1, VLam q2 _ _ cl2 ) ->
-                if q1 /= q2 then
-                    Err (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name1 ++ "'"))
+            ( VLam q name ty body, other ) ->
+                convertLambda (fuel - 1) env ctx q name ty body other
 
-                else
-                    let
-                        var =
-                            VNeutral (NVar ctx.depth)
-
-                        nextCtx =
-                            extendCtx name1 q1 ty1 Nothing ctx
-                    in
-                    evalClosure (fuel - 1) env cl1 var
-                        |> Result.andThen
-                            (\( b1, f1 ) ->
-                                evalClosure f1 env cl2 var
-                                    |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
-                            )
-
-            ( VLam q1 name1 ty1 cl1, other ) ->
-                -- Function eta conversion: `(\x -> b) ≡ f` iff `b[x := v] ≡ f v`
-                let
-                    var =
-                        VNeutral (NVar ctx.depth)
-
-                    nextCtx =
-                        extendCtx name1 q1 ty1 Nothing ctx
-                in
-                evalClosure (fuel - 1) env cl1 var
-                    |> Result.andThen
-                        (\( b1, f1 ) ->
-                            vApp f1 env other var
-                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
-                        )
-
-            ( other, VLam q2 name2 ty2 cl2 ) ->
-                let
-                    var =
-                        VNeutral (NVar ctx.depth)
-
-                    nextCtx =
-                        extendCtx name2 q2 ty2 Nothing ctx
-                in
-                vApp (fuel - 1) env other var
-                    |> Result.andThen
-                        (\( b1, f1 ) ->
-                            evalClosure f1 env cl2 var
-                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
-                        )
+            ( other, VLam q name ty body ) ->
+                convertLambda (fuel - 1) env ctx q name ty body other
 
             ( VInd n1 args1, VInd n2 args2 ) ->
                 if n1 /= n2 || List.length args1 /= List.length args2 then
                     Err (TypeMismatch ("inductive mismatch: " ++ n1 ++ " vs " ++ n2))
 
                 else
-                    convertValueList (fuel - 1) env ctx args1 args2
+                    convertSpine (fuel - 1) env ctx n1 args1 args2
 
             ( VCtor c1 args1, VCtor c2 args2 ) ->
                 if c1 /= c2 || List.length args1 /= List.length args2 then
                     Err (TypeMismatch ("constructor mismatch: " ++ c1 ++ " vs " ++ c2))
 
                 else
-                    convertValueListTypedForCtor (fuel - 1) env ctx c1 args1 args2
+                    convertSpine (fuel - 1) env ctx c1 args1 args2
 
             ( VQuotType a1 r1, VQuotType a2 r2 ) ->
                 convertNoIrrel (fuel - 1) env ctx a1 a2
@@ -2408,13 +2371,93 @@ convertWhnf fuel env ctx w1 w2 =
             ( VQuotMk a1 r1 x1, VQuotMk a2 r2 x2 ) ->
                 convertNoIrrel (fuel - 1) env ctx a1 a2
                     |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1 r2)
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx x1 x2)
+                    |> Result.andThen (\() -> convert (fuel - 1) env ctx a1 x1 x2)
 
             ( VNeutral n1, VNeutral n2 ) ->
                 convertNeutralFast (fuel - 1) env ctx n1 n2
 
             _ ->
                 Err (TypeMismatch "values are not definitionally equal")
+
+
+{-| Eta may identify a lambda with an unapplied or partially applied
+function only at the same domain and quantity. Evaluating both on a
+fresh variable alone cannot detect a dropped multiplicity.
+-}
+convertLambda : Int -> VerifiedEnv -> Ctx -> Quantity -> String -> Value -> Closure -> Value -> Result KernelError ()
+convertLambda fuel env ctx qty name dom body other =
+    let
+        compare q ty f =
+            if q /= qty then
+                Err (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name ++ "'"))
+
+            else
+                let
+                    var =
+                        VNeutral (NVar ctx.depth)
+
+                    nextCtx =
+                        extendCtx name qty dom Nothing ctx
+                in
+                convertNoIrrel f env ctx dom ty
+                    |> Result.andThen (\() -> evalClosure f env body var)
+                    |> Result.andThen
+                        (\( b1, f1 ) ->
+                            vApp f1 env other var
+                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
+                        )
+
+        atFunctionType ( ty, f ) =
+            whnfIn f env ctx ty
+                |> Result.andThen
+                    (\( head, remaining ) ->
+                        case head of
+                            VPi q _ arg _ ->
+                                compare q arg remaining
+
+                            _ ->
+                                Err (TypeMismatch "eta requires a function")
+                    )
+
+        compareGlobal global args =
+            inferGlobal fuel env global
+                |> Result.andThen (applyType env ctx args)
+                |> Result.andThen atFunctionType
+    in
+    case other of
+        VLam q _ ty _ ->
+            compare q ty fuel
+
+        VNeutral neutral ->
+            inferNeutral fuel env ctx neutral |> Result.andThen atFunctionType
+
+        VInd global args ->
+            compareGlobal global args
+
+        VCtor global args ->
+            compareGlobal global args
+
+        _ ->
+            Err (TypeMismatch "eta requires a function")
+
+
+applyType : VerifiedEnv -> Ctx -> List Value -> ( Value, Int ) -> Result KernelError ( Value, Int )
+applyType env ctx args ( ty, fuel ) =
+    case args of
+        [] ->
+            Ok ( ty, fuel )
+
+        x :: rest ->
+            whnfIn fuel env ctx ty
+                |> Result.andThen
+                    (\( fn, f ) ->
+                        case fn of
+                            VPi _ _ _ cod ->
+                                evalClosure f env cod x |> Result.andThen (applyType env ctx rest)
+
+                            _ ->
+                                Err (ExpectedPi "application on non-Pi")
+                    )
 
 
 convertNeutralFast : Int -> VerifiedEnv -> Ctx -> Neutral -> Neutral -> Result KernelError ()
@@ -2477,10 +2520,21 @@ convertNeutralFast fuel ((VerifiedEnv envData) as env) ctx n1 n2 =
                                 convertNeutralFast (fuel - 1) env ctx r1.major r2.major
                     in
                     checkMajor
-                        |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.params r2.params)
+                        |> Result.andThen
+                            (\() ->
+                                convertSpine (fuel - 1) env ctx r1.indName
+                                    (r1.params ++ r1.indices)
+                                    (r2.params ++ r2.indices)
+                            )
                         |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1.motive r2.motive)
-                        |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.minors r2.minors)
-                        |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.indices r2.indices)
+                        |> Result.andThen
+                            (\() ->
+                                if r1.motiveLevel == LProp then
+                                    Ok ()
+
+                                else
+                                    convertValueList (fuel - 1) env ctx r1.minors r2.minors
+                            )
 
             ( NQuotLift q1, NQuotLift q2 ) ->
                 -- Compare a, r, b, f, q; skip h (proof-irrelevant respectfulness proof)
@@ -2514,39 +2568,36 @@ convertValueList fuel env ctx xs ys =
             Err (TypeMismatch "argument list length mismatch")
 
 
-convertValueListTypedForCtor : Int -> VerifiedEnv -> Ctx -> String -> List Value -> List Value -> Result KernelError ()
-convertValueListTypedForCtor fuel ((VerifiedEnv envData) as env) ctx ctorName args1 args2 =
-    case Dict.get ctorName envData.ctors of
-        Just ctorInfo ->
-            case Dict.get ctorInfo.indName envData.inductives of
-                Just checkedInd ->
-                    let
-                        allBinders =
-                            checkedInd.decl.params ++ ctorInfo.ctor.args
+{-| Instantiate each successive domain with the arguments already
+compared. Both family indices and constructor fields can be proofs.
+A quantity of zero by itself never makes arguments interchangeable.
+-}
+convertSpine : Int -> VerifiedEnv -> Ctx -> String -> List Value -> List Value -> Result KernelError ()
+convertSpine fuel env ctx global args1 args2 =
+    let
+        go xs ys ( ty, f ) =
+            case ( xs, ys ) of
+                ( [], [] ) ->
+                    Ok ()
 
-                        go f binders xs ys envSoFar =
-                            case ( binders, xs, ys ) of
-                                ( ( _, _, bTy ) :: restB, x :: xr, y :: yr ) ->
-                                    evalWithFuel f env envSoFar bTy
-                                        |> Result.andThen
-                                            (\( expectedTy, f1 ) ->
-                                                convert f1 env ctx expectedTy x y
-                                                    |> Result.andThen (\() -> go (f1 - 1) restB xr yr (x :: envSoFar))
-                                            )
+                ( x :: xr, y :: yr ) ->
+                    whnfIn f env ctx ty
+                        |> Result.andThen
+                            (\( fn, f1 ) ->
+                                case fn of
+                                    VPi _ _ dom cod ->
+                                        convert f1 env ctx dom x y
+                                            |> Result.andThen (\() -> evalClosure f1 env cod x)
+                                            |> Result.andThen (go xr yr)
 
-                                ( [], [], [] ) ->
-                                    Ok ()
+                                    _ ->
+                                        Err (ExpectedPi ("too many arguments to " ++ global))
+                            )
 
-                                _ ->
-                                    convertValueList f env ctx xs ys
-                    in
-                    go fuel allBinders args1 args2 []
-
-                Nothing ->
-                    convertValueList fuel env ctx args1 args2
-
-        Nothing ->
-            convertValueList fuel env ctx args1 args2
+                _ ->
+                    Err (TypeMismatch "argument list length mismatch")
+    in
+    inferGlobal fuel env global |> Result.andThen (go args1 args2)
 
 
 
@@ -3268,16 +3319,7 @@ inferNeutral fuel env ctx neu =
 
             NApp fn arg ->
                 inferNeutral (fuel - 1) env ctx fn
-                    |> Result.andThen (\( fnTy, f1 ) -> whnfIn f1 env ctx fnTy)
-                    |> Result.andThen
-                        (\( fnTy, f2 ) ->
-                            case fnTy of
-                                VPi _ _ _ cod ->
-                                    evalClosure f2 env cod arg
-
-                                _ ->
-                                    Err (ExpectedPi "neutral application on non-Pi")
-                        )
+                    |> Result.andThen (applyType env ctx [ arg ])
 
             NRec r ->
                 vAppMany (fuel - 1) env r.motive (r.indices ++ [ VNeutral r.major ])
@@ -3907,6 +3949,8 @@ checkArgsWithPositivityUniform env indName numParams numIndices depth posFlags a
 
 
 {-| Computes whether each parameter `k` of `decl` is strictly positive across:
+
+  0. All later parameter types, where `k` is already in scope,
   1. ALL `ctor.args` (strictly positive),
   2. ALL `decl.indices` (must NOT occur at all — indices are invariant!),
   3. ALL `ctor.indexArgs` (must NOT occur at all — index equations are invariant!).
@@ -3919,6 +3963,11 @@ computeParamPositivity env decl =
 
         checkParam k =
             let
+                laterParamsOk =
+                    List.drop (k + 1) decl.params
+                        |> List.indexedMap (\offset ( _, _, ty ) -> isVarStrictlyPositive env offset ty)
+                        |> List.all identity
+
                 indicesOk =
                     List.indexedMap
                         (\idxPos ( _, _, idxTy ) ->
@@ -3949,7 +3998,7 @@ computeParamPositivity env decl =
                         )
                         decl.ctors
             in
-            indicesOk && ctorsOk
+            laterParamsOk && indicesOk && ctorsOk
     in
     List.range 0 (numParams - 1) |> List.map checkParam
 

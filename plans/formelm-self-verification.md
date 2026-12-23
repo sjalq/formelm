@@ -307,6 +307,14 @@ the entire input fails totality. The change adds local bindings to the five
 recursive definitions in the reviewed core slice. Independent replay and
 all 60 Elm and 49 CLI tests passed.
 
+The conversion pass addresses C020. Eta checks the quantity and domain
+against the residual function type, including partially applied constructors.
+Applications of families, constructors and stuck recursors instantiate
+successive argument types when comparing proof indices. Distinct propositions
+and erased data remain distinct. Positivity now examines later parameter
+types. All 67 Elm and 50 CLI tests passed, including independent replay of
+a proof-indexed elimination and rejection of a changed data branch.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
