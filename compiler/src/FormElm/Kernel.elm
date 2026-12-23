@@ -31,6 +31,8 @@ module FormElm.Kernel exposing
     , whnf
     , convert
     , convertInCtx
+    , normalizeInCtx
+    , defaultFuel
     , infer
     , errorToString
     , imax
@@ -1971,11 +1973,14 @@ whnfNeutralIn fuel ((VerifiedEnv envData) as env) ctx neu =
                                                     Ok () ->
                                                         whnfIn (f1 - 1) env ctx minorVal
 
-                                                    Err OutOfFuel ->
-                                                        Err OutOfFuel
-
-                                                    Err _ ->
+                                                    Err (TypeMismatch _) ->
                                                         Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
+
+                                                    Err (QuantityMismatch _) ->
+                                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
+
+                                                    Err err ->
+                                                        Err err
 
                                             _ ->
                                                 Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
@@ -2193,16 +2198,9 @@ isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
                                 |> Result.andThen (\( codVal, f2 ) -> isPropType f2 env nextCtx codVal)
 
                         VNeutral neu ->
-                            case inferNeutral env ctx neu of
-                                Ok inferredTy ->
-                                    whnfIn (f1 - 1) env ctx inferredTy
-                                        |> Result.map (\( w, _ ) -> w == VSort LProp)
-
-                                Err OutOfFuel ->
-                                    Err OutOfFuel
-
-                                _ ->
-                                    Ok False
+                            inferNeutral f1 env ctx neu
+                                |> Result.andThen (\( inferredTy, f2 ) -> whnfIn f2 env ctx inferredTy)
+                                |> Result.map (\( w, _ ) -> w == VSort LProp)
 
                         _ ->
                             Ok False
@@ -2226,27 +2224,45 @@ convert fuel env ctx expectedTy v1 v2 =
                 )
 
 
-convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
-convertInCtx env elabCtx t1 t2 =
+contextFromTerms : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Result KernelError ( Ctx, Int )
+contextFromTerms fuel env entries =
     let
-        buildCtx revEntries ctx =
+        build remaining ctx revEntries =
             case revEntries of
                 [] ->
-                    Ok ctx
+                    Ok ( ctx, remaining )
 
-                ( name, q, tyTerm ) :: rest ->
-                    eval env ctx.envVals tyTerm
-                        |> Result.andThen (\tyVal -> buildCtx rest (extendCtx name q tyVal Nothing ctx))
+                ( name, q, ty ) :: rest ->
+                    evalWithFuel remaining env ctx.envVals ty
+                        |> Result.andThen (\( v, f ) -> build f (extendCtx name q v Nothing ctx) rest)
     in
-    buildCtx (List.reverse elabCtx) emptyCtx
+    build fuel emptyCtx (List.reverse entries)
+
+
+convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
+convertInCtx env elabCtx t1 t2 =
+    contextFromTerms defaultFuel env elabCtx
         |> Result.andThen
-            (\ctx ->
-                eval env ctx.envVals t1
+            (\( ctx, remaining ) ->
+                evalWithFuel remaining env ctx.envVals t1
                     |> Result.andThen
-                        (\v1 ->
-                            eval env ctx.envVals t2
-                                |> Result.andThen (\v2 -> convertNoIrrel defaultFuel env ctx v1 v2)
+                        (\( v1, f1 ) ->
+                            evalWithFuel f1 env ctx.envVals t2
+                                |> Result.andThen (\( v2, f2 ) -> convertNoIrrel f2 env ctx v1 v2)
                         )
+            )
+
+
+{-| Normalize an open term using the very same context, weak-head reduction
+and quotation as conversion. The caller supplies the reduction budget.
+-}
+normalizeInCtx : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Result KernelError Term
+normalizeInCtx fuel env entries term =
+    contextFromTerms fuel env entries
+        |> Result.andThen
+            (\( ctx, remaining ) ->
+                evalWithFuel remaining env ctx.envVals term
+                    |> Result.andThen (\( v, f ) -> quote UnfoldDefinitions f env ctx v)
             )
 
 
@@ -2256,30 +2272,32 @@ convertNoIrrel fuel env ctx v1 v2 =
         Err OutOfFuel
 
     else
-        case ( v1, v2 ) of
-            ( VNeutral n1, VNeutral n2 ) ->
-                case convertNeutralFast (fuel - 1) env ctx n1 n2 of
-                    Ok () ->
-                        Ok ()
-
-                    Err OutOfFuel ->
-                        Err OutOfFuel
-
-                    Err _ ->
-                        whnfIn (fuel - 1) env ctx v1
-                            |> Result.andThen
-                                (\( w1, f1 ) ->
-                                    whnfIn f1 env ctx v2
-                                        |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
-                                )
-
-            _ ->
+        let
+            compareHeads () =
                 whnfIn (fuel - 1) env ctx v1
                     |> Result.andThen
                         (\( w1, f1 ) ->
                             whnfIn f1 env ctx v2
                                 |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
                         )
+        in
+        case ( v1, v2 ) of
+            ( VNeutral n1, VNeutral n2 ) ->
+                case convertNeutralFast (fuel - 1) env ctx n1 n2 of
+                    Ok () ->
+                        Ok ()
+
+                    Err (TypeMismatch _) ->
+                        compareHeads ()
+
+                    Err (QuantityMismatch _) ->
+                        compareHeads ()
+
+                    Err err ->
+                        Err err
+
+            _ ->
+                compareHeads ()
 
 
 convertWhnf : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Result KernelError ()
@@ -2424,23 +2442,17 @@ convertNeutralFast fuel ((VerifiedEnv envData) as env) ctx n1 n2 =
                 convertNeutralFast (fuel - 1) env ctx f1 f2
                     |> Result.andThen
                         (\() ->
-                            case inferNeutral env ctx f1 of
-                                Err OutOfFuel ->
-                                    Err OutOfFuel
+                            inferNeutral (fuel - 1) env ctx f1
+                                |> Result.andThen (\( fnTy, remaining ) -> whnfIn remaining env ctx fnTy)
+                                |> Result.andThen
+                                    (\( fnTy, remaining ) ->
+                                        case fnTy of
+                                            VPi _ _ dom _ ->
+                                                convert remaining env ctx dom a1 a2
 
-                                Ok fnTy ->
-                                    case whnfIn (fuel - 1) env ctx fnTy of
-                                        Err OutOfFuel ->
-                                            Err OutOfFuel
-
-                                        Ok ( VPi _ _ dom _, fNext ) ->
-                                            convert fNext env ctx dom a1 a2
-
-                                        _ ->
-                                            convertNoIrrel (fuel - 1) env ctx a1 a2
-
-                                Err _ ->
-                                    convertNoIrrel (fuel - 1) env ctx a1 a2
+                                            _ ->
+                                                Err (ExpectedPi "neutral application on non-Pi")
+                                    )
                         )
 
             ( NRec r1, NRec r2 ) ->
@@ -2735,7 +2747,7 @@ inferIn env ctx mode term =
                                 Ok ( entry.ty, emptyUsage )
 
         Global name ->
-            inferGlobal env name |> Result.map (\ty -> ( ty, emptyUsage ))
+            inferGlobal defaultFuel env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
 
         Sort l ->
             validateLevel l
@@ -2792,7 +2804,7 @@ inferIn env ctx mode term =
                                                 checkedUsage
                                                     |> Result.andThen
                                                         (\finalUsage ->
-                                                            quote defaultFuel env nextCtx.depth bodyTy
+                                                            quote PreserveGlobals defaultFuel env nextCtx bodyTy
                                                                 |> Result.map (\quoted -> ( VPi q name tyVal (Closure ctx.envVals quoted), finalUsage ))
                                                         )
                                             )
@@ -3194,33 +3206,33 @@ inferSort env ctx term =
             )
 
 
-inferGlobal : VerifiedEnv -> String -> Result KernelError Value
-inferGlobal ((VerifiedEnv envData) as env) name =
+inferGlobal : Int -> VerifiedEnv -> String -> Result KernelError ( Value, Int )
+inferGlobal fuel ((VerifiedEnv envData) as env) name =
     case Dict.get name envData.defs of
         Just def ->
-            eval env [] def.ty
+            evalWithFuel fuel env [] def.ty
 
         Nothing ->
             case Dict.get name envData.theorems of
                 Just thmTy ->
-                    eval env [] thmTy
+                    evalWithFuel fuel env [] thmTy
 
                 Nothing ->
                     case Dict.get name envData.inductives of
                         Just checkedInd ->
-                            eval env [] (inductiveTypeTerm checkedInd.decl)
+                            evalWithFuel fuel env [] (inductiveTypeTerm checkedInd.decl)
 
                         Nothing ->
                             case Dict.get name envData.opaques of
                                 Just opq ->
-                                    eval env [] (wrapPis opq.params (Sort opq.resultLevel))
+                                    evalWithFuel fuel env [] (wrapPis opq.params (Sort opq.resultLevel))
 
                                 Nothing ->
                                     case Dict.get name envData.ctors of
                                         Just ctorInfo ->
                                             case Dict.get ctorInfo.indName envData.inductives of
                                                 Just checkedInd ->
-                                                    eval env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
+                                                    evalWithFuel fuel env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
 
                                                 Nothing ->
                                                     Err (UnknownGlobal ctorInfo.indName)
@@ -3229,48 +3241,52 @@ inferGlobal ((VerifiedEnv envData) as env) name =
                                             Err (UnknownGlobal name)
 
 
-inferNeutral : VerifiedEnv -> Ctx -> Neutral -> Result KernelError Value
-inferNeutral env ctx neu =
-    case neu of
-        NVar lvl ->
-            let
-                idx =
-                    ctx.depth - lvl - 1
-            in
-            case listGet idx ctx.entries of
-                Just entry ->
-                    Ok entry.ty
+{-| A stuck application can still have a dependent result type. Keep both
+the open environment and the remaining fuel while finding its domain.
+-}
+inferNeutral : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
+inferNeutral fuel env ctx neu =
+    if fuel <= 0 then
+        Err OutOfFuel
 
-                Nothing ->
-                    Err (UnboundVar idx)
+    else
+        case neu of
+            NVar lvl ->
+                let
+                    idx =
+                        ctx.depth - lvl - 1
+                in
+                case listGet idx ctx.entries of
+                    Just entry ->
+                        Ok ( entry.ty, fuel )
 
-        NGlobal name ->
-            inferGlobal env name
+                    Nothing ->
+                        Err (UnboundVar idx)
 
-        NApp fn arg ->
-            inferNeutral env ctx fn
-                |> Result.andThen
-                    (\fnTy ->
-                        whnf defaultFuel env fnTy
-                            |> Result.andThen
-                                (\( fnTyW, f1 ) ->
-                                    case fnTyW of
-                                        VPi _ _ _ cod ->
-                                            evalClosure f1 env cod arg |> Result.map Tuple.first
+            NGlobal name ->
+                inferGlobal fuel env name
 
-                                        _ ->
-                                            Err (ExpectedPi "neutral application on non-Pi")
-                                )
-                    )
+            NApp fn arg ->
+                inferNeutral (fuel - 1) env ctx fn
+                    |> Result.andThen (\( fnTy, f1 ) -> whnfIn f1 env ctx fnTy)
+                    |> Result.andThen
+                        (\( fnTy, f2 ) ->
+                            case fnTy of
+                                VPi _ _ _ cod ->
+                                    evalClosure f2 env cod arg
 
-        NRec r ->
-            vAppMany defaultFuel env r.motive (r.indices ++ [ VNeutral r.major ]) |> Result.map Tuple.first
+                                _ ->
+                                    Err (ExpectedPi "neutral application on non-Pi")
+                        )
 
-        NQuotLift ql ->
-            Ok ql.b
+            NRec r ->
+                vAppMany (fuel - 1) env r.motive (r.indices ++ [ VNeutral r.major ])
 
-        NQuotSound qs ->
-            Ok (VInd "Eq" [ VQuotType qs.a qs.r, VQuotMk qs.a qs.r qs.x, VQuotMk qs.a qs.r qs.y ])
+            NQuotLift ql ->
+                Ok ( ql.b, fuel )
+
+            NQuotSound qs ->
+                Ok ( VInd "Eq" [ VQuotType qs.a qs.r, VQuotMk qs.a qs.r qs.x, VQuotMk qs.a qs.r qs.y ], fuel )
 
 
 inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError ( Value, LinearUsage )
@@ -4112,65 +4128,81 @@ termUsesQuotient qUsers term =
 -- ====== QUOTATION & DE BRUIJN UTILITIES ======
 
 
-quote : Int -> VerifiedEnv -> Int -> Value -> Result KernelError Term
-quote fuel env depth val =
+type QuoteMode
+    = PreserveGlobals
+    | UnfoldDefinitions
+
+
+quote : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Term
+quote mode fuel env ctx val =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
-        case val of
-            VSort l ->
-                Ok (Sort l)
+        case mode of
+            PreserveGlobals ->
+                quoteHead mode fuel env ctx val
 
-            VPi q name dom cod ->
-                quote (fuel - 1) env depth dom
-                    |> Result.andThen
-                        (\qDom ->
-                            evalClosure (fuel - 1) env cod (VNeutral (NVar depth))
-                                |> Result.andThen
-                                    (\( cVal, f1 ) ->
-                                        quote f1 env (depth + 1) cVal
-                                            |> Result.map (\qCod -> Pi q name qDom qCod)
-                                    )
-                        )
-
-            VLam q name ty cl ->
-                quote (fuel - 1) env depth ty
-                    |> Result.andThen
-                        (\qTy ->
-                            evalClosure (fuel - 1) env cl (VNeutral (NVar depth))
-                                |> Result.andThen
-                                    (\( bVal, f1 ) ->
-                                        quote f1 env (depth + 1) bVal
-                                            |> Result.map (\qBody -> Lam q name qTy qBody)
-                                    )
-                        )
-
-            VInd name args ->
-                quoteList (fuel - 1) env depth args
-                    |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
-
-            VCtor name args ->
-                quoteList (fuel - 1) env depth args
-                    |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
-
-            VQuotType a r ->
-                Result.map2 QuotType
-                    (quote (fuel - 1) env depth a)
-                    (quote (fuel - 1) env depth r)
-
-            VQuotMk a r x ->
-                Result.map3 QuotMk
-                    (quote (fuel - 1) env depth a)
-                    (quote (fuel - 1) env depth r)
-                    (quote (fuel - 1) env depth x)
-
-            VNeutral neu ->
-                quoteNeutral (fuel - 1) env depth neu
+            UnfoldDefinitions ->
+                whnfIn fuel env ctx val
+                    |> Result.andThen (\( w, remaining ) -> quoteHead mode remaining env ctx w)
 
 
-quoteList : Int -> VerifiedEnv -> Int -> List Value -> Result KernelError (List Term)
-quoteList fuel env depth vals =
+quoteHead : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Term
+quoteHead mode fuel env ctx val =
+    case val of
+        VSort l ->
+            Ok (Sort l)
+
+        VPi q name dom cod ->
+            quote mode (fuel - 1) env ctx dom
+                |> Result.andThen
+                    (\qDom ->
+                        evalClosure (fuel - 1) env cod (VNeutral (NVar ctx.depth))
+                            |> Result.andThen
+                                (\( cVal, f1 ) ->
+                                    quote mode f1 env (extendCtx name q dom Nothing ctx) cVal
+                                        |> Result.map (\qCod -> Pi q name qDom qCod)
+                                )
+                    )
+
+        VLam q name ty cl ->
+            quote mode (fuel - 1) env ctx ty
+                |> Result.andThen
+                    (\qTy ->
+                        evalClosure (fuel - 1) env cl (VNeutral (NVar ctx.depth))
+                            |> Result.andThen
+                                (\( bVal, f1 ) ->
+                                    quote mode f1 env (extendCtx name q ty Nothing ctx) bVal
+                                        |> Result.map (\qBody -> Lam q name qTy qBody)
+                                )
+                    )
+
+        VInd name args ->
+            quoteList mode (fuel - 1) env ctx args
+                |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+
+        VCtor name args ->
+            quoteList mode (fuel - 1) env ctx args
+                |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+
+        VQuotType a r ->
+            Result.map2 QuotType
+                (quote mode (fuel - 1) env ctx a)
+                (quote mode (fuel - 1) env ctx r)
+
+        VQuotMk a r x ->
+            Result.map3 QuotMk
+                (quote mode (fuel - 1) env ctx a)
+                (quote mode (fuel - 1) env ctx r)
+                (quote mode (fuel - 1) env ctx x)
+
+        VNeutral neu ->
+            quoteNeutral mode (fuel - 1) env ctx neu
+
+
+quoteList : QuoteMode -> Int -> VerifiedEnv -> Ctx -> List Value -> Result KernelError (List Term)
+quoteList mode fuel env ctx vals =
     let
         go vs acc =
             case vs of
@@ -4178,44 +4210,48 @@ quoteList fuel env depth vals =
                     Ok (List.reverse acc)
 
                 v :: rest ->
-                    quote fuel env depth v
+                    quote mode fuel env ctx v
                         |> Result.andThen (\qt -> go rest (qt :: acc))
     in
     go vals []
 
 
-quoteNeutral : Int -> VerifiedEnv -> Int -> Neutral -> Result KernelError Term
-quoteNeutral fuel env depth neu =
+quoteNeutral : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError Term
+quoteNeutral mode fuel env ctx neu =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
         case neu of
             NVar lvl ->
-                Ok (Var (depth - lvl - 1))
+                if lvl < 0 || lvl >= ctx.depth then
+                    Err (UnboundVar (ctx.depth - lvl - 1))
+
+                else
+                    Ok (Var (ctx.depth - lvl - 1))
 
             NGlobal name ->
                 Ok (Global name)
 
             NApp fn arg ->
                 Result.map2 App
-                    (quoteNeutral (fuel - 1) env depth fn)
-                    (quote (fuel - 1) env depth arg)
+                    (quoteNeutral mode (fuel - 1) env ctx fn)
+                    (quote mode (fuel - 1) env ctx arg)
 
             NRec r ->
-                quoteList (fuel - 1) env depth r.params
+                quoteList mode (fuel - 1) env ctx r.params
                     |> Result.andThen
                         (\qParams ->
-                            quote (fuel - 1) env depth r.motive
+                            quote mode (fuel - 1) env ctx r.motive
                                 |> Result.andThen
                                     (\qMotive ->
-                                        quoteList (fuel - 1) env depth r.minors
+                                        quoteList mode (fuel - 1) env ctx r.minors
                                             |> Result.andThen
                                                 (\qMinors ->
-                                                    quoteList (fuel - 1) env depth r.indices
+                                                    quoteList mode (fuel - 1) env ctx r.indices
                                                         |> Result.andThen
                                                             (\qIndices ->
-                                                                quoteNeutral (fuel - 1) env depth r.major
+                                                                quoteNeutral mode (fuel - 1) env ctx r.major
                                                                     |> Result.map
                                                                         (\qMajor ->
                                                                             Rec
@@ -4234,22 +4270,22 @@ quoteNeutral fuel env depth neu =
                         )
 
             NQuotLift ql ->
-                quote (fuel - 1) env depth ql.a
+                quote mode (fuel - 1) env ctx ql.a
                     |> Result.andThen
                         (\qa ->
-                            quote (fuel - 1) env depth ql.r
+                            quote mode (fuel - 1) env ctx ql.r
                                 |> Result.andThen
                                     (\qr ->
-                                        quote (fuel - 1) env depth ql.b
+                                        quote mode (fuel - 1) env ctx ql.b
                                             |> Result.andThen
                                                 (\qb ->
-                                                    quote (fuel - 1) env depth ql.f
+                                                    quote mode (fuel - 1) env ctx ql.f
                                                         |> Result.andThen
                                                             (\qf ->
-                                                                quote (fuel - 1) env depth ql.h
+                                                                quote mode (fuel - 1) env ctx ql.h
                                                                     |> Result.andThen
                                                                         (\qh ->
-                                                                            quoteNeutral (fuel - 1) env depth ql.q
+                                                                            quoteNeutral mode (fuel - 1) env ctx ql.q
                                                                                 |> Result.map (\qq -> QuotLift qa qr qb qf qh qq)
                                                                         )
                                                             )
@@ -4258,19 +4294,19 @@ quoteNeutral fuel env depth neu =
                         )
 
             NQuotSound qs ->
-                quote (fuel - 1) env depth qs.a
+                quote mode (fuel - 1) env ctx qs.a
                     |> Result.andThen
                         (\qa ->
-                            quote (fuel - 1) env depth qs.r
+                            quote mode (fuel - 1) env ctx qs.r
                                 |> Result.andThen
                                     (\qr ->
-                                        quote (fuel - 1) env depth qs.x
+                                        quote mode (fuel - 1) env ctx qs.x
                                             |> Result.andThen
                                                 (\qx ->
-                                                    quote (fuel - 1) env depth qs.y
+                                                    quote mode (fuel - 1) env ctx qs.y
                                                         |> Result.andThen
                                                             (\qy ->
-                                                                quote (fuel - 1) env depth qs.rxy
+                                                                quote mode (fuel - 1) env ctx qs.rxy
                                                                     |> Result.map (\qrxy -> QuotSound qa qr qx qy qrxy)
                                                             )
                                                 )

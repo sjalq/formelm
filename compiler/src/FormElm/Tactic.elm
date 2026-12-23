@@ -206,15 +206,28 @@ runIntro env ctx goalTy names rest =
 
 runRefl : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runRefl env ctx goalTy =
-    let
-        normGoal =
-            normalizeTerm env ctx goalTy
-    in
+    -- Comparing an explicit equality needs only conversion. Fully
+    -- unfolding both sides first can expand an entire recursive program.
+    case extractEq goalTy of
+        Just _ ->
+            proveReflexive env ctx goalTy
+
+        Nothing ->
+            K.normalizeInCtx K.defaultFuel env ctx goalTy
+                |> Result.mapError K.errorToString
+                |> Result.andThen (proveReflexive env ctx)
+
+
+proveReflexive : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+proveReflexive env ctx normGoal =
     case extractEq normGoal of
         Just ( eqTy, lhs, rhs ) ->
             case K.convertInCtx env ctx lhs rhs of
                 Ok () ->
                     Ok (App (App (Global "Refl") eqTy) lhs)
+
+                Err K.OutOfFuel ->
+                    Err (K.errorToString K.OutOfFuel)
 
                 Err _ ->
                     let
@@ -1860,161 +1873,12 @@ buildCongProof tyA tyB fn x y eqProof =
 -- ====== TERM NORMALIZATION & ABSTRACTION FOR REWRITE ======
 
 
+{-| Normalization for display and tactic search. A tactic may still try
+the original syntax. Only the kernel can accept the resulting proof.
+-}
 normalizeTerm : K.VerifiedEnv -> ElabCtx -> Term -> Term
 normalizeTerm env ctx term =
-    let
-        depth =
-            List.length ctx
-
-        envVals =
-            List.range 0 (depth - 1)
-                |> List.map (\lvl -> K.VNeutral (K.NVar lvl))
-                |> List.reverse
-    in
-    case K.eval env envVals term of
-        Ok val ->
-            quoteNormalized 500 env depth val |> Maybe.withDefault term
-
-        Err _ ->
-            term
-
-
-quoteNormalized : Int -> K.VerifiedEnv -> Int -> K.Value -> Maybe Term
-quoteNormalized fuel env depth val =
-    if fuel <= 0 then
-        Nothing
-
-    else
-        let
-            whnfVal =
-                case K.whnf fuel env val of
-                    Ok ( w, _ ) ->
-                        w
-
-                    Err _ ->
-                        val
-        in
-        case whnfVal of
-            K.VSort l ->
-                Just (Sort l)
-
-            K.VPi q n dom (K.Closure clEnv cod) ->
-                case ( quoteNormalized (fuel - 1) env depth dom, K.eval env (K.VNeutral (K.NVar depth) :: clEnv) cod ) of
-                    ( Just qDom, Ok codVal ) ->
-                        quoteNormalized (fuel - 1) env (depth + 1) codVal
-                            |> Maybe.map (\qCod -> Pi q n qDom qCod)
-
-                    _ ->
-                        Nothing
-
-            K.VLam q n ty (K.Closure clEnv body) ->
-                case ( quoteNormalized (fuel - 1) env depth ty, K.eval env (K.VNeutral (K.NVar depth) :: clEnv) body ) of
-                    ( Just qTy, Ok bodyVal ) ->
-                        quoteNormalized (fuel - 1) env (depth + 1) bodyVal
-                            |> Maybe.map (\qBody -> Lam q n qTy qBody)
-
-                    _ ->
-                        Nothing
-
-            K.VInd name args ->
-                sequenceMaybes (List.map (quoteNormalized (fuel - 1) env depth) args)
-                    |> Maybe.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
-
-            K.VCtor name args ->
-                sequenceMaybes (List.map (quoteNormalized (fuel - 1) env depth) args)
-                    |> Maybe.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
-
-            K.VQuotType a r ->
-                Maybe.map2 QuotType
-                    (quoteNormalized (fuel - 1) env depth a)
-                    (quoteNormalized (fuel - 1) env depth r)
-
-            K.VQuotMk a r x ->
-                Maybe.map3 QuotMk
-                    (quoteNormalized (fuel - 1) env depth a)
-                    (quoteNormalized (fuel - 1) env depth r)
-                    (quoteNormalized (fuel - 1) env depth x)
-
-            K.VNeutral neu ->
-                quoteNeutralNorm (fuel - 1) env depth neu
-
-
-quoteNeutralNorm : Int -> K.VerifiedEnv -> Int -> K.Neutral -> Maybe Term
-quoteNeutralNorm fuel env depth neu =
-    case neu of
-        K.NVar lvl ->
-            Just (Var (depth - lvl - 1))
-
-        K.NGlobal name ->
-            Just (Global name)
-
-        K.NApp fn arg ->
-            Maybe.map2 App
-                (quoteNeutralNorm fuel env depth fn)
-                (quoteNormalized fuel env depth arg)
-
-        K.NRec r ->
-            Maybe.map5
-                (\qParams qMotive qMinors qIndices qMajor ->
-                    Rec
-                        { indName = r.indName
-                        , motiveLevel = r.motiveLevel
-                        , params = qParams
-                        , motive = qMotive
-                        , minors = qMinors
-                        , indices = qIndices
-                        , major = qMajor
-                        }
-                )
-                (sequenceMaybes (List.map (quoteNormalized fuel env depth) r.params))
-                (quoteNormalized fuel env depth r.motive)
-                (sequenceMaybes (List.map (quoteNormalized fuel env depth) r.minors))
-                (sequenceMaybes (List.map (quoteNormalized fuel env depth) r.indices))
-                (quoteNeutralNorm fuel env depth r.major)
-
-        K.NQuotLift ql ->
-            quoteNormalized fuel env depth ql.a
-                |> Maybe.andThen
-                    (\qa ->
-                        quoteNormalized fuel env depth ql.r
-                            |> Maybe.andThen
-                                (\qr ->
-                                    quoteNormalized fuel env depth ql.b
-                                        |> Maybe.andThen
-                                            (\qb ->
-                                                quoteNormalized fuel env depth ql.f
-                                                    |> Maybe.andThen
-                                                        (\qf ->
-                                                            quoteNormalized fuel env depth ql.h
-                                                                |> Maybe.andThen
-                                                                    (\qh ->
-                                                                        quoteNeutralNorm fuel env depth ql.q
-                                                                            |> Maybe.map (\qq -> QuotLift qa qr qb qf qh qq)
-                                                                    )
-                                                        )
-                                            )
-                                )
-                    )
-
-        K.NQuotSound qs ->
-            quoteNormalized fuel env depth qs.a
-                |> Maybe.andThen
-                    (\qa ->
-                        quoteNormalized fuel env depth qs.r
-                            |> Maybe.andThen
-                                (\qr ->
-                                    quoteNormalized fuel env depth qs.x
-                                        |> Maybe.andThen
-                                            (\qx ->
-                                                quoteNormalized fuel env depth qs.y
-                                                    |> Maybe.andThen
-                                                        (\qy ->
-                                                            quoteNormalized fuel env depth qs.rxy
-                                                                |> Maybe.map (\qrxy -> QuotSound qa qr qx qy qrxy)
-                                                        )
-                                            )
-                                )
-                    )
+    K.normalizeInCtx K.defaultFuel env ctx term |> Result.withDefault term
 
 
 abstractTerm : Term -> Int -> Term -> Term

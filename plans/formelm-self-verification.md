@@ -247,6 +247,15 @@ frontend configuration was available for this run. The current strict flag
 checks the supplied inputs. Project discovery and the representation
 correspondence proofs remain separate obligations.
 
+The next kernel pass fixed C012. Neutral inference consumes the supplied
+fuel and keeps the local context when it reduces a type. Tactic search and
+the kernel share open quotation. Search may still try an unnormalized term
+after a failed simplification. The kernel must check the final proof.
+Seven new tests include capture, exhaustion, malformed neutrals and a
+property over open terms. All 60 Elm tests and the compiler, queue and
+Multiverse proofs passed. This does not establish a global cost bound or
+a proof of normalization.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
