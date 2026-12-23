@@ -31,8 +31,11 @@ module FormElm.CoreRules exposing
     , shiftIdx
     , shiftWith
     , uImax
+    , uImaxWith
     , uLeq
+    , uLeqWith
     , uSucc
+    , uSuccWith
     , usageSet
     )
 
@@ -57,9 +60,9 @@ type Nat
     | Succ Nat
 
 
-type ULevel
+type ULevel n
     = UProp
-    | UType Nat
+    | UType n
 
 
 natMax : Nat -> Nat -> Nat
@@ -95,8 +98,13 @@ natLeq a b =
 {-| Lean / FormElm `imax` rule for dependent `Pi` types:
 `imax u Prop == Prop` (impredicative Prop), otherwise `Type (max u v)`.
 -}
-uImax : ULevel -> ULevel -> ULevel
-uImax u v =
+uImax : ULevel Nat -> ULevel Nat -> ULevel Nat
+uImax =
+    uImaxWith natMax
+
+
+uImaxWith : (n -> n -> n) -> ULevel n -> ULevel n -> ULevel n
+uImaxWith maximum u v =
     case v of
         UProp ->
             UProp
@@ -107,21 +115,31 @@ uImax u v =
                     UType vn
 
                 UType un ->
-                    UType (natMax un vn)
+                    UType (maximum un vn)
 
 
-uSucc : ULevel -> ULevel
-uSucc lvl =
+uSucc : ULevel Nat -> ULevel Nat
+uSucc =
+    uSuccWith Zero Succ
+
+
+uSuccWith : n -> (n -> n) -> ULevel n -> ULevel n
+uSuccWith zero successor lvl =
     case lvl of
         UProp ->
-            UType Zero
+            UType zero
 
         UType n ->
-            UType (Succ n)
+            UType (successor n)
 
 
-uLeq : ULevel -> ULevel -> Bool
-uLeq a b =
+uLeq : ULevel Nat -> ULevel Nat -> Bool
+uLeq =
+    uLeqWith natLeq
+
+
+uLeqWith : (n -> n -> Bool) -> ULevel n -> ULevel n -> Bool
+uLeqWith leq a b =
     case a of
         UProp ->
             True
@@ -132,7 +150,7 @@ uLeq a b =
                     False
 
                 UType bn ->
-                    natLeq an bn
+                    leq an bn
 
 
 

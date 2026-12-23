@@ -359,6 +359,15 @@ mutations that discard the shift delta, reverse the cutoff test and return
 the wrong binder. Integer operations, the mapping from levels to indices
 and the whole-term traversal still need correspondence proofs.
 
+Universe operations use a single representation-polymorphic `ULevel n`.
+The kernel instantiates it at `Int`, the inductive proofs at `Nat`. It no
+longer builds unary naturals for any level. Eight earlier statements now
+specialize the type to `ULevel Nat` and eight new statements quantify over
+the representation and its operations. The CLI checked 95 theorems, all
+replayed. All 88 Elm and 64 CLI tests passed, including mixed comparisons
+at 999999 and three changed implementations. Surface level syntax and
+universe-polymorphic equality remain separate tasks.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

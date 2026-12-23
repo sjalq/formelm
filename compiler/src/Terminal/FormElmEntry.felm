@@ -10,6 +10,7 @@ All proofs erase to 0 bytes in compiled output.
 import FormElm.CoreRules
     exposing
         ( CheckMode(..)
+        , Nat
         , Qty(..)
         , ULevel(..)
         , UseStatus(..)
@@ -42,7 +43,7 @@ theorem compilerPropLargeElimBlocked : allowLargeElimRule True False False == Fa
         refl
 
 
-theorem compilerPropImpredicative : (u : ULevel) -> uImax u UProp == UProp =
+theorem compilerPropImpredicative : (u : ULevel Nat) -> uImax u UProp == UProp =
     by
         intro u
         refl

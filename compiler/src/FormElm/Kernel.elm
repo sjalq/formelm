@@ -456,85 +456,39 @@ fromRuleMode m =
             Erased
 
 
-toRuleNat : Int -> Rules.Nat
-toRuleNat n =
-    if n <= 0 then
-        Rules.Zero
-
-    else
-        Rules.Succ (toRuleNat (n - 1))
-
-
-fromRuleNat : Rules.Nat -> Int
-fromRuleNat n =
-    case n of
-        Rules.Zero ->
-            0
-
-        Rules.Succ k ->
-            1 + fromRuleNat k
-
-
-toRuleLevel : Level -> Rules.ULevel
-toRuleLevel l =
-    case l of
+toRuleLevel : Level -> Rules.ULevel Int
+toRuleLevel level =
+    case level of
         LProp ->
             Rules.UProp
 
         LType n ->
-            Rules.UType (toRuleNat n)
+            Rules.UType n
 
 
-fromRuleLevel : Rules.ULevel -> Level
-fromRuleLevel l =
-    case l of
+fromRuleLevel : Rules.ULevel Int -> Level
+fromRuleLevel level =
+    case level of
         Rules.UProp ->
             LProp
 
         Rules.UType n ->
-            LType (fromRuleNat n)
+            LType n
 
 
 imax : Level -> Level -> Level
 imax u v =
-    case ( u, v ) of
-        ( LType un, LType vn ) ->
-            if un <= 64 && vn <= 64 then
-                fromRuleLevel (Rules.uImax (toRuleLevel u) (toRuleLevel v))
-
-            else
-                LType (max un vn)
-
-        _ ->
-            fromRuleLevel (Rules.uImax (toRuleLevel u) (toRuleLevel v))
+    Rules.uImaxWith max (toRuleLevel u) (toRuleLevel v) |> fromRuleLevel
 
 
 levelSucc : Level -> Level
-levelSucc l =
-    case l of
-        LProp ->
-            fromRuleLevel (Rules.uSucc Rules.UProp)
-
-        LType n ->
-            if n <= 64 then
-                fromRuleLevel (Rules.uSucc (toRuleLevel l))
-
-            else
-                LType (n + 1)
+levelSucc level =
+    Rules.uSuccWith 0 ((+) 1) (toRuleLevel level) |> fromRuleLevel
 
 
 levelLeq : Level -> Level -> Bool
 levelLeq a b =
-    case ( a, b ) of
-        ( LType x, LType y ) ->
-            if x <= 64 && y <= 64 then
-                Rules.uLeq (toRuleLevel a) (toRuleLevel b)
-
-            else
-                x <= y
-
-        _ ->
-            Rules.uLeq (toRuleLevel a) (toRuleLevel b)
+    Rules.uLeqWith (<=) (toRuleLevel a) (toRuleLevel b)
 
 
 levelToString : Level -> String

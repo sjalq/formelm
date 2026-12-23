@@ -3,10 +3,10 @@
   "prelude": ["Platform.Sub","Platform.Cmd","Platform","Tuple","Char","String","Result","Maybe","List","Debug","Basics"],
   "sources": {
     "FormElm.CoreRules": {
-      "sourceSha256": "77a0d4e3d557f7e63124ba01f599ee8e6ed9dbd79b0b7a33c1a43bb8ad999c84",
-      "coreSha256": "b073a2601fdb89f80d1c29a11ee5915a09bc03ced59c58ba2b4628adcbb69a69",
+      "sourceSha256": "6ec38773a9f41b9bd8a133837418f80a83984615ad82abe4fbb30aa44baaea2a",
+      "coreSha256": "bcde65852c87286229c4310c48093b7534c09e63b2bf42759fd3293f7aa727c8",
       "file": "src/FormElm/CoreRules.elm",
-      "certified": ["CheckMode","Nat","Polarity","Qty","ULevel","Usage","UseStatus","allowLargeElimRule","argCheckMode","canUseVar","combineBranch","combineSeq","composePolarity","ctxDepth","ctxExtend","ctxLookup","ctxLookupWith","dischargeLin","dischargeUsage","finishLambda","flipPolarity","isStrictlyPositive","mergeAlternatives","mergeSequence","natAdd","natLeq","natMax","predecessor","resolveIndex","shiftIdx","shiftWith","uImax","uLeq","uSucc","usageSet"]
+      "certified": ["CheckMode","Nat","Polarity","Qty","ULevel","Usage","UseStatus","allowLargeElimRule","argCheckMode","canUseVar","combineBranch","combineSeq","composePolarity","ctxDepth","ctxExtend","ctxLookup","ctxLookupWith","dischargeLin","dischargeUsage","finishLambda","flipPolarity","isStrictlyPositive","mergeAlternatives","mergeSequence","natAdd","natLeq","natMax","predecessor","resolveIndex","shiftIdx","shiftWith","uImax","uImaxWith","uLeq","uLeqWith","uSucc","uSuccWith","usageSet"]
     }
   },
   "suites": {
@@ -127,14 +127,22 @@
         ["natLeqRefl",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",0],0]],"True"]]],
         ["natLeqSuccRight",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",1],0]],"True"],["app",["app",["app","Eq","Bool"],["app",["app","natLeq",2],["app","Succ",1]]],"True"]]]]],
         ["natLeqMaxRight",["pi","many","Nat",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",0],["app",["app","natMax",1],0]]],"True"]]]],
-        ["uLeqPropBottom",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq","UProp"],0]],"True"]]],
-        ["uLeqRefl",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],0]],"True"]]],
-        ["uImaxPropRight",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax",0],"UProp"]],"UProp"]]],
-        ["uImaxPropLeft",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax","UProp"],0]],0]]],
-        ["uImaxIdempotent",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax",0],0]],0]]],
-        ["uImaxUpperRight",["pi","many","ULevel",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],["app",["app","uImax",1],0]]],"True"]]]],
-        ["uSuccNeverProp",["pi","many","ULevel",["pi","many",["app",["app",["app","Eq","ULevel"],["app","uSucc",0]],"UProp"],"Empty"]]],
-        ["uTypeNeverLeqProp",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",["app","UType",0]],"UProp"]],"False"]]]
+        ["uLeqPropBottom",["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq","Bool"],["app",["app","uLeq",["app","UProp","Nat"]],0]],"True"]]],
+        ["uLeqRefl",["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],0]],"True"]]],
+        ["uImaxPropRight",["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq",["app","ULevel","Nat"]],["app",["app","uImax",0],["app","UProp","Nat"]]],["app","UProp","Nat"]]]],
+        ["uImaxPropLeft",["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq",["app","ULevel","Nat"]],["app",["app","uImax",["app","UProp","Nat"]],0]],0]]],
+        ["uImaxIdempotent",["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq",["app","ULevel","Nat"]],["app",["app","uImax",0],0]],0]]],
+        ["uImaxUpperRight",["pi","many",["app","ULevel","Nat"],["pi","many",["app","ULevel","Nat"],["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],["app",["app","uImax",1],0]]],"True"]]]],
+        ["uSuccNeverProp",["pi","many",["app","ULevel","Nat"],["pi","many",["app",["app",["app","Eq",["app","ULevel","Nat"]],["app","uSucc",0]],["app","UProp","Nat"]],"Empty"]]],
+        ["uTypeNeverLeqProp",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",["app",["app","UType","Nat"],0]],["app","UProp","Nat"]]],"False"]]],
+        ["propResultIgnoresDomain",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,2]],["pi","many",["app","ULevel",1],["app",["app",["app","Eq",["app","ULevel",2]],["app",["app",["app",["app","uImaxWith",2],1],0],["app","UProp",2]]],["app","UProp",2]]]]]],
+        ["propDomainLeavesResult",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,2]],["pi","many",["app","ULevel",1],["app",["app",["app","Eq",["app","ULevel",2]],["app",["app",["app",["app","uImaxWith",2],1],["app","UProp",2]],0]],0]]]]],
+        ["typeLevelsTakeMaximum",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,2]],["pi","many",1,["pi","many",2,["app",["app",["app","Eq",["app","ULevel",3]],["app",["app",["app",["app","uImaxWith",3],2],["app",["app","UType",3],1]],["app",["app","UType",3],0]]],["app",["app","UType",3],["app",["app",2,1],0]]]]]]]],
+        ["propHasBottomType",["pi",0,["sort",0],["pi","many",0,["pi","many",["pi","many",1,2],["app",["app",["app","Eq",["app","ULevel",2]],["app",["app",["app",["app","uSuccWith",2],1],0],["app","UProp",2]]],["app",["app","UType",2],1]]]]]],
+        ["typeHasSuccessor",["pi",0,["sort",0],["pi","many",0,["pi","many",["pi","many",1,2],["pi","many",2,["app",["app",["app","Eq",["app","ULevel",3]],["app",["app",["app",["app","uSuccWith",3],2],1],["app",["app","UType",3],0]]],["app",["app","UType",3],["app",1,0]]]]]]]],
+        ["typesStayAboveProp",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",1,["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","uLeqWith",2],1],["app",["app","UType",2],0]],["app","UProp",2]]],"False"]]]]],
+        ["comparisonPreservesOrder",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",1,["pi","many",2,["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","uLeqWith",3],2],["app",["app","UType",3],1]],["app",["app","UType",3],0]]],["app",["app",2,1],0]]]]]]],
+        ["resultBelowMaximum",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",["pi","many",1,["pi","many",2,3]],["pi","many",["pi","many",2,["app",["app",["app","Eq","Bool"],["app",["app",2,0],0]],"True"]],["pi","many",["pi","many",3,["pi","many",4,["app",["app",["app","Eq","Bool"],["app",["app",4,0],["app",["app",3,1],0]]],"True"]]],["pi","many",["app","ULevel",4],["pi","many",["app","ULevel",5],["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","uLeqWith",6],5],0],["app",["app",["app",["app","uImaxWith",6],4],1],0]]],"True"]]]]]]]]]
       ]
     }
   }

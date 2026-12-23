@@ -155,11 +155,12 @@ runInCtx env ctx goalTy tactics =
                     runInjection env ctx goalTy hypName newNames rest
 
                 TCong sFn ->
-                    Elab.elabTerm env ctx sFn
-                        |> Result.andThen
-                            (\cFn ->
-                                case extractEq (normalizeTerm env ctx goalTy) of
-                                    Just ( eqTy, App _ x, App _ y ) ->
+                    case extractEq (normalizeTerm env ctx goalTy) of
+                        Just ( eqTy, App fn x, App _ y ) ->
+                            Elab.inferCoreInElabCtx env ctx fn
+                                |> Result.andThen (\fnTy -> Elab.elabTermWithExpected env ctx (Just fnTy) sFn)
+                                |> Result.andThen
+                                    (\cFn ->
                                         Elab.inferCoreInElabCtx env ctx x
                                             |> Result.andThen
                                                 (\xTy ->
@@ -168,15 +169,12 @@ runInCtx env ctx goalTy tactics =
                                                             App (App (App (Global "Eq") xTy) x) y
                                                     in
                                                     runInCtx env ctx subGoal rest
-                                                        |> Result.map
-                                                            (\eqProof ->
-                                                                buildCongProof xTy eqTy cFn x y eqProof
-                                                            )
+                                                        |> Result.map (buildCongProof xTy eqTy cFn x y)
                                                 )
+                                    )
 
-                                    _ ->
-                                        Err "cong requires goal of form Eq (f x) (f y)"
-                            )
+                        _ ->
+                            Err "cong requires goal of form Eq (f x) (f y)"
 
 
 runIntro : K.VerifiedEnv -> ElabCtx -> Term -> List String -> List Tactic -> Result String Term

@@ -34,3 +34,7 @@ mutation("ScopedTermGadtProofs", "shiftIdx =\n    shiftWith natLeq natAdd",
   "shiftIdx cutoff delta index =\n    shiftWith natLeq natAdd cutoff Zero index", "shiftOne");
 mutation("ScopedTermGadtProofs", "if leq cutoff index then", "if leq index cutoff then", "shiftFromCutoff");
 mutation("ScopedTermGadtProofs", "found x", "outer index", "substituteBoundVariable");
+
+mutation("UniverseProofs", "UType (maximum un vn)", "UType un", "typeLevelsTakeMaximum");
+mutation("UniverseProofs", "UType (successor n)", "UType n", "typeHasSuccessor");
+mutation("UniverseProofs", "leq an bn", "leq bn an", "comparisonPreservesOrder");

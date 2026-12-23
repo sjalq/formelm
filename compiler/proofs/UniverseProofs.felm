@@ -15,8 +15,11 @@ import FormElm.CoreRules
         , natLeq
         , natMax
         , uImax
+        , uImaxWith
         , uLeq
+        , uLeqWith
         , uSucc
+        , uSuccWith
         )
 
 
@@ -124,13 +127,13 @@ theorem natLeqMaxRight : (a : Nat) -> (b : Nat) -> natLeq b (natMax a b) == True
 -- 2. Universe Hierarchy Laws (`ULevel`, `uImax`, `uSucc`, `uLeq`)
 
 
-theorem uLeqPropBottom : (l : ULevel) -> uLeq UProp l == True =
+theorem uLeqPropBottom : (l : ULevel Nat) -> uLeq UProp l == True =
     by
         intro l
         refl
 
 
-theorem uLeqRefl : (l : ULevel) -> uLeq l l == True =
+theorem uLeqRefl : (l : ULevel Nat) -> uLeq l l == True =
     by
         intro l
         cases l
@@ -138,13 +141,13 @@ theorem uLeqRefl : (l : ULevel) -> uLeq l l == True =
         case UType n -> exact (natLeqRefl n)
 
 
-theorem uImaxPropRight : (u : ULevel) -> uImax u UProp == UProp =
+theorem uImaxPropRight : (u : ULevel Nat) -> uImax u UProp == UProp =
     by
         intro u
         refl
 
 
-theorem uImaxPropLeft : (v : ULevel) -> uImax UProp v == v =
+theorem uImaxPropLeft : (v : ULevel Nat) -> uImax UProp v == v =
     by
         intro v
         cases v
@@ -152,7 +155,7 @@ theorem uImaxPropLeft : (v : ULevel) -> uImax UProp v == v =
         case UType n -> refl
 
 
-theorem uImaxIdempotent : (u : ULevel) -> uImax u u == u =
+theorem uImaxIdempotent : (u : ULevel Nat) -> uImax u u == u =
     by
         intro u
         cases u
@@ -162,7 +165,7 @@ theorem uImaxIdempotent : (u : ULevel) -> uImax u u == u =
             exact (natMaxIdempotent n)
 
 
-theorem uImaxUpperRight : (u : ULevel) -> (v : ULevel) -> uLeq v (uImax u v) == True =
+theorem uImaxUpperRight : (u : ULevel Nat) -> (v : ULevel Nat) -> uLeq v (uImax u v) == True =
     by
         intro u v
         cases v
@@ -173,7 +176,7 @@ theorem uImaxUpperRight : (u : ULevel) -> (v : ULevel) -> uLeq v (uImax u v) == 
             case UType un -> exact (natLeqMaxRight un vn)
 
 
-theorem uSuccNeverProp : (l : ULevel) -> (uSucc l == UProp) -> Empty =
+theorem uSuccNeverProp : (l : ULevel Nat) -> (uSucc l == UProp) -> Empty =
     by
         intro l
         cases l
@@ -185,3 +188,75 @@ theorem uTypeNeverLeqProp : (n : Nat) -> uLeq (UType n) UProp == False =
     by
         intro n
         refl
+
+
+-- Universe operations used by the kernel. The level representation can
+-- change without changing the impredicative sort or the ordering rules.
+
+
+theorem propResultIgnoresDomain :
+    (0 n : Type) -> (maximum : n -> n -> n) -> (domain : ULevel n) ->
+    uImaxWith maximum domain UProp == UProp
+propResultIgnoresDomain maximum domain =
+    by refl
+
+
+theorem propDomainLeavesResult :
+    (0 n : Type) -> (maximum : n -> n -> n) -> (result : ULevel n) ->
+    uImaxWith maximum UProp result == result
+propDomainLeavesResult maximum result =
+    by
+        cases result
+        case UProp -> refl
+        case UType i -> refl
+
+
+theorem typeLevelsTakeMaximum :
+    (0 n : Type) -> (maximum : n -> n -> n) -> (i : n) -> (j : n) ->
+    uImaxWith maximum (UType i) (UType j) == UType (maximum i j)
+typeLevelsTakeMaximum maximum i j =
+    by refl
+
+
+theorem propHasBottomType :
+    (0 n : Type) -> (zero : n) -> (next : n -> n) ->
+    uSuccWith zero next UProp == UType zero
+propHasBottomType zero next =
+    by refl
+
+
+theorem typeHasSuccessor :
+    (0 n : Type) -> (zero : n) -> (next : n -> n) -> (i : n) ->
+    uSuccWith zero next (UType i) == UType (next i)
+typeHasSuccessor zero next i =
+    by refl
+
+
+theorem typesStayAboveProp :
+    (0 n : Type) -> (leq : n -> n -> Bool) -> (i : n) ->
+    uLeqWith leq (UType i) UProp == False
+typesStayAboveProp leq i =
+    by refl
+
+
+theorem comparisonPreservesOrder :
+    (0 n : Type) -> (leq : n -> n -> Bool) -> (i : n) -> (j : n) ->
+    uLeqWith leq (UType i) (UType j) == leq i j
+comparisonPreservesOrder leq i j =
+    by refl
+
+
+theorem resultBelowMaximum :
+    (0 n : Type) -> (leq : n -> n -> Bool) -> (maximum : n -> n -> n) ->
+    (reflexive : (x : n) -> leq x x == True) ->
+    (upper : (x : n) -> (y : n) -> leq y (maximum x y) == True) ->
+    (domain : ULevel n) -> (result : ULevel n) ->
+    uLeqWith leq result (uImaxWith maximum domain result) == True
+resultBelowMaximum leq maximum reflexive upper domain result =
+    by
+        cases result
+        case UProp -> refl
+        case UType i ->
+            cases domain
+            case UProp -> exact (reflexive i)
+            case UType j -> exact (upper j i)
