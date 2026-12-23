@@ -276,7 +276,7 @@ elabAs asType env ctx maybeExpected sterm =
             Err
                 ("Hole ?"
                     ++ holeName
-                    ++ ":\n"
+                    ++ " in a term:\n"
                     ++ formatGoal ctx (Maybe.withDefault (Global "<unknown goal>") maybeExpected)
                 )
 
@@ -1927,18 +1927,22 @@ formatGoal ctx goalTy =
                 (\i ( name, q, ty ) ->
                     let
                         prefix =
-                            if q == QZero then
-                                "  (0 " ++ name ++ " : "
+                            case q of
+                                QZero ->
+                                    "  (0 " ++ name ++ " : "
 
-                            else
-                                "  " ++ name ++ " : "
+                                QOne ->
+                                    "  (1 " ++ name ++ " : "
+
+                                QMany ->
+                                    "  " ++ name ++ " : "
 
                         suffix =
-                            if q == QZero then
-                                ")"
+                            if q == QMany then
+                                ""
 
                             else
-                                ""
+                                ")"
 
                         subCtx =
                             { ctx | locals = List.drop (List.length ctx.locals - i) ctx.locals }
@@ -2025,29 +2029,48 @@ formatHelp ctx term =
             in
             "\\(" ++ n ++ " : " ++ tyStr ++ ") -> " ++ bodyStr
 
-        App ((App (App (Global name) _) lhs) as fn) rhs ->
-            if Sorts.base name == "Eq" then
-                "(" ++ formatCoreTerm ctx lhs ++ " == " ++ formatCoreTerm ctx rhs ++ ")"
+        App _ _ ->
+            let
+                infixTerm op x y =
+                    "(" ++ formatCoreTerm ctx x ++ " " ++ op ++ " " ++ formatCoreTerm ctx y ++ ")"
 
-            else
-                "(" ++ formatCoreTerm ctx fn ++ " " ++ formatCoreTerm ctx rhs ++ ")"
+                apply fn args =
+                    "(" ++ String.join " " (List.map (formatCoreTerm ctx) (fn :: args)) ++ ")"
+            in
+            case K.unrollApp term of
+                ( Global key, [ parameter, x, y ] ) ->
+                    if Sorts.base key == "Eq" then
+                        infixTerm "==" x y
 
-        App (App (Global "And") p) q ->
-            "(" ++ formatCoreTerm ctx p ++ " /\\ " ++ formatCoreTerm ctx q ++ ")"
+                    else if key == Interfaces.sequenceName "append" then
+                        infixTerm "++" x y
 
-        App (App (Global "Or") p) q ->
-            "(" ++ formatCoreTerm ctx p ++ " \\/ " ++ formatCoreTerm ctx q ++ ")"
+                    else if Sorts.base key == "Cons" then
+                        apply (Global key) [ x, y ]
 
-        App ((App (Global key) x) as fn) y ->
-            case Machine.spelling key of
-                Just op ->
-                    "(" ++ formatCoreTerm ctx x ++ " " ++ String.slice 1 -1 op ++ " " ++ formatCoreTerm ctx y ++ ")"
+                    else
+                        apply (Global key) [ parameter, x, y ]
 
-                Nothing ->
-                    "(" ++ formatCoreTerm ctx fn ++ " " ++ formatCoreTerm ctx y ++ ")"
+                ( Global key, [ x, y ] ) ->
+                    case Machine.spelling key of
+                        Just op ->
+                            infixTerm (String.slice 1 -1 op) x y
 
-        App f a ->
-            "(" ++ formatCoreTerm ctx f ++ " " ++ formatCoreTerm ctx a ++ ")"
+                        Nothing ->
+                            if Sorts.base key == "Just" then
+                                apply (Global key) [ y ]
+
+                            else
+                                apply (Global key) [ x, y ]
+
+                ( Global "Nil", [ _ ] ) ->
+                    "[]"
+
+                ( Global "Nothing", [ _ ] ) ->
+                    "Nothing"
+
+                ( fn, args ) ->
+                    apply fn args
 
         Let n _ val body ->
             "let " ++ n ++ " = " ++ formatCoreTerm ctx val ++ " in " ++ formatCoreTerm (extendElabCtx n QMany (Sort (LType 0)) ctx) body

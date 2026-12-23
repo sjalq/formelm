@@ -6,6 +6,7 @@ module FormElm.Parse exposing
     , parseFile
     , parseTermString
     , parseTacticsString
+    , holeSites
     , hasFormElmSyntax
     , errorToString
     )
@@ -644,46 +645,107 @@ processEquation families kind block rest declsAcc erasedAcc thmNames =
 separator or a proof step. Block comments nest as in Elm.
 -}
 stripComments : String -> String
-stripComments input =
+stripComments =
+    scan ProofText
+
+
+type View
+    = ProofText
+    | Positions
+
+
+{-| The positions view keeps original UTF-16 offsets, including in
+comments and literals. A question mark in either is never an edit site.
+-}
+scan : View -> String -> String
+scan view input =
     let
+        blank c acc =
+            if view == Positions then
+                List.repeat (String.length (String.fromChar c)) ' ' ++ acc
+
+            else
+                acc
+
+        pair acc =
+            if view == Positions then
+                ' ' :: ' ' :: acc
+
+            else
+                acc
+
+        literal c acc =
+            if c == '\n' then
+                c :: acc
+
+            else
+                blank c acc
+
         go depth chars acc =
             case chars of
                 [] ->
                     String.fromList (List.reverse acc)
 
                 '\n' :: rest ->
-                    go depth rest ('\n' :: acc)
-
-                '{' :: '-' :: rest ->
-                    go (depth + 1) rest (' ' :: acc)
-
-                '-' :: '}' :: rest ->
-                    if depth > 0 then
-                        go (depth - 1) rest acc
-
-                    else
-                        go depth rest ('}' :: '-' :: acc)
-
-                '-' :: '-' :: rest ->
-                    if depth == 0 then
-                        go depth (dropUntilNewline rest) ('\n' :: acc)
-
-                    else
-                        go depth ('-' :: rest) acc
+                    go (max 0 depth) rest ('\n' :: acc)
 
                 c :: rest ->
-                    if depth == 0 then
-                        case Literal.take chars of
-                            Just token ->
-                                go depth token.after (List.reverse (String.toList token.raw) ++ acc)
-
-                            Nothing ->
-                                go depth rest (c :: acc)
+                    if depth == -1 then
+                        go depth rest (blank c acc)
 
                     else
-                        go depth rest acc
+                        case chars of
+                            '{' :: '-' :: more ->
+                                go (depth + 1) more (' ' :: blank '-' acc)
+
+                            '-' :: '}' :: more ->
+                                if depth > 0 then
+                                    go (depth - 1) more (pair acc)
+
+                                else
+                                    go depth more ('}' :: '-' :: acc)
+
+                            '-' :: '-' :: more ->
+                                if depth == 0 then
+                                    go -1 more (pair acc)
+
+                                else
+                                    go depth rest (blank c acc)
+
+                            _ ->
+                                if depth == 0 then
+                                    case Literal.take chars of
+                                        Just token ->
+                                            case view of
+                                                ProofText ->
+                                                    go depth token.after (List.reverse (String.toList token.raw) ++ acc)
+
+                                                Positions ->
+                                                    go depth token.after (List.foldl literal acc (String.toList token.raw))
+
+                                        Nothing ->
+                                            go depth rest (c :: acc)
+
+                                else
+                                    go depth rest (blank c acc)
     in
     go 0 (String.toList input) []
+
+
+holeSites : String -> List ( Int, String )
+holeSites source =
+    let
+        masked =
+            scan Positions source
+
+        site offset =
+            let
+                ( name, _ ) =
+                    String.dropLeft (offset + 1) masked |> String.toList |> spanSimpleIdent
+            in
+            ( offset, String.fromList ('?' :: name) )
+    in
+    List.map site (String.indexes "?" masked)
 
 
 newlineCount : String -> Int

@@ -16,7 +16,9 @@ underlined target line, plain-English explanation, and friendly `Hint:`).
 Also encodes structured JSON diagnostics for `--report=json` and the Zed LSP.
 -}
 
+import Compiler.Json.Encode as E
 import Compiler.Reporting.Doc as D
+import FormElm.Hole as Hole
 
 
 type alias Diagnostic =
@@ -27,6 +29,7 @@ type alias Diagnostic =
     , severity : String
     , message : String
     , hint : Maybe String
+    , site : Maybe Hole.Site
     }
 
 
@@ -34,8 +37,8 @@ type alias Diagnostic =
 into a structured `Diagnostic` with exact 1-based line number, Elm-style title,
 severity (`"error"` or `"info"` for `?hole`), and actionable hint.
 -}
-classifyError : String -> String -> String -> Diagnostic
-classifyError path source rawMsg =
+classifyError : (String -> Bool) -> String -> String -> String -> Diagnostic
+classifyError accepts path source rawMsg =
     let
         -- Strip leading "<path>: " prefix if present
         msg =
@@ -56,10 +59,15 @@ classifyError path source rawMsg =
                 in
                 ( elmTitle, "error", Nothing )
 
-            else if String.contains "Hole ?" msg then
+            else if site /= Nothing then
                 ( "FORMELM PROOF HOLE"
                 , "info"
-                , Just "Replace the `?hole` with a tactic (`refl`, `decide`, `omega`, `simp`, `cases <var>`, `induction <var>`) once you see the goal above."
+                , case Maybe.andThen (\hole -> Maybe.map (Tuple.pair hole.token) hole.suggestion) site of
+                    Just ( token, text ) ->
+                        Just ("Replace " ++ token ++ " with `" ++ text ++ "`. The edited project checked.")
+
+                    Nothing ->
+                        Just "Use the facts above to fill this hole. The file still needs a proof."
                 )
 
             else if String.startsWith "FormElm parse error" msg then
@@ -130,11 +138,15 @@ classifyError path source rawMsg =
 
         lineNum =
             locateErrorLine source msg
+
+        site =
+            Hole.inspect accepts source lineNum msg
     in
     { path = path
     , title = title
-    , line = lineNum
-    , column = 1
+    , line = Maybe.map .line site |> Maybe.withDefault lineNum
+    , column = Maybe.map .column site |> Maybe.withDefault 1
+    , site = site
     , severity = severity
     , message = msg
     , hint = hint
@@ -144,7 +156,15 @@ classifyError path source rawMsg =
 {-| Locates the 1-based line number in `source` corresponding to `msg`. -}
 locateErrorLine : String -> String -> Int
 locateErrorLine source msg =
-    case extractParenLineNumber msg of
+    let
+        position =
+            if String.contains "Hole ?" msg then
+                Hole.lineSuffix msg
+
+            else
+                extractParenLineNumber msg
+    in
+    case position of
         Just n ->
             n
 
@@ -268,7 +288,7 @@ toDoc source diag =
                 )
 
         snippetDoc =
-            renderSnippet accentColor source diag.line
+            renderSnippet accentColor source diag.line diag.site
 
         msgLines =
             String.lines diag.message
@@ -305,8 +325,8 @@ toDoc source diag =
         )
 
 
-renderSnippet : (D.Doc -> D.Doc) -> String -> Int -> D.Doc
-renderSnippet accentColor source targetLine =
+renderSnippet : (D.Doc -> D.Doc) -> String -> Int -> Maybe Hole.Site -> D.Doc
+renderSnippet accentColor source targetLine site =
     let
         allLines =
             String.lines source
@@ -343,11 +363,15 @@ renderSnippet accentColor source targetLine =
             in
             if lineNum == targetLine then
                 let
-                    trimmedLen =
-                        max 1 (String.length (String.trim content))
+                    ( leadSpaces, trimmedLen ) =
+                        case site of
+                            Just hole ->
+                                ( hole.column - 1, String.length hole.token )
 
-                    leadSpaces =
-                        String.length content - String.length (String.trimLeft content)
+                            Nothing ->
+                                ( String.length content - String.length (String.trimLeft content)
+                                , max 1 (String.length (String.trim content))
+                                )
 
                     underline =
                         D.fromChars (String.repeat (gutterWidth + 2 + leadSpaces) " ")
@@ -382,41 +406,34 @@ renderAllToDoc items =
 encodeDiagnosticsJson : List Diagnostic -> String
 encodeDiagnosticsJson diags =
     let
+        optional value =
+            Maybe.map E.string value |> Maybe.withDefault E.null
+
+        details d =
+            case d.site of
+                Nothing ->
+                    []
+
+                Just site ->
+                    [ ( "hole", E.string site.token )
+                    , ( "endLine", E.int site.line )
+                    , ( "endColumn", E.int (site.column + String.length site.token) )
+                    , ( "goal", E.string site.goal )
+                    , ( "facts", E.list E.string site.facts )
+                    , ( "suggestion", optional site.suggestion )
+                    ]
+
         encodeOne d =
-            "{"
-                ++ "\"path\":"
-                ++ jsonString d.path
-                ++ ",\"title\":"
-                ++ jsonString d.title
-                ++ ",\"line\":"
-                ++ String.fromInt d.line
-                ++ ",\"column\":"
-                ++ String.fromInt d.column
-                ++ ",\"severity\":"
-                ++ jsonString d.severity
-                ++ ",\"message\":"
-                ++ jsonString d.message
-                ++ ",\"hint\":"
-                ++ (case d.hint of
-                        Just h ->
-                            jsonString h
-
-                        Nothing ->
-                            "null"
-                   )
-                ++ "}"
+            E.object
+                ([ ( "path", E.string d.path )
+                 , ( "title", E.string d.title )
+                 , ( "line", E.int d.line )
+                 , ( "column", E.int d.column )
+                 , ( "severity", E.string d.severity )
+                 , ( "message", E.string d.message )
+                 , ( "hint", optional d.hint )
+                 ]
+                    ++ details d
+                )
     in
-    "[" ++ String.join "," (List.map encodeOne diags) ++ "]"
-
-
-jsonString : String -> String
-jsonString s =
-    "\""
-        ++ (s
-                |> String.replace "\\" "\\\\"
-                |> String.replace "\"" "\\\""
-                |> String.replace "\n" "\\n"
-                |> String.replace "\r" "\\r"
-                |> String.replace "\t" "\\t"
-           )
-        ++ "\""
+    E.list encodeOne diags |> E.encodeUgly

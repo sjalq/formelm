@@ -34,6 +34,7 @@ import FormElm.Auto as Auto
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Facts as Facts
+import FormElm.Hole as Hole
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
@@ -112,7 +113,7 @@ runInCtx env ctx goalTy tactics =
                         runInCtx env ctx goalTy (inner :: rest)
                             |> Result.mapError
                                 (\err ->
-                                    if String.contains "(line " err then
+                                    if Hole.lineSuffix err /= Nothing then
                                         err
 
                                     else

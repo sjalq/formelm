@@ -6,6 +6,7 @@
  *
  * Provides:
  *   - Live diagnostics on open/save via `eco verify --report=json`
+ *   - Checked proof replacements via `textDocument/codeAction`
  *   - Go-to-definition (`textDocument/definition`) across `.felm` and imported `.elm` files
  *   - Hover (`textDocument/hover`) showing theorem/function/type signatures & `?hole` goals
  *   - Document symbols (`textDocument/documentSymbol`) for outline & Cmd+Shift+O navigation
@@ -22,6 +23,8 @@ const ECO_BIN =
 const diagnosticsByUri = new Map();
 const openTextByUri = new Map();
 const activeChecks = new Map();
+const versions = new Map();
+let versionedEdits = false;
 let buffer = Buffer.alloc(0);
 
 function sendMessage(obj) {
@@ -225,9 +228,25 @@ function findDefinitionsForWord(uri, { word, qualifier }) {
   return matches;
 }
 
+function savedText(uri) {
+  try {
+    return fs.readFileSync(uriToPath(uri), "utf8");
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearDiagnostics(uri) {
+  activeChecks.delete(uri);
+  diagnosticsByUri.delete(uri);
+  sendMessage({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } });
+}
+
 function verifyDocument(uri) {
   const filePath = uriToPath(uri);
   if (!filePath.endsWith(".felm")) return;
+  const snapshot = savedText(uri);
+  if (snapshot !== readDocText(uri)) return clearDiagnostics(uri);
 
   const args = [ECO_BIN, "verify", filePath, "--report=json"];
   const check = Symbol(uri);
@@ -235,6 +254,7 @@ function verifyDocument(uri) {
   execFile(process.execPath, args, { cwd: path.dirname(filePath), maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
     if (activeChecks.get(uri) !== check) return;
     activeChecks.delete(uri);
+    if (snapshot !== savedText(uri) || snapshot !== readDocText(uri)) return clearDiagnostics(uri);
     const lines = String(stdout || "").trim().split(/\r?\n/);
     let parsed = [];
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -250,22 +270,26 @@ function verifyDocument(uri) {
     if (err && !parsed.length) {
       parsed.push({ title: "Verification failed", message: String(stderr || err.message).trim() });
     }
-    const lspDiags = parsed.map((d) => {
-        const dependency = d.path && path.resolve(path.dirname(filePath), d.path) !== path.resolve(filePath);
-        const line0 = dependency ? 0 : Math.max(0, (d.line || 1) - 1);
-        const col0 = dependency ? 0 : Math.max(0, (d.column || 1) - 1);
-        const where = dependency ? d.path + ":" + (d.line || 1) + "\n" : "";
-        const msg = where + d.title + ": " + d.message + (d.hint ? "\n\nHint: " + d.hint : "");
-        return {
-          range: {
-            start: { line: line0, character: col0 },
-            end: { line: line0, character: 200 },
-          },
-          severity: d.severity === "info" ? 3 : 1,
-          source: "formelm",
-          message: msg,
-        };
-      });
+    const sourceLines = snapshot.split(/\r?\n/);
+    const lspDiags = parsed.map(d => {
+      const dependency = d.path && path.resolve(path.dirname(filePath), d.path) !== path.resolve(filePath);
+      const line = dependency ? 0 : Math.max(0, (d.line || 1) - 1);
+      const column = dependency ? 0 : Math.max(0, (d.column || 1) - 1);
+      const where = dependency ? d.path + ":" + (d.line || 1) + "\n" : "";
+      const message = where + d.title + ": " + d.message + (d.hint ? "\n\nHint: " + d.hint : "");
+      const row = sourceLines[line] || "";
+      const end = !dependency && d.endLine === d.line && d.endColumn ? d.endColumn - 1 : row.length;
+      const diagnostic = {
+        range: { start: { line, character: column }, end: { line, character: end } },
+        severity: d.severity === "info" ? 3 : 1,
+        source: "formelm",
+        message,
+      };
+      if (!dependency && d.suggestion && d.hole && row.slice(column, end) === d.hole) {
+        diagnostic.data = { token: d.hole, replacement: d.suggestion };
+      }
+      return diagnostic;
+    });
 
     diagnosticsByUri.set(uri, lspDiags);
     sendMessage({
@@ -276,14 +300,38 @@ function verifyDocument(uri) {
   });
 }
 
+function codeActions({ textDocument: { uri }, range, context }) {
+  if (context?.only && !context.only.includes("quickfix")) return [];
+  if (!openTextByUri.has(uri) || savedText(uri) !== openTextByUri.get(uri)) return [];
+  const actions = [];
+  for (const diagnostic of diagnosticsByUri.get(uri) || []) {
+    const { start, end } = diagnostic.range;
+    if (!diagnostic.data || range.end.line < start.line || range.start.line > end.line) continue;
+    if (range.end.line === start.line && range.end.character < start.character) continue;
+    if (range.start.line === end.line && range.start.character >= end.character) continue;
+    const { token, replacement } = diagnostic.data;
+    const edits = [{ range: diagnostic.range, newText: replacement }];
+    const edit = versionedEdits
+      ? { documentChanges: [{ textDocument: { uri, version: versions.get(uri) ?? null }, edits }] }
+      : { changes: { [uri]: edits } };
+    actions.push({
+      title: "Replace " + token + " with " + replacement,
+      kind: "quickfix", diagnostics: [diagnostic], isPreferred: true, edit,
+    });
+  }
+  return actions;
+}
+
 function handleMessage(msg) {
   if (msg.method === "initialize") {
+    versionedEdits = !!msg.params?.capabilities?.workspace?.workspaceEdit?.documentChanges;
     sendMessage({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
         capabilities: {
-          textDocumentSync: 1,
+          textDocumentSync: { openClose: true, change: 1, save: { includeText: true } },
+          codeActionProvider: { codeActionKinds: ["quickfix"] },
           hoverProvider: true,
           definitionProvider: true,
           documentSymbolProvider: true,
@@ -304,6 +352,7 @@ function handleMessage(msg) {
   }
 
   if (msg.method === "textDocument/didOpen" && msg.params && msg.params.textDocument) {
+    versions.set(msg.params.textDocument.uri, msg.params.textDocument.version);
     openTextByUri.set(msg.params.textDocument.uri, msg.params.textDocument.text || "");
     verifyDocument(msg.params.textDocument.uri);
     return;
@@ -312,17 +361,19 @@ function handleMessage(msg) {
   if (msg.method === "textDocument/didChange" && msg.params && msg.params.textDocument) {
     const changes = msg.params.contentChanges || [];
     if (changes.length > 0 && typeof changes[changes.length - 1].text === "string") {
-      openTextByUri.set(msg.params.textDocument.uri, changes[changes.length - 1].text);
+      const { uri, version } = msg.params.textDocument;
+      versions.set(uri, version);
+      openTextByUri.set(uri, changes[changes.length - 1].text);
+      if (activeChecks.has(uri) || diagnosticsByUri.has(uri)) clearDiagnostics(uri);
     }
     return;
   }
 
   if (msg.method === "textDocument/didClose" && msg.params?.textDocument) {
     const { uri } = msg.params.textDocument;
-    activeChecks.delete(uri);
+    versions.delete(uri);
     openTextByUri.delete(uri);
-    diagnosticsByUri.delete(uri);
-    sendMessage({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } });
+    clearDiagnostics(uri);
     return;
   }
 
@@ -331,6 +382,11 @@ function handleMessage(msg) {
       openTextByUri.set(msg.params.textDocument.uri, msg.params.text);
     }
     verifyDocument(msg.params.textDocument.uri);
+    return;
+  }
+
+  if (msg.method === "textDocument/codeAction" && msg.params?.textDocument) {
+    sendMessage({ jsonrpc: "2.0", id: msg.id, result: codeActions(msg.params) });
     return;
   }
 
@@ -378,7 +434,8 @@ function handleMessage(msg) {
     const uri = msg.params.textDocument.uri;
     const pos = msg.params.position || { line: 0, character: 0 };
     const diags = diagnosticsByUri.get(uri) || [];
-    const matchingDiags = diags.filter((d) => d.range.start.line === pos.line);
+    const matchingDiags = diags.filter(d => d.range.start.line === pos.line &&
+      (!d.data || (d.range.start.character <= pos.character && pos.character < d.range.end.character)));
     const blocks = [];
 
     if (matchingDiags.length > 0) {

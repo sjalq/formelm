@@ -56,7 +56,10 @@ type alias Checking =
 
 
 type alias Failure =
-    { sources : List ( String, String ), messages : List String }
+    { sources : List ( String, String )
+    , messages : List String
+    , accepts : FilePath -> String -> Bool
+    }
 
 
 type alias Project =
@@ -104,7 +107,7 @@ type alias Verified =
 
 problem : String -> String -> String -> Failure
 problem label source message =
-    { sources = [ ( label, source ) ], messages = [ label ++ ": " ++ message ] }
+    Failure [ ( label, source ) ] [ label ++ ": " ++ message ] (\_ _ -> False)
 
 
 at : Node -> String -> Task Failure a
@@ -496,10 +499,37 @@ finish checking project roots nodes =
 
             else
                 Ok
+
+        verifyInputs modules =
+            Verify.verifyProject project.home project.ifaces modules |> Result.andThen enforce
+
+        -- Reuse the exact source snapshot, interfaces, module order and
+        -- budgets of this run. Only the hole's module is reparsed. A
+        -- trial never writes a certificate or replaces an input file.
+        accepts path source =
+            let
+                replace input =
+                    if input.label == path then
+                        Verify.parseProject input.projectType path source
+                            |> Result.map configure
+                            |> Result.mapError List.singleton
+
+                    else
+                        Ok input
+
+                collect input rest =
+                    Result.map2 (::) (replace input) rest
+            in
+            case List.foldr collect (Ok []) inputs |> Result.andThen verifyInputs of
+                Ok _ ->
+                    True
+
+                Err _ ->
+                    False
     in
-    case Verify.verifyProject project.home project.ifaces inputs |> Result.andThen enforce of
+    case verifyInputs inputs of
         Err messages ->
-            Task.fail (Failure (List.map (\i -> ( i.label, i.source )) inputs) messages)
+            Task.fail (Failure (List.map (\i -> ( i.label, i.source )) inputs) messages accepts)
 
         Ok reports ->
             let
@@ -516,4 +546,4 @@ finish checking project roots nodes =
                     Task.succeed (Verified reports snapshot last)
 
                 Nothing ->
-                    Task.fail (Failure [] [ "Expected an Elm or FormElm entry point." ])
+                    Task.fail (Failure [] [ "Expected an Elm or FormElm entry point." ] accepts)

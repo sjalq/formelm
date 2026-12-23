@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Checked suggestions, held-out comparisons and the return to kernel work."
+remaining: "Held-out comparisons and the return to the kernel proofs."
 updated: 2026-12-23
 ---
 
@@ -265,3 +265,22 @@ minors, and skipping a quotient argument each failed in the affected
 case. Replay also rejects replacing a generated proof with a reference to
 its own claim. The mixed version with written cases and automatic steps
 checks too, as does the full pair at a reduction limit of 2,200.
+
+### Checked hole edits
+
+Starting from the frozen sequence suite, replace the seven lines of
+`appendEmpty` by `by ?suggest`. The CLI reported the goal and its facts,
+tested the replacement `auto` in the same project, returned it in 635 ms
+and failed the unfinished file without writing a certificate. With the
+one edit applied, all 30 claims verified in 467 ms and replayed in 123 ms
+with 322,094 bytes. There were no new lemmas or hints. The first
+measurement took 5 min 55 s of development with no failed proof rounds.
+A subsequent test of a literal containing a location marker failed and
+was fixed before publication.
+
+A replacement is offered only when the edited project passes, including
+the original imports and budgets. The remaining hole still fails the
+actual run. The LSP uses one-based compiler spans as zero-based editor
+ranges, gives the client a versioned edit when supported and discards a
+stale suggestion on any buffer change. A fix in an imported file cannot
+overwrite the open file.

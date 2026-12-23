@@ -63,6 +63,10 @@ on `xs`. The empty case computes directly. For a nonempty list, FormElm
 uses the same law on the tail. You can also write `by induction xs` or
 give the [cases](docs/formelm-syntax-todo.md#induction) yourself.
 
+Stuck on a step? Write `by ?next`. The [CLI and Zed](docs/formelm-syntax-todo.md#inspect-a-goal)
+show the goal, what you know and a checked replacement when one works.
+The file fails until you fill the hole.
+
 ## Try it
 
 From the repository root, build the JavaScript front end and check the

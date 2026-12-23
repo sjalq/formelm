@@ -670,6 +670,33 @@ tactic follows it, only the requested simplifications run. Give rules
 that expand or reorder terms explicitly. An unknown entry or a rewrite
 cycle is an error.
 
+## Inspect a goal
+
+Use `?` or give the hole a name. For example, put `?next` where a
+tactic belongs.
+
+```elm
+theorem keep : (p : Prop) -> p -> p
+keep p yes =
+    by ?next
+```
+
+The goal is `p` and the local fact `yes : p` proves it. Replace `?next`
+with `exact yes`. In a direct proof term the replacement is simply
+`yes`. For a whole proof, FormElm can suggest `by auto`.
+
+The verifier reparses the edit in memory and checks the project with the
+same imports, strictness and budgets. If the edit leaves any error, the
+goal stays open without a suggestion. A hole in executable code shows
+the expected type and quantities. It leaves the implementation to you.
+
+`verify --report=json` returns `hole`, `goal`, `facts`, `suggestion` and
+the range from `line`, `column` to `endLine`, `endColumn`. Coordinates
+start at one and the end is exclusive. Columns count UTF-16 code units.
+Zed offers a quick fix in the saved file. Editing the buffer clears it.
+The original check still fails and writes neither a certificate nor an
+erased module.
+
 ## Work with Elm libraries
 
 ### Lists and results

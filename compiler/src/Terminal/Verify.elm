@@ -52,7 +52,7 @@ run paths (Flags flags) =
                     (\result ->
                         case result of
                             Err error ->
-                                renderErrors (flags.reportMode /= Nothing) error.sources error.messages
+                                renderErrors (flags.reportMode /= Nothing) error
                                     |> Task.andThen (\_ -> Exit.exitFailure)
 
                             Ok verified ->
@@ -88,8 +88,8 @@ printReports mode reports =
 
 
 
-renderErrors : Bool -> List ( FilePath, String ) -> List String -> Task Never ()
-renderErrors isJson sources errs =
+renderErrors : Bool -> Project.Failure -> Task Never ()
+renderErrors isJson { sources, messages, accepts } =
     let
         srcDict =
             Dict.fromList sources
@@ -109,10 +109,10 @@ renderErrors isJson sources errs =
                 srcText =
                     Dict.get matchedPath srcDict |> Maybe.withDefault ""
             in
-            ( srcText, FReport.classifyError matchedPath srcText errStr )
+            ( srcText, FReport.classifyError (accepts matchedPath) matchedPath srcText errStr )
 
         items =
-            List.map toDiag errs
+            List.map toDiag messages
     in
     if isJson then
         IO.writeLn IO.stdout (FReport.encodeDiagnosticsJson (List.map Tuple.second items))
