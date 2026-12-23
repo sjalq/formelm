@@ -437,7 +437,7 @@ withArithmetic surface env check =
                     script proof
 
                 S.TInduction _ arms ->
-                    List.any (.tactics >> List.any requests) arms
+                    List.isEmpty arms || List.any (.tactics >> List.any requests) arms
 
                 S.TCases _ arms ->
                     List.any (.tactics >> List.any requests) arms

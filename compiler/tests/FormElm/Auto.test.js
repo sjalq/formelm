@@ -35,6 +35,14 @@ test("the goal, split and two branches share one allowance", t => {
   assert.doesNotMatch(reduction.message, /--search-steps/);
 });
 
+test("a written induction also shares search steps between inferred cases", t => {
+  const app = project(t, { [file]: append.replace("by auto", "by induction xs") });
+  const [failure] = app.verify(file, "--search-steps=1");
+  assert.match(failure.message, /could not finish the Cons case/);
+  assert.match(failure.message, /search exhausted.*1.*--search-steps/);
+  app.certificate(file, "--search-steps=2");
+});
+
 test("search budgets must be positive exact integers", t => {
   const app = project(t, { [file]: append });
   for (const n of ["0", "-1", "2.1", "9007199254740992"]) {

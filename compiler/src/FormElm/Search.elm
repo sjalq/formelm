@@ -12,6 +12,7 @@ module FormElm.Search exposing
     , miss
     , reductionLimit
     , run
+    , runWith
     , step
     , succeed
     , traverse
@@ -39,8 +40,13 @@ type Search a
 
 
 run : Int -> Search a -> Result Failure a
-run steps (Search search) =
-    Tuple.second (search steps)
+run steps search =
+    Tuple.second (runWith steps search)
+
+
+runWith : Int -> Search a -> ( Int, Result Failure a )
+runWith steps (Search search) =
+    search steps
 
 
 succeed : a -> Search a

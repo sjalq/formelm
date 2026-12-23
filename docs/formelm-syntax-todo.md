@@ -287,6 +287,21 @@ tree and what to prove for a list of trees.
 ```elm
 theorem copyTree : (tree : Tree a) -> copy tree == tree
 copyTree tree =
+    by induction tree
+
+
+theorem copyChildren : (trees : List (Tree a)) -> List.map copy trees == trees
+copyChildren trees =
+    by induction trees
+```
+
+FormElm pairs each recursive field with the right hypothesis. The kernel
+and the replayer both check that the calls go to smaller values. You can
+still spell out either proof when a case needs more information.
+
+```elm
+theorem copyTree : (tree : Tree a) -> copy tree == tree
+copyTree tree =
     by
         induction tree
         case Leaf x -> refl
@@ -318,8 +333,10 @@ uses `case RecApp` to reach the lists inside a recursor. In `fuse t law`,
 inherits it. Under a binder, `body (atBinder law)` uses the same hypothesis
 with the new states.
 
-See the [binding proofs](../compiler/proofs/BindingProofs.felm) for a
-joint induction with indices and several lists in one constructor.
+The [scope proofs](../compiler/proofs/ScopeProofs.felm) use this same
+one-line induction on two indexed families. The recursor case needs five
+hypotheses, including three for lists. FormElm infers their arguments
+from the goal and uses the earlier `under` lemma when crossing a binder.
 
 ## Work with indices
 

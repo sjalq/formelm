@@ -1946,6 +1946,7 @@ formatGoal ctx goalTy =
                     prefix ++ formatCoreTerm subCtx ty ++ suffix
                 )
                 ctxRev
+                |> List.drop ctx.jointBinders
 
         sep =
             "  ----------------------------------------"

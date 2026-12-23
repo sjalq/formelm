@@ -137,6 +137,8 @@ theorem cancel :
 `CanWeaken` means every variable index is nonnegative and has room to
 grow by one. [Joint induction](docs/formelm-syntax-todo.md#joint-induction)
 covers binders, recursor records and their lists of subterms.
+In the [scope proofs](compiler/proofs/ScopeProofs.felm), two lines of
+`by induction scope` cover all 14 cases for terms and lists.
 
 For dependent functions, [typed substitution](compiler/proofs/TypedBindingProofs.felm)
 preserves typing within the kernel's index bounds. If `x` stands for a type,

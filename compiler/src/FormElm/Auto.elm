@@ -16,6 +16,7 @@ import FormElm.Linear as Linear
 import FormElm.Names as Names
 import FormElm.Search as Search exposing (Search)
 import FormElm.Sort as Sorts
+import Set exposing (Set)
 
 
 type alias Branch =
@@ -124,8 +125,16 @@ solve context path ctx goal =
         try tactic =
             tactic ctx goal |> Search.andThen validate
 
-        apply =
-            use context path ctx goal
+        candidates shape =
+            let
+                apply =
+                    use context path ctx goal shape
+            in
+            Search.first
+                [ \() -> Search.choose apply (List.filter functions (Facts.locals ctx))
+                , \() -> Search.choose apply (constructors env ctx goal)
+                , \() -> Search.choose apply (Facts.evidence context.index goal)
+                ]
 
         functions ( _, ty ) =
             case ty of
@@ -148,14 +157,86 @@ solve context path ctx goal =
     in
     Search.first
         [ \() -> try tools.close
-        , \() -> Search.choose apply (List.filter functions (Facts.locals ctx))
-        , \() -> Search.choose apply (constructors env ctx goal)
-        , \() -> Search.choose apply (Facts.evidence context.index goal)
+        , \() -> candidates goal
+        , \() -> exposeIndices env ctx goal |> Search.andThen candidates
         , \() -> Linear.solve env ctx goal |> Search.andThen validate
         , natural
         , \() -> try tools.contradict
         , \() -> Search.choose (induct context path ctx goal) (blocked context ctx goal)
         ]
+
+
+{-| An index can compute to a constructor, exposing the fields a
+backwards application needs. Keep recursive arguments folded and
+validate the application against the original goal.
+-}
+exposeIndices : K.VerifiedEnv -> ElabCtx -> Term -> Search Term
+exposeIndices env ctx goal =
+    let
+        expose term =
+            case K.exposeInCtx ctx.proofFuel env ctx.locals term of
+                Ok value ->
+                    Search.succeed value
+
+                Err OutOfFuel ->
+                    Search.reductionLimit
+
+                Err _ ->
+                    Search.miss
+    in
+    case K.unrollApp goal of
+        ( Global name, args ) ->
+            case K.lookupInd name env of
+                Just family ->
+                    let
+                        count =
+                            List.length family.params
+
+                        assemble indices =
+                            let
+                                shape =
+                                    List.foldl (\x fn -> App fn x) (Global name) (List.take count args ++ indices)
+                            in
+                            if Eliminate.sameTerm goal shape then
+                                Search.miss
+
+                            else
+                                Search.succeed (project env ctx shape)
+                    in
+                    if List.isEmpty family.indices || Sorts.base name == "Eq" then
+                        Search.miss
+
+                    else
+                        Search.traverse expose (List.drop count args) |> Search.andThen assemble
+
+                Nothing ->
+                    Search.miss
+
+        _ ->
+            Search.miss
+
+
+{-| Selecting a field from a computed record can reveal a function.
+Reduce the projection alone, keeping that function and its arguments
+available for matching. Do not descend into an extended scope.
+-}
+project : K.VerifiedEnv -> ElabCtx -> Term -> Term
+project env ctx term =
+    case term of
+        Rec rec ->
+            case K.unrollApp rec.major of
+                ( Global name, _ ) ->
+                    K.simplifyInCtx ctx.proofFuel (Set.singleton name) env ctx.locals term
+                        |> Result.withDefault term
+
+                _ ->
+                    term
+
+        App f x ->
+            App (project env ctx f) (project env ctx x)
+
+        _ ->
+            term
 
 
 visibleConstructor : ElabCtx -> K.CtorDecl -> Bool
@@ -196,12 +277,34 @@ size term =
             1
 
 
+{-| A local induction hypothesis may use the public name for a worker
+that has just been exposed inside a constructor. Open only mismatched
+heads. Reducing the whole type under its telescope keeps bound indices
+in their original scopes and leaves recursive workers folded.
+-}
+differentHeads : Context -> Term -> Term -> Set String
+differentHeads context pattern actual =
+    case ( K.unrollApp pattern, K.unrollApp actual ) of
+        ( ( Global f, xs ), ( other, ys ) ) ->
+            if Global f == other then
+                List.map2 (differentHeads context) xs ys |> List.foldl Set.union Set.empty
+
+            else if not (Dict.member f context.guards) && Maybe.withDefault False (Maybe.map .transparent (K.lookupDef f context.env)) then
+                Set.singleton f
+
+            else
+                Set.empty
+
+        _ ->
+            Set.empty
+
+
 {-| The result of a constructor or lemma fixes its parameters. If a
 parameter occurs only in a premise, try matching that premise against
 scoped facts. Never synthesize an arbitrary data argument.
 -}
-use : Context -> Path -> ElabCtx -> Term -> Fact -> Search Term
-use context path ctx goal ( head, ty ) =
+use : Context -> Path -> ElabCtx -> Term -> Term -> Fact -> Search Term
+use context path ctx goal shape ( head, ty ) =
     let
         ( binders, conclusion ) =
             Eliminate.telescope ty
@@ -274,9 +377,27 @@ use context path ctx goal ( head, ty ) =
         Search.miss
 
     else
-        case matchPatternVars count conclusion goal [] of
+        case matchPatternVars count conclusion shape [] of
             Nothing ->
-                Search.miss
+                let
+                    open =
+                        differentHeads context conclusion shape
+                in
+                if Set.isEmpty open then
+                    Search.miss
+
+                else
+                    case K.simplifyInCtx ctx.proofFuel open context.env ctx.locals ty of
+                        Ok reduced ->
+                            matchPatternVars count (Tuple.second (Eliminate.telescope reduced)) shape []
+                                |> Search.fromMaybe
+                                |> Search.andThen (\subst -> Search.step (\() -> apply 0 [] subst head))
+
+                        Err OutOfFuel ->
+                            Search.reductionLimit
+
+                        Err _ ->
+                            Search.miss
 
             Just subst ->
                 Search.step (\() -> apply 0 [] subst head)
@@ -465,7 +586,12 @@ matchPatternVars numBinders pat target acc =
                     Nothing
 
         _ ->
-            if Eliminate.sameTerm pat target then
+            -- A closed subpattern can still refer to the outer context.
+            -- Remove the telescope before comparing it with the target.
+            if List.any (\i -> K.occursVar i pat) (List.range 0 (numBinders - 1)) then
+                Nothing
+
+            else if Eliminate.sameTerm (Term.shiftAbove numBinders -numBinders pat) target then
                 Just acc
 
             else

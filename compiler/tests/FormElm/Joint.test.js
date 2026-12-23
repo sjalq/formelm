@@ -11,10 +11,11 @@ const { audit } = require("../../scripts/formelm-replay");
 
 const guide = fs.readFileSync(path.resolve(__dirname, "../../../docs/formelm-syntax-todo.md"), "utf8");
 const section = guide.split("## Joint induction\n")[1].split("\n## ")[0];
-const [tree, proofs] = [...section.matchAll(/\x60{3}elm\n([\s\S]*?)\x60{3}/g)].map(match => match[1]);
+const [tree, inferred, proofs] = [...section.matchAll(/\x60{3}elm\n([\s\S]*?)\x60{3}/g)].map(match => match[1]);
 const file = "src/Trees/Proofs.felm";
 const source = "module Trees exposing (..)\n\n" + tree;
 const companion = "module Trees.Proofs exposing (..)\n\nimport Trees exposing (..)\n\n" + proofs;
+const automatic = companion.replace(proofs, inferred);
 const joint = cert => cert.declarations.filter(d => d[0] === "theorem" && d.length === 5);
 
 test("joint induction specializes the list hypothesis to the tree's element type", async t => {
@@ -31,6 +32,28 @@ test("joint induction specializes the list hypothesis to the tree's element type
   assert.deepEqual(await app.output(), [true]);
   app.write("src/Trees.elm", source.replace("List.map copy children", "[]"));
   assert.match(JSON.stringify(app.verify(file)), /copyTree/);
+});
+
+test("two one-line inductions cover a tree and its nested list in both directions", t => {
+  const app = project(t, { "src/Trees.elm": source, [file]: automatic });
+  const { proof, checked } = app.certificate(file);
+  const [whole, list] = joint(proof);
+  assert.ok(checked.find(d => d.name === whole[1]).dependencies.includes(list[1]));
+  assert.ok(checked.find(d => d.name === list[1]).dependencies.includes(whole[1]));
+  list[3] = list[1];
+  assert.throws(() => audit(proof), /cycle without descent/);
+  app.write("src/Trees.elm", source.replace("List.map copy children", "[]"));
+  const [failure] = app.verify(file);
+  assert.match(failure.message, /could not finish the Node case/);
+  assert.doesNotMatch(failure.message, /\(0 copy(Tree|Children) :/);
+});
+
+test("an explicit exceptional arm can accompany an inferred neighbouring proof", t => {
+  const listStart = "theorem copyChildren";
+  const mixed = companion.slice(0, companion.indexOf(listStart)) + automatic.slice(automatic.indexOf(listStart));
+  const app = project(t, { "src/Trees.elm": source, [file]: mixed });
+  const { proof } = app.certificate(file);
+  assert.equal(joint(proof).length, 2);
 });
 
 test("a joint induction hole shows both the element and tail goals", t => {
@@ -84,6 +107,23 @@ allRight b =
         case Again a ih -> exact ih
 `;
 const other = "src/Alternate.felm";
+
+function inferCases(text) {
+  const result = text.replace(/    by\n        induction (\w+)\n[\s\S]*?(?=\n\ntheorem |$)/g, "    by induction $1\n");
+  assert.notEqual(text, result);
+  return result;
+}
+
+test("inferred mutual proofs never use either provisional claim as a local fact", t => {
+  const claims = inferCases(alternate);
+  const app = project(t, { [other]: claims });
+  const { proof } = app.certificate(other);
+  assert.equal(joint(proof).length, 2);
+  app.write(other, claims.replace("One ->\n            True", "One ->\n            False"));
+  const [failure] = app.verify(other);
+  assert.match(failure.message, /could not finish the One case/);
+  assert.doesNotMatch(failure.message, /\(0 all(Left|Right) :/);
+});
 
 test("the kernel rejects a self-reference on a rebuilt parent even inside a genuine induction", t => {
   const app = project(t, { [other]: alternate.replace("case Next b ih -> exact ih",
@@ -251,6 +291,14 @@ test("record fields and hypotheses follow Elm declaration order in a joint induc
   const [error] = app.verify("src/Laws.felm");
   assert.match(error.message, /copiesRight : .*map .*copy.*right.* == right/);
   assert.match(error.message, /copiesLeft : .*copy .*left.* == left/);
+});
+
+test("one induction per family includes children reached through a record", t => {
+  const app = project(t, { "src/Grove.elm": recordSource, "src/Laws.felm": inferCases(recordProofs) });
+  const { proof } = app.certificate("src/Laws.felm");
+  assert.equal(joint(proof).length, 3);
+  app.write("src/Grove.elm", recordSource.replace("List.map copy branch.right", "[]"));
+  assert.match(app.verify("src/Laws.felm")[0].message, /could not finish the .* case/);
 });
 
 test("a different record alias cannot stand in for the induction subject", t => {

@@ -1098,6 +1098,11 @@ searchLimit ctx =
 
 runAuto : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runAuto env ctx goal =
+    solveWith ctx.searchSteps env ctx goal |> Result.map Tuple.second
+
+
+solveWith : Int -> K.VerifiedEnv -> ElabCtx -> Term -> Result String ( Int, Term )
+solveWith budget env ctx goal =
     let
         attempt tactic inner target =
             case tactic env inner target of
@@ -1113,26 +1118,30 @@ runAuto env ctx goal =
 
         tools =
             { introduce = introductions
-            , minor = \inner split ctor -> prepareMinor inner split ctor Infer True |> Result.toMaybe
+            , minor = \inner split ctor -> prepareMinor inner split ctor Nothing True |> Result.toMaybe
             , close = attempt close
             , natural = attempt natural
             , contradict = attempt runContradiction
             }
 
         problem reason =
-            Err (reason ++ "\n\n" ++ Elab.formatGoal ctx goal)
+            let
+                opened =
+                    introductions ctx goal
+            in
+            Err (reason ++ "\n\n" ++ Elab.formatGoal opened.context opened.goal)
     in
-    case Search.run ctx.searchSteps (Auto.prove tools env ctx goal) of
-        Ok proof ->
-            Ok proof
+    case Search.runWith budget (Auto.prove tools env ctx goal) of
+        ( remaining, Ok proof ) ->
+            Ok ( remaining, proof )
 
-        Err Search.Unsolved ->
+        ( _, Err Search.Unsolved ) ->
             problem "auto could not prove this goal."
 
-        Err Search.Exhausted ->
+        ( _, Err Search.Exhausted ) ->
             problem (searchLimit ctx)
 
-        Err Search.Reduction ->
+        ( _, Err Search.Reduction ) ->
             problem (reductionError ctx OutOfFuel)
 
 
@@ -1684,22 +1693,16 @@ casesUsing env ctx goalTy varName withIH arms varIdx varTy =
                                     intro arm =
                                         { arm | tactics = TIntro reintroduce :: arm.tactics }
                                 in
-                                if withIH && List.isEmpty arms then
-                                    buildInductionMinor env ctx current ctor Infer True
-
-                                else
-                                    buildInductionMinor env ctx current ctor (selected |> Maybe.map (intro >> Written) |> Maybe.withDefault Omitted) withIH
+                                buildInductionMinor env ctx current ctor (Maybe.map intro selected) withIH
 
                             normal =
-                                traverseResult (buildArm [] split) indDecl.ctors
-                                    |> Result.map (Eliminate.finish split)
-                                    |> Result.mapError
-                                        (if withIH && List.isEmpty arms then
-                                            inductionHelp ctx varName split
+                                if withIH && List.isEmpty arms then
+                                    inferCases env ctx split
+                                        |> Result.mapError (inductionHelp ctx varName split)
 
-                                         else
-                                            identity
-                                        )
+                                else
+                                    traverseResult (buildArm [] split) indDecl.ctors
+                                        |> Result.map (Eliminate.finish split)
 
                             specialized reintroduce possible current ctor =
                                 if ctor.name == possible.name then
@@ -1858,7 +1861,7 @@ decideNormal budget env ctx ( normGoal, locals ) =
                                                 Eliminate.plan env cand.indDecl cand.paramTerms (Var cand.varIdx) LProp normGoal
 
                                             buildFiniteMinor ctor =
-                                                buildInductionMinor env { ctx | decisionBudget = subBudget } split ctor (Written { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
+                                                buildInductionMinor env { ctx | decisionBudget = subBudget } split ctor (Just { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
                                         in
                                         traverseResult buildFiniteMinor cand.indDecl.ctors
                                             |> Result.map (Eliminate.finish split)
@@ -1984,15 +1987,6 @@ childHypotheses ctx split fields count =
     List.indexedMap child fields |> List.filterMap identity
 
 
-{-| Only a completely armless induction asks for inference. An omitted
-arm in a written case split still needs an impossibility proof.
--}
-type Minor
-    = Written CaseArm
-    | Infer
-    | Omitted
-
-
 freshNames : ElabCtx -> List String -> List String
 freshNames ctx hints =
     let
@@ -2046,11 +2040,14 @@ inductionHelp ctx subject split problem =
     let
         arm ctor =
             let
-                { fields, hypotheses } =
+                { fields, hypotheses, assumptions } =
                     Eliminate.branch split ctor
 
+                count =
+                    List.length fields + List.length hypotheses + List.length assumptions
+
                 args =
-                    branchNames ctx fields (List.length hypotheses)
+                    branchNames ctx fields (List.length (childHypotheses ctx split fields count))
 
                 name =
                     Names.valueSpelling ctx.names ctor.name
@@ -2167,20 +2164,31 @@ close env inner body =
                             runSimp env inner body [] []
 
 
-routine : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
-routine env ctx goal =
+{-| Only a completely armless induction asks for inference. Keep the
+first unsolved case for the diagnostic and share the remaining budget.
+-}
+inferCases : K.VerifiedEnv -> ElabCtx -> Eliminate.Plan -> Result String Term
+inferCases env ctx split =
     let
-        branch =
-            introductions ctx goal
+        loop budget pending proofs =
+            case pending of
+                [] ->
+                    Ok (Eliminate.finish split (List.reverse proofs))
+
+                ctor :: more ->
+                    let
+                        solve branch =
+                            solveWith budget env branch.context branch.goal
+                                |> Result.map (Tuple.mapSecond branch.wrap)
+                    in
+                    case prepareMinor ctx split ctor Nothing True |> Result.andThen solve of
+                        Err reason ->
+                            Err ("I could not finish the " ++ Names.valueSpelling ctx.names ctor.name ++ " case.\n" ++ reason)
+
+                        Ok ( remaining, proof ) ->
+                            loop remaining more (proof :: proofs)
     in
-    close env branch.context branch.goal
-        |> Result.andThen
-            (\proof ->
-                K.checkFactInCtx env branch.context.locals "induction" branch.goal proof
-                    |> Result.mapError (reductionError branch.context)
-                    |> Result.map (\() -> branch.wrap proof)
-            )
-        |> Result.mapError (\reason -> reason ++ "\n\n" ++ Elab.formatGoal branch.context branch.goal)
+    loop ctx.searchSteps split.family.ctors []
 
 
 buildInductionMinor :
@@ -2188,7 +2196,7 @@ buildInductionMinor :
     -> ElabCtx
     -> Eliminate.Plan
     -> K.CtorDecl
-    -> Minor
+    -> Maybe CaseArm
     -> Bool
     -> Result String Term
 buildInductionMinor env ctx split ctor selected withIH =
@@ -2208,47 +2216,33 @@ buildInductionMinor env ctx split ctor selected withIH =
                                 Err _ ->
                                     missing rest
 
-                absent () =
-                    missing (Eliminate.branch split ctor).assumptions
-
                 result =
                     case selected of
-                        Written arm ->
+                        Just arm ->
                             runInCtx env prepared.context prepared.goal arm.tactics
 
-                        Infer ->
-                            case absent () of
-                                Ok proof ->
-                                    Ok proof
-
-                                Err _ ->
-                                    routine env prepared.context prepared.goal
-                                        |> Result.mapError (\reason -> "I could not finish the " ++ Names.valueSpelling ctx.names ctor.name ++ " case.\n" ++ reason)
-
-                        Omitted ->
-                            absent ()
+                        Nothing ->
+                            missing (Eliminate.branch split ctor).assumptions
             in
             Result.map prepared.wrap result
     in
-    prepareMinor ctx split ctor selected withIH |> Result.andThen solve
+    prepareMinor ctx split ctor (Just (Maybe.map .binders selected |> Maybe.withDefault [])) withIH
+        |> Result.andThen solve
 
 
-prepareMinor : ElabCtx -> Eliminate.Plan -> K.CtorDecl -> Minor -> Bool -> Result String Auto.Branch
-prepareMinor ctx split ctor selected withIH =
+prepareMinor : ElabCtx -> Eliminate.Plan -> K.CtorDecl -> Maybe (List String) -> Bool -> Result String Auto.Branch
+prepareMinor ctx split ctor written withIH =
     let
         { fields, hypotheses, assumptions, target } =
             Eliminate.branch split ctor
 
         names =
-            case selected of
-                Written arm ->
-                    arm.binders
+            case written of
+                Just bindersFromSource ->
+                    bindersFromSource
 
-                Infer ->
-                    branchNames ctx fields (List.length hypotheses)
-
-                Omitted ->
-                    []
+                Nothing ->
+                    branchNames ctx fields (List.length children)
 
         visible =
             List.length (List.filter (\( q, _, _ ) -> q /= QZero) fields)
@@ -2256,13 +2250,21 @@ prepareMinor ctx split ctor selected withIH =
         count =
             List.length fields + List.length hypotheses + List.length assumptions
 
+        -- A written branch that only names the usual hypotheses keeps
+        -- its meaning when a neighbouring proof also forms a group.
+        directOnly =
+            case written of
+                Just supplied ->
+                    List.length supplied <= visible + List.length hypotheses
+
+                Nothing ->
+                    False
+
         children =
             if not withIH then
                 []
 
-            else if List.isEmpty ctx.motives || List.length names <= visible + List.length hypotheses then
-                -- Preserve the meaning of a branch naming only its usual
-                -- hypotheses when a neighbouring proof also forms a group.
+            else if List.isEmpty ctx.motives || directOnly then
                 List.repeat (List.length hypotheses) Direct
 
             else

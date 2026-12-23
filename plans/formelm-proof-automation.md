@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Structural proofs and editor suggestions."
+remaining: "Checked suggestions, held-out comparisons and the return to kernel work."
 updated: 2026-12-23
 ---
 
@@ -243,3 +243,25 @@ allowance. For `xs ++ [] == xs` it costs four steps to visit the goal,
 choose the split and check both cases. A limit of three fails. Reduction
 has a separate limit. The tests also corrupt a proof, hide a lemma,
 change the implementation, and run an ordinary Elm function named `auto`.
+
+### Joint induction
+
+Both `mapScope` and `mapList` now use `by induction scope`. Fourteen
+branches went from 78 proof lines to 2 (97% fewer) without new helpers
+or hints. Three failed proof checks preceded the first complete replay,
+3 min 39 s after starting the joint implementation. The initial two
+diagnostic probes used the previous compiler. All five claims matched.
+The original took 552 ms to verify and 136 ms to replay with 521,622
+bytes. The inferred version took 670 ms and 121 ms with 529,137 bytes.
+
+An exposed index can reveal the constructor of a computed term. Matching
+its fields sometimes also needs a record projection or a transparent
+definition in a hypothesis. The kernel checks the result at the original
+type. Only genuine recursive children get hypotheses. In particular,
+the proof for a recursor consumes three separate list hypotheses.
+
+Changing the binder depth, dropping either mapped list of indices or
+minors, and skipping a quotient argument each failed in the affected
+case. Replay also rejects replacing a generated proof with a reference to
+its own claim. The mixed version with written cases and automatic steps
+checks too, as does the full pair at a reduction limit of 2,200.

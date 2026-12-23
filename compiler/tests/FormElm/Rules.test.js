@@ -108,9 +108,25 @@ mutation("VariableProofs", "Ok (Var index)", "Ok (Var level)", "quoteAt", variab
 mutation("VariableProofs", "reverseIndex ctx.depth level", "level", "inferAt", variable);
 mutation("VariableProofs", "if fuel <= 0 then", "if fuel < 0 then", "exhausted", variable);
 
-mutation("ScopeProofs", "(action.under state)", "state", "mapScope, mapList", term);
-mutation("ScopeProofs", "indices = List.map same r.indices", "indices = r.indices", "mapScope, mapList", term);
-mutation("ScopeProofs", "QuotSound (same a) (same r)", "QuotSound (same a) r", "mapScope, mapList", term);
+for (const [before, after, branch] of [
+  ["(action.under state)", "state", "Product"],
+  ["indices = List.map same r.indices", "indices = r.indices", "Recurse"],
+  ["minors = List.map same r.minors", "minors = r.minors", "Recurse"],
+  ["QuotSound (same a) (same r)", "QuotSound (same a) r", "Sound"],
+]) {
+  test("joint induction rejects a change to " + before + " in the " + branch + " case", t => {
+    const files = suiteFiles("ScopeProofs");
+    const changed = files[term].replace(before, after);
+    assert.notEqual(changed, files[term]);
+    const app = project(t, { ...files, [term]: changed });
+    const [problem] = app.verify("src/ScopeProofs.felm", "--certificate=bad.json");
+    assert.match(problem.message, new RegExp("^theorem mapScope proof error: I could not finish the " + branch + " case"));
+    assert.match(problem.message, /case Recurse .* ih ih1 ih2 ih3 ih4 -> /);
+    assert.doesNotMatch(problem.message, /\(0 map(Scope|List) :/);
+    assert.ok(!fs.existsSync(path.join(app.dir, "bad.json")));
+  });
+}
+
 mutation("WeakeningProofs", "Rules.shiftWith (<=)", "Rules.shiftWith (<)", "action", term);
 mutation("WeakeningProofs", "index + delta", "index", "increment", term);
 
