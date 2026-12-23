@@ -7,7 +7,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { replay, digest, preludeSize, embedded, standard, sourceEntries, linearHash } = require("./formelm-replay");
+const measure = require("./formelm-measure");
+const { observed, digest, preludeSize, embedded, standard, sourceEntries, linearHash } = require("./formelm-replay");
 const { spawnSync } = require("node:child_process");
 
 function proofFiles(dir, prefix = "") {
@@ -27,6 +28,7 @@ function checkModule(module, expected, prelude) {
     assert.deepEqual(module[field], expected[field] || [], name + " has unexpected " + field);
   }
 
+  assert.equal(module.assumptions.length, 0, name + " must have no assumptions");
   assert.deepEqual(module.adapters.map(a => a.target),
     (expected.adapters || []).map(n => module.identity + ":value:" + n), name + " adapters changed");
 
@@ -40,7 +42,7 @@ function checkModule(module, expected, prelude) {
   });
 }
 
-function runCompiler(args, files) {
+function runCompiler(args, files, metrics) {
   const direct = args[0] === "--exec";
   const command = direct ? args[1] : process.execPath;
   const prefix = direct ? args.slice(2) : [path.resolve(__dirname, "../bin/index.js")];
@@ -49,13 +51,25 @@ function runCompiler(args, files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-replay-"));
   try {
     const file = path.join(dir, "certificate.json");
-    const result = spawnSync(command, [
-      ...prefix, "verify", ...files, "--standalone", "--strict", "--report=evidence", "--certificate=" + file,
-    ], { env, encoding: "utf8", maxBuffer: Infinity, stdio: ["ignore", "pipe", "inherit"] });
+    const argv = [...prefix, "verify", ...files, "--standalone", "--strict",
+      "--report=evidence", "--certificate=" + file];
+    const settings = { env, encoding: "utf8", maxBuffer: Infinity, stdio: ["ignore", "pipe", "inherit"] };
+    const sample = {};
+    if (metrics) {
+      assert.equal(command, process.execPath, "Process measurements require a Node compiler");
+      metrics.verification.push(sample);
+    }
+    const result = metrics
+      ? measure.measuredNode(argv, settings, sample, metrics.mode === "coverage")
+      : spawnSync(command, argv, settings);
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
     const report = JSON.parse(result.stdout);
     const certificate = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (metrics) {
+      sample.certificateBytes = fs.statSync(file).size;
+      sample.modules = certificate.modules.map(m => m.name);
+    }
     assert.equal(certificate.format, report.format);
     assert.deepEqual(certificate.modules, report.modules, "Report differs from certificate");
     return certificate;
@@ -97,8 +111,13 @@ function planInputs(inventory) {
 // A stray reference to another suite must fail here even when the name
 // happened to be available earlier in the batch. Reuse only the checked
 // prelude and, when installed, the independently pinned arithmetic block.
-function replayClosures(report, inputs) {
-  replay(report);
+function replayClosures(report, inputs, metrics) {
+  observed(report, metrics, "inventory");
+  if (metrics) {
+    metrics.preludeBytes = measure.bytes(report.declarations.slice(0, preludeSize));
+    metrics.linearLibraryBytes = 0;
+    metrics.modules = [];
+  }
   const entries = new Map();
   let offset = preludeSize;
   let arithmetic;
@@ -108,8 +127,14 @@ function replayClosures(report, inputs) {
     if (start !== offset) {
       assert.ok(!arithmetic, "Repeated arithmetic library");
       arithmetic = report.declarations.slice(offset, start);
+      if (metrics) metrics.linearLibraryBytes = measure.bytes(arithmetic);
     }
     const usesLibrary = arithmetic && JSON.stringify(body).includes("formelm/standard:LinearProofs:");
+    if (metrics) metrics.modules.push({
+      name: module.name, claims: module.theorems.length, assumptions: module.assumptions.length,
+      programBytes: measure.bytes(body), metadataBytes: measure.bytes(module),
+      declarations: body.length, first: start, through: module.through,
+    });
     entries.set(module.name, { module, body, usesLibrary });
     offset = module.through;
   }
@@ -127,11 +152,17 @@ function replayClosures(report, inputs) {
       declarations.push(...body);
       return { ...module, through: declarations.length };
     });
-    replay({ ...report, modules, declarations });
+    const isolated = { ...report, modules, declarations };
+    observed(isolated, metrics, suite.name);
+    if (metrics) {
+      const sample = metrics.replays.at(-1);
+      sample.closureBytes = measure.bytes(isolated);
+      sample.closure = modules.map(m => m.name);
+    }
   }
 }
 
-function checkProofs(compilerDir, args) {
+function checkProofs(compilerDir, args, metrics) {
   const dir = path.join(compilerDir, "proofs");
   const inventory = JSON.parse(fs.readFileSync(path.join(dir, "obligations.json"), "utf8"));
   const suites = Object.keys(inventory.suites).sort();
@@ -151,7 +182,8 @@ function checkProofs(compilerDir, args) {
     assert.ok(Object.hasOwn(inventory.sources, model.module), "Missing library source " + model.module);
   }
 
-  const report = runCompiler(args, files);
+  const report = runCompiler(args, files, metrics);
+  const reviewed = metrics && performance.now();
   assert.equal(report.format, inventory.format);
   assert.equal(report.modules.length, files.length, "Batch source closure changed");
   let offset = preludeSize;
@@ -180,13 +212,17 @@ function checkProofs(compilerDir, args) {
       counts[field] += module[field].length;
     }
   });
-  replayClosures(report, inputs);
+  if (metrics) metrics.reviewMs = performance.now() - reviewed;
+  replayClosures(report, inputs, metrics);
+  if (metrics) metrics.counts = counts;
   return counts;
 }
 
 if (require.main === module) {
   try {
-    const counts = checkProofs(path.resolve(__dirname, ".."), process.argv.slice(2));
+    const settings = measure.options(process.argv.slice(2));
+    const counts = measure.record("gate", settings,
+      metrics => checkProofs(path.resolve(__dirname, ".."), settings.args, metrics));
     console.log("FormElm checked and independently replayed compiler proofs (" +
       Object.entries(counts).map(([key, n]) => n + " " + key).join(", ") + ").");
   } catch (error) {
@@ -195,4 +231,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkProofs, replayClosures };
+module.exports = { checkProofs, replayClosures, planInputs };

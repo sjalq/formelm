@@ -1247,6 +1247,17 @@ the comparison. The stock build was a separate invocation. Other tests
 and proofs were running on the same machine. Use the paired performance
 runs for speed comparisons.
 
+### Measuring proof cost alongside correctness
+
+Follow the [performance plan](formelm-performance.md) while developing
+the kernel. Measure the compiler, independent replay and each bootstrap
+stage separately. Compare a frozen corpus with the growing inventory,
+plus controlled edits in disposable projects. A missing proof, changed
+claim, stale dependency or unexpected success is a failed comparison.
+Timing noise alone stays advisory. Publish the instrumentation, regression
+checks and first measured optimization separately. Judge proof-writing
+speed on new paired exercises with attempts, replay and faults included.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

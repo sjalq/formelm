@@ -199,8 +199,14 @@ file(GENERATE OUTPUT "${FORMELM_INPUT_LIST}" CONTENT "${FORMELM_PROOF_SOURCES};$
 set(FORMELM_GATE "${COMPILER_DIR}/scripts/verify-formelm-self.js")
 set(FORMELM_INPUTS ${FORMELM_PROOF_SOURCES} ${FORMELM_INPUT_LIST} ${FORMELM_GATE}
     "${COMPILER_DIR}/proofs/obligations.json" "${COMPILER_DIR}/bin/index.js"
-    "${COMPILER_DIR}/scripts/formelm-replay.js")
+    "${COMPILER_DIR}/scripts/formelm-replay.js"
+    "${COMPILER_DIR}/scripts/formelm-measure.js")
 set(FORMELM_VERIFY ${NODE_EXECUTABLE} ${FORMELM_GATE})
+set(FORMELM_VERIFY_JS ${FORMELM_VERIFY})
+option(ECO_FORMELM_MEASURE "Record per-stage JavaScript proof metrics under compiler/formelm-metrics" OFF)
+if(ECO_FORMELM_MEASURE)
+    list(APPEND FORMELM_VERIFY_JS "--measure-dir=${CMAKE_CURRENT_BINARY_DIR}/formelm-metrics")
+endif()
 
 # Step 1: publish only a freshly checked candidate. Failure leaves the
 # previous compiler intact and the output older than its changed inputs.
@@ -209,7 +215,7 @@ add_custom_command(
     OUTPUT ${COMPILER_OUTPUT}
     COMMAND ${ELM_EXECUTABLE} make --output=${COMPILER_CANDIDATE} ${ELM_ENTRY}
     COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/post-process-stock-elm.js ${COMPILER_CANDIDATE} ${STAGE1_KERNELS_DIR}
-    COMMAND ${FORMELM_VERIFY} ${COMPILER_CANDIDATE}
+    COMMAND ${FORMELM_VERIFY_JS} ${COMPILER_CANDIDATE}
     COMMAND ${CMAKE_COMMAND} -E rename ${COMPILER_CANDIDATE} ${COMPILER_OUTPUT}
     DEPENDS ${NPM_STAMP} ${ELM_SOURCES} ${FORMELM_INPUTS} ${COMPILER_CONFIG_FILES}
         ${STAGE1_KERNELS_DIR}/GENERATED ${_stage1_kernel_js}
@@ -535,7 +541,7 @@ add_custom_command(
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=${ECO_BOOT_OUTPUT}.candidate.js
         ${ELM_ENTRY}
-    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_OUTPUT}.candidate.js
+    COMMAND ${FORMELM_VERIFY_JS} ${ECO_BOOT_OUTPUT}.candidate.js
     COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_OUTPUT}.candidate.js ${ECO_BOOT_OUTPUT}
     COMMAND ${CMAKE_COMMAND} -E copy ${ECO_BOOT_RUNNER_TEMPLATE} ${ECO_BOOT_RUNNER_OUTPUT}
     DEPENDS ${COMPILER_OUTPUT} ${FORMELM_INPUTS} ${ELM_SOURCES} ${KERNEL_SOURCES}
@@ -562,7 +568,7 @@ add_custom_command(
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=${ECO_BOOT_2_OUTPUT}.candidate.js
         ${ELM_ENTRY}
-    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_2_OUTPUT}.candidate.js
+    COMMAND ${FORMELM_VERIFY_JS} ${ECO_BOOT_2_OUTPUT}.candidate.js
     COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_2_OUTPUT}.candidate.js ${ECO_BOOT_2_OUTPUT}
     COMMAND ${CMAKE_COMMAND} -E copy ${ECO_BOOT_2_RUNNER_TEMPLATE} ${ECO_BOOT_2_RUNNER_OUTPUT}
     DEPENDS ${ECO_BOOT_OUTPUT} ${ECO_BOOT_RUNNER_OUTPUT} ${FORMELM_INPUTS} ${ELM_SOURCES} ${KERNEL_SOURCES}
@@ -595,7 +601,7 @@ add_custom_command(
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=${ECO_BOOT_3_OUTPUT}.candidate.js
         ${ELM_ENTRY}
-    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_3_OUTPUT}.candidate.js
+    COMMAND ${FORMELM_VERIFY_JS} ${ECO_BOOT_3_OUTPUT}.candidate.js
     COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_3_OUTPUT}.candidate.js ${ECO_BOOT_3_OUTPUT}
     DEPENDS ${ECO_BOOT_2_OUTPUT} ${ECO_BOOT_2_RUNNER_OUTPUT} ${FORMELM_INPUTS}
         ${ELM_SOURCES} ${KERNEL_SOURCES}

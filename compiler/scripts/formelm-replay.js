@@ -1408,7 +1408,8 @@ function checkIntegerRanges(checker, modules, range) {
   }
 }
 
-function audit(certificate) {
+function audit(certificate, sample) {
+  const start = sample && performance.now();
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
     "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10",
     "formelm-core-v11", "formelm-core-v12", "formelm-core-v13"].indexOf(certificate.format);
@@ -1450,7 +1451,11 @@ function audit(certificate) {
   }
   requireThat(offset === declarations.length, "Trailing declarations");
   const checked = [];
+  const checking = sample && performance.now();
+  if (sample) sample.groups = [];
   for (let offset = 0; offset < declarations.length;) {
+    const begin = sample && performance.now();
+    const first = offset;
     const decl = declarations[offset];
     try {
       const [kind, name] = list(decl);
@@ -1497,13 +1502,19 @@ function audit(certificate) {
         checked.push({ kind, name, signature, dependencies: [...checker.references].sort(), assumptions: [] });
         offset++;
       }
+      if (sample) sample.groups.push({ first, count: offset - first, kind, name, ms: performance.now() - begin });
     } catch (error) {
       throw new Error((decl && decl[1]) + ": " + error.message);
     }
   }
+  const contracts = sample && performance.now();
   checkContracts(checker, modules, declarations);
   if (executable) checkAdapters(checker, modules);
   if (integers) checkIntegerRanges(checker, modules, certificate.integerRange);
+  if (sample) {
+    sample.phases = { structureMs: checking - start, derivationsMs: contracts - checking,
+      obligationsMs: performance.now() - contracts };
+  }
   return checked;
 }
 
@@ -1511,21 +1522,52 @@ function replay(certificate) {
   return audit(certificate).length;
 }
 
+// Only the shared replay needs a declaration profile. Recursive groups
+// are timed as a unit. No per-theorem estimate is attributed to members.
+function observed(certificate, metrics, label) {
+  if (!metrics) return audit(certificate);
+  const sample = { label, declarations: certificate?.declarations?.length, ok: false };
+  metrics.replays.push(sample);
+  const start = performance.now();
+  try {
+    const checked = audit(certificate, label === "inventory" || metrics.kind === "replay" ? sample : null);
+    sample.ok = true;
+    return checked;
+  } finally {
+    sample.wallMs = performance.now() - start;
+  }
+}
+
+function readFiles(options, metrics) {
+  const json = options.args[0] === "--report=json";
+  const files = options.args.slice(json ? 1 : 0);
+  requireThat(files.length, "Usage: node formelm-replay.js [--measure=<file>] [--report=json] certificate.json ...");
+  const reports = files.map(file => {
+    const raw = fs.readFileSync(file, "utf8");
+    const declarations = observed(JSON.parse(raw), metrics, file);
+    if (metrics) metrics.replays.at(-1).certificateBytes = Buffer.byteLength(raw);
+    if (!json) console.log(file + ": replayed " + declarations.length + " declarations");
+    return { file, declarations };
+  });
+  if (json) console.log(JSON.stringify(reports));
+}
+
 if (require.main === module) {
   try {
-    const json = process.argv[2] === "--report=json";
-    const files = process.argv.slice(json ? 3 : 2);
-    requireThat(files.length, "Usage: node formelm-replay.js [--report=json] certificate.json ...");
-    const reports = files.map(file => {
-      const declarations = audit(JSON.parse(fs.readFileSync(file, "utf8")));
-      if (!json) console.log(file + ": replayed " + declarations.length + " declarations");
-      return { file, declarations };
-    });
-    if (json) console.log(JSON.stringify(reports));
+    const args = process.argv.slice(2);
+    if (args.some(arg => /^--measure(-dir)?=/.test(arg) || arg === "--count-work")) {
+      const { options, record } = require("./formelm-measure");
+      const settings = options(args);
+      requireThat(!args.some(arg => arg.startsWith("--measure-dir=")), "Specify --measure=<file> for replay.");
+      requireThat(!settings.work, "Search counters are only available during compilation.");
+      record("replay", settings, metrics => readFiles(settings, metrics));
+    } else {
+      readFiles({ args });
+    }
   } catch (error) {
     console.error("Proof replay failed. " + error.message);
     process.exitCode = 1;
   }
 }
 
-module.exports = { replay, audit, digest, preludeSize, legacySize, embedded, standard, sourceEntries, linearHash };
+module.exports = { replay, audit, observed, digest, preludeSize, legacySize, embedded, standard, sourceEntries, linearHash };

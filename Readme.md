@@ -170,8 +170,9 @@ so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 The build checks **882 theorems in 53 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
-See the [reviewed statements](compiler/proofs/obligations.json) and
-[trust boundary](plans/formelm-self-verification.md).
+Explore the [reviewed statements](compiler/proofs/obligations.json),
+[trust boundary](plans/formelm-self-verification.md) and
+[cost of checking proofs](plans/formelm-performance.md).
 
 Built on Rupert Smith's [Eco](https://github.com/eco-lang/eco-compiler),
 Guida and Evan Czaplicki's Elm compiler. See [Eco's architecture](THEORY.md)
