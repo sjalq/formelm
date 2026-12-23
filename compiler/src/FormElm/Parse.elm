@@ -2092,7 +2092,7 @@ parseListElems lineNum toks acc =
 
 {-| Parses an indented `by` tactic script supporting:
 `intro`, `refl`, `exact`, `apply`, `rewrite`, `rewrite <-`, `induction`,
-`cases`, `split`, `left`, `right`, `destruct <h> as <vs>`, `contradiction`,
+`cases`, `split`, `left`, `right`, `destruct <term> as <vs>`, `contradiction`,
 `omega`, `generalize <term> as <var>`, `discriminate`, `injection <h> as <hs>`,
 `simp`, `cong`, and `?hole`.
 -}
@@ -2186,7 +2186,7 @@ parseTacticsAtIndent baseIndent lines acc =
                             parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TSplit arms) :: acc)
                         )
 
-            else if List.member trimmed [ "exact", "apply", "rewrite", "rewrite <-", "cong" ] then
+            else if List.member trimmed [ "exact", "apply", "rewrite", "rewrite <-", "cong", "destruct" ] then
                 case indentedArgument ind rest [] of
                     ( ( row, first ) :: more, after ) ->
                         let
@@ -2459,16 +2459,7 @@ parseSingleTactic lineNum line =
         parseTermString lineNum (String.dropLeft 5 line) |> Result.map TCong
 
     else if String.startsWith "destruct " line then
-        let
-            rest =
-                String.dropLeft 9 line |> String.trim
-        in
-        case splitOnce " as " rest of
-            Just ( h, vars ) ->
-                Ok (TDestruct (String.trim h) (String.words vars))
-
-            Nothing ->
-                Ok (TDestruct rest [])
+        parseDestruct lineNum (String.dropLeft 9 line)
 
     else if String.startsWith "injection " line then
         let
@@ -2533,6 +2524,47 @@ isLowerIdent s =
 isWhitespaceChar : String -> Bool
 isWhitespaceChar s =
     s == " " || s == "\t" || s == "\n" || s == "\r"
+
+
+{-| Split on the token so a string literal containing " as " remains intact.
+-}
+parseDestruct : Int -> String -> Result ParseError Tactic
+parseDestruct row input =
+    let
+        names tokens reversed =
+            case tokens of
+                [] ->
+                    Ok (List.reverse reversed)
+
+                TIdent name :: rest ->
+                    names rest (name :: reversed)
+
+                _ ->
+                    Err { line = row, message = "Give each field a name or '_' after 'as'." }
+
+        finish expression fields =
+            parseTerm row (List.reverse expression)
+                |> Result.andThen
+                    (\( term, extra ) ->
+                        if List.isEmpty extra then
+                            Result.map (TDestruct term) (names fields [])
+
+                        else
+                            Err { line = row, message = "I expected a single expression before 'as'." }
+                    )
+
+        split tokens reversed =
+            case tokens of
+                [] ->
+                    finish reversed []
+
+                TIdent "as" :: fields ->
+                    finish reversed fields
+
+                token :: rest ->
+                    split rest (token :: reversed)
+    in
+    tokenize row input |> Result.andThen (\tokens -> split tokens [])
 
 
 splitOnce : String -> String -> Maybe ( String, String )

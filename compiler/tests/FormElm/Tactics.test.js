@@ -319,3 +319,46 @@ test("an induction cannot manufacture a missing premise", t => {
   const wrong = induction.replace("(x : Nat) -> x == x", "(p : Prop) -> p");
   assert.match(check(t, "Induction", wrong).errors[0].message, /could not finish the Zero case/);
 });
+
+const unpacking = String.raw`module Unpack exposing (..)
+
+theorem paired : (x : Bool) -> (label : String) -> (x == x) /\ (label == label)
+paired x label =
+    by
+        split
+        case Left -> refl
+        case Right -> refl
+
+
+theorem direct : (x : Bool) -> (x == x)
+direct x =
+    by
+        destruct paired x " as " as first _
+        exact first
+
+
+theorem nested : (s : String) -> s == s
+nested s =
+    by
+        destruct
+            paired False s
+            as _ second
+        exact second`;
+
+test("destruct uses a computed proof directly and keeps the dependency in replay", t => {
+  const { errors, proof } = check(t, "Unpack", unpacking);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  const checked = audit(cert);
+  for (const name of ["direct", "nested"]) {
+    const target = checked.find(d => d.name.endsWith(":" + name));
+    assert.ok(target.dependencies.includes("author/project:Unpack:value:paired"));
+  }
+});
+
+test("destruct reports ill-typed arguments and rejects an invalid field", t => {
+  const bad = unpacking.replace("paired False s", "paired s False");
+  assert.match(check(t, "Unpack", bad).errors[0].message, /nested kernel rejected: .*type mismatch/);
+  const wrong = unpacking.replace("as _ second", "as second _");
+  assert.match(check(t, "Unpack", wrong).errors[0].message, /nested kernel rejected: .*type mismatch/);
+});

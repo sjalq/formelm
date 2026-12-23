@@ -1199,6 +1199,23 @@ the existing per-path bound. Search also inspects the head of each side
 of an integer comparison, so a case split can exclude positive fuel
 without forcing the remaining binary arithmetic.
 
+### Checking dependent arguments
+
+The production kernel calls [Telescope.check](../compiler/src/FormElm/Kernel/Telescope.elm)
+for recursor parameters and indices. The first 17 claims characterize
+success in both directions and cover arity, erasure, order and failure.
+The next 13 connect those traces to typed substitution. Binder domains
+see the prefix in reverse order. Argument terms see the caller's context.
+`specializeParameters` also requires well-formed binders, scope and the
+individual callback laws in `Callbacks`. Proving those laws about the
+full evaluator and checker remains open.
+
+A single `by induction evidence` proves equal lengths across different
+element types. Search opens a shared definition before attempting
+congruence. A computed single-constructor proof can go straight into
+`destruct`. The generated recursor still goes through ordinary checking
+and replay.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

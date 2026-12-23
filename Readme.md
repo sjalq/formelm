@@ -149,7 +149,10 @@ For dependent functions, [typed substitution](compiler/proofs/TypedTelescopeProo
 works for a whole list of arguments. Supply a type `a`, then a value
 `x : a`. Inside `\y -> x`, the new name `y` can never capture `x`.
 [Applying a lambda or reducing a let](compiler/proofs/ReductionProofs.felm)
-preserves the type in this fragment.
+preserves the type in this fragment. The kernel's
+[argument checker](compiler/proofs/TelescopeSoundnessProofs.felm) uses the
+earlier values to determine the next expected type. Its proof depends on
+the evaluator and type checker satisfying their stated rules.
 
 The [typing rules](compiler/proofs/TypingProofs.felm) are independent of
 the checker. [Adding a theorem](compiler/proofs/SignatureProofs.felm)
@@ -161,7 +164,7 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **733 theorems in 42 suites** and independently replays
+The build checks **763 theorems in 44 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and

@@ -126,7 +126,7 @@ type Tactic
     | TSplit (List CaseArm)
     | TLeft
     | TRight
-    | TDestruct String (List String)
+    | TDestruct STerm (List String)
     | TContradiction
     | TOmega
     | TAuto

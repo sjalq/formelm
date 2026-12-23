@@ -20,7 +20,7 @@ Supported tactics:
   - `induction <var>` / `cases <var>` with `case <Ctor> <binders> -> ...`
   - `split` with `case Left -> ...` / `case Right -> ...`
   - `left`, `right`
-  - `destruct <hyp> as <vars>`
+  - `destruct <term> as <vars>`
   - `contradiction`
   - `omega` (certified natural and signed arithmetic)
   - `auto` (bounded proof search)
@@ -182,8 +182,8 @@ runInCtx env ctx goalTy tactics =
                 TRight ->
                     runOrBranch env ctx goalTy False rest
 
-                TDestruct hypName binders ->
-                    runDestruct env ctx goalTy hypName binders rest
+                TDestruct term binders ->
+                    runDestruct env ctx goalTy term binders rest
 
                 TContradiction ->
                     runContradiction env ctx goalTy
@@ -891,26 +891,28 @@ orGoal env ctx isLeft rest normGoal =
                 )
 
 
-{-| `destruct hypName as v1 v2 ...`:
-Destructs a single-constructor inductive hypothesis (`And`, `Pair`, or any
-interned record) directly into the local context using `T.rec`.
+{-| Eliminate a local or a computed proof directly. The motive abstracts
+the actual scrutinee, including any occurrence in the goal.
 -}
-runDestruct : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Result String Term
-runDestruct env ctx goalTy hypName binders rest =
-    case findInCtx hypName ctx of
-        Nothing ->
-            Err ("destruct: hypothesis '" ++ hypName ++ "' not found")
+runDestruct : K.VerifiedEnv -> ElabCtx -> Term -> S.STerm -> List String -> List Tactic -> Result String Term
+runDestruct env ctx goalTy syntax binders rest =
+    Elab.elabTerm env ctx syntax
+        |> Result.andThen
+            (\major ->
+                Elab.inferCoreInElabCtx env ctx major
+                    |> Result.andThen (expose env ctx)
+                    |> Result.andThen (destructUsing env ctx goalTy major binders rest)
+            )
 
-        Just ( hypIdx, hypTy ) ->
-            expose env ctx hypTy
-                |> Result.andThen (destructUsing env ctx goalTy hypName binders rest hypIdx)
 
-
-destructUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Int -> Term -> Result String Term
-destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
+destructUsing : K.VerifiedEnv -> ElabCtx -> Term -> Term -> List String -> List Tactic -> Term -> Result String Term
+destructUsing env ctx goalTy major binders rest normHypTy =
     let
         ( head, _ ) =
             unrollCoreApp normHypTy
+
+        hypName =
+            Elab.formatCoreTerm ctx major
     in
     case head of
         Global indName ->
@@ -922,11 +924,11 @@ destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
                             -- This also handles dependent fields and erased indices.
                             casesUsing env ctx goalTy hypName False
                                 [ { ctorName = Sorts.base ctor.name, binders = binders, tactics = rest } ]
-                                hypIdx
+                                major
                                 normHypTy
 
                         _ ->
-                            Err ("destruct: '" ++ indName ++ "' has multiple constructors; use 'cases " ++ hypName ++ "' instead")
+                            Err ("destruct: '" ++ indName ++ "' has multiple constructors. Name the result and use 'cases'.")
 
                 Nothing ->
                     Err ("destruct: '" ++ indName ++ "' is not a known inductive type")
@@ -1556,7 +1558,7 @@ runCases env ctx goalTy varName withIH arms =
             normalizeTerm env ctx rawVarTy
                 |> Result.andThen
                     (\varTy ->
-                        casesUsing env ctx goalTy varName withIH (List.map (recordArm env ctx rawVarTy varTy) arms) varIdx varTy
+                        casesUsing env ctx goalTy varName withIH (List.map (recordArm env ctx rawVarTy varTy) arms) (Var varIdx) varTy
                     )
 
 
@@ -1633,8 +1635,8 @@ recordArm env ctx source normal arm =
             arm
 
 
-casesUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Int -> Term -> Result String Term
-casesUsing env ctx goalTy varName withIH arms varIdx varTy =
+casesUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Term -> Term -> Result String Term
+casesUsing env ctx goalTy varName withIH arms major varTy =
     let
         ( head, allTypeArgs ) =
             unrollCoreApp varTy
@@ -1674,7 +1676,7 @@ casesUsing env ctx goalTy varName withIH arms varIdx varTy =
                     else
                         let
                             split =
-                                Eliminate.plan env indDecl allTypeArgs (Var varIdx) LProp goalTy
+                                Eliminate.plan env indDecl allTypeArgs major LProp goalTy
 
                             wildArm =
                                 findArm "_" arms
@@ -2111,6 +2113,24 @@ congruent env ctx goal =
 
                 _ ->
                     Nothing
+
+        -- A common definition can expose the same function on two
+        -- different input types, as in the lengths of two cons cells.
+        -- Stop before unfolding that function into its own eliminator.
+        openShared left right =
+            case ( K.unrollApp left, K.unrollApp right ) of
+                ( ( Global name, _ ), ( Global other, _ ) ) ->
+                    if name == other && K.lookupDef name env /= Nothing then
+                        K.simplifyInCtx ctx.proofFuel (Set.singleton name) env ctx.locals goal
+                            |> Result.toMaybe
+                            |> Maybe.andThen extractEq
+                            |> Maybe.andThen (\( ty, x, y ) -> congruence ty x y)
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
     in
     case extractEq goal of
         Just ( carrier, left, right ) ->
@@ -2119,10 +2139,15 @@ congruent env ctx goal =
                     Just proof
 
                 Nothing ->
-                    Maybe.map2 (congruence carrier)
-                        (expose env ctx left |> Result.toMaybe)
-                        (expose env ctx right |> Result.toMaybe)
-                        |> Maybe.andThen identity
+                    case openShared left right of
+                        Just proof ->
+                            Just proof
+
+                        Nothing ->
+                            Maybe.map2 (congruence carrier)
+                                (expose env ctx left |> Result.toMaybe)
+                                (expose env ctx right |> Result.toMaybe)
+                                |> Maybe.andThen identity
 
         Nothing ->
             Nothing

@@ -290,3 +290,17 @@ changedLaw("TypedTelescopeProofs", "checked : Derives sig target x (parallel f a
 changedLaw("SignatureProofs", "-> Fresh sig name\n        -> Checked sig ty value",
   "-> Fresh (Nil Binding) name\n        -> Checked sig ty value",
   "justifiedLookup", "uniqueDeclaration");
+
+const telescope = "src/FormElm/Kernel/Telescope.elm";
+mutation("TelescopeCheckProofs", "QZero ->\n            ErasedMode", "QZero ->\n            mode",
+  "modeCorrect", telescope);
+mutation("TelescopeCheckProofs", "evaluate prefix domain", "evaluate values domain",
+  "argumentSound", telescope);
+mutation("TelescopeCheckProofs", "evaluate values term", "evaluate prefix term",
+  "argumentSound", telescope);
+mutation("TelescopeCheckProofs", "more rest (value :: prefix)", "more rest prefix",
+  "checkSound", telescope);
+mutation("TelescopeCheckProofs", "Err (InvalidRecursorArity \"telescope length mismatch\")",
+  "Ok prefix", "extraArgument", telescope);
+changedLaw("TelescopeSoundnessProofs", "relates expected (parallel f a)\n           )",
+  "relates expected a\n           )", "domainValue");

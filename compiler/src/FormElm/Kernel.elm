@@ -87,6 +87,7 @@ import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..)
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Quotation as Quotation
 import FormElm.Kernel.Scheme as Scheme
+import FormElm.Kernel.Telescope as Telescope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
 import FormElm.Kernel.Variable as Variable
@@ -3449,33 +3450,8 @@ checkTelescope :
     -> List Term
     -> List Value
     -> Result KernelError (List Value)
-checkTelescope env ctx mode binders terms envSoFar =
-    case ( binders, terms ) of
-        ( [], [] ) ->
-            Ok envSoFar
-
-        ( ( q, _, bTy ) :: restB, t :: restT ) ->
-            eval env envSoFar bTy
-                |> Result.andThen
-                    (\expectedTy ->
-                        let
-                            tMode =
-                                if q == QZero then
-                                    ErasedMode
-
-                                else
-                                    mode
-                        in
-                        checkIn env ctx tMode t expectedTy
-                            |> Result.andThen
-                                (\_ ->
-                                    eval env ctx.envVals t
-                                        |> Result.andThen (\v -> checkTelescope env ctx mode restB restT (v :: envSoFar))
-                                )
-                    )
-
-        _ ->
-            Err (InvalidRecursorArity "telescope length mismatch")
+checkTelescope env ctx =
+    Telescope.check (eval env) (checkIn env ctx) ctx.envVals
 
 
 {-| Specialize the same telescope used by the checker for proof search

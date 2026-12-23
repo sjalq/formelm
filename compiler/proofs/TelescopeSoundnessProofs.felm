@@ -1,0 +1,354 @@
+module TelescopeSoundnessProofs exposing (..)
+
+import ArgumentProofs exposing (allArguments, extent)
+import ClosureProofs exposing (pushSubstitution)
+import DepthProofs exposing (Depth)
+import EnvironmentProofs exposing (Environment(..))
+import FormElm.CoreRules exposing (CheckMode(..))
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Telescope exposing (check)
+import FormElm.Kernel.Term exposing (Level, Quantity, Term(..), substitute)
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (parallel)
+import ParameterProofs exposing (parameters)
+import PushProofs exposing (push)
+import ScopeProofs exposing (Scoped, ScopedList)
+import TelescopeCheckProofs exposing (Argument(..), Checked(..), checkSound)
+import TypedBindingProofs exposing (Context, contextDepth)
+import TypedTelescopeProofs exposing (Supplies(..), argumentSubstitution)
+import TypingProofs exposing (..)
+
+
+-- Each domain is formed in the source context, including the preceding
+-- binders. Names and quantities remain in the telescope in source order.
+
+
+type Binders : List Binding -> List Term -> List ( Quantity, String, Term ) -> List Term -> Prop
+    = Stop :
+        (sig : List Binding) -> (src : List Term)
+        -> Binders sig src [] src
+
+    | Declare :
+        (sig : List Binding) -> (src : List Term) -> (full : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (u : Level)
+        -> (rest : List ( Quantity, String, Term ))
+        -> (0 formed : Derives sig src a (Sort u))
+        -> Binders sig (a :: src) rest full
+        -> Binders sig src (( q, name, a ) :: rest) full
+
+
+theorem emptyBinders :
+    Binders sig src binders full
+    -> binders == []
+    -> full == src
+emptyBinders declarations =
+    by induction declarations
+
+
+theorem firstBinder :
+    Binders sig src binders full
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (rest : List ( Quantity, String, Term ))
+    -> binders == ( q, name, a ) :: rest
+    -> (0 goal : Prop)
+    -> ((u : Level) -> Derives sig src a (Sort u) -> Binders sig (a :: src) rest full -> goal)
+    -> goal
+firstBinder declarations =
+    by
+        cases declarations
+        case Stop s source ->
+            intro _ _ _ _ impossible
+            discriminate impossible
+
+        case Declare s source finish qty label ty level more formed later ->
+            intro q name a rest same
+            injection same as first tail
+            injection first as quantity binder domain
+            rewrite <- domain
+            rewrite <- tail
+            intro goal consume
+            exact (consume level formed later)
+
+
+-- These are the three obligations of the callbacks passed to check.
+-- The meaning of a value is relative to the caller's context.
+
+
+type Callbacks usage :
+    (List Value -> Term -> Result KernelError Value)
+    -> (CheckMode -> Term -> Value -> Result KernelError usage)
+    -> List Value -> List Binding -> List Term -> (Value -> Term -> Prop) -> Prop
+    = Interpreted :
+        (evaluate : List Value -> Term -> Result KernelError Value)
+        -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+        -> (values : List Value) -> (sig : List Binding) -> (target : List Term)
+        -> (0 relates : Value -> Term -> Prop)
+        -> (0 domain :
+            (src : List Term) -> (f : Int -> Term) -> (prefix : List Value)
+            -> (a : Term) -> (u : Level) -> (expected : Value)
+            -> Substitutes sig f src target
+            -> Environment relates prefix f
+            -> Derives sig src a (Sort u)
+            -> evaluate prefix a == Ok expected
+            -> relates expected (parallel f a)
+           )
+        -> (0 accepts :
+            (mode : CheckMode) -> (x : Term) -> (a : Term) -> (u : Level)
+            -> (expected : Value) -> (used : usage)
+            -> Derives sig target a (Sort u)
+            -> relates expected a
+            -> validate mode x expected == Ok used
+            -> Derives sig target x a
+           )
+        -> (0 term :
+            (x : Term) -> (a : Term) -> (v : Value)
+            -> Derives sig target x a
+            -> evaluate values x == Ok v
+            -> relates v x
+           )
+        -> Callbacks usage evaluate validate values sig target relates
+
+
+theorem domainValue :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (src : List Term) -> (f : Int -> Term) -> (prefix : List Value)
+    -> (a : Term) -> (u : Level) -> (expected : Value)
+    -> Substitutes sig f src target
+    -> Environment relates prefix f
+    -> Derives sig src a (Sort u)
+    -> evaluate prefix a == Ok expected
+    -> relates expected (parallel f a)
+domainValue validate callbacks =
+    by
+        cases callbacks
+        case Interpreted _ _ _ _ _ _ domain _ _ -> exact domain
+
+
+theorem validates :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (mode : CheckMode) -> (x : Term) -> (a : Term) -> (u : Level)
+    -> (expected : Value) -> (used : usage)
+    -> Derives sig target a (Sort u)
+    -> relates expected a
+    -> validate mode x expected == Ok used
+    -> Derives sig target x a
+validates validate callbacks =
+    by
+        cases callbacks
+        case Interpreted _ _ _ _ _ _ _ accepts _ -> exact accepts
+
+
+theorem termValue :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (x : Term) -> (a : Term) -> (v : Value)
+    -> Derives sig target x a
+    -> evaluate values x == Ok v
+    -> relates v x
+termValue validate callbacks =
+    by
+        cases callbacks
+        case Interpreted _ _ _ _ _ _ _ _ term -> exact term
+
+
+theorem checkedArgument :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Argument usage evaluate validate values mode prefix q a x v
+    -> (sig : List Binding) -> (target : List Term) -> (0 relates : Value -> Term -> Prop)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (src : List Term) -> (f : Int -> Term) -> (u : Level)
+    -> Derives sig src a (Sort u)
+    -> Substitutes sig f src target
+    -> Environment relates prefix f
+    -> Derives sig target x (parallel f a) /\ relates v x
+checkedArgument validate evidence =
+    by
+        cases evidence
+        case Validated run test outer ambient prior qty ty term value expected how used typed rule checked computed ->
+            intro s dest relation callbacks source env level formed mapping stored
+            let
+                meaning =
+                    domainValue callbacks source env prior ty level expected mapping stored formed typed
+
+                supplied =
+                    validates callbacks how term (parallel env ty) level expected used
+                        (parallelDerivation formed mapping) meaning checked
+            in
+            split
+            case Left -> exact supplied
+            case Right -> exact (termValue callbacks term (parallel env ty) value supplied computed)
+
+
+-- The argument environment grows in lockstep with the typed substitution.
+-- Both remember the last argument at index zero.
+
+
+theorem checkedArguments :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Checked usage evaluate validate values mode binders args prefix result
+    -> (sig : List Binding) -> (target : List Term) -> (0 relates : Value -> Term -> Prop)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (src : List Term) -> (f : Int -> Term) -> (full : List Term)
+    -> Binders sig src binders full
+    -> Substitutes sig f src target
+    -> Environment relates prefix f
+    -> Supplies sig target src f args full /\ Environment relates result (List.foldl push f args)
+checkedArguments validate evidence =
+    by
+        induction evidence
+        case Complete run test outer ambient prior ->
+            intro s dest relation _ source env finish declarations _ stored
+            rewrite emptyBinders declarations (Refl (List ( Quantity, String, Term )) [])
+            split
+            case Left -> exact (End s dest source env)
+            case Right -> exact stored
+
+        case Consume run test outer ambient qty label ty more x rest prior out v first _ ih ->
+            intro s dest relation callbacks source env finish declarations mapping stored
+            apply
+                firstBinder declarations qty label ty more
+                    (Refl (List ( Quantity, String, Term )) (( qty, label, ty ) :: more))
+                    (Supplies s dest source env (x :: rest) finish
+                        /\ Environment relation out (List.foldl push env (x :: rest))
+                    )
+            intro level formed later
+            destruct
+                checkedArgument first s dest relation callbacks source env level
+                    formed mapping stored
+                as supplied denotes
+            destruct
+                ih s dest relation callbacks (ty :: source) (push x env) finish later
+                    (pushSubstitution ty mapping supplied)
+                    (Capture relation prior env v x stored denotes)
+                as tail final
+            split
+            case Left ->
+                exact (Supply s dest source env x rest finish ty level formed supplied tail)
+
+            case Right -> exact final
+
+
+theorem checkSupplies :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> (mode : CheckMode)
+    -> Binders sig src binders full
+    -> Substitutes sig f src target
+    -> Environment relates prefix f
+    -> (args : List Term) -> (result : List Value)
+    -> check evaluate validate values mode binders args prefix == Ok result
+    -> Supplies sig target src f args full
+        /\ Substitutes sig (List.foldl push f args) full target
+        /\ Environment relates result (List.foldl push f args)
+checkSupplies callbacks mode declarations mapping stored args result success =
+    by
+        let
+            evidence =
+                checkSound evaluate validate values mode binders args prefix result success
+        in
+        destruct
+            checkedArguments evidence sig target relates callbacks src f full
+                declarations mapping stored
+            as supplied final
+        split
+        case Left -> exact supplied
+        case Right ->
+            split
+            case Left -> exact (argumentSubstitution supplied mapping)
+            case Right -> exact final
+
+
+theorem emptyMember :
+    Member src i a
+    -> src == []
+    -> (0 goal : Prop)
+    -> goal
+emptyMember found =
+    by induction found
+
+
+theorem noVariables :
+    (sig : List Binding) -> (target : List Term)
+    -> Substitutes sig Var [] target
+noVariables sig target =
+    by
+        exact
+            Substitution sig Var [] target
+                (\i a found ->
+                    emptyMember found (Refl (List Term) [])
+                        (Derives sig target (Var i) (parallel Var a))
+                )
+
+
+-- An inductive declaration's parameters start in the empty source
+-- context. A second pass checks the indices in the parameter context.
+
+
+theorem parametersSound :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> Binders sig [] binders full
+    -> (args : List Term) -> (result : List Value)
+    -> check evaluate validate values ErasedMode binders args [] == Ok result
+    -> Supplies sig target [] Var args full
+        /\ Substitutes sig (parameters args) full target
+        /\ Environment relates result (parameters args)
+parametersSound callbacks declarations args result success =
+    by
+        exact
+            checkSupplies callbacks ErasedMode declarations (noVariables sig target)
+                (Vacant relates Var) args result success
+
+
+theorem indicesSound :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> Binders sig [] params paramCtx
+    -> Binders sig paramCtx indices full
+    -> (args : List Term) -> (indexArgs : List Term)
+    -> (prefix : List Value) -> (result : List Value)
+    -> check evaluate validate values ErasedMode params args [] == Ok prefix
+    -> check evaluate validate values ErasedMode indices indexArgs prefix == Ok result
+    -> Supplies sig target paramCtx (parameters args) indexArgs full
+        /\ Substitutes sig (List.foldl push (parameters args) indexArgs) full target
+        /\ Environment relates result (List.foldl push (parameters args) indexArgs)
+indicesSound callbacks paramsFormed indicesFormed args indexArgs prefix result first second =
+    by
+        destruct parametersSound callbacks paramsFormed args prefix first as _ ready
+        destruct ready as mapping stored
+        exact
+            checkSupplies callbacks ErasedMode indicesFormed mapping stored
+                indexArgs result second
+
+
+-- The same arguments can now specialize syntax with the kernel's
+-- substitute. The term and its type use the same replacement list.
+
+
+theorem specializeParameters :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Callbacks usage evaluate validate values sig target relates
+    -> Context sig target base
+    -> Binders sig [] binders full
+    -> (args : List Term) -> (result : List Value)
+    -> check evaluate validate values ErasedMode binders args [] == Ok result
+    -> Derives sig full body ty
+    -> Depth budget
+    -> (extent base args + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base args
+    -> Scoped (extent base args + budget) (extent base args) body
+    -> Scoped (extent base args + budget) (extent base args) ty
+    -> Derives sig target (substitute 0 args body) (substitute 0 args ty)
+specializeParameters callbacks valid declarations args result success proof reserve fits supplied term output =
+    by
+        destruct parametersSound callbacks declarations args result success as _ ready
+        destruct ready as mapping _
+        let
+            depth =
+                contextDepth valid
+        in
+        rewrite allArguments args depth reserve fits supplied term
+        rewrite allArguments args depth reserve fits supplied output
+        exact (parallelDerivation proof mapping)

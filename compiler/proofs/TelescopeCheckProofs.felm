@@ -1,0 +1,327 @@
+module TelescopeCheckProofs exposing (..)
+
+import FormElm.CoreRules exposing (CheckMode(..))
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Telescope exposing (argument, argumentMode, check)
+import FormElm.Kernel.Term exposing (Quantity(..), Term)
+
+
+-- A zero-quantity argument is checked in proof mode. Both other
+-- quantities inherit the mode of this occurrence of the recursor.
+
+
+type InMode : Quantity -> CheckMode -> CheckMode -> Prop
+    = Erased : (mode : CheckMode) -> InMode QZero mode ErasedMode
+    | Linear : (mode : CheckMode) -> InMode QOne mode mode
+    | Ordinary : (mode : CheckMode) -> InMode QMany mode mode
+
+
+theorem modeCorrect :
+    (q : Quantity) -> (mode : CheckMode)
+    -> InMode q mode (argumentMode q mode)
+modeCorrect q mode =
+    by induction q
+
+
+type Argument usage :
+    (List Value -> Term -> Result KernelError Value)
+    -> (CheckMode -> Term -> Value -> Result KernelError usage)
+    -> List Value -> CheckMode -> List Value -> Quantity -> Term -> Term -> Value -> Prop
+    = Validated :
+        (evaluate : List Value -> Term -> Result KernelError Value)
+        -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+        -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+        -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (value : Value)
+        -> (expected : Value) -> (how : CheckMode) -> (used : usage)
+        -> (0 typed : evaluate prefix domain == Ok expected)
+        -> InMode q mode how
+        -> (0 checked : validate how x expected == Ok used)
+        -> (0 computed : evaluate values x == Ok value)
+        -> Argument usage evaluate validate values mode prefix q domain x value
+
+
+theorem bindSuccess :
+    (first : Result KernelError a)
+    -> (next : a -> Result KernelError b)
+    -> (answer : b)
+    -> Result.andThen next first == Ok answer
+    -> (0 goal : Prop)
+    -> ((v : a) -> first == Ok v -> next v == Ok answer -> goal)
+    -> goal
+bindSuccess first next answer =
+    by
+        cases first
+        case Err reason ->
+            intro impossible
+            discriminate impossible
+
+        case Ok v ->
+            intro success goal use
+            exact (use v (Refl (Result KernelError a) (Ok v)) success)
+
+
+theorem argumentSound :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (value : Value)
+    -> argument evaluate validate values mode prefix q domain x == Ok value
+    -> Argument usage evaluate validate values mode prefix q domain x value
+argumentSound evaluate validate values mode prefix q domain x value success =
+    by
+        apply
+            bindSuccess (Result.andThen (validate (argumentMode q mode) x) (evaluate prefix domain))
+                (\_ -> evaluate values x) value success
+                (Argument usage evaluate validate values mode prefix q domain x value)
+        intro used checked computed
+        apply
+            bindSuccess (evaluate prefix domain) (validate (argumentMode q mode) x) used checked
+                (Argument usage evaluate validate values mode prefix q domain x value)
+        intro expected typed correct
+        exact
+            Validated evaluate validate values mode prefix q domain x value
+                expected (argumentMode q mode) used typed (modeCorrect q mode) correct computed
+
+
+theorem noArguments :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> check evaluate validate values mode [] [] prefix == Ok prefix
+noArguments evaluate validate values mode prefix =
+    by refl
+
+
+theorem extraArgument :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (x : Term) -> (xs : List Term)
+    -> check evaluate validate values mode [] (x :: xs) prefix
+        == Err (InvalidRecursorArity "telescope length mismatch")
+extraArgument evaluate validate values mode prefix x xs =
+    by refl
+
+
+theorem missingArgument :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (binder : ( Quantity, String, Term )) -> (rest : List ( Quantity, String, Term ))
+    -> check evaluate validate values mode (binder :: rest) [] prefix
+        == Err (InvalidRecursorArity "telescope length mismatch")
+missingArgument evaluate validate values mode prefix binder rest =
+    by
+        cases binder
+        case MkTriple q name domain -> refl
+
+
+-- A successful pass consumes exactly one argument per binder. Only the
+-- freshly computed value is prepended to the environment for the rest.
+
+
+type Checked usage :
+    (List Value -> Term -> Result KernelError Value)
+    -> (CheckMode -> Term -> Value -> Result KernelError usage)
+    -> List Value -> CheckMode
+    -> List ( Quantity, String, Term ) -> List Term -> List Value -> List Value -> Prop
+    = Complete :
+        (evaluate : List Value -> Term -> Result KernelError Value)
+        -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+        -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+        -> Checked usage evaluate validate values mode [] [] prefix prefix
+
+    | Consume :
+        (evaluate : List Value -> Term -> Result KernelError Value)
+        -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+        -> (values : List Value) -> (mode : CheckMode)
+        -> (q : Quantity) -> (name : String) -> (domain : Term)
+        -> (more : List ( Quantity, String, Term ))
+        -> (x : Term) -> (rest : List Term)
+        -> (prefix : List Value) -> (result : List Value) -> (value : Value)
+        -> Argument usage evaluate validate values mode prefix q domain x value
+        -> Checked usage evaluate validate values mode more rest (value :: prefix) result
+        -> Checked usage evaluate validate values mode
+            (( q, name, domain ) :: more) (x :: rest) prefix result
+
+
+theorem checkSound :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode)
+    -> (binders : List ( Quantity, String, Term )) -> (terms : List Term)
+    -> (prefix : List Value) -> (result : List Value)
+    -> check evaluate validate values mode binders terms prefix == Ok result
+    -> Checked usage evaluate validate values mode binders terms prefix result
+checkSound evaluate validate values mode binders =
+    by
+        induction binders
+        case Nil ->
+            intro terms
+            cases terms
+            case Nil ->
+                intro prefix result success
+                injection success as same
+                rewrite <- same
+                exact (Complete evaluate validate values mode prefix)
+
+            case Cons x rest ->
+                intro prefix result impossible
+                discriminate impossible
+
+        case Cons binder more ih ->
+            cases binder
+            case MkTriple q name domain ->
+                intro terms
+                cases terms
+                case Nil ->
+                    intro prefix result impossible
+                    discriminate impossible
+
+                case Cons x rest ->
+                    intro prefix result success
+                    apply
+                        bindSuccess (argument evaluate validate values mode prefix q domain x)
+                            (\v -> check evaluate validate values mode more rest (v :: prefix))
+                            result success
+                            (Checked usage evaluate validate values mode
+                                (( q, name, domain ) :: more) (x :: rest) prefix result
+                            )
+                    intro v first later
+                    exact
+                        Consume evaluate validate values mode q name domain more x rest prefix result v
+                            (argumentSound evaluate validate values mode prefix q domain x v first)
+                            (ih rest (v :: prefix) result later)
+
+
+theorem sameArity :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Checked usage evaluate validate values mode binders terms prefix result
+    -> List.length binders == List.length terms
+sameArity evidence =
+    by induction evidence
+
+
+theorem checkArity :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode)
+    -> (binders : List ( Quantity, String, Term )) -> (terms : List Term)
+    -> (prefix : List Value) -> (result : List Value)
+    -> check evaluate validate values mode binders terms prefix == Ok result
+    -> List.length binders == List.length terms
+checkArity evaluate validate values mode binders terms prefix result success =
+    by
+        exact (sameArity (checkSound evaluate validate values mode binders terms prefix result success))
+
+
+theorem modeUsed :
+    InMode q mode how
+    -> argumentMode q mode == how
+modeUsed rule =
+    by induction rule
+
+
+theorem argumentComplete :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Argument usage evaluate validate values mode prefix q domain x value
+    -> argument evaluate validate values mode prefix q domain x == Ok value
+argumentComplete evidence =
+    by
+        cases evidence
+        case Validated run test outer ambient prior qty ty term v expected how used typed rule checked computed ->
+            rewrite typed
+            rewrite modeUsed rule
+            rewrite checked
+            exact computed
+
+
+theorem continue :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Argument usage evaluate validate values mode prefix q domain x value
+    -> (name : String) -> (more : List ( Quantity, String, Term )) -> (rest : List Term)
+    -> check evaluate validate values mode (( q, name, domain ) :: more) (x :: rest) prefix
+        == check evaluate validate values mode more rest (value :: prefix)
+continue evidence name more rest =
+    by
+        rewrite argumentComplete evidence
+        refl
+
+
+theorem checkComplete :
+    (0 validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> Checked usage evaluate validate values mode binders terms prefix result
+    -> check evaluate validate values mode binders terms prefix == Ok result
+checkComplete evidence =
+    by
+        induction evidence
+        case Complete run test outer ambient prior -> auto
+        case Consume run test outer ambient q name ty more x rest prior out v first _ ih ->
+            rewrite continue first name more rest
+            exact ih
+
+
+-- Errors propagate without replacing their reason. In particular an
+-- exhausted evaluation cannot be turned into a successful argument.
+
+
+theorem argumentFailed :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (error : KernelError)
+    -> argument evaluate validate values mode prefix q domain x == Err error
+    -> (name : String) -> (more : List ( Quantity, String, Term )) -> (rest : List Term)
+    -> check evaluate validate values mode (( q, name, domain ) :: more) (x :: rest) prefix
+        == Err error
+argumentFailed evaluate validate values mode prefix q domain x error failure name more rest =
+    by
+        rewrite failure
+        refl
+
+
+theorem domainFailed :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (error : KernelError)
+    -> evaluate prefix domain == Err error
+    -> argument evaluate validate values mode prefix q domain x == Err error
+domainFailed evaluate validate values mode prefix q domain x error failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem validationFailed :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (error : KernelError)
+    -> (expected : Value)
+    -> evaluate prefix domain == Ok expected
+    -> validate (argumentMode q mode) x expected == Err error
+    -> argument evaluate validate values mode prefix q domain x == Err error
+validationFailed evaluate validate values mode prefix q domain x error expected typed failure =
+    by
+        rewrite typed
+        rewrite failure
+        refl
+
+
+theorem evaluationFailed :
+    (evaluate : List Value -> Term -> Result KernelError Value)
+    -> (validate : CheckMode -> Term -> Value -> Result KernelError usage)
+    -> (values : List Value) -> (mode : CheckMode) -> (prefix : List Value)
+    -> (q : Quantity) -> (domain : Term) -> (x : Term) -> (error : KernelError)
+    -> (expected : Value) -> (used : usage)
+    -> evaluate prefix domain == Ok expected
+    -> validate (argumentMode q mode) x expected == Ok used
+    -> evaluate values x == Err error
+    -> argument evaluate validate values mode prefix q domain x == Err error
+evaluationFailed evaluate validate values mode prefix q domain x error expected used typed checked failure =
+    by
+        rewrite typed
+        rewrite checked
+        exact failure

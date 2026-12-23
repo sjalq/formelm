@@ -634,9 +634,19 @@ extendTwice n =
 
 Each fact can refer to earlier facts. They stay inside the theorem.
 When an argument gets long, start it on the next line and indent it
-under `exact`, `apply`, `cong`, `rewrite` or `rewrite <-`. The
+under `exact`, `apply`, `destruct`, `cong`, `rewrite` or `rewrite <-`. The
 [weakening proof](../compiler/proofs/WeakeningProofs.felm) uses this layout
 to line up the evidence for each step.
+
+Use `destruct` when a proof gives you two facts at once. You can put
+the call directly where a local name would go. For example, the
+[telescope proof](../compiler/proofs/TelescopeSoundnessProofs.felm)
+uses the result of checking the parameters to check the indices.
+
+```elm
+destruct parametersSound callbacks paramsFormed args prefix first as _ ready
+destruct ready as mapping stored
+```
 
 If a proof determines all the earlier arguments of a theorem, pass
 the proof alone. For example, a proof `same` of `x == y` determines
