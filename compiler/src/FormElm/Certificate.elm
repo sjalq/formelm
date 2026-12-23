@@ -52,7 +52,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v10" )
+    [ ( "format", E.string "formelm-core-v11" )
     , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]
@@ -164,11 +164,19 @@ declaration decl =
                 , term d.ty
                 , term d.body
                 , E.bool d.transparent
-                , E.list (\( name, positions ) -> E.array [ E.string name, E.list E.int positions ]) block
+                , descent block
                 ]
 
         K.Theorem name ty proof ->
             node "theorem" [ E.string name, term ty, term proof ]
+
+        K.JointTheorem block name ty proof ->
+            node "theorem" [ E.string name, term ty, term proof, descent block ]
+
+
+descent : List ( String, List Int ) -> E.Value
+descent =
+    E.list (\( name, positions ) -> E.array [ E.string name, E.list E.int positions ])
 
 
 telescope : List ( Term.Quantity, String, Term.Term ) -> E.Value

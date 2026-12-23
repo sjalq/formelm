@@ -588,15 +588,16 @@ class Checker {
 
   // Opaque signatures are the only part of the group visible during
   // typing. Check termination before making a single equation available.
-  functions(block) {
+  functions(block, proof) {
     const members = new Map();
     for (const decl of block) {
       const [, name, signature, , transparent] = decl;
       this.fresh(name);
-      requireThat(!members.has(name) && typeof transparent === "boolean", "Invalid recursive signature");
+      requireThat(!members.has(name) && (proof || typeof transparent === "boolean"), "Invalid recursive signature");
       this.references = new Set();
       const type = this.term(signature, []);
-      this.sortOf(EMPTY, type);
+      const u = this.sortOf(EMPTY, type);
+      requireThat(!proof || u === PROP, "Theorem must state a proposition");
       members.set(name, { type, references: this.references });
     }
     for (const [name, member] of members) this.globals.set(name, { type: member.type });
@@ -604,11 +605,11 @@ class Checker {
       const member = members.get(name);
       this.references = member.references;
       member.body = this.term(raw, []);
-      unrestricted(this.check(EMPTY, member.body, member.type, false));
-      member.transparent = transparent;
+      unrestricted(this.check(EMPTY, member.body, member.type, proof));
+      member.transparent = !proof && transparent;
     }
     verifyDescent(this, members);
-    for (const [name, positions] of block[0][5]) {
+    for (const [name, positions] of block[0].at(-1)) {
       const member = members.get(name);
       assert.deepEqual(positions, [...member.guards].sort((a, b) => a - b), "Incorrect structural arguments");
       this.globals.set(name, { type: member.type, body: member.body, transparent: member.transparent, guards: positions });
@@ -1238,7 +1239,8 @@ function checkIntegerRanges(checker, modules, range) {
 
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
-    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10"].indexOf(certificate.format);
+    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10",
+    "formelm-core-v11"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;
@@ -1297,19 +1299,20 @@ function audit(certificate) {
           checked.push({ kind, name: d[1], signature: d.slice(2), dependencies: [...deps[i]].sort(), assumptions: [] });
         });
         offset += block.length;
-      } else if (kind === "def" && decl.length === 6) {
-        const keys = list(decl[5]);
-        requireThat(version >= 10 && keys.length, "Invalid recursive group");
+      } else if ((kind === "def" && decl.length === 6) || (kind === "theorem" && decl.length === 5)) {
+        const proof = kind === "theorem";
+        const keys = list(decl.at(-1));
+        requireThat(version >= (proof ? 11 : 10) && keys.length, "Invalid recursive group");
         const block = declarations.slice(offset, offset + keys.length);
         requireThat(block.length === keys.length && !boundaries.some(end => offset < end && end < offset + keys.length),
           "Recursive group crosses a declaration boundary");
         block.forEach((d, i) => {
-          tuple(d, 6);
+          tuple(d, decl.length);
           const [key, guards] = tuple(keys[i], 2);
-          requireThat(d[0] === "def" && d[1] === key && Array.isArray(guards), "Wrong recursive member");
-          assert.deepEqual(d[5], keys, "Inconsistent recursive group");
+          requireThat(d[0] === kind && d[1] === key && Array.isArray(guards), "Wrong recursive member");
+          assert.deepEqual(d.at(-1), keys, "Inconsistent recursive group");
         });
-        const deps = checker.functions(block);
+        const deps = checker.functions(block, proof);
         block.forEach((d, i) => {
           deps[i].delete(d[1]);
           checked.push({ kind, name: d[1], signature: d[2], dependencies: [...deps[i]].sort(), assumptions: [] });

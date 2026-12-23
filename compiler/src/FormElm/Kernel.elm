@@ -23,6 +23,7 @@ module FormElm.Kernel exposing
     , checkBody
     , checkFactInCtx
     , checkTheorem
+    , checkJointTheorems
     , lookupInd
     , recursorMotive
     , buildMinorType
@@ -206,6 +207,7 @@ type Declaration
     | Definition DefDecl
     | RecursiveDefinition (List ( String, List Int )) DefDecl
     | Theorem String Term Term
+    | JointTheorem (List ( String, List Int )) String Term Term
 
 
 type VerifiedEnv
@@ -4281,7 +4283,26 @@ opaque declarations, so conversion cannot assume an unfolding equation
 during checking. Only a successful descent check exposes the definitions.
 -}
 checkRecursive : VerifiedEnv -> List DefDecl -> Result KernelError VerifiedEnv
-checkRecursive ((VerifiedEnv data) as env) defs =
+checkRecursive =
+    checkRecursiveBlock Computations
+
+
+{-| Check mutual proofs simultaneously. The signatures must state propositions
+before any new name is in scope. Proofs can use each other only along the
+same decreasing calls as ordinary functions, and always remain opaque.
+-}
+checkJointTheorems : VerifiedEnv -> List ( String, Term, Term ) -> Result KernelError VerifiedEnv
+checkJointTheorems env proofs =
+    checkRecursiveBlock Propositions env (List.map (\( name, ty, proof ) -> DefDecl name ty proof False) proofs)
+
+
+type Block
+    = Computations
+    | Propositions
+
+
+checkRecursiveBlock : Block -> VerifiedEnv -> List DefDecl -> Result KernelError VerifiedEnv
+checkRecursiveBlock kind ((VerifiedEnv data) as env) defs =
     let
         header def result =
             result
@@ -4292,16 +4313,37 @@ checkRecursive ((VerifiedEnv data) as env) defs =
 
                         else
                             inferSort env emptyCtx def.ty
-                                |> Result.map (\_ -> Dict.insert def.name { def | transparent = False } prior)
+                                |> Result.andThen
+                                    (\level ->
+                                        if kind == Propositions && level /= LProp then
+                                            Err (TheoremMustBeProp def.name)
+
+                                        else
+                                            Ok (Dict.insert def.name { def | transparent = False } prior)
+                                    )
                     )
 
         bodies signatures =
             let
                 opaque =
-                    VerifiedEnv { data | defs = Dict.union signatures data.defs }
+                    case kind of
+                        Computations ->
+                            VerifiedEnv { data | defs = Dict.union signatures data.defs }
+
+                        Propositions ->
+                            VerifiedEnv { data | theorems = Dict.union (Dict.map (\_ -> .ty) signatures) data.theorems }
 
                 check def result =
-                    result |> Result.andThen (\_ -> checkBody opaque def.ty def.body)
+                    result
+                        |> Result.andThen
+                            (\_ ->
+                                case kind of
+                                    Computations ->
+                                        checkBody opaque def.ty def.body
+
+                                    Propositions ->
+                                        checkProposition opaque emptyCtx def.name def.ty def.body
+                            )
             in
             List.foldl check (Ok ()) defs
 
@@ -4319,19 +4361,36 @@ checkRecursive ((VerifiedEnv data) as env) defs =
 
                 depends def =
                     uses def.ty || uses def.body
-            in
-            VerifiedEnv
-                { data
-                    | defs = List.foldl (\def -> Dict.insert def.name def) data.defs defs
-                    , guards = List.foldl (\( key, positions ) -> Dict.insert key positions) data.guards block
-                    , history = List.foldl (\def earlier -> RecursiveDefinition block def :: earlier) data.history defs
-                    , quotientUsers =
-                        if List.any depends defs then
-                            List.foldl (\def -> Set.insert def.name) data.quotientUsers defs
 
-                        else
-                            data.quotientUsers
-                }
+                entry def =
+                    case kind of
+                        Computations ->
+                            RecursiveDefinition block def
+
+                        Propositions ->
+                            JointTheorem block def.name def.ty def.body
+
+                next =
+                    { data
+                        | history = List.foldl (\def earlier -> entry def :: earlier) data.history defs
+                        , quotientUsers =
+                            if List.any depends defs then
+                                List.foldl (\def -> Set.insert def.name) data.quotientUsers defs
+
+                            else
+                                data.quotientUsers
+                    }
+            in
+            case kind of
+                Computations ->
+                    VerifiedEnv
+                        { next
+                            | defs = List.foldl (\def -> Dict.insert def.name def) data.defs defs
+                            , guards = List.foldl (\( key, positions ) -> Dict.insert key positions) data.guards block
+                        }
+
+                Propositions ->
+                    VerifiedEnv { next | theorems = List.foldl (\def -> Dict.insert def.name def.ty) data.theorems defs }
     in
     List.foldl header (Ok Dict.empty) defs
         |> Result.andThen bodies

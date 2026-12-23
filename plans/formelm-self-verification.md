@@ -831,6 +831,38 @@ The build checks 318 theorems in eleven suites with no assumptions.
 All 128 Elm and 305 CLI tests passed. The final two JavaScript bootstrap
 stages produced identical files.
 
+### Whole-term cancellation
+
+[BindingProofs.cancel](../compiler/proofs/BindingProofs.felm) and
+`cancelList` prove the first production law by joint induction on
+`CanWeaken` and `CanWeakenList`. Each variable must be in the range
+0 through 9007199254740990. This stronger domain includes open terms.
+No premise is needed on the replacement or cutoff in the mathematical
+integer model. As usual the executable inputs have to fit in the exact
+range. The depth increment saturates at the largest exact cutoff. A
+valid context cannot bind a representable variable above that cutoff.
+
+The constructors cover the twelve cases of `Kernel.Term`, including all
+three binding positions, all fields of a recursor and the four quotient
+syntax forms. Traversing quotient syntax uses no quotient principle.
+The induction infers the other motive from an adjacent signature and
+inserts checked calls on smaller fields. Both checkers validate the
+signatures before assuming them locally, check each proof, and reconstruct
+the call cycles before registration. Version 11 keeps joint proofs opaque.
+
+Testing removes the increment under a binder. The unchanged `cancel`
+script fails in the product case and the separate binder equations fail
+too. These equations are important because using the same wrong cutoff
+in both traversals could preserve an inverse law. Tests also check every
+constructor against the predicate, supply a witness at the largest valid
+index in a recursor, and reject negative and overflowing indices. The
+derived rule for joint induction, the rest of the kernel, translation
+and machine bounds still need their own soundness proofs.
+
+All 128 Elm and 312 CLI tests passed. The build checked and independently
+replayed 320 theorems in eleven suites with zero assumptions. Queue and
+Multiverse checked and the last two bootstrap stages matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

@@ -1,5 +1,6 @@
 module FormElm.Elab exposing
     ( ElabCtx
+    , Motive
     , emptyElabCtx
     , extendElabCtx
     , elabTerm
@@ -53,10 +54,22 @@ import FormElm.Signature as Signature
 import FormElm.Surface as S exposing (STerm(..))
 
 
+{-| The local proof abstracted over by a joint induction, the arguments
+inferred from a child's type and the goal after supplying that child.
+-}
+type alias Motive =
+    { level : Int
+    , parameters : Int
+    , subject : Term
+    , result : Term
+    }
+
+
 type alias ElabCtx =
     { locals : List ( String, Quantity, Term )
     , names : Names.Scope
     , definition : Maybe Match.Definition
+    , motives : List Motive
     , proofFuel : Int
     , decisionBudget : Int
     }
@@ -69,7 +82,13 @@ emptyElabCtx =
 
 scoped : Names.Scope -> ElabCtx
 scoped names =
-    { names = names, locals = [], definition = Nothing, proofFuel = K.defaultFuel, decisionBudget = K.defaultFuel }
+    { names = names
+    , locals = []
+    , definition = Nothing
+    , motives = []
+    , proofFuel = K.defaultFuel
+    , decisionBudget = K.defaultFuel
+    }
 
 
 extendElabCtx : String -> Quantity -> Term -> ElabCtx -> ElabCtx
@@ -1552,11 +1571,34 @@ elabIndexedType env outer decl =
                     |> Result.andThen
                         (\( cIndices, _ ) ->
                             let
+                                -- Constructor results can give an empty list its
+                                -- element type. Earlier indices specialize the types
+                                -- of later ones, under all the constructor fields.
+                                indices count ctx previous binders terms =
+                                    case ( binders, terms ) of
+                                        ( [], [] ) ->
+                                            Ok previous
+
+                                        ( ( _, _, ty ) :: more, x :: rest ) ->
+                                            let
+                                                expected =
+                                                    Term.shiftAbove (List.length previous) count ty
+                                                        |> Term.substitute 0 previous
+                                            in
+                                            elabTermWithExpected env ctx (Just expected) x
+                                                |> Result.andThen (\arg -> indices count ctx (previous ++ [ arg ]) more rest)
+
+                                        _ ->
+                                            -- Keep a hole in an extra argument visible
+                                            -- before reporting the arity mismatch.
+                                            traverseResult (elabTerm env ctx) terms
+                                                |> Result.andThen (\_ -> Err ("Wrong number of indices for " ++ decl.name))
+
                                 elabOneCtor c =
                                     elabTele c.args ctxParams []
                                         |> Result.andThen
                                             (\( cArgs, ctxAfterArgs ) ->
-                                                traverseResult (elabTerm env ctxAfterArgs) c.indexArgs
+                                                indices (List.length cArgs) ctxAfterArgs [] cIndices c.indexArgs
                                                     |> Result.map
                                                         (\cIdxArgs ->
                                                             { name = c.name

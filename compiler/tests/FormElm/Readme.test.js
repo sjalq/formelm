@@ -9,7 +9,7 @@ const { worker } = project;
 
 
 const readme = fs.readFileSync(path.resolve(__dirname, "../../../Readme.md"), "utf8");
-const [stack, laws, vectors] = [...readme.matchAll(/\x60{3}elm\n([\s\S]*?)\x60{3}/g)].map(match => match[1]);
+const [stack, laws, vectors, cancellation] = [...readme.matchAll(/\x60{3}elm\n([\s\S]*?)\x60{3}/g)].map(match => match[1]);
 
 test("the README companion checks the stack implementation and catches the documented mistake", async t => {
   const file = "src/Stack/Proofs.felm";
@@ -41,6 +41,8 @@ test("the README vector example erases to a total function and rejects an empty 
 
 test("the README proof counts and local links match this checkout", () => {
   const suites = Object.values(require("../../proofs/obligations.json").suites);
+  const binding = fs.readFileSync(path.resolve(__dirname, "../../proofs/BindingProofs.felm"), "utf8");
+  assert.ok(binding.includes(cancellation + "cancel term "));
   const total = suites.reduce((n, suite) => n + suite.theorems.length, 0);
   assert.ok(readme.includes(total + " theorems in " + suites.length + " suites"));
   for (const [, link] of readme.matchAll(/(?:\]\(|(?:href|src)=")([^")]+)[)"]/g)) {

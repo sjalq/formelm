@@ -206,6 +206,60 @@ by `List.map`. A call on the original list in both branches would fail.
 The kernel and the independent checker each reconstruct these calls.
 Neither needs a new declaration or a termination annotation.
 
+## Joint induction
+
+A recursive field can contain a list of smaller values. For instance,
+`Trees.elm` can copy every leaf of a tree.
+
+```elm
+type Tree a
+    = Leaf a
+    | Node (List (Tree a))
+
+
+copy : Tree a -> Tree a
+copy tree =
+    case tree of
+        Leaf x ->
+            Leaf x
+
+        Node children ->
+            Node (List.map copy children)
+```
+
+In a companion, import `Trees exposing (..)` and put the two inductions
+next to each other. The two signatures describe what to prove for a
+tree and what to prove for a list of trees.
+
+```elm
+theorem copyTree : (tree : Tree a) -> copy tree == tree
+copyTree tree =
+    by
+        induction tree
+        case Leaf x -> refl
+        case Node children ih ->
+            cong Node
+            exact ih
+
+
+theorem copyChildren : (trees : List (Tree a)) -> List.map copy trees == trees
+copyChildren trees =
+    by
+        induction trees
+        case Nil -> refl
+        case Cons tree rest first others ->
+            simp [ first, others ]
+```
+
+Name the fields first, then the hypotheses in field order. The `Node`
+case gets `ih` for the whole list. In `Cons`, `first` proves the property
+for the first tree and `others` proves it for the remaining list. Put any
+arguments that vary in recursive calls after the induction subject and
+introduce them inside the branches. Ordinary `cases` only supplies fields.
+
+See the [binding proofs](../compiler/proofs/BindingProofs.felm) for a
+joint induction with indices and several lists in one constructor.
+
 ## Work with indices
 
 ```elm

@@ -218,3 +218,157 @@ theorem cancelVar :
     -> substitute d [ x ] (shiftAbove d 1 (Var i)) == Var i
 cancelVar d i x valid room =
     onEitherSide (i < d) (retained d i x) (shifted d i x valid room)
+
+
+-- Every variable is nonnegative and has room for one more binder.
+-- This includes open terms. No assumption about the replacement is needed.
+
+
+type CanWeaken : Term -> Prop
+    = Index :
+        (i : Int)
+        -> (0 nonnegative : (0 <= i) == True)
+        -> (0 room : (i <= 9007199254740991 - 1) == True)
+        -> CanWeaken (Var i)
+
+    | Named : (name : String) -> CanWeaken (Global name)
+    | Universe : (level : Level) -> CanWeaken (Sort level)
+
+    | Product :
+        (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> CanWeaken a -> CanWeaken b
+        -> CanWeaken (Pi q name a b)
+
+    | Lambda :
+        (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> CanWeaken a -> CanWeaken b
+        -> CanWeaken (Lam q name a b)
+
+    | Apply :
+        (f : Term) -> (a : Term)
+        -> CanWeaken f -> CanWeaken a
+        -> CanWeaken (App f a)
+
+    | Bind :
+        (name : String) -> (a : Term) -> (v : Term) -> (b : Term)
+        -> CanWeaken a -> CanWeaken v -> CanWeaken b
+        -> CanWeaken (Let name a v b)
+
+    | Recurse :
+        (name : String)
+        -> (level : Level)
+        -> (params : List Term)
+        -> (motive : Term)
+        -> (minors : List Term)
+        -> (indices : List Term)
+        -> (major : Term)
+        -> CanWeakenList params
+        -> CanWeaken motive
+        -> CanWeakenList minors
+        -> CanWeakenList indices
+        -> CanWeaken major
+        -> CanWeaken (Rec (RecApp name level params motive minors indices major))
+
+    | Quotient :
+        (a : Term) -> (r : Term)
+        -> CanWeaken a -> CanWeaken r
+        -> CanWeaken (QuotType a r)
+
+    | Project :
+        (a : Term) -> (r : Term) -> (v : Term)
+        -> CanWeaken a -> CanWeaken r -> CanWeaken v
+        -> CanWeaken (QuotMk a r v)
+
+    | Lift :
+        (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term) -> (v : Term)
+        -> CanWeaken a -> CanWeaken r -> CanWeaken b -> CanWeaken f -> CanWeaken h -> CanWeaken v
+        -> CanWeaken (QuotLift a r b f h v)
+
+    | Sound :
+        (a : Term) -> (r : Term) -> (x : Term) -> (y : Term) -> (p : Term)
+        -> CanWeaken a -> CanWeaken r -> CanWeaken x -> CanWeaken y -> CanWeaken p
+        -> CanWeaken (QuotSound a r x y p)
+
+
+type CanWeakenList : List Term -> Prop
+    = EmptyList : CanWeakenList []
+    | Prepend :
+        (t : Term) -> (ts : List Term)
+        -> CanWeaken t -> CanWeakenList ts
+        -> CanWeakenList (t :: ts)
+
+
+theorem cancel :
+    (term : Term)
+    -> CanWeaken term
+    -> (cutoff : Int)
+    -> (replacement : Term)
+    -> substitute cutoff [ replacement ] (shiftAbove cutoff 1 term) == term
+cancel term roomForOne =
+    by
+        induction roomForOne
+        case Index i valid room ->
+            intro d x
+            exact (cancelVar d i x valid room)
+
+        case Named name ->
+            intro d x
+            refl
+
+        case Universe level ->
+            intro d x
+            refl
+
+        case Product q name a b _ _ domain body ->
+            intro d x
+            simp [ domain d x, body (depthUnder d) x ]
+
+        case Lambda q name a b _ _ domain body ->
+            intro d x
+            simp [ domain d x, body (depthUnder d) x ]
+
+        case Apply f a _ _ fn arg ->
+            intro d x
+            simp [ fn d x, arg d x ]
+
+        case Bind name a v b _ _ _ ty value body ->
+            intro d x
+            simp [ ty d x, value d x, body (depthUnder d) x ]
+
+        case Recurse name level ps m ms indicesIn t _ _ _ _ _ params motive minors indices major ->
+            intro d x
+            simp [ params d x, motive d x, minors d x, indices d x, major d x ]
+
+        case Quotient a r _ _ ty rel ->
+            intro d x
+            simp [ ty d x, rel d x ]
+
+        case Project a r v _ _ _ ty rel value ->
+            intro d x
+            simp [ ty d x, rel d x, value d x ]
+
+        case Lift a r b f h v _ _ _ _ _ _ ty rel other fn respects value ->
+            intro d x
+            simp [ ty d x, rel d x, other d x, fn d x, respects d x, value d x ]
+
+        case Sound a r u v p _ _ _ _ _ ty rel first second proof ->
+            intro d x
+            simp [ ty d x, rel d x, first d x, second d x, proof d x ]
+
+
+theorem cancelList :
+    (terms : List Term)
+    -> CanWeakenList terms
+    -> (d : Int)
+    -> (x : Term)
+    -> List.map (substitute d [ x ]) (List.map (shiftAbove d 1) terms) == terms
+cancelList terms roomForOne =
+    by
+        induction roomForOne
+        case EmptyList ->
+            intro d x
+            refl
+
+        case Prepend t ts _ _ first rest ->
+            intro d x
+            simp [ first d x, rest d x ]

@@ -64,6 +64,7 @@ import FormElm.Elab as Elab
 import FormElm.Erase as Erase
 import FormElm.Fibre as Fibre
 import FormElm.Interfaces as Interfaces
+import FormElm.Joint as Joint
 import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term
 import FormElm.Names as Names
@@ -915,8 +916,30 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                 ( assertions, definitions ) =
                     List.partition assertion surface.decls
 
+                checkDeclarations pending st =
+                    case pending of
+                        [] ->
+                            st
+
+                        decl :: more ->
+                            case Joint.select st.env proofCtx pending of
+                                Nothing ->
+                                    checkDeclarations more (stepDecl decl st)
+
+                                Just group ->
+                                    let
+                                        next =
+                                            case Joint.check value st.env proofCtx group of
+                                                Ok checked ->
+                                                    { st | env = checked, thms = List.reverse group.names ++ st.thms }
+
+                                                Err err ->
+                                                    { st | errs = err :: st.errs }
+                                    in
+                                    checkDeclarations (List.drop (List.length group.names) pending) next
+
                 stepResult =
-                    List.foldl stepDecl
+                    checkDeclarations (definitions ++ assertions)
                         { env = bridgeRes.env
                         , certs = bridgeRes.certifications
                         , waiting = clients
@@ -925,7 +948,6 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                         , defs = []
                         , errs = []
                         }
-                        (definitions ++ assertions)
 
                 finalEnv =
                     stepResult.env

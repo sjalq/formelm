@@ -28,7 +28,9 @@ function mutation(suite, before, after, claim, target = source) {
     files[proof] = fs.readFileSync(path.join(compiler, proof), "utf8");
     const app = project(t, files);
     const errors = app.verify(proof);
-    assert.ok(errors.some(e => e.message.includes(claim)), JSON.stringify(errors));
+    for (const name of [claim].flat()) {
+      assert.ok(errors.some(e => e.message.startsWith("theorem " + name + " ")), JSON.stringify(errors));
+    }
   });
 }
 
@@ -67,7 +69,7 @@ mutation("IntegerProofs", "add x (negate y)", "add x y", "subtractMeaning", inte
 mutation("IntegerProofs", "negative (subtract x y)", "positive (subtract x y)", "belowMeaning", integer);
 
 const term = "src/FormElm/Kernel/Term.elm";
-mutation("BindingProofs", "(depthUnder depth)", "depth", "weakenLambda", term);
+mutation("BindingProofs", "(depthUnder depth)", "depth", ["weakenLambda", "cancel"], term);
 mutation("BindingProofs", "depth + 1", "depth", "weakenLambda", term);
 mutation("BindingProofs", "Var (index - 1)", "Var index", "outer", term);
 mutation("BindingProofs", "minors = List.map same r.minors", "minors = r.minors", "shiftRec", term);

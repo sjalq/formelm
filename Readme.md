@@ -111,12 +111,26 @@ for access policies and state transitions.
 The [first goal](plans/formelm-proof-priorities.md) is to prove that every
 theorem the kernel accepts follows from independent typing rules.
 
-The build checks **318 theorems in 11 suites** and independently replays
-their proofs with no declared assumptions. The [binding proofs](compiler/proofs/BindingProofs.felm)
-import the kernel's own functions. They prove that weakening followed
-by substitution restores every variable whose index has room to grow.
-Extending this to whole terms is the next step.
-Full kernel correctness and preservation through compilation remain open.
+The [binding proof](compiler/proofs/BindingProofs.felm) imports the kernel's
+own functions. Make space for a variable, then substitute it away.
+You get the original term back.
+
+```elm
+theorem cancel :
+    (term : Term)
+    -> CanWeaken term
+    -> (cutoff : Int)
+    -> (replacement : Term)
+    -> substitute cutoff [ replacement ] (shiftAbove cutoff 1 term) == term
+```
+
+`CanWeaken` means every variable index is nonnegative and has room to
+grow by one. [Joint induction](docs/formelm-syntax-todo.md#joint-induction)
+covers binders, recursors and their lists of subterms.
+
+The build checks **320 theorems in 11 suites** and independently replays
+their proofs with no declared assumptions. Full kernel correctness and
+preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and
 [trust boundary](plans/formelm-self-verification.md).
 

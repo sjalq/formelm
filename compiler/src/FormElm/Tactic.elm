@@ -1,5 +1,6 @@
 module FormElm.Tactic exposing
-    ( runTactics
+    ( inferArguments
+    , runTactics
     , runInCtx
     , normalizeTerm
     )
@@ -452,41 +453,84 @@ runSimp env ctx goalTy entries rest =
                         K.simplifyInCtx ctx.proofFuel rules.open env ctx.locals goal
                             |> Result.mapError (reductionError ctx)
 
-                first goal remaining =
+                direct goal ( proof, ty ) =
+                    instantiateEqLemmaForGoal env ctx goal proof ty
+                        |> Maybe.map (Tuple.pair goal)
+
+                field goal (( _, ty ) as entry) =
+                    case extractEq ty of
+                        Nothing ->
+                            Nothing
+
+                        Just ( _, lhs, rhs ) ->
+                            if Eliminate.sameTerm lhs rhs then
+                                Nothing
+
+                            else
+                                alignField env ctx goal lhs rhs
+                                    |> Maybe.andThen (\base -> direct base entry)
+
+                first match goal remaining =
                     case remaining of
                         [] ->
                             Nothing
 
-                        ( proof, ty ) :: others ->
-                            case instantiateEqLemmaForGoal env ctx goal proof ty of
-                                Just step ->
-                                    Just step
+                        entry :: others ->
+                            case match goal entry of
+                                Just pair ->
+                                    Just pair
 
                                 Nothing ->
-                                    first goal others
+                                    first match goal others
 
-                loop fuel seen goal =
-                    case first goal rules.equalities of
-                        Just step ->
-                            apply fuel seen goal step
+                finish goal =
+                    if List.isEmpty rest then
+                        runRefl env ctx goal
+
+                    else
+                        runInCtx env ctx goal rest
+
+                normalized fuel seen goal =
+                    reduce goal
+                        |> Result.andThen
+                            (\normal ->
+                                case first direct normal rules.equalities of
+                                    Just ( base, step ) ->
+                                        apply False fuel seen base step
+
+                                    Nothing ->
+                                        finish normal
+                            )
+
+                loop matchedFields fuel seen goal =
+                    case first direct goal rules.equalities of
+                        Just ( base, step ) ->
+                            apply matchedFields fuel seen base step
 
                         Nothing ->
-                            reduce goal
-                                |> Result.andThen
-                                    (\normal ->
-                                        case first normal rules.equalities of
-                                            Just step ->
-                                                apply fuel seen normal step
+                            case first field goal rules.equalities of
+                                Just ( base, step ) ->
+                                    apply True fuel seen base step
 
-                                            Nothing ->
-                                                if List.isEmpty rest then
-                                                    runRefl env ctx normal
+                                Nothing ->
+                                    if matchedFields && Set.isEmpty rules.open && List.isEmpty rest then
+                                        -- The constructor is exposed and conversion can
+                                        -- finish it. Unfolding a stuck argument's entire
+                                        -- definition here only obscures a mismatched field.
+                                        runRefl env ctx goal
 
-                                                else
-                                                    runInCtx env ctx normal rest
-                                    )
+                                    else if List.isEmpty rest then
+                                        case runRefl env ctx goal of
+                                            Ok proof ->
+                                                Ok proof
 
-                apply fuel seen goal step =
+                                            Err _ ->
+                                                normalized fuel seen goal
+
+                                    else
+                                        normalized fuel seen goal
+
+                apply matchedFields fuel seen goal step =
                     let
                         cost =
                             1 + List.length (collectSubterms step.newGoal)
@@ -498,10 +542,10 @@ runSimp env ctx goalTy entries rest =
                         Err "The simp lemmas rewrite in a cycle. Pick one direction, or use rewrite for a single step."
 
                     else
-                        loop (fuel - cost) (goal :: seen) step.newGoal
+                        loop matchedFields (fuel - cost) (goal :: seen) step.newGoal
                             |> Result.map (transport env ctx goal step)
             in
-            loop ctx.proofFuel [] goalTy
+            loop False ctx.proofFuel [] goalTy
     in
     List.foldr prepare (Ok (SimpRules Set.empty [])) entries
         |> Result.andThen simplify
@@ -580,14 +624,8 @@ instantiateEqLemmaForGoal env ctx goal proof ty =
 
                 sub :: rest ->
                     let
-                        arguments subst =
-                            List.range 0 (count - 1)
-                                |> List.map (\i -> lookupAssoc i subst)
-                                |> sequenceMaybes
-
                         step =
-                            matchPatternVars count left sub []
-                                |> Maybe.andThen arguments
+                            inferArguments count left sub
                                 |> Maybe.andThen (instantiate carrier left right)
                     in
                     case step of
@@ -634,6 +672,17 @@ collectSubterms term =
 
         _ ->
             [ term ]
+
+
+inferArguments : Int -> Term -> Term -> Maybe (List Term)
+inferArguments count pattern actual =
+    matchPatternVars count pattern actual []
+        |> Maybe.andThen
+            (\subst ->
+                List.range 0 (count - 1)
+                    |> List.map (\i -> lookupAssoc i subst)
+                    |> sequenceMaybes
+            )
 
 
 matchPatternVars : Int -> Term -> Term -> List ( Int, Term ) -> Maybe (List ( Int, Term ))
@@ -1140,6 +1189,88 @@ buildLeTrans a b c hab hbc =
         }
 
 
+{-| A traversal of a constructor often produces a constructor of
+traversals. Follow only the path to the field named by a lemma's
+result. Compare its counterpart by conversion and retain the short
+lemma spelling, without normalizing any other branch. This only
+changes the presentation of the goal. The kernel checks conversion
+again when checking the resulting transport.
+-}
+alignField : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> Maybe Term
+alignField env ctx goal source result =
+    let
+        path term =
+            Eliminate.sameTerm term result || List.any path (Tuple.second (K.unrollApp term))
+
+        constructor term =
+            case K.unrollApp term of
+                ( Global key, args ) ->
+                    if K.lookupCtor key env /= Nothing then
+                        Just ( Global key, args )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        opened term =
+            case constructor term of
+                Just pair ->
+                    Just pair
+
+                Nothing ->
+                    expose env ctx term |> Result.toMaybe |> Maybe.andThen constructor
+
+        align actual expected =
+            if Eliminate.sameTerm expected result then
+                case K.compareInCtx ctx.proofFuel env ctx.locals actual source of
+                    Ok () ->
+                        Just source
+
+                    Err _ ->
+                        Nothing
+
+            else if path expected then
+                let
+                    rebuild ( ctor, fields ) ( head, args ) =
+                        if head == ctor && List.length args == List.length fields then
+                            let
+                                children =
+                                    List.map2 align args fields
+                            in
+                            if List.any ((/=) Nothing) children then
+                                Just (List.foldl (\arg fn -> App fn arg) head (List.map2 Maybe.withDefault args children))
+
+                            else
+                                Nothing
+
+                        else
+                            Nothing
+                in
+                opened expected
+                    |> Maybe.andThen (\shape -> opened actual |> Maybe.andThen (rebuild shape))
+
+            else
+                Nothing
+    in
+    case goal of
+        App (App ((App (Global eq) _) as family) left) right ->
+            if Levels.base eq == "Eq" then
+                case align left right of
+                    Just next ->
+                        Just (App (App family next) right)
+
+                    Nothing ->
+                        align right left |> Maybe.map (App (App family left))
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
 runRewrite : K.VerifiedEnv -> ElabCtx -> Term -> Bool -> S.STerm -> List Tactic -> Result String Term
 runRewrite env ctx goal reversed syntax rest =
     let
@@ -1230,7 +1361,23 @@ runRewrite env ctx goal reversed syntax rest =
                             result
 
                         Nothing ->
-                            exposeOnce proof ty eq
+                            let
+                                ( _, lhs, rhs ) =
+                                    eq
+
+                                aligned =
+                                    if reversed then
+                                        alignField env ctx goal rhs lhs
+
+                                    else
+                                        alignField env ctx goal lhs rhs
+                            in
+                            case aligned |> Maybe.andThen (\base -> rewrite proof base eq) of
+                                Just result ->
+                                    result
+
+                                Nothing ->
+                                    exposeOnce proof ty eq
 
                 Nothing ->
                     normalized proof ty
@@ -1566,6 +1713,56 @@ hasDupStrings xs =
     go xs []
 
 
+{-| Match a constructor field against the other induction subjects. For
+example the subject "List (Tree a)" supplies the list lemma in a Node
+branch. The application and each inferred index are checked again with
+the enclosing proof. A direct recursive field still uses the recursor's
+own hypothesis.
+-}
+type Child
+    = Direct
+    | Related Term Term
+
+
+childHypotheses : ElabCtx -> Eliminate.Plan -> List Eliminate.Binder -> Int -> List Child
+childHypotheses ctx split fields count =
+    let
+        depth =
+            List.length ctx.locals + count
+
+        specialize field ty candidate =
+            let
+                call args =
+                    let
+                        supplied =
+                            args ++ [ field ]
+
+                        head =
+                            Var (depth - candidate.level - 1)
+                    in
+                    Related (Term.substitute 0 supplied candidate.result)
+                        (List.foldl (\arg fn -> App fn arg) head supplied)
+            in
+            inferArguments candidate.parameters candidate.subject ty
+                |> Maybe.map call
+
+        child i ( _, _, ty ) =
+            if K.isDirectRecArgWithParams split.family ty /= Nothing then
+                Just Direct
+
+            else
+                let
+                    field =
+                        Var (count - 1 - i)
+
+                    actual =
+                        Term.shiftAbove 0 (count - i) ty
+                in
+                List.filterMap (specialize field actual) ctx.motives |> List.head
+    in
+    List.indexedMap child fields |> List.filterMap identity
+
+
 buildInductionMinor :
     K.VerifiedEnv
     -> ElabCtx
@@ -1585,44 +1782,70 @@ buildInductionMinor env ctx split ctor selected withIH =
         visible =
             List.length (List.filter (\( q, _, _ ) -> q /= QZero) fields)
 
-        numIHs =
-            if withIH then
-                List.length hypotheses
+        count =
+            List.length fields + List.length hypotheses + List.length assumptions
+
+        children =
+            if not withIH then
+                []
+
+            else if List.isEmpty ctx.motives || List.length names <= visible + List.length hypotheses then
+                -- Preserve the meaning of a branch naming only its usual
+                -- hypotheses when a neighbouring proof also forms a group.
+                List.repeat (List.length hypotheses) Direct
 
             else
-                0
+                childHypotheses ctx split fields count
 
         omitErased =
-            List.length names == visible + numIHs
+            List.length names == visible + List.length children
 
-        rename i ( q, _, ty ) ( rest, rev ) =
+        nameField i ( q, _, ty ) ( rest, rev ) =
             let
-                hidden =
-                    if i < List.length fields then
-                        omitErased && q == QZero
-
-                    else
-                        not withIH
-
                 anon =
                     ( q, "$arg" ++ String.fromInt i, ty )
             in
-            case ( hidden, rest ) of
-                ( False, name :: more ) ->
-                    ( more, ( q, name, ty ) :: rev )
+            case rest of
+                name :: more ->
+                    if omitErased && q == QZero then
+                        ( rest, anon :: rev )
 
-                _ ->
-                    ( rest, anon :: rev )
+                    else
+                        ( more, ( q, name, ty ) :: rev )
 
-        ( extra, reversed ) =
-            List.indexedMap Tuple.pair (fields ++ hypotheses)
-                |> List.foldl (\( i, entry ) -> rename i entry) ( names, [] )
+                [] ->
+                    ( [], anon :: rev )
+
+        ( remaining, reversed ) =
+            List.indexedMap Tuple.pair fields
+                |> List.foldl (\( i, entry ) -> nameField i entry) ( names, [] )
+
+        named i child =
+            ( Term.listGet i remaining |> Maybe.withDefault ("$ih" ++ String.fromInt i), child )
+
+        steps =
+            List.indexedMap named children
+
+        direct =
+            List.filterMap
+                (\( n, child ) ->
+                    case child of
+                        Direct ->
+                            Just n
+
+                        Related _ _ ->
+                            Nothing
+                )
+                steps
+
+        nameHypothesis i ( q, _, ty ) =
+            ( q, Term.listGet i direct |> Maybe.withDefault ("$ih" ++ String.fromInt i), ty )
 
         binders =
-            List.reverse reversed ++ assumptions
+            List.reverse reversed ++ List.indexedMap nameHypothesis hypotheses ++ assumptions
 
         extended =
-            List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) ctx binders
+            List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) { ctx | motives = [] } binders
 
         missing guards =
             case guards of
@@ -1637,15 +1860,33 @@ buildInductionMinor env ctx split ctor selected withIH =
                         Err _ ->
                             missing rest
 
+        -- Each additional hypothesis is a checked local binding. The
+        -- enclosing recursor still has its original minor telescope.
+        introduce inner offset rest tactics =
+            case rest of
+                [] ->
+                    runInCtx env inner (Term.shiftAbove 0 offset target) tactics
+
+                ( _, Direct ) :: more ->
+                    introduce inner offset more tactics
+
+                ( n, Related ty proof ) :: more ->
+                    let
+                        domain =
+                            Term.shiftAbove 0 offset ty
+                    in
+                    introduce (Elab.extendElabCtx n QMany domain inner) (offset + 1) more tactics
+                        |> Result.map (Let n domain (Term.shiftAbove 0 offset proof))
+
         result =
             case selected of
                 Just arm ->
-                    runInCtx env extended target arm.tactics
+                    introduce extended 0 steps arm.tactics
 
                 Nothing ->
                     missing assumptions
     in
-    if not (List.isEmpty extra) then
+    if List.length remaining > List.length children then
         Err ("Too many names in the " ++ Names.local ctor.name ++ " branch.")
 
     else if hasDupStrings (List.filter ((/=) "_") names) then
@@ -2086,7 +2327,21 @@ isDirectRecApp indName ty =
 
 traverseResult : (a -> Result e b) -> List a -> Result e (List b)
 traverseResult f xs =
-    List.foldr (\x acc -> Result.map2 (::) (f x) acc) (Ok []) xs
+    let
+        loop remaining rev =
+            case remaining of
+                [] ->
+                    Ok (List.reverse rev)
+
+                x :: rest ->
+                    case f x of
+                        Ok y ->
+                            loop rest (y :: rev)
+
+                        Err error ->
+                            Err error
+    in
+    loop xs []
 
 
 sequenceMaybes : List (Maybe a) -> Maybe (List a)
