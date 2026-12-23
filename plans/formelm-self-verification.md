@@ -1135,6 +1135,25 @@ step at the predecessor index and missed the elapsed-time goal.
 The gate now checks 644 claims in 32 suites with no assumptions. Search
 produces ordinary terms and adds no rule to either checker.
 
+### Shared compilation and isolated replay
+
+At `137afe43b` the 32 suite closures contained 265 module occurrences but
+only 43 distinct modules. The [build gate](../compiler/scripts/verify-formelm-self.js)
+now verifies one strict, ordered batch with the candidate. It checks
+the source and lifted program digests, the exact transitive imports and
+all reviewed statements. The independent checker replays both that batch
+and each suite separately in its reviewed dependency order. Only the
+pinned prelude and checked arithmetic library can be shared implicitly.
+No cache survives a change of compiler or input.
+
+The first batch took 37.3 seconds including isolated replay. The build
+checked all 644 theorems with zero assumptions. All nine gate tests passed.
+In one, a first suite proves a fact that a second suite can also prove.
+Replacing the second proof with a reference to the first is valid in the
+full declaration stream. Isolated replay rejects that unimported reference.
+The preceding bootstrap reached identical JavaScript and all 428 CLI tests
+passed before the gate change.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

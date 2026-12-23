@@ -51,7 +51,7 @@ function runCompiler(args, files) {
     const file = path.join(dir, "certificate.json");
     const result = spawnSync(command, [
       ...prefix, "verify", ...files, "--standalone", "--strict", "--report=evidence", "--certificate=" + file,
-    ], { env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+    ], { env, encoding: "utf8", maxBuffer: Infinity, stdio: ["ignore", "pipe", "inherit"] });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
     const report = JSON.parse(result.stdout);
@@ -64,6 +64,73 @@ function runCompiler(args, files) {
   }
 }
 
+// Supply each module once to the candidate. Every suite must still have
+// its own exact, topologically ordered import closure in the inventory.
+function planInputs(inventory) {
+  const all = new Map(Object.entries(inventory.sources).map(([name, s]) => [name, { ...s, name }]));
+  const suites = [];
+  for (const [file, suite] of Object.entries(inventory.suites)) {
+    assert.ok(!all.has(suite.name), "Ambiguous source " + suite.name);
+    const module = { ...suite, imports: suite.imports || suite.sources, file: path.join("proofs", file) };
+    all.set(suite.name, module);
+    suites.push(module);
+  }
+
+  const inputs = new Map();
+  for (const suite of suites.sort((a, b) => b.sources.length - a.sources.length)) {
+    const closure = [...suite.sources, suite.name];
+    assert.equal(new Set(closure).size, closure.length, suite.name + " repeats a source");
+    const needed = new Set([suite.name]);
+    for (const name of closure.slice().reverse()) {
+      assert.ok(all.has(name), "Unknown source " + name);
+      assert.ok(needed.delete(name), suite.name + " has a redundant or misplaced source " + name);
+      for (const dependency of all.get(name).imports || []) needed.add(dependency);
+    }
+    assert.deepEqual([...needed], [], suite.name + " has an incomplete source closure");
+    for (const name of closure) inputs.set(name, all.get(name));
+  }
+  assert.equal(inputs.size, all.size, "Missing source coverage");
+  return [...inputs.values()];
+}
+
+// Isolate each theorem suite after the complete batch has passed replay.
+// A stray reference to another suite must fail here even when the name
+// happened to be available earlier in the batch. Reuse only the checked
+// prelude and, when installed, the independently pinned arithmetic block.
+function replayClosures(report, inputs) {
+  replay(report);
+  const entries = new Map();
+  let offset = preludeSize;
+  let arithmetic;
+  for (const module of report.modules) {
+    const body = sourceEntries(report.declarations, offset, module.through);
+    const start = module.through - body.length;
+    if (start !== offset) {
+      assert.ok(!arithmetic, "Repeated arithmetic library");
+      arithmetic = report.declarations.slice(offset, start);
+    }
+    const usesLibrary = arithmetic && JSON.stringify(body).includes("formelm/standard:LinearProofs:");
+    entries.set(module.name, { module, body, usesLibrary });
+    offset = module.through;
+  }
+
+  for (const suite of inputs) {
+    if (!suite.sources) continue;
+    const declarations = report.declarations.slice(0, preludeSize);
+    let available = false;
+    const modules = [...suite.sources, suite.name].map(name => {
+      const { module, body, usesLibrary } = entries.get(name);
+      if (usesLibrary && !available) {
+        declarations.push(...arithmetic);
+        available = true;
+      }
+      declarations.push(...body);
+      return { ...module, through: declarations.length };
+    });
+    replay({ ...report, modules, declarations });
+  }
+}
+
 function checkProofs(compilerDir, args) {
   const dir = path.join(compilerDir, "proofs");
   const inventory = JSON.parse(fs.readFileSync(path.join(dir, "obligations.json"), "utf8"));
@@ -72,71 +139,48 @@ function checkProofs(compilerDir, args) {
   assert.deepEqual(proofFiles(dir).sort(), suites, "Proof files differ from the reviewed inventory");
 
   const counts = { suites: 0, theorems: 0, indexed: 0, definitions: 0, assumptions: 0 };
-  const covered = new Set();
-  const companions = new Map();
-  for (const file of suites) {
-    const suite = inventory.suites[file];
-    assert.ok(!companions.has(suite.name) && !inventory.sources[suite.name], "Ambiguous source " + suite.name);
-    companions.set(suite.name, { ...suite, imports: suite.imports || suite.sources, file: path.join("proofs", file) });
+  const inputs = planInputs(inventory);
+  const files = inputs.map(source => path.join(compilerDir, source.file));
+  inputs.forEach((source, i) => {
+    if (!source.sources) {
+      const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
+      assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
+    }
+  });
+  for (const model of standard) {
+    assert.ok(Object.hasOwn(inventory.sources, model.module), "Missing library source " + model.module);
   }
-  for (const file of suites) {
-    const suite = inventory.suites[file];
-    const sources = suite.sources.map(name => {
-      // A companion may use theorems from another reviewed suite.
-      // Check its complete statement inventory again in this environment.
-      if (companions.has(name)) return companions.get(name);
-      assert.ok(inventory.sources[name], "Unknown source " + name);
-      covered.add(name);
-      return { ...inventory.sources[name], name };
-    });
-    const files = sources.map(s => path.join(compilerDir, s.file)).concat(path.join(dir, file));
-    const report = runCompiler(args, files);
-    assert.equal(report.format, inventory.format);
-    assert.equal(report.modules.length, files.length, file + " source closure changed");
-    let offset = preludeSize;
-    sources.forEach((source, i) => {
-      const module = report.modules[i];
-      checkModule(module, source, inventory.prelude);
-      const dependency = companions.has(source.name);
-      if (!dependency) {
-        const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
-        assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
-      }
-      const entries = sourceEntries(report.declarations, offset, module.through);
-      const declarations = dependency ? entries.filter(([tag]) => tag !== "theorem") : entries;
-      assert.equal(digest(JSON.stringify(declarations)), source.coreSha256, source.name + " lifted code changed");
-      const model = embedded(report.declarations, source.name);
-      if (model) {
-        // Check the embedded library against the very declarations the
-        // companion proved. Imports between models move packages too.
-        const normalize = JSON.stringify(declarations)
-          .replaceAll("author/project:FormElm.", "formelm/standard:FormElm.");
-        assert.deepEqual(JSON.parse(normalize), model,
-          "Embedded " + source.name + " differs from the proved program");
-      }
-      offset = module.through;
-    });
-    const module = report.modules[report.modules.length - 1];
-    checkModule(module, { imports: suite.sources, ...suite }, inventory.prelude);
-    assert.ok(module.theorems.length, file + " has no theorems");
 
-    const checked = sourceEntries(report.declarations, offset, module.through);
+  const report = runCompiler(args, files);
+  assert.equal(report.format, inventory.format);
+  assert.equal(report.modules.length, files.length, "Batch source closure changed");
+  let offset = preludeSize;
+  inputs.forEach((source, i) => {
+    const module = report.modules[i];
+    checkModule(module, source, inventory.prelude);
+    const body = sourceEntries(report.declarations, offset, module.through);
+    offset = module.through;
+    const program = source.sources ? body.filter(([tag]) => tag !== "theorem") : body;
+    assert.equal(digest(JSON.stringify(program)), source.coreSha256, source.name + " lifted code changed");
+    const model = embedded(report.declarations, source.name);
+    if (model) {
+      const normalize = JSON.stringify(program)
+        .replaceAll("author/project:FormElm.", "formelm/standard:FormElm.");
+      assert.deepEqual(JSON.parse(normalize), model,
+        "Embedded " + source.name + " differs from the proved program");
+    }
+    if (!source.sources) return;
+    assert.ok(module.theorems.length, source.file + " has no theorems");
     if (module.name === "LinearProofs") {
-      const privateCopy = JSON.stringify(checked).replaceAll(module.identity + ":", "formelm/standard:LinearProofs:");
+      const privateCopy = JSON.stringify(body).replaceAll(module.identity + ":", "formelm/standard:LinearProofs:");
       assert.equal(digest(privateCopy), linearHash, "Signed arithmetic proofs differ from the reviewed library");
     }
-    const program = checked.filter(([tag]) => tag !== "theorem");
-    assert.equal(digest(JSON.stringify(program)), suite.coreSha256, suite.name + " program changed");
-    replay(report);
     counts.suites++;
     for (const field of ["theorems", "indexed", "definitions", "assumptions"]) {
       counts[field] += module[field].length;
     }
-  }
-  assert.deepEqual([...covered].sort(), Object.keys(inventory.sources).sort(), "Missing source coverage");
-  for (const model of standard) {
-    assert.ok(covered.has(model.module), "Missing library source " + model.module);
-  }
+  });
+  replayClosures(report, inputs);
   return counts;
 }
 
@@ -151,4 +195,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkProofs };
+module.exports = { checkProofs, replayClosures };

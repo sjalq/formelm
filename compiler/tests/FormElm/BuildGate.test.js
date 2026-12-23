@@ -7,7 +7,9 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { checkProofs } = require("../../scripts/verify-formelm-self");
+const project = require("./Project");
+const { replay } = require("../../scripts/formelm-replay");
+const { checkProofs, replayClosures } = require("../../scripts/verify-formelm-self");
 
 const compiler = path.resolve(__dirname, "../..");
 const candidate = path.resolve(process.env.GUIDA_JS_PATH ||
@@ -48,6 +50,38 @@ test("a missing suite and an unreviewed suite both stop the build", t => {
   fs.unlinkSync(extra);
   fs.unlinkSync(path.join(dir, "proofs", "UniverseProofs.felm"));
   assert.throws(() => checkProofs(dir, [candidate]), /Proof files differ/);
+});
+
+test("the batch checks every suite's declared import closure before compiling", t => {
+  const dir = suiteCopy(t);
+  const file = path.join(dir, "proofs/obligations.json");
+  const inventory = JSON.parse(fs.readFileSync(file, "utf8"));
+  const suite = inventory.suites["LookupMapProofs.felm"];
+  suite.imports = suite.sources.slice();
+  for (const [invalid, reason] of [
+    [[], /incomplete source closure/],
+    [["FormElm.CoreRules", "FormElm.CoreRules"], /repeats a source/],
+    [["LinearProofs", "FormElm.CoreRules"], /redundant or misplaced/],
+  ]) {
+    suite.sources = invalid;
+    fs.writeFileSync(file, JSON.stringify(inventory));
+    assert.throws(() => checkProofs(dir, [candidate]), reason);
+  }
+});
+
+test("isolated replay rejects a valid proof borrowed from an unrelated suite", t => {
+  const files = {};
+  const inputs = ["First", "Second"].map(name => {
+    files["src/" + name + ".felm"] = "module " + name + " exposing (..)\n\n" +
+      "theorem yes : True == True\nyes = by refl\n";
+    return { name, sources: [] };
+  });
+  const { proof } = project(t, files).certificate(...Object.keys(files), "--standalone");
+  replayClosures(proof, inputs);
+  const first = proof.declarations[proof.modules[0].through - 1][1];
+  proof.declarations.at(-1)[3] = first;
+  assert.equal(replay(proof), proof.declarations.length);
+  assert.throws(() => replayClosures(proof, inputs), /Unknown or forward reference.*First/);
 });
 
 test("even a provable replacement with the same name and proof count fails", t => {
