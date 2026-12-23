@@ -159,10 +159,20 @@ verify =
                 , examples = \_ -> Task.succeed [ "Erased.elm" ]
                 }
 
+        reportTypeParser : Terminal.Parser
+        reportTypeParser =
+            Terminal.Parser
+                { singular = "report type"
+                , plural = "report types"
+                , suggest = \_ -> Task.succeed [ "json" ]
+                , examples = \_ -> Task.succeed [ "json" ]
+                }
+
         verifyFlags : Terminal.Flags
         verifyFlags =
             Terminal.flags
                 |> Terminal.more (Terminal.flag "erase" eraseParser "Write the proof-erased plain .elm file to this path.")
+                |> Terminal.more (Terminal.flag "report" reportTypeParser "You can say --report=json to get machine-readable diagnostics for editors and LSPs.")
     in
     Terminal.Command
         { name = "verify"
@@ -184,8 +194,9 @@ verify =
                 Chomp.chomp Nothing
                     chunks
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile parseFileArg ]
-                    (Chomp.pure (\eraseOut -> Verify.Flags { eraseOutput = eraseOut })
+                    (Chomp.pure (\eraseOut reportMode -> Verify.Flags { eraseOutput = eraseOut, jsonReport = reportMode == Just "json" })
                         |> Chomp.apply (Chomp.chompNormalFlag "erase" eraseParser Just)
+                        |> Chomp.apply (Chomp.chompNormalFlag "report" reportTypeParser (\s -> if s == "json" then Just "json" else Nothing))
                         |> Chomp.andThen
                             (\value ->
                                 Chomp.checkForUnknownFlags verifyFlags

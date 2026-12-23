@@ -1,0 +1,382 @@
+module FormElm.Report exposing
+    ( Diagnostic
+    , classifyError
+    , toDoc
+    , renderAllToDoc
+    , encodeDiagnosticsJson
+    )
+
+{-| Elm-native pretty error reporting for FormElm diagnostics.
+
+Uses Eco's own `Compiler.Reporting.Doc` combinators to render FormElm parse,
+proof, tactic, hole, kernel, totality, and refinement diagnostics in the exact
+visual language of Elm (colored header bar, line-numbered source snippet,
+underlined target line, plain-English explanation, and friendly `Hint:`).
+
+Also encodes structured JSON diagnostics for `--report=json` and the Zed LSP.
+-}
+
+import Compiler.Reporting.Doc as D
+
+
+type alias Diagnostic =
+    { path : String
+    , title : String
+    , line : Int
+    , column : Int
+    , severity : String
+    , message : String
+    , hint : Maybe String
+    }
+
+
+{-| Parses a FormElm verification error string (paired with its source text)
+into a structured `Diagnostic` with exact 1-based line number, Elm-style title,
+severity (`"error"` or `"info"` for `?hole`), and actionable hint.
+-}
+classifyError : String -> String -> String -> Diagnostic
+classifyError path source rawMsg =
+    let
+        -- Strip leading "<path>: " prefix if present
+        msg =
+            if String.startsWith (path ++ ": ") rawMsg then
+                String.dropLeft (String.length path + 2) rawMsg
+
+            else
+                rawMsg
+
+        ( title, severity, hint ) =
+            if String.contains "Hole ?" msg then
+                ( "FORMELM PROOF HOLE"
+                , "info"
+                , Just "Replace the `?hole` with a tactic (`refl`, `decide`, `omega`, `simp`, `cases <var>`, `induction <var>`) once you see the goal above."
+                )
+
+            else if String.startsWith "FormElm parse error" msg then
+                ( "FORMELM SYNTAX ERROR"
+                , "error"
+                , Just "Check your FormElm declaration syntax (`theorem name : Type = by ...`, `refine fn : ...`, `total fn : ...`, or `def name : (1 x : A) -> B = ...`)."
+                )
+
+            else if String.startsWith "FormElm totality error" msg then
+                ( "TOTALITY CHECK FAILED"
+                , "error"
+                , Just "Functions marked `total` must terminate structurally and avoid unsupported constructs (`Debug.todo`, mutual recursion, or non-positive types)."
+                )
+
+            else if String.startsWith "FormElm refinement error" msg then
+                ( "REFINEMENT CONTRACT VIOLATION"
+                , "error"
+                , Just "Prove the function's precondition at this call site (for example, via a `case` branch or constructor like `push`) and avoid passing refined functions unapplied."
+                )
+
+            else if String.contains "linear (1-quantity)" msg then
+                ( "LINEARITY ERROR"
+                , "error"
+                , Just "Variables marked `(1 x : T)` must be consumed exactly once in computational positions, cannot be duplicated or dropped, and cannot be captured inside recursive loops."
+                )
+
+            else if String.contains "kernel rejected" msg || String.contains "KernelError:" msg then
+                ( "PROOF VERIFICATION FAILED"
+                , "error"
+                , Just "The proof term did not check against the theorem's type in the trusted kernel. Inspect the goal with `?goal`, or try `decide`, `omega`, `simp`, or `cases <var>`."
+                )
+
+            else if String.contains "proof error:" msg then
+                ( "TACTIC PROOF ERROR"
+                , "error"
+                , Just "Inspect the remaining goal by placing `?goal` at the failing step, or try `decide` / `omega` / `simp`."
+                )
+
+            else if String.contains "type error:" msg then
+                ( "THEOREM TYPE ERROR"
+                , "error"
+                , Just "Check that every type, constructor, and function referenced in the theorem statement is imported and certified total."
+                )
+
+            else
+                ( "FORMELM VERIFICATION ERROR"
+                , "error"
+                , Nothing
+                )
+
+        lineNum =
+            locateErrorLine source msg
+    in
+    { path = path
+    , title = title
+    , line = lineNum
+    , column = 1
+    , severity = severity
+    , message = msg
+    , hint = hint
+    }
+
+
+{-| Locates the 1-based line number in `source` corresponding to `msg`. -}
+locateErrorLine : String -> String -> Int
+locateErrorLine source msg =
+    case extractParenLineNumber msg of
+        Just n ->
+            n
+
+        Nothing ->
+            case extractDeclTarget msg of
+                Just ( kw, name ) ->
+                    findDeclLine source kw name |> Maybe.withDefault 1
+
+                Nothing ->
+                    1
+
+
+extractParenLineNumber : String -> Maybe Int
+extractParenLineNumber msg =
+    case String.indexes "(line " msg of
+        idx :: _ ->
+            let
+                after =
+                    String.dropLeft (idx + 6) msg
+            in
+            case String.split ")" after of
+                numStr :: _ ->
+                    String.toInt (String.trim numStr)
+
+                _ ->
+                    Nothing
+
+        [] ->
+            Nothing
+
+
+extractDeclTarget : String -> Maybe ( String, String )
+extractDeclTarget msg =
+    let
+        words =
+            String.words msg
+    in
+    case words of
+        "theorem" :: name :: _ ->
+            Just ( "theorem", name )
+
+        "def" :: name :: _ ->
+            Just ( "def", name )
+
+        "refine" :: name :: _ ->
+            Just ( "refine", name )
+
+        _ ->
+            -- Check for `'fnName'` in totality / refinement errors
+            case String.split "'" msg of
+                _ :: name :: _ ->
+                    Just ( "any", name )
+
+                _ ->
+                    Nothing
+
+
+findDeclLine : String -> String -> String -> Maybe Int
+findDeclLine source kw name =
+    let
+        indexed =
+            String.lines source
+                |> List.indexedMap (\i l -> ( i + 1, l ))
+
+        matches ( _, line ) =
+            let
+                trimmed =
+                    String.trimLeft line
+            in
+            if kw == "any" then
+                String.startsWith ("total " ++ name) line
+                    || String.startsWith (name ++ " ") line
+                    || String.startsWith (name ++ ":") line
+
+            else
+                String.startsWith (kw ++ " " ++ name) trimmed
+    in
+    indexed
+        |> List.filter matches
+        |> List.head
+        |> Maybe.map Tuple.first
+
+
+{-| Renders a single `Diagnostic` as an Elm-style colored `Compiler.Reporting.Doc`. -}
+toDoc : String -> Diagnostic -> D.Doc
+toDoc source diag =
+    let
+        headerColor =
+            if diag.severity == "info" then
+                D.dullcyan
+
+            else
+                D.dullcyan
+
+        accentColor =
+            if diag.severity == "info" then
+                D.cyan
+
+            else
+                D.dullred
+
+        barWidth =
+            max 4 (76 - String.length diag.title - String.length diag.path)
+
+        header =
+            headerColor
+                (D.fromChars
+                    ("-- "
+                        ++ diag.title
+                        ++ " "
+                        ++ String.repeat barWidth "-"
+                        ++ " "
+                        ++ diag.path
+                    )
+                )
+
+        snippetDoc =
+            renderSnippet accentColor source diag.line
+
+        msgLines =
+            String.lines diag.message
+                |> List.map
+                    (\l ->
+                        if String.startsWith "  |-" l then
+                            D.cyan (D.fromChars l)
+
+                        else
+                            D.fromChars l
+                    )
+                |> D.vcat
+
+        hintDoc =
+            case diag.hint of
+                Just h ->
+                    [ D.toSimpleHint h ]
+
+                Nothing ->
+                    []
+    in
+    D.stack
+        ([ header
+         , snippetDoc
+         , msgLines
+         ]
+            ++ hintDoc
+        )
+
+
+renderSnippet : (D.Doc -> D.Doc) -> String -> Int -> D.Doc
+renderSnippet accentColor source targetLine =
+    let
+        allLines =
+            String.lines source
+
+        totalLines =
+            List.length allLines
+
+        startLine =
+            max 1 (targetLine - 1)
+
+        endLine =
+            min totalLines (targetLine + 1)
+
+        gutterWidth =
+            String.length (String.fromInt endLine)
+
+        padNum n =
+            let
+                s =
+                    String.fromInt n
+            in
+            String.repeat (max 0 (gutterWidth - String.length s)) " " ++ s
+
+        renderOne lineNum =
+            let
+                content =
+                    allLines
+                        |> List.drop (lineNum - 1)
+                        |> List.head
+                        |> Maybe.withDefault ""
+
+                gutter =
+                    D.fromChars (padNum lineNum ++ "| ")
+            in
+            if lineNum == targetLine then
+                let
+                    trimmedLen =
+                        max 1 (String.length (String.trim content))
+
+                    leadSpaces =
+                        String.length content - String.length (String.trimLeft content)
+
+                    underline =
+                        D.fromChars (String.repeat (gutterWidth + 2 + leadSpaces) " ")
+                            |> D.a (accentColor (D.fromChars (String.repeat trimmedLen "^")))
+                in
+                D.vcat
+                    [ D.hcat [ gutter, D.fromChars content ]
+                    , underline
+                    ]
+
+            else
+                D.hcat [ gutter, D.fromChars content ]
+    in
+    if totalLines == 0 then
+        D.empty
+
+    else
+        List.range startLine endLine
+            |> List.map renderOne
+            |> D.vcat
+
+
+{-| Renders a list of `( source, Diagnostic )` pairs separated by blank lines. -}
+renderAllToDoc : List ( String, Diagnostic ) -> D.Doc
+renderAllToDoc items =
+    items
+        |> List.map (\( src, d ) -> toDoc src d)
+        |> D.stack
+
+
+{-| Encodes diagnostics as a compact JSON array for `--report=json` and Zed LSP. -}
+encodeDiagnosticsJson : List Diagnostic -> String
+encodeDiagnosticsJson diags =
+    let
+        encodeOne d =
+            "{"
+                ++ "\"path\":"
+                ++ jsonString d.path
+                ++ ",\"title\":"
+                ++ jsonString d.title
+                ++ ",\"line\":"
+                ++ String.fromInt d.line
+                ++ ",\"column\":"
+                ++ String.fromInt d.column
+                ++ ",\"severity\":"
+                ++ jsonString d.severity
+                ++ ",\"message\":"
+                ++ jsonString d.message
+                ++ ",\"hint\":"
+                ++ (case d.hint of
+                        Just h ->
+                            jsonString h
+
+                        Nothing ->
+                            "null"
+                   )
+                ++ "}"
+    in
+    "[" ++ String.join "," (List.map encodeOne diags) ++ "]"
+
+
+jsonString : String -> String
+jsonString s =
+    "\""
+        ++ (s
+                |> String.replace "\\" "\\\\"
+                |> String.replace "\"" "\\\""
+                |> String.replace "\n" "\\n"
+                |> String.replace "\r" "\\r"
+                |> String.replace "\t" "\\t"
+           )
+        ++ "\""

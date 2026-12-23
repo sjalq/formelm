@@ -19,8 +19,10 @@ import Compiler.Elm.Package as Pkg
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source.Binop as Binop
+import Compiler.Reporting.Doc as D
 import Dict exposing (Dict)
 import FormElm.Parse as FParse
+import FormElm.Report as FReport
 import FormElm.Verify as Verify
 import System.Exit as Exit
 import System.IO as IO exposing (FilePath)
@@ -28,14 +30,17 @@ import Task exposing (Task)
 
 
 type Flags
-    = Flags { eraseOutput : Maybe FilePath }
+    = Flags
+        { eraseOutput : Maybe FilePath
+        , jsonReport : Bool
+        }
 
 
 run : List FilePath -> Flags -> Task Never ()
 run paths (Flags flags) =
     case paths of
         [] ->
-            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>]"
+            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>] [--report=json]"
                 |> Task.andThen (\_ -> Exit.exitFailure)
 
         _ ->
@@ -50,37 +55,68 @@ run paths (Flags flags) =
                             Ok sources ->
                                 case Verify.verifySources Pkg.dummyName coreIfaces sources of
                                     Ok reports ->
-                                        List.foldl
-                                            (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
-                                            (Task.succeed ())
-                                            reports
-                                            |> Task.andThen
-                                                (\_ ->
-                                                    case ( flags.eraseOutput, List.reverse sources ) of
-                                                        ( Just outPath, ( _, lastSrc ) :: _ ) ->
-                                                            case FParse.parseSource lastSrc of
-                                                                Ok parsed ->
-                                                                    File.writeUtf8 outPath parsed.erasedElm
-                                                                        |> Task.andThen (\_ -> IO.writeLn IO.stdout ("  Wrote proof-erased Elm -> " ++ outPath))
+                                        if flags.jsonReport then
+                                            IO.writeLn IO.stdout "[]"
 
-                                                                Err _ ->
-                                                                    Task.succeed ()
+                                        else
+                                            List.foldl
+                                                (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
+                                                (Task.succeed ())
+                                                reports
+                                                |> Task.andThen
+                                                    (\_ ->
+                                                        case ( flags.eraseOutput, List.reverse sources ) of
+                                                            ( Just outPath, ( _, lastSrc ) :: _ ) ->
+                                                                case FParse.parseSource lastSrc of
+                                                                    Ok parsed ->
+                                                                        File.writeUtf8 outPath parsed.erasedElm
+                                                                            |> Task.andThen (\_ -> IO.writeLn IO.stdout ("  Wrote proof-erased Elm -> " ++ outPath))
 
-                                                        _ ->
-                                                            Task.succeed ()
-                                                )
+                                                                    Err _ ->
+                                                                        Task.succeed ()
+
+                                                            _ ->
+                                                                Task.succeed ()
+                                                    )
 
                                     Err errs ->
-                                        IO.writeLn IO.stderr "FormElm verification FAILED:"
-                                            |> Task.andThen
-                                                (\_ ->
-                                                    List.foldl
-                                                        (\e acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stderr ("  - " ++ e)))
-                                                        (Task.succeed ())
-                                                        errs
-                                                )
+                                        renderErrors flags.jsonReport sources errs
                                             |> Task.andThen (\_ -> Exit.exitFailure)
                     )
+
+
+renderErrors : Bool -> List ( FilePath, String ) -> List String -> Task Never ()
+renderErrors isJson sources errs =
+    let
+        srcDict =
+            Dict.fromList sources
+
+        defaultPath =
+            List.reverse sources |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault "<unknown>"
+
+        toDiag errStr =
+            let
+                matchedPath =
+                    sources
+                        |> List.filter (\( p, _ ) -> String.startsWith (p ++ ": ") errStr)
+                        |> List.head
+                        |> Maybe.map Tuple.first
+                        |> Maybe.withDefault defaultPath
+
+                srcText =
+                    Dict.get matchedPath srcDict |> Maybe.withDefault ""
+            in
+            ( srcText, FReport.classifyError matchedPath srcText errStr )
+
+        items =
+            List.map toDiag errs
+    in
+    if isJson then
+        IO.writeLn IO.stdout (FReport.encodeDiagnosticsJson (List.map Tuple.second items))
+
+    else
+        D.toAnsi IO.stderr (FReport.renderAllToDoc items)
+            |> Task.andThen (\_ -> IO.writeLn IO.stderr "")
 
 
 {-| Called by `eco make` when any entry path is a `.felm` file. Resolves
@@ -117,14 +153,7 @@ verifyPathsForMake paths =
                                                     reports
 
                                             Err errs ->
-                                                IO.writeLn IO.stderr "FormElm verification FAILED (blocking eco make):"
-                                                    |> Task.andThen
-                                                        (\_ ->
-                                                            List.foldl
-                                                                (\e acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stderr ("  - " ++ e)))
-                                                                (Task.succeed ())
-                                                                errs
-                                                        )
+                                                renderErrors False allSources errs
                                                     |> Task.andThen (\_ -> Exit.exitFailure)
                                     )
                 )
