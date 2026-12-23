@@ -338,6 +338,27 @@ extendTwice n =
 ```
 
 Each fact can refer to earlier facts. They stay inside the theorem.
+If a proof determines all the earlier arguments of a theorem, pass
+the proof alone. For example, a proof `same` of `x == y` determines
+both `x` and `y` in `lift same` below.
+
+```elm
+theorem lift : (x : Nat) -> (y : Nat) -> x == y -> Succ x == Succ y
+lift x y same =
+    by
+        cong Succ
+        exact same
+
+
+theorem twice : (x : Nat) -> (y : Nat) -> x == y -> Succ (Succ x) == Succ (Succ y)
+twice x y same =
+    lift (lift same)
+```
+
+The longer `lift x y same` still works. When the shorter spelling
+already gives a valid partial application, it keeps that meaning.
+The compiler checks each inferred application before choosing it.
+
 The kernel checks even an unused fact. Put a hole like `?step` inside
 the local proof to see its goal and everything in scope on that line.
 

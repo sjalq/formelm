@@ -892,6 +892,81 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
             in
             elabArguments env ctx fn remaining sArgs
                 |> Result.map (specialize env ctx maybeExpected)
+                |> applyEvidence env ctx gName gTy sArgs
+
+
+{-| A supplied proof can determine the earlier arguments of a theorem.
+For example, h : Represents z x y determines all three arguments in
+doubleBalance h. Preserve valid partial applications. Inspect only the
+types of evidence and check the completed application before choosing it.
+This rule is never used for a computational definition.
+-}
+applyEvidence : K.VerifiedEnv -> ElabCtx -> String -> Term -> List STerm -> Result String Term -> Result String Term
+applyEvidence env ctx name signature supplied normal =
+    let
+        missing =
+            countPis signature - List.length supplied
+
+        checked proof =
+            inferCoreInElabCtx env ctx proof
+                |> Result.andThen
+                    (\ty ->
+                        K.checkFactInCtx env ctx.locals name ty proof
+                            |> Result.mapError K.errorToString
+                            |> Result.map (always proof)
+                    )
+
+        infer values =
+            let
+                ( domains, _ ) =
+                    peelPiDomains (List.length supplied) (Tuple.second (peelPiDomains missing signature))
+
+                learn ( ( prior, template ), arg ) known =
+                    case inferCoreInElabCtx env ctx arg of
+                        Ok actual ->
+                            if K.sortInCtx env ctx.locals actual == Ok LProp then
+                                unifyTypeArgs missing prior template actual known
+
+                            else
+                                known
+
+                        Err _ ->
+                            known
+
+                solutions =
+                    List.map2 Tuple.pair domains values |> List.foldl learn []
+            in
+            List.range 0 (missing - 1)
+                |> List.map (\i -> lookupAssoc i solutions)
+                |> sequenceMaybes
+                |> Maybe.map (\args -> List.foldl (\arg fn -> App fn arg) (Global name) (args ++ values))
+                |> Maybe.andThen (checked >> Result.toMaybe)
+    in
+    if missing <= 0 || K.lookupTheorem name env == Nothing then
+        normal
+
+    else
+        case Result.andThen checked normal of
+            Ok _ ->
+                normal
+
+            Err _ ->
+                let
+                    arguments =
+                        case normal of
+                            Ok partial ->
+                                -- Reuse elaborated arguments when calls are nested.
+                                Just (Tuple.second (K.unrollApp partial))
+
+                            Err _ ->
+                                traverseResult (elabTerm env ctx) supplied |> Result.toMaybe
+                in
+                case arguments |> Maybe.andThen infer of
+                    Just proof ->
+                        Ok proof
+
+                    Nothing ->
+                        normal
 
 
 {-| Infer a prefix of erased binders from the result and the argument
@@ -1087,6 +1162,7 @@ implicitArguments env ctx signature args expected =
 
                 _ ->
                     False
+
         -- A type can itself be data. In "some : Maybe Type", "Just Bool"
         -- supplies the value Bool. A bare "Just Bool" can still denote
         -- the partial function from Bool to Maybe Bool.

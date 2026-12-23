@@ -1,0 +1,703 @@
+module IntegerProofs exposing (..)
+
+import FormElm.CoreRules exposing (Nat(..), natAdd, natLeq, shiftWith)
+import FormElm.Integer as I
+    exposing
+        ( Digits(..)
+        , Whole(..)
+        , add
+        , below
+        , decrement
+        , difference
+        , double
+        , equal
+        , increment
+        , isZero
+        , maximum
+        , minimum
+        , negative
+        , next
+        , positive
+        , noGreater
+        , previous
+        , subtract
+        , sum
+        , twiceLessOne
+        )
+
+
+-- A mathematical interpretation independent of the signed operations.
+
+
+twice : Nat -> Nat
+twice n =
+    case n of
+        Zero ->
+            Zero
+
+        Succ k ->
+            Succ (Succ (twice k))
+
+
+magnitude : Digits -> Nat
+magnitude digits =
+    case digits of
+        One ->
+            Succ Zero
+
+        Even n ->
+            twice (magnitude n)
+
+        Odd n ->
+            Succ (twice (magnitude n))
+
+
+represents : (z : Whole) -> Nat -> Nat -> Prop
+represents z x y =
+    case z of
+        ZeroInt ->
+            x == y
+
+        Positive n ->
+            x == natAdd (magnitude n) y
+
+        Negative n ->
+            y == natAdd (magnitude n) x
+
+
+theorem doubleSum : (a : Nat) -> (b : Nat) -> twice (natAdd a b) == natAdd (twice a) (twice b)
+doubleSum a b =
+    by
+        induction a
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            cong Succ
+            exact ih
+
+
+theorem rightZero : (a : Nat) -> natAdd a Zero == a
+rightZero a =
+    by
+        induction a
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem rightSucc : (a : Nat) -> (b : Nat) -> natAdd a (Succ b) == Succ (natAdd a b)
+rightSucc a b =
+    by
+        induction a
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem plusOne : (a : Nat) -> natAdd a (Succ Zero) == Succ a
+plusOne a =
+    by
+        rewrite rightSucc a Zero
+        rewrite rightZero a
+        refl
+
+
+theorem magnitudeIncrement : (n : Digits) -> magnitude (increment n) == Succ (magnitude n)
+magnitudeIncrement n =
+    by
+        induction n
+        case One -> refl
+        case Even k _ -> refl
+        case Odd k ih ->
+            rewrite ih
+            refl
+
+
+theorem incrementAfterBorrow : (n : Digits) -> increment (twiceLessOne n) == Even n
+incrementAfterBorrow n =
+    by
+        induction n
+        case One -> refl
+        case Even k ih ->
+            rewrite ih
+            refl
+
+        case Odd k _ -> refl
+
+
+theorem magnitudeBorrow : (n : Digits) -> Succ (magnitude (twiceLessOne n)) == twice (magnitude n)
+magnitudeBorrow n =
+    by
+        rewrite <- magnitudeIncrement (twiceLessOne n)
+        rewrite incrementAfterBorrow n
+        refl
+
+
+theorem magnitudeSum :
+    (x : Digits)
+    -> (y : Digits)
+    -> magnitude (sum x y) == natAdd (magnitude x) (magnitude y)
+magnitudeSum x =
+    by
+        induction x
+        case One ->
+            intro y
+            exact (magnitudeIncrement y)
+
+        case Even a ih ->
+            intro y
+            cases y
+            case One ->
+                rewrite plusOne (twice (magnitude a))
+                refl
+
+            case Even b ->
+                rewrite ih b
+                exact (doubleSum (magnitude a) (magnitude b))
+
+            case Odd b ->
+                rewrite ih b
+                rewrite rightSucc (twice (magnitude a)) (twice (magnitude b))
+                cong Succ
+                exact (doubleSum (magnitude a) (magnitude b))
+
+        case Odd a ih ->
+            intro y
+            cases y
+            case One ->
+                rewrite magnitudeIncrement a
+                rewrite plusOne (twice (magnitude a))
+                refl
+
+            case Even b ->
+                rewrite ih b
+                cong Succ
+                exact (doubleSum (magnitude a) (magnitude b))
+
+            case Odd b ->
+                rewrite magnitudeIncrement (sum a b)
+                rewrite ih b
+                rewrite rightSucc (twice (magnitude a)) (twice (magnitude b))
+                cong Succ
+                cong Succ
+                exact (doubleSum (magnitude a) (magnitude b))
+
+
+theorem reverseBalance :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> represents (I.negate z) y x
+reverseBalance z =
+    by
+        cases z
+        case ZeroInt ->
+            intro x y same
+            rewrite same
+            refl
+
+        case Positive n ->
+            intro x y same
+            exact same
+
+        case Negative n ->
+            intro x y same
+            exact same
+
+
+theorem doubleBalance :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> represents (double z) (twice x) (twice y)
+doubleBalance z =
+    by
+        cases z
+        case ZeroInt ->
+            intro x y same
+            rewrite same
+            refl
+
+        case Positive n ->
+            intro x y same
+            rewrite same
+            exact (doubleSum (magnitude n) y)
+
+        case Negative n ->
+            intro x y same
+            rewrite same
+            exact (doubleSum (magnitude n) x)
+
+
+theorem keepBalance :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> represents z (Succ x) (Succ y)
+keepBalance z =
+    by
+        cases z
+        case ZeroInt ->
+            intro x y same
+            rewrite same
+            refl
+
+        case Positive n ->
+            intro x y same
+            rewrite rightSucc (magnitude n) y
+            rewrite same
+            refl
+
+        case Negative n ->
+            intro x y same
+            rewrite rightSucc (magnitude n) x
+            rewrite same
+            refl
+
+
+theorem nextBalance :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> represents (next z) (Succ x) y
+nextBalance z =
+    by
+        cases z
+        case ZeroInt ->
+            intro x y same
+            rewrite same
+            refl
+
+        case Positive n ->
+            intro x y same
+            rewrite magnitudeIncrement n
+            rewrite same
+            refl
+
+        case Negative n ->
+            cases n
+            case One ->
+                intro x y same
+                rewrite same
+                refl
+
+            case Even k ->
+                intro x y same
+                rewrite rightSucc (magnitude (twiceLessOne k)) x
+                rewrite same
+                rewrite <- magnitudeBorrow k
+                refl
+
+            case Odd k ->
+                intro x y same
+                rewrite rightSucc (twice (magnitude k)) x
+                exact same
+
+
+theorem previousBalance :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> represents (previous z) x (Succ y)
+previousBalance z x y same =
+    by
+        let
+            reversed =
+                reverseBalance same
+
+            advanced =
+                nextBalance reversed
+        in
+        exact (reverseBalance advanced)
+
+
+theorem decrementBalance : (d : Digits) -> represents (decrement d) (magnitude d) (Succ Zero)
+decrementBalance d =
+    by
+        cases d
+        case One -> refl
+        case Even n ->
+            rewrite plusOne (magnitude (twiceLessOne n))
+            rewrite magnitudeBorrow n
+            refl
+
+        case Odd n ->
+            rewrite plusOne (twice (magnitude n))
+            refl
+
+
+theorem differenceBalance :
+    (x : Digits)
+    -> (y : Digits)
+    -> represents (difference x y) (magnitude x) (magnitude y)
+differenceBalance x =
+    by
+        induction x
+        case One ->
+            intro y
+            exact (reverseBalance (decrementBalance y))
+
+        case Even a ih ->
+            intro y
+            cases y
+            case One -> exact (decrementBalance (Even a))
+            case Even b ->
+                exact (doubleBalance (ih b))
+
+            case Odd b ->
+                let
+                    both =
+                        doubleBalance (ih b)
+                in
+                exact (previousBalance both)
+
+        case Odd a ih ->
+            intro y
+            cases y
+            case One -> exact (decrementBalance (Odd a))
+            case Even b ->
+                let
+                    both =
+                        doubleBalance (ih b)
+                in
+                exact (nextBalance both)
+
+            case Odd b ->
+                let
+                    both =
+                        doubleBalance (ih b)
+                in
+                exact (keepBalance both)
+
+
+credit : Whole -> Nat
+credit n =
+    case n of
+        Positive d ->
+            magnitude d
+
+        _ ->
+            Zero
+
+
+debit : Whole -> Nat
+debit n =
+    case n of
+        Negative d ->
+            magnitude d
+
+        _ ->
+            Zero
+
+
+theorem integerMeaning : (x : Whole) -> represents x (credit x) (debit x)
+integerMeaning x =
+    by
+        cases x
+        case ZeroInt -> refl
+        case Positive n ->
+            rewrite rightZero (magnitude n)
+            refl
+
+        case Negative n ->
+            rewrite rightZero (magnitude n)
+            refl
+
+
+theorem addMeaning :
+    (x : Whole)
+    -> (y : Whole)
+    -> represents (add x y) (natAdd (credit x) (credit y)) (natAdd (debit x) (debit y))
+addMeaning x y =
+    by
+        cases x
+        case ZeroInt -> exact (integerMeaning y)
+        case Positive a ->
+            cases y
+            case ZeroInt -> refl
+            case Positive b ->
+                rewrite rightZero (magnitude (sum a b))
+                rewrite magnitudeSum a b
+                refl
+
+            case Negative b ->
+                rewrite rightZero (magnitude a)
+                exact (differenceBalance a b)
+
+        case Negative a ->
+            cases y
+            case ZeroInt -> refl
+            case Positive b ->
+                rewrite rightZero (magnitude a)
+                exact (differenceBalance b a)
+
+            case Negative b ->
+                rewrite rightZero (magnitude (sum a b))
+                rewrite magnitudeSum a b
+                refl
+
+
+theorem subtractMeaning :
+    (x : Whole)
+    -> (y : Whole)
+    -> represents (subtract x y) (natAdd (credit x) (debit y)) (natAdd (debit x) (credit y))
+subtractMeaning x y =
+    by
+        cases y
+        case ZeroInt -> exact (addMeaning x ZeroInt)
+        case Positive d -> exact (addMeaning x (Negative d))
+        case Negative d -> exact (addMeaning x (Positive d))
+
+
+-- Every nonzero digit string has a leading one. Expressing its
+-- predecessor separately keeps the arithmetic lemmas independent of
+-- the subtraction being verified.
+
+
+before : Digits -> Nat
+before digits =
+    case digits of
+        One ->
+            Zero
+
+        Even d ->
+            Succ (twice (before d))
+
+        Odd d ->
+            twice (magnitude d)
+
+
+theorem leadingOne : (d : Digits) -> magnitude d == Succ (before d)
+leadingOne d =
+    by
+        induction d
+        case One -> refl
+        case Even k ih ->
+            rewrite ih
+            refl
+
+        case Odd k _ -> refl
+
+
+theorem rightSum : (x : Nat) -> (y : Nat) -> natAdd x y == natAdd y x
+rightSum x y =
+    by
+        induction x
+        case Zero ->
+            rewrite rightZero y
+            refl
+
+        case Succ k ih ->
+            rewrite rightSucc y k
+            cong Succ
+            exact ih
+
+
+theorem nondecreasing : (x : Nat) -> (y : Nat) -> natLeq x (natAdd x y) == True
+nondecreasing x y =
+    by
+        induction x
+        case Zero -> refl
+        case Succ k ih -> exact ih
+
+
+theorem increasing : (x : Nat) -> (y : Nat) -> natLeq (natAdd x (Succ y)) x == False
+increasing x y =
+    by
+        induction x
+        case Zero -> refl
+        case Succ k ih -> exact ih
+
+
+theorem sameOrder : (x : Nat) -> natLeq x x == True
+sameOrder x =
+    by
+        induction x
+        case Zero -> refl
+        case Succ k ih -> exact ih
+
+
+theorem balanceOrder :
+    (z : Whole)
+    -> (x : Nat)
+    -> (y : Nat)
+    -> represents z x y
+    -> not (positive z) == natLeq x y
+balanceOrder z =
+    by
+        cases z
+        case ZeroInt ->
+            intro x y same
+            rewrite same
+            rewrite sameOrder y
+            refl
+
+        case Positive d ->
+            intro x y same
+            rewrite same
+            rewrite rightSum (magnitude d) y
+            rewrite leadingOne d
+            rewrite increasing y (before d)
+            refl
+
+        case Negative d ->
+            intro x y same
+            rewrite same
+            rewrite rightSum (magnitude d) x
+            rewrite nondecreasing x (magnitude d)
+            refl
+
+
+theorem orderMeaning :
+    (x : Whole)
+    -> (y : Whole)
+    -> noGreater x y == natLeq (natAdd (credit x) (debit y)) (natAdd (debit x) (credit y))
+orderMeaning x y =
+    by
+        let
+            result =
+                subtractMeaning x y
+        in
+        exact (balanceOrder result)
+
+
+theorem reverseSign : (z : Whole) -> negative z == not (not (positive (I.negate z)))
+reverseSign z =
+    by
+        cases z
+        case ZeroInt -> refl
+        case Positive _ -> refl
+        case Negative _ -> refl
+
+
+theorem belowMeaning :
+    (x : Whole)
+    -> (y : Whole)
+    -> below x y == not (natLeq (natAdd (debit x) (credit y)) (natAdd (credit x) (debit y)))
+belowMeaning x y =
+    by
+        let
+            flipped =
+                reverseBalance (subtractMeaning x y)
+
+            reversed =
+                balanceOrder flipped
+        in
+        rewrite reverseSign (subtract x y)
+        rewrite reversed
+        refl
+
+
+theorem zeroSigns : (z : Whole) -> isZero z == andBool (not (positive z)) (not (negative z))
+zeroSigns z =
+    by
+        cases z
+        case ZeroInt -> refl
+        case Positive _ -> refl
+        case Negative _ -> refl
+
+
+theorem equalityMeaning :
+    (x : Whole)
+    -> (y : Whole)
+    -> equal x y == andBool (noGreater x y) (noGreater y x)
+equalityMeaning x y =
+    by
+        rewrite zeroSigns (subtract x y)
+        rewrite orderMeaning x y
+        rewrite orderMeaning y x
+        rewrite belowMeaning x y
+        rewrite rightSum (credit y) (debit x)
+        rewrite rightSum (debit y) (credit x)
+        rewrite notBoolInvolutive (natLeq (natAdd (debit x) (credit y)) (natAdd (credit x) (debit y)))
+        refl
+
+
+theorem signedRightZero : (x : Whole) -> add x ZeroInt == x
+signedRightZero x =
+    by
+        cases x
+        case ZeroInt -> refl
+        case Positive _ -> refl
+        case Negative _ -> refl
+
+
+theorem differenceSelf : (d : Digits) -> difference d d == ZeroInt
+differenceSelf d =
+    by
+        induction d
+        case One -> refl
+        case Even n ih ->
+            rewrite ih
+            refl
+
+        case Odd n ih ->
+            rewrite ih
+            refl
+
+
+theorem subtractSelf : (x : Whole) -> subtract x x == ZeroInt
+subtractSelf x =
+    by
+        cases x
+        case ZeroInt -> refl
+        case Positive n -> exact (differenceSelf n)
+        case Negative n -> exact (differenceSelf n)
+
+
+theorem maximumSelf : (x : Whole) -> maximum x x == x
+maximumSelf x =
+    by
+        rewrite subtractSelf x
+        refl
+
+
+theorem minimumSelf : (x : Whole) -> minimum x x == x
+minimumSelf x =
+    by
+        rewrite subtractSelf x
+        refl
+
+
+theorem signedShiftAtCutoff :
+    (i : Whole)
+    -> (delta : Whole)
+    -> shiftWith noGreater add i delta i == add i delta
+signedShiftAtCutoff i delta =
+    by
+        rewrite subtractSelf i
+        refl
+
+
+theorem signedBeforeCutoff :
+    (i : Whole)
+    -> (cutoff : Whole)
+    -> (delta : Whole)
+    -> noGreater cutoff i == False
+    -> shiftWith noGreater add cutoff delta i == i
+signedBeforeCutoff i cutoff delta outside =
+    by
+        rewrite outside
+        refl
+
+
+theorem signedAfterCutoff :
+    (i : Whole)
+    -> (cutoff : Whole)
+    -> (delta : Whole)
+    -> noGreater cutoff i == True
+    -> represents
+        (shiftWith noGreater add cutoff delta i)
+        (natAdd (credit i) (credit delta))
+        (natAdd (debit i) (debit delta))
+signedAfterCutoff i cutoff delta inside =
+    by
+        rewrite inside
+        exact (addMeaning i delta)

@@ -106,6 +106,12 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                 "::" ->
                     Ok (SCons left right)
 
+                "==" ->
+                    Ok (SEq left right)
+
+                "/=" ->
+                    Ok (SNotEqual left right)
+
                 "&&" ->
                     Ok (SApp (SApp (SVar "andBool") left) right)
 

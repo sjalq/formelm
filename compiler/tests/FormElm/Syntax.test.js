@@ -171,3 +171,36 @@ for (const [name, signature, equation, character] of [
     assert.ok(hover.contents.value.includes(signature));
   });
 }
+
+test("theorem arguments determined by a supplied proof are optional", t => {
+  const prefix = `module Lift exposing (..)
+
+theorem lift : (x : Nat) -> (y : Nat) -> x == y -> Succ x == Succ y
+lift x y same =
+    by
+        cong Succ
+        exact same
+
+
+theorem twice : (x : Nat) -> (y : Nat) -> x == y -> Succ (Succ x) == Succ (Succ y)
+twice x y same =
+    `;
+  equivalent(t, prefix + "lift (Succ x) (Succ y) (lift x y same)\n", prefix + "lift (lift same)\n");
+  const invalid = verify(t, prefix + "lift (lift (Refl Nat x))\n");
+  assert.match(invalid.diagnostics[0].message, /mismatch|not definitionally equal/);
+});
+
+test("an equality inside an Elm case has the same proof term as explicit Eq", t => {
+  const source = `module Describe exposing (..)
+
+means : (flag : Bool) -> Nat -> Nat -> Prop
+means flag x y =
+    case flag of
+        True ->
+            Eq Nat x y
+
+        False ->
+            Not (Eq Nat x y)
+`;
+  equivalent(t, source, source.replace("Not (Eq Nat x y)", "x /= y").replace("Eq Nat x y", "x == y"));
+});

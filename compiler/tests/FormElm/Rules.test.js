@@ -11,17 +11,18 @@ const source = "src/FormElm/CoreRules.elm";
 
 // Change the actual implementation in a fresh application. Invoke the verifier
 // directly so these failures cannot be due to the build's source fingerprints.
-function mutation(suite, before, after, claim) {
+function mutation(suite, before, after, claim, target = source) {
   test("the proof catches a changed rule for " + claim, t => {
-    const real = fs.readFileSync(path.join(compiler, source), "utf8");
+    const real = fs.readFileSync(path.join(compiler, target), "utf8");
     const changed = real.replace(before, after);
     assert.notEqual(changed, real);
     const proof = "proofs/" + suite + ".felm";
     const app = project(t, {
-      [source]: changed,
+      [source]: fs.readFileSync(path.join(compiler, source), "utf8"),
+      [target]: changed,
       [proof]: fs.readFileSync(path.join(compiler, proof), "utf8"),
     });
-    const errors = app.verify(source, proof);
+    const errors = app.verify(proof);
     assert.ok(errors.some(e => e.message.includes(claim)), JSON.stringify(errors));
   });
 }
@@ -52,3 +53,10 @@ mutation("ScopedTermGadtProofs", "Succ (ctxDepth rest)", "ctxDepth rest", "entri
 mutation("ScopedTermGadtProofs", "found x", "outer index", "newestLookupWith");
 mutation("ScopedTermGadtProofs", "resolveIndex previous outer found prior rest",
   "resolveIndex previous outer found index rest", "outerLookupWith");
+
+const integer = "src/FormElm/Integer.elm";
+mutation("IntegerProofs", "Even (increment n)", "Odd (increment n)", "magnitudeIncrement", integer);
+mutation("IntegerProofs", "previous (double (difference a b))", "next (double (difference a b))",
+  "differenceBalance", integer);
+mutation("IntegerProofs", "add x (negate y)", "add x y", "subtractMeaning", integer);
+mutation("IntegerProofs", "negative (subtract x y)", "positive (subtract x y)", "belowMeaning", integer);

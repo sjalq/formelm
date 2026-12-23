@@ -560,6 +560,32 @@ The commuting-context law in UniverseProofs uses inferred and typed
 local equations, congruence, and selected unfolding. The build now
 requires 130 independently replayed compiler theorems.
 
+### Signed arithmetic and the portable range
+
+`FormElm.Integer` implements binary arithmetic in ordinary total Elm.
+`Digits` always starts with one, and `Whole` separates zero and the two
+signs. Its 21 declarations have no foreign arithmetic. IntegerProofs
+defines a separate natural interpretation. The proposition
+`represents z x y` says that `z` denotes the difference between the
+naturals `x` and `y`. The companion proves addition, subtraction,
+comparison, equality and signed applications of `CoreRules.shiftWith`.
+The 37 proofs include carries, borrows and movement across zero.
+Changing the implementation of a carry, borrow, subtraction or strict
+comparison in an isolated project causes a corresponding theorem to fail.
+
+The elaborator can recover earlier theorem parameters from a supplied
+proof. For example, `doubleBalance h` can read all three arguments from
+`h : represents z x y`. It first preserves an already valid application,
+then checks the fully elaborated candidate in context. Runtime functions
+retain their previous argument rules.
+
+`FormElm.Portable` converts host Int values and refuses magnitudes
+above 9007199254740991. Property tests compare the model with host Elm
+on both signs, including every boundary around 64 and powers of two.
+The laws concern the binary code. Host conversion, exact intermediate
+range and the mapping from a particular Elm arithmetic operation into
+that code require separate evidence.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
