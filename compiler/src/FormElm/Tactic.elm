@@ -36,6 +36,7 @@ import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Sort as Sorts
+import FormElm.Linear as Linear
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
 import Set exposing (Set)
@@ -1154,7 +1155,12 @@ runOmega env ctx goalTy =
                 _ ->
                     Nothing
     in
-    normalizedLocals env ctx |> Result.andThen attempt
+    case Linear.solve 512 env ctx goalTy of
+        Just proof ->
+            Ok proof
+
+        Nothing ->
+            normalizedLocals env ctx |> Result.andThen attempt
 
 
 omegaGoal : K.VerifiedEnv -> ElabCtx -> List ( Int, Term, Term ) -> Term -> Result String Term

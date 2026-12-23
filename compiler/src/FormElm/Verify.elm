@@ -68,6 +68,7 @@ import FormElm.Joint as Joint
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term
+import FormElm.Linear as Linear
 import FormElm.Names as Names
 import FormElm.Parse as FParse
 import FormElm.Refine as Refine
@@ -234,7 +235,7 @@ initialize local requested =
         finish ( env, library ) =
             let
                 conflicts (ModuleName.Canonical package name) =
-                    package == home && Dict.member name library
+                    package == home && (name == "LinearProofs" || Dict.member name library)
 
                 dependency name (I.Interface iface) =
                     conflicts (ModuleName.Canonical iface.home name)
@@ -392,7 +393,86 @@ verifySourceIn pkg ifaces scopes env0 refines0 input =
     in
     resolve
         |> Result.mapError List.singleton
-        |> Result.andThen (verifyResolved pkg ifaces scopes env0 refines0)
+        |> Result.andThen
+            (\resolved ->
+                withArithmetic resolved.parsed.surface env0
+                    (\env -> verifyResolved pkg ifaces scopes env refines0 resolved)
+            )
+
+
+{-| A private proof library costs nothing on the ordinary Elm path.
+Try the module with the proofs already in scope first, which also
+covers Nat and projects checking LinearProofs itself. On a failed
+arithmetic request, install the checked companion once and retry from
+the original environment. No facts from the failed pass are retained.
+-}
+withArithmetic :
+    S.Module
+    -> K.VerifiedEnv
+    -> (K.VerifiedEnv -> Result (List String) a)
+    -> Result (List String) a
+withArithmetic surface env check =
+    let
+        script body =
+            case body of
+                S.TacticProof tactics ->
+                    List.any requests tactics
+
+                S.TermProof _ ->
+                    False
+
+        requests tactic =
+            case tactic of
+                S.TOmega ->
+                    True
+
+                S.TAt _ inner ->
+                    requests inner
+
+                S.TLet _ _ proof ->
+                    script proof
+
+                S.TInduction _ arms ->
+                    List.any (.tactics >> List.any requests) arms
+
+                S.TCases _ arms ->
+                    List.any (.tactics >> List.any requests) arms
+
+                S.TSplit arms ->
+                    List.any (.tactics >> List.any requests) arms
+
+                _ ->
+                    False
+
+        uses decl =
+            case decl of
+                S.TheoremDecl t ->
+                    script t.proof
+
+                _ ->
+                    False
+
+        library () =
+            parseProject ParseModule.Application "LinearProofs.felm" Builtins.linear
+                |> Result.mapError List.singleton
+                |> Result.andThen
+                    (verifyResolved ( "formelm", "standard" ) Interfaces.coreIfaces
+                        (Dict.map Names.fromDependency Interfaces.coreIfaces)
+                        env
+                        Dict.empty
+                    )
+                |> Result.map (.report >> .env)
+    in
+    case check env of
+        Err errors ->
+            if List.any uses surface.decls && K.lookupTheorem Linear.standardAssociate env == Nothing then
+                library () |> Result.andThen check
+
+            else
+                Err errors
+
+        success ->
+            success
 
 
 verifyResolved :
@@ -702,8 +782,11 @@ verifyCanonical modName canMod annotations nodeTypes surface =
             Elab.scoped (Names.scope False Dict.empty [] self)
     in
     initialize [ self.home ] Dict.empty
-        |> Result.andThen (\( env, _ ) -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
-        |> Result.andThen complete
+        |> Result.andThen
+            (\( initial, _ ) ->
+                withArithmetic surface initial
+                    (\env -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface |> Result.andThen complete)
+            )
         |> Result.andThen (\( rep, specs ) -> checkCalls rep.env specs (Refine.Source canMod annotations nodeTypes rep.verifiedDefinitions) rep)
 
 

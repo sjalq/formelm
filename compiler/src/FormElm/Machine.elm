@@ -1,4 +1,4 @@
-module FormElm.Machine exposing (binary, count, encode, literal, spelling, tipe, value)
+module FormElm.Machine exposing (binary, count, encode, fromWhole, literal, spelling, tipe, value, whole)
 
 {-| Give Elm integers a checked, ordinary inductive representation.
 Only a literal crosses the boundary as data. All the operations below
@@ -31,14 +31,21 @@ encode n =
         Nothing ->
             Err "This integer is outside the exact Elm range (-9007199254740991 to 9007199254740991)."
 
-        Just ZeroInt ->
-            Ok (Global (value "ZeroInt"))
+        Just number ->
+            Ok (fromWhole number)
 
-        Just (Positive bits) ->
-            Ok (App (Global (value "Positive")) (encodeBits bits))
 
-        Just (Negative bits) ->
-            Ok (App (Global (value "Negative")) (encodeBits bits))
+fromWhole : Whole -> Term
+fromWhole number =
+    case number of
+        ZeroInt ->
+            Global (value "ZeroInt")
+
+        Positive bits ->
+            App (Global (value "Positive")) (encodeBits bits)
+
+        Negative bits ->
+            App (Global (value "Negative")) (encodeBits bits)
 
 
 encodeBits : Digits -> Term
@@ -56,20 +63,25 @@ encodeBits bits =
 
 literal : Term -> Maybe Int
 literal term =
+    whole term |> Maybe.andThen Portable.toInt
+
+
+whole : Term -> Maybe Whole
+whole term =
     case term of
         Global name ->
             if name == value "ZeroInt" then
-                Just 0
+                Just ZeroInt
 
             else
                 Nothing
 
         App (Global name) bits ->
             if name == value "Positive" then
-                decodeBits bits |> Maybe.andThen (Positive >> Portable.toInt)
+                decodeBits bits |> Maybe.map Positive
 
             else if name == value "Negative" then
-                decodeBits bits |> Maybe.andThen (Negative >> Portable.toInt)
+                decodeBits bits |> Maybe.map Negative
 
             else
                 Nothing

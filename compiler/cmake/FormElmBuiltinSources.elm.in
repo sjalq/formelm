@@ -1,4 +1,4 @@
-module FormElm.BuiltinSources exposing (all)
+module FormElm.BuiltinSources exposing (all, linear)
 
 {-| The build embeds these ordinary Elm modules in dependency order.
 For plain Elm builds refresh the baseline in src-version with the same
@@ -13,3 +13,8 @@ all =
     , """@FORMELM_Text@"""
     , """@FORMELM_Count@"""
     ]
+
+
+linear : String
+linear =
+    """@FORMELM_Linear@"""

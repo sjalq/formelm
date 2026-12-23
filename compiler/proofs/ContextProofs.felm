@@ -18,10 +18,7 @@ minusOne =
 
 theorem addAfterSubtract : (n : Int) -> (n - 1) + 1 == n
 addAfterSubtract n =
-    by
-        rewrite plusOne (n - 1)
-        rewrite minusOne n
-        exact (upDown n)
+    by omega
 
 
 theorem incrementLeft :
@@ -165,19 +162,12 @@ theorem lessBoth :
     -> (0 <= d) == True
     -> (i + 1 < d + 1) == (i < d)
 lessBoth i d inside depth =
-    by
-        rewrite reverseOrder (i + 1) (d + 1)
-        rewrite stepBoth d i depth inside
-        rewrite reverseOrder i d
-        refl
+    by omega
 
 
 theorem belowSelf : (n : Int) -> (0 <= n) == True -> (n < n + 1) == True
 belowSelf n ok =
-    by
-        rewrite stepAbove n n ok
-        rewrite differenceSelf n ok
-        refl
+    by omega
 
 
 theorem reflect :

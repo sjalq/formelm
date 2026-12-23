@@ -180,23 +180,7 @@ stepAbove i d =
 
 theorem stepBack : (i : Int) -> (i + 1) - 1 == i
 stepBack i =
-    by
-        cases i
-        case Int.ZeroInt -> refl
-        case Int.Positive a ->
-            rewrite sumOne a
-            rewrite subtractOne (Int.increment a)
-            exact (dropCarry a)
-
-        case Int.Negative a ->
-            cases a
-            case Int.One -> refl
-            case Int.Even x ->
-                rewrite sumOne (Int.twiceLessOne x)
-                rewrite carryBorrow x
-                refl
-
-            case Int.Odd x -> refl
+    by omega
 
 
 theorem otherSign : (x : Int) -> Int.negative x == True -> Int.positive x == False
@@ -230,8 +214,4 @@ theorem beforeStep :
     -> (i < d) == False
     -> (d < i + 1) == True
 beforeStep i d valid outside =
-    by
-        rewrite stepAbove i d valid
-        rewrite complement d i
-        rewrite outside
-        refl
+    by omega

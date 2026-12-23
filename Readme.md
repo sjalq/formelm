@@ -61,6 +61,8 @@ to return `Just ( x, [] )` and the proof fails.
 For `appendEmpty`, the empty case computes directly. For a nonempty list,
 FormElm uses the same law on the tail. Write out the
 [cases](docs/formelm-syntax-todo.md#induction) when a step needs your help.
+For integer sums and bounds, [`by omega`](docs/formelm-syntax-todo.md#integer-arithmetic)
+constructs a proof from checked arithmetic laws.
 
 ## Try it
 

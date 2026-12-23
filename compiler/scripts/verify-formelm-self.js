@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { replay, digest, preludeSize, embedded, standard } = require("./formelm-replay");
+const { replay, digest, preludeSize, embedded, standard, sourceEntries, linearHash } = require("./formelm-replay");
 const { spawnSync } = require("node:child_process");
 
 function proofFiles(dir, prefix = "") {
@@ -102,7 +102,7 @@ function checkProofs(compilerDir, args) {
         const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
         assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
       }
-      const entries = report.declarations.slice(offset, module.through);
+      const entries = sourceEntries(report.declarations, offset, module.through);
       const declarations = dependency ? entries.filter(([tag]) => tag !== "theorem") : entries;
       assert.equal(digest(JSON.stringify(declarations)), source.coreSha256, source.name + " lifted code changed");
       const model = embedded(report.declarations, source.name);
@@ -120,7 +120,12 @@ function checkProofs(compilerDir, args) {
     checkModule(module, { imports: suite.sources, ...suite }, inventory.prelude);
     assert.ok(module.theorems.length, file + " has no theorems");
 
-    const program = report.declarations.slice(offset).filter(([tag]) => tag !== "theorem");
+    const checked = sourceEntries(report.declarations, offset, module.through);
+    if (module.name === "LinearProofs") {
+      const privateCopy = JSON.stringify(checked).replaceAll(module.identity + ":", "formelm/standard:LinearProofs:");
+      assert.equal(digest(privateCopy), linearHash, "Signed arithmetic proofs differ from the reviewed library");
+    }
+    const program = checked.filter(([tag]) => tag !== "theorem");
     assert.equal(digest(JSON.stringify(program)), suite.coreSha256, suite.name + " program changed");
     replay(report);
     counts.suites++;

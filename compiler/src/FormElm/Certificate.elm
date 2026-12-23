@@ -53,7 +53,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v12" )
+    [ ( "format", E.string "formelm-core-v13" )
     , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]

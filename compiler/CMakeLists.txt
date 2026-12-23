@@ -99,6 +99,12 @@ foreach(model IN ITEMS Integer Sequence Text Count)
     string(REPLACE "\\" "\\\\" text "${text}")
     string(REPLACE "\"" "\\\"" FORMELM_${model} "${text}")
 endforeach()
+# The optional signed solver checks this companion before using its laws.
+set(linear_source "${COMPILER_DIR}/proofs/LinearProofs.felm")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${linear_source}")
+file(READ "${linear_source}" text)
+string(REPLACE "\\" "\\\\" text "${text}")
+string(REPLACE "\"" "\\\"" FORMELM_Linear "${text}")
 set(FORMELM_BUILTIN_SOURCES "${ECO_VERSION_GEN_DIR}/FormElm/BuiltinSources.elm")
 configure_file(
     "${COMPILER_DIR}/cmake/FormElmBuiltinSources.elm.in"

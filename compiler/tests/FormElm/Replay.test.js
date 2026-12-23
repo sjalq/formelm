@@ -67,7 +67,9 @@ test("plain Elm builds embed the same library as bootstrap builds", () => {
   const plain = fs.readFileSync(path.join(compiler, "src-version/FormElm/BuiltinSources.elm"), "utf8");
   const template = fs.readFileSync(path.join(compiler, "cmake/FormElmBuiltinSources.elm.in"), "utf8");
   const expanded = template.replace(/@FORMELM_(\w+)@/g, (_, name) =>
-    fs.readFileSync(path.join(compiler, "src/FormElm", name + ".elm"), "utf8")
+    fs.readFileSync(name === "Linear"
+      ? path.join(compiler, "proofs/LinearProofs.felm")
+      : path.join(compiler, "src/FormElm", name + ".elm"), "utf8")
       .replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
   assert.equal(plain, expanded);
 });

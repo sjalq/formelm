@@ -739,10 +739,35 @@ can still be used in mathematics and appears under `proofOnly` in
 `--report=evidence`. The range check is conservative. It can reject a
 safe program when the bounds do not follow from the comparisons it sees.
 
-When a proof needs the representation, `cases n` splits an `Int` into
+Use `omega` for sums, differences, negatives and bounds. Elm comparisons
+return `Bool`, so state which branch holds. These two proofs work with
+positive and negative integers.
+
+```elm
+theorem stepBack : (i : Int) -> (i + 1) - 1 == i
+stepBack i =
+    by omega
+
+
+theorem earlier :
+    (x : Int)
+    -> (y : Int)
+    -> (z : Int)
+    -> (x <= y) == True
+    -> (y < z) == True
+    -> (x < z) == True
+earlier x y z first second =
+    by omega
+```
+
+FormElm constructs a proof using [checked arithmetic laws](../compiler/proofs/LinearProofs.felm).
+If a proof needs them, they travel with the certificate. No import is
+required. Search can miss a valid consequence. Use explicit steps for
+a calculation it cannot find.
+
+For a proof about the representation, `cases n` splits an `Int` into
 `Int.ZeroInt`, `Int.Positive bits` and `Int.Negative bits`. Induction on
-`bits` uses `Int.One`, `Int.Even` and `Int.Odd`. The [index proofs](../compiler/proofs/IndexProofs.felm)
-use this to show that `(i + 1) - 1 == i`. Only proofs see these names.
+`bits` uses `Int.One`, `Int.Even` and `Int.Odd`. Only proofs see these names.
 An explicit import named or aliased `Int` takes precedence.
 
 ## Check a project

@@ -438,6 +438,14 @@ class Checker {
 
   equal(ctx, left, right) {
     if (identical(left, right)) return true;
+    // Congruence can succeed before we unfold a shared head. For example,
+    // two sums blocked on the same variable may differ only in a closed
+    // offset. Unfolding them first duplicates the offset in each minor.
+    // Failure here is inconclusive because a function can ignore an input.
+    if (is(left, "app") && is(right, "app")) {
+      const [f, xs] = spine(left), [g, ys] = spine(right);
+      if (f === g && xs.length === ys.length && xs.every((x, i) => this.equal(ctx, x, ys[i]))) return true;
+    }
     const a = this.reduce(ctx, left);
     const b = this.reduce(ctx, right);
     if (a === b) return true;
@@ -969,6 +977,24 @@ function digest(text) {
   return require("node:crypto").createHash("sha256").update(text).digest("hex");
 }
 
+// Signed arithmetic can install its checked companion immediately before
+// the first module needing it. Only this precise block can be omitted
+// from that module's ownership report. The main loop rechecks every term.
+const linearHome = "formelm/standard:LinearProofs";
+const linearSize = 63;
+const linearHash = "3b12a41c40779b104e8bcd6fb336e0cfa50e8396ef84ed4cb34434d11b56c441";
+
+function sourceEntries(declarations, start, end, version = 13) {
+  if (version >= 13 && start < end &&
+      declarations[start]?.[1] === linearHome + ":value:formelmProofModule__") {
+    const next = start + linearSize;
+    requireThat(next <= end && digest(JSON.stringify(declarations.slice(start, next))) === linearHash,
+      "Changed or incomplete signed arithmetic proofs");
+    start = next;
+  }
+  return declarations.slice(start, end);
+}
+
 // Check every declaration's owner and namespace before comparing the short
 // names in the per-module report. Only interned records belong to no source.
 function ownedEntries(module, entries) {
@@ -1385,7 +1411,7 @@ function checkIntegerRanges(checker, modules, range) {
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
     "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10",
-    "formelm-core-v11", "formelm-core-v12"].indexOf(certificate.format);
+    "formelm-core-v11", "formelm-core-v12", "formelm-core-v13"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;
@@ -1417,7 +1443,8 @@ function audit(certificate) {
     const end = module.through;
     requireThat(Number.isInteger(end) && offset <= end && end <= declarations.length,
       "Invalid declaration boundary");
-    const entries = declarations.slice(offset, end);
+    requireThat(version < 13 || module.identity !== linearHome, "Cannot redeclare signed arithmetic proofs");
+    const entries = sourceEntries(declarations, offset, end, version);
     checkReport(module, legacy ? entries : ownedEntries(module, entries), legacy);
     offset = end;
   }
@@ -1501,4 +1528,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { replay, audit, digest, preludeSize, legacySize, embedded, standard };
+module.exports = { replay, audit, digest, preludeSize, legacySize, embedded, standard, sourceEntries, linearHash };

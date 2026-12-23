@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Arithmetic, bounded search, structural proofs and editor suggestions."
+remaining: "Bounded search, structural proofs and editor suggestions."
 updated: 2026-12-23
 ---
 
@@ -195,3 +195,29 @@ suite certificate from 4,041,766 to 6,821,306 bytes. Both runs solved all
 21 context claims. Verification took 1,377 and 2,624 ms respectively,
 replay 344 and 631 ms. These runs precede the automated arithmetic
 comparison. They isolate the cost of carrying the checked laws.
+
+### Signed omega
+
+All five selected proofs now use `by omega`, reducing their bodies from
+33 lines to 5 (85% fewer). No further helpers or hints were needed.
+All 21 context claims and 24 index claims retained their exact statements
+and replayed without assumptions. Time from starting reconstruction to
+the first measured result was 3 min 54 s with no failed checks of the
+five claims. The first boundary stress run exposed a replay slowdown.
+Comparing applications of a common function by congruence before
+unfolding them keeps a blocked sum from copying a large closed number
+into each recursive branch.
+
+The paired rerun with that replay change used the frozen compiler on the
+explicit version and the candidate on the automated version. Verification
+took 2,484 and 3,436 ms respectively, replay 595 and 833 ms, with
+4,041,766 and 6,947,155 bytes. The automatic run carries the new library.
+The proof author writes less. The machine checks more.
+
+The tactic sums non-strict bounds, accounts for the unit difference in a
+strict bound, and reconstructs rearrangement and cancellation with the
+binary laws. The search is incomplete. A v13 certificate can carry one
+checked copy of the companion before the first module needing it. The
+replayer verifies its identity and checks all 62 theorem bodies. Clients
+using only natural arithmetic do not load it. Neither the solver nor its
+proof library can relax the independent range checks on executable Elm.
