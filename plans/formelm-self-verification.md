@@ -150,6 +150,11 @@ Exercise changes against the compiler proofs, queue, Multiverse and Zed.
   outside the certified set. Use pure implementations for foundational
   operations. Keep foreign functions outside the zero-assumption profile.
   Any target conformance claim about them needs a named boundary assumption.
+* Collect termination evidence before finalizing recursive groups. Recheck
+  the complete group with its measure, including recursive calls in higher
+  order callbacks. For the fuel-threading functions, establish that success
+  returns at most the supplied fuel together with every decrease. Require
+  checked unfolding equations before a theorem uses a recursive function.
 * Replace name-based refinement guesses with explicit predicates and checked
   obligations for each call, with path evidence for pattern matches. Reject
   unsupported higher-order escapes and test a function named `push` that
@@ -185,6 +190,13 @@ check in a valid environment yields a derivation and preserves validity.
 Fuel exhaustion must never establish a judgment. Distinguish conformance to
 the rules from consistency of the rules themselves. State precisely the
 universes and effects covered by each result.
+
+Include abstract types with no eliminators, quotient formation, introduction,
+elimination and soundness, and the guarded reduction of open equality
+recursors. The zero-assumption build continues to exclude quotients.
+Subject reduction and injectivity for function and family types are explicit
+metatheoretic obligations. Until proved, state them as hypotheses of any
+conformance theorem using them. Do not introduce a global axiom to use them.
 
 The evaluator stores closures. Specify its context depth, entry list and
 value environment together, and prove the index to level conversion and
@@ -231,6 +243,11 @@ branches by those invariants. Start with a real pure pass on each path.
   and JVM lowering require separate validation beyond the Elm proof boundary.
   Check actual target programs and retain those dependencies as trusted until
   independent translation validation covers them.
+
+For each claim record the effective configuration after file and environment
+overrides. Record the JS development or production mode, JVM or native
+profile, solver or substitution monomorphizer and the enabled passes.
+A different configuration has no claim until checked separately.
 
 Keep semantic claims separate for each path. Report exactly where each
 derivation ends, including runtime, foreign kernel and toolchain assumptions.
@@ -368,6 +385,16 @@ replayed. All 88 Elm and 64 CLI tests passed, including mixed comparisons
 at 999999 and three changed implementations. Surface level syntax and
 universe-polymorphic equality remain separate tasks.
 
+For positivity, the kernel now uses the proved polarity rules when
+entering function domains and nested family arguments. The same traversal
+handles parameter occurrences. Ten new statements cover direct uniform
+recursion, invariant indices and short-circuit failure. All 105 compiler
+theorems replayed. Six kernel tests exercise real declarations, including
+nested fields and changed parameters. The 94 Elm and 67 CLI tests passed.
+Occurrence detection and generation of the expected parameter variables
+are still part of the kernel trust boundary. The independent checker
+continues to reject nested recursion in certificates.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
@@ -399,3 +426,60 @@ computation must not discharge the enclosing closure's obligations (C024).
 Section 4 separates the type and value namespaces and specifies a narrow
 proof-only scope for private helpers (C025, C026). The baseline ID above
 is a digest of the frozen input, separate from the repository revision.
+
+The fifth pass found two high issues and one medium issue. Sections 4,
+5 and 7 address C027 to C029. Five independent read-only runs of AGY
+Gemini 4 Neon at `xhigh`, the CLI's maximum effort, reached the five-pass
+limit. They found 10, 7, 6, 3 and 3 distinct issues respectively, with
+21 high and 8 medium overall. The fifth pass still had findings. None of the
+reviewers changed code, compiled the repo or checked foreign lowering
+internals. The implementation and test results above are separate work.
+
+<details>
+<summary>All 29 review findings, with original plan line numbers</summary>
+
+### Pass 1
+
+* **C001**, high, line 50. Move proofs about typed substitution after the definition of typing. Start with the index operations the bridge can lift.
+* **C002**, high, line 61. Define motives that depend on the indices and hypotheses for recursive fields before proving properties of `Vec` and `Fin`.
+* **C003**, high, line 39. Carry module and package identity through the kernel. Two imports can expose unrelated declarations with the same name.
+* **C004**, high, line 88. Validate the erased signature and exhaustiveness of every indexed operation. An erased empty vector can otherwise reach `head`.
+* **C005**, high, line 105. Check ordered declarations and the actual prelude independently at every build. The proof bodies used to disappear.
+* **C006**, high, line 131. Separate the erased JS chain and typed MLIR chain. Neither covers the other or the foreign lowering.
+* **C007**, medium, line 57. Bound exact integer claims to inputs and intermediates representable on each backend. JS and 64-bit machine addition differ outside the shared range.
+* **C008**, medium, line 77. Recheck imported bodies on cache hits. An unchanged interface can hide a changed result.
+* **C009**, medium, line 43. Gate every candidate binary, including later bootstrap stages. The old entry wrapper cannot establish which compiler did the checking.
+* **C010**, medium, line 83. Require a precise predicate and collect contracts before walking callers. A function called `push` can return an empty queue.
+
+### Pass 2
+
+* **C011**, high, line 97. Relate levels to indices, closures to substitutions and evaluation to quotation. A syntactic weakening lemma covers only part of this.
+* **C012**, high, line 99. Preserve the original context and budget in neutral inference. Dropping either can let an open equality reduce incorrectly.
+* **C013**, high, line 79. Inventory the actual compiler language. Text, composite equality, containers, destructuring and mutually defined data need their own semantics.
+* **C014**, high, line 76. Give modules a separate proof interface. Ambiguous extensions, imported proof syntax and parser errors must have a single interpretation.
+* **C015**, high, line 73. Respect source roots, package options and output modes in both the standalone CLI and build. Compiler projects have two different roots.
+* **C016**, medium, line 69. Provide controlled reduction and reusable lemmas. Full normalization of a nested goal can consume the budget before a proof step.
+* **C017**, medium, line 121. State frontend trust. A theorem on canonical code assumes that parsing, solving and effects gave it the meaning that ships.
+
+### Pass 3
+
+* **C018**, high, line 36. Bind the reviewed type, body, dependencies and assumptions to each claim. A tautology with the same name used to pass.
+* **C019**, high, line 40. Infer omitted type arguments across module boundaries. Report failed shape registration. The queue example exposed a missing instantiation.
+* **C020**, high, line 99. Compare both domains and quantities during eta. Compare proof indices with their dependent types. Inspect later parameter types for negative occurrences.
+* **C021**, high, line 122. Keep recursive case selection and bindings consistent with ordinary Elm. A valid catch-all failed, while Elm itself rejected the proposed shadowing counterexample.
+* **C022**, high, line 81. Make foreign assumptions explicit. A proof about a pure helper alone says nothing about kernel-backed data structures or effects.
+* **C023**, medium, line 123. Distinguish short circuiting from strict application. Erasing an unused argument requires knowing that evaluating it terminates.
+
+### Pass 4
+
+* **C024**, high, line 99. Prevent a delayed contradiction from excusing a missing linear use. Preserve immediate field binders of recursor branches.
+* **C025**, high, line 79. Give types and values distinct identities. Elm permits a constructor with the same name as its type, including a record alias constructor.
+* **C026**, high, line 98. Make private helpers available only to the intended local proofs. An ordinary public import cannot name an opaque constructor.
+
+### Pass 5
+
+* **C027**, high, line 80. Allow companion termination evidence before deciding a recursive group. Threaded fuel needs a bound on the value returned by each callback.
+* **C028**, high, line 100. Include opaque families, quotient rules and guarded open equality in the specification. Record the metatheory needed when a reduced type exposes a binder.
+* **C029**, medium, line 130. Identify the exact active JS mode, engine and pass configuration. Enabling another optimization can invalidate a composition theorem.
+
+</details>

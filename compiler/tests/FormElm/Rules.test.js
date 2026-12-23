@@ -38,3 +38,8 @@ mutation("ScopedTermGadtProofs", "found x", "outer index", "substituteBoundVaria
 mutation("UniverseProofs", "UType (maximum un vn)", "UType un", "typeLevelsTakeMaximum");
 mutation("UniverseProofs", "UType (successor n)", "UType n", "typeHasSuccessor");
 mutation("UniverseProofs", "leq an bn", "leq bn an", "comparisonPreservesOrder");
+
+mutation("PositivityProofs", "arityMatches && parametersMatch", "arityMatches", "recursiveParametersCannotChange");
+mutation("PositivityProofs", "if nested then", "if False then", "nestedSelfApplicationFails");
+mutation("PositivityProofs", "True :: _ ->\n                            StrictPos",
+  "_ :: _ ->\n                            StrictPos", "invariantParameterRejectsRecursion");

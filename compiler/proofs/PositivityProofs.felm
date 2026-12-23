@@ -1,15 +1,15 @@
 module PositivityProofs exposing (..)
 
-{-| Self-Verification of FormElm's Strict Positivity Polarity Algebra
-(`FormElm.CoreRules`) and Quotient Conversion Soundness.
-
-Proves polarity composition associativity, arrow-domain negation, strict
-positivity rejection under negative contexts, and Quotient lift computation.
+{-| Polarity, uniform recursion and argument checks for the compiler's
+inductive declarations. The kernel supplies the occurrences in each field.
 -}
 
 import FormElm.CoreRules
     exposing
         ( Polarity(..)
+        , PositivityError(..)
+        , checkArguments
+        , checkRecursiveUse
         , composePolarity
         , flipPolarity
         , isStrictlyPositive
@@ -69,3 +69,100 @@ theorem composePolarityAssoc : (a : Polarity) -> (b : Polarity) -> (c : Polarity
 theorem doubleNegationNeverStrictPos : (p : Polarity) -> isStrictlyPositive (flipPolarity (flipPolarity p)) == False =
     by
         decide
+
+
+theorem nestedSelfApplicationFails :
+    (arity : Bool) -> (uniform : Bool) ->
+    checkRecursiveUse True arity uniform == Just NonPositive
+nestedSelfApplicationFails arity uniform =
+    by refl
+
+
+theorem recursiveParametersCannotChange :
+    (arity : Bool) -> checkRecursiveUse False arity False == Just NonUniform =
+    by decide
+
+
+theorem recursiveUseNeedsAllIndices :
+    (uniform : Bool) -> checkRecursiveUse False False uniform == Just NonUniform
+recursiveUseNeedsAllIndices uniform =
+    by refl
+
+
+theorem directUniformUsePasses : checkRecursiveUse False True True == Nothing =
+    by refl
+
+
+theorem positiveParameterInheritsPosition :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (p : Polarity) -> (x : a) -> (xs : List a) -> (flags : List Bool) ->
+    check p x == Nothing ->
+    checkArguments check p (True :: flags) (x :: xs) == checkArguments check p flags xs
+positiveParameterInheritsPosition check p x xs flags valid =
+    by
+        rewrite (composePolarityStrictPosRight p)
+        rewrite valid
+        refl
+
+
+theorem parameterFailureStopsTraversal :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (x : a) -> (xs : List a) -> (flags : List Bool) -> (reason : PositivityError) ->
+    check StrictPos x == Just reason ->
+    checkArguments check StrictPos (True :: flags) (x :: xs) == Just reason
+parameterFailureStopsTraversal check x xs flags reason failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem invariantParameterRejectsRecursion :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (x : a) -> (xs : List a) -> (flags : List Bool) ->
+    check Pos x == Just NonPositive ->
+    checkArguments check StrictPos (False :: flags) (x :: xs) == Just NonPositive
+invariantParameterRejectsRecursion check x xs flags occurs =
+    by
+        rewrite occurs
+        refl
+
+
+theorem indicesRejectRecursion :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (x : a) -> (xs : List a) ->
+    check Pos x == Just NonPositive ->
+    checkArguments check StrictPos [] (x :: xs) == Just NonPositive
+indicesRejectRecursion check x xs occurs =
+    by
+        rewrite occurs
+        refl
+
+
+theorem acceptedIndicesHaveValidHead :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (x : a) -> (xs : List a) ->
+    checkArguments check StrictPos [] (x :: xs) == Nothing -> check Pos x == Nothing =
+    by
+        intro a check x xs
+        generalize (check Pos x) as result
+        intro result
+        cases result
+        case Nothing ->
+            intro valid
+            refl
+        case Just problem ->
+            intro impossible
+            discriminate impossible
+
+
+theorem validIndicesPass :
+    (0 a : Type) -> (check : Polarity -> a -> Maybe PositivityError) ->
+    (valid : (x : a) -> check Pos x == Nothing) -> (xs : List a) ->
+    checkArguments check StrictPos [] xs == Nothing
+validIndicesPass check valid xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            rewrite (valid x)
+            exact ih

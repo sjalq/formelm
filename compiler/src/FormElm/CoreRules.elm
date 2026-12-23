@@ -2,6 +2,7 @@ module FormElm.CoreRules exposing
     ( CheckMode(..)
     , Nat(..)
     , Polarity(..)
+    , PositivityError(..)
     , Qty(..)
     , ULevel(..)
     , Usage(..)
@@ -9,6 +10,8 @@ module FormElm.CoreRules exposing
     , allowLargeElimRule
     , argCheckMode
     , canUseVar
+    , checkArguments
+    , checkRecursiveUse
     , combineBranch
     , combineSeq
     , composePolarity
@@ -506,3 +509,61 @@ isStrictlyPositive p =
 
         _ ->
             False
+
+
+type PositivityError
+    = NonPositive
+    | NonUniform
+
+
+checkRecursiveUse : Bool -> Bool -> Bool -> Maybe PositivityError
+checkRecursiveUse nested arityMatches parametersMatch =
+    if nested then
+        Just NonPositive
+
+    else if arityMatches && parametersMatch then
+        Nothing
+
+    else
+        Just NonUniform
+
+
+{-| A family supplies one flag per parameter. Later arguments are
+indices. They can never contain recursive uses, even under a family
+whose parameters are strictly positive.
+-}
+checkArguments :
+    (Polarity -> a -> Maybe PositivityError)
+    -> Polarity
+    -> List Bool
+    -> List a
+    -> Maybe PositivityError
+checkArguments check outer flags arguments =
+    case arguments of
+        [] ->
+            Nothing
+
+        arg :: rest ->
+            let
+                position =
+                    case flags of
+                        True :: _ ->
+                            StrictPos
+
+                        _ ->
+                            Pos
+
+                later =
+                    case flags of
+                        [] ->
+                            []
+
+                        _ :: more ->
+                            more
+            in
+            case check (composePolarity outer position) arg of
+                Just problem ->
+                    Just problem
+
+                Nothing ->
+                    checkArguments check outer later rest

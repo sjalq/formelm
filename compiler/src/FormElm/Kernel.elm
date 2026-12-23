@@ -3731,11 +3731,14 @@ checkOneCtor env ctxParams decl ctor =
                                     Err (LinearRecursiveField decl.name ctor.name)
 
                                 else
-                                    case checkStrictPositivityAndUniformity env decl.name numParams numIndices argIdx argTy of
-                                        Err err ->
-                                            Err (err decl.name ctor.name)
+                                    case checkOccurrences env (RecursiveFamily decl.name numParams numIndices) argIdx Rules.StrictPos argTy of
+                                        Just Rules.NonPositive ->
+                                            Err (NonPositiveOccurrence decl.name ctor.name)
 
-                                        Ok () ->
+                                        Just Rules.NonUniform ->
+                                            Err (NonUniformRecursiveParam decl.name ctor.name)
+
+                                        Nothing ->
                                             eval env ctx.envVals argTy
                                                 |> Result.andThen
                                                     (\tyVal ->
@@ -3758,103 +3761,79 @@ checkOneCtor env ctxParams decl ctor =
             )
 
 
-{-| Checks BOTH strict positivity AND uniform recursive parameters at every
-occurrence of `indName` inside `ty` (tracking binder depth above `params`).
+type OccurrenceTarget
+    = RecursiveFamily String Int Int
+    | Parameter
+
+
+{-| Both the recursive family and each parameter follow the same paths.
+For a parameter the starting depth is its de Bruijn index. For a family
+it is the number of binders above the parameter telescope.
 -}
-checkStrictPositivityAndUniformity :
-    VerifiedEnv
-    -> String
-    -> Int
-    -> Int
-    -> Int
-    -> Term
-    -> Result (String -> String -> KernelError) ()
-checkStrictPositivityAndUniformity ((VerifiedEnv envData) as env) indName numParams numIndices depth ty =
-    case ty of
-        Pi _ _ dom cod ->
-            if occursFreeGlobal indName dom then
-                Err NonPositiveOccurrence
+checkOccurrences : VerifiedEnv -> OccurrenceTarget -> Int -> Rules.Polarity -> Term -> Maybe Rules.PositivityError
+checkOccurrences ((VerifiedEnv data) as env) target depth polarity ty =
+    let
+        occurs =
+            case target of
+                RecursiveFamily name _ _ ->
+                    occursFreeGlobal name
+
+                Parameter ->
+                    occursVar depth
+
+        invariant () =
+            if occurs ty then
+                Just Rules.NonPositive
 
             else
-                checkStrictPositivityAndUniformity env indName numParams numIndices (depth + 1) cod
+                Nothing
 
-        _ ->
+        argumentsOf name args =
             let
-                ( head, args ) =
-                    unrollApp ty
+                flags =
+                    Dict.get name data.inductives
+                        |> Maybe.map .paramStrictlyPositive
+                        |> Maybe.withDefault []
             in
-            case head of
-                Global g ->
-                    if g == indName then
-                        let
-                            expectedParamVars =
-                                List.range 0 (numParams - 1)
-                                    |> List.map (\k -> Var (depth + numParams - 1 - k))
-                        in
-                        if List.any (occursFreeGlobal indName) args then
-                            Err NonPositiveOccurrence
+            Rules.checkArguments (checkOccurrences env target depth) polarity flags args
+    in
+    if not (Rules.isStrictlyPositive polarity) then
+        invariant ()
 
-                        else if List.length args /= numParams + numIndices then
-                            Err NonUniformRecursiveParam
+    else
+        case ty of
+            Pi _ _ dom cod ->
+                case checkOccurrences env target depth (Rules.flipPolarity polarity) dom of
+                    Just problem ->
+                        Just problem
 
-                        else if List.take numParams args /= expectedParamVars then
-                            Err NonUniformRecursiveParam
+                    Nothing ->
+                        checkOccurrences env target (depth + 1) polarity cod
+
+            Var _ ->
+                Nothing
+
+            _ ->
+                case ( target, unrollApp ty ) of
+                    ( RecursiveFamily name params indices, ( Global g, args ) ) ->
+                        if name == g then
+                            let
+                                expected =
+                                    List.range 0 (params - 1) |> List.map (\k -> Var (depth + params - 1 - k))
+                            in
+                            Rules.checkRecursiveUse
+                                (List.any occurs args)
+                                (List.length args == params + indices)
+                                (List.take params args == expected)
 
                         else
-                            Ok ()
+                            argumentsOf g args
 
-                    else
-                        case Dict.get g envData.inductives of
-                            Just otherInd ->
-                                checkArgsWithPositivityUniform env indName numParams numIndices depth otherInd.paramStrictlyPositive args
+                    ( Parameter, ( Global g, args ) ) ->
+                        argumentsOf g args
 
-                            Nothing ->
-                                if List.any (occursFreeGlobal indName) args then
-                                    Err NonPositiveOccurrence
-
-                                else
-                                    Ok ()
-
-                _ ->
-                    if occursFreeGlobal indName ty then
-                        Err NonPositiveOccurrence
-
-                    else
-                        Ok ()
-
-
-checkArgsWithPositivityUniform :
-    VerifiedEnv
-    -> String
-    -> Int
-    -> Int
-    -> Int
-    -> List Bool
-    -> List Term
-    -> Result (String -> String -> KernelError) ()
-checkArgsWithPositivityUniform env indName numParams numIndices depth posFlags args =
-    case ( posFlags, args ) of
-        ( True :: restFlags, a :: restArgs ) ->
-            checkStrictPositivityAndUniformity env indName numParams numIndices depth a
-                |> Result.andThen (\() -> checkArgsWithPositivityUniform env indName numParams numIndices depth restFlags restArgs)
-
-        ( False :: restFlags, a :: restArgs ) ->
-            if occursFreeGlobal indName a then
-                Err NonPositiveOccurrence
-
-            else
-                checkArgsWithPositivityUniform env indName numParams numIndices depth restFlags restArgs
-
-        ( [], restArgs ) ->
-            -- Trailing arguments are indices of `Other`: NEVER positive!
-            if List.any (occursFreeGlobal indName) restArgs then
-                Err NonPositiveOccurrence
-
-            else
-                Ok ()
-
-        ( _, [] ) ->
-            Ok ()
+                    _ ->
+                        invariant ()
 
 
 {-| Computes whether each parameter `k` of `decl` is strictly positive across:
@@ -3913,51 +3892,8 @@ computeParamPositivity env decl =
 
 
 isVarStrictlyPositive : VerifiedEnv -> Int -> Term -> Bool
-isVarStrictlyPositive ((VerifiedEnv envData) as env) targetIdx ty =
-    case ty of
-        Pi _ _ dom cod ->
-            not (occursVar targetIdx dom) && isVarStrictlyPositive env (targetIdx + 1) cod
-
-        _ ->
-            let
-                ( head, args ) =
-                    unrollApp ty
-            in
-            case head of
-                Var i ->
-                    if i == targetIdx then
-                        List.isEmpty args
-
-                    else
-                        List.all (\a -> not (occursVar targetIdx a)) args
-
-                Global g ->
-                    case Dict.get g envData.inductives of
-                        Just otherInd ->
-                            checkVarArgsPositivity env targetIdx otherInd.paramStrictlyPositive args
-
-                        Nothing ->
-                            List.all (\a -> not (occursVar targetIdx a)) args
-
-                _ ->
-                    not (occursVar targetIdx ty)
-
-
-checkVarArgsPositivity : VerifiedEnv -> Int -> List Bool -> List Term -> Bool
-checkVarArgsPositivity env targetIdx posFlags args =
-    case ( posFlags, args ) of
-        ( True :: restFlags, a :: restArgs ) ->
-            isVarStrictlyPositive env targetIdx a && checkVarArgsPositivity env targetIdx restFlags restArgs
-
-        ( False :: restFlags, a :: restArgs ) ->
-            not (occursVar targetIdx a) && checkVarArgsPositivity env targetIdx restFlags restArgs
-
-        ( [], restArgs ) ->
-            -- Trailing arguments are indices of `Other`: NEVER positive!
-            List.all (\a -> not (occursVar targetIdx a)) restArgs
-
-        ( _, [] ) ->
-            True
+isVarStrictlyPositive env index ty =
+    checkOccurrences env Parameter index Rules.StrictPos ty == Nothing
 
 
 checkDef : VerifiedEnv -> DefDecl -> Result KernelError VerifiedEnv
