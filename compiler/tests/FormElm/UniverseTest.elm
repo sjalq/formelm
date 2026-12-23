@@ -2,7 +2,8 @@ module FormElm.UniverseTest exposing (suite)
 
 import Expect
 import FormElm.CoreRules as Rules exposing (Nat(..), ULevel(..))
-import FormElm.Kernel as K exposing (KernelError(..), Level(..), Term(..), Value(..))
+import FormElm.Kernel as K exposing (KernelError(..), Value(..))
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
 import FormElm.Levels as Levels
 import Fuzz
 import Test exposing (Test, describe, fuzz2, test)

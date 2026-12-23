@@ -106,12 +106,15 @@ for access policies and state transitions.
 
 ## Can FormElm verify itself?
 
+The [first goal](plans/formelm-proof-priorities.md) is to prove that every
+theorem the kernel accepts follows from independent typing rules.
+
 The build checks **272 theorems in 9 suites** and independently replays
-their proofs with no declared assumptions. They cover binding, linear use,
-recursive type checks, universe rules and supporting libraries. Full kernel
-correctness and preservation through compilation remain open. See the
-[reviewed statements](compiler/proofs/obligations.json) and
-[plan and trust boundary](plans/formelm-self-verification.md).
+their proofs with no declared assumptions. These cover binding rules,
+linear use, recursive type checks, universe levels and supporting libraries.
+Full kernel correctness and preservation through compilation remain open.
+See the [reviewed statements](compiler/proofs/obligations.json) and
+[trust boundary](plans/formelm-self-verification.md).
 
 Built on Rupert Smith's [Eco](https://github.com/eco-lang/eco-compiler),
 Guida and Evan Czaplicki's Elm compiler. See [Eco's architecture](THEORY.md)

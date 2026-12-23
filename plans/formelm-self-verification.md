@@ -10,8 +10,11 @@ An Elm developer must be able to leave an ordinary module alone, import it
 from a companion `.felm` file, and prove properties of the implementation that
 ships. Use this same path to verify the compiler. Keep indexed families, linear
 and erased arguments, dependent definitions, tactics, and ordinary Elm tooling.
-The first end-to-end property is that introducing a binder preserves the
-identity of every previously bound variable.
+[Prove the prover first](formelm-proof-priorities.md) sets the order of work.
+Start by proving that introducing a binder and substituting it away
+preserves every well-scoped term. The acceptance goal for `checkTheorem`
+is a derivation in the original environment and preservation of that
+environment's validity. Record which premises each result establishes.
 
 ## Baseline and standard of evidence
 
@@ -758,6 +761,21 @@ invalidates replay. The direct Kernel report now covers 43 of 145
 declarations, including Value, Neutral and Closure. All 121 Elm and
 281 CLI tests passed and the JS bootstrap reached a fixed point.
 All earlier body fingerprints and reviewed claims stayed unchanged.
+
+### Production syntax and binding boundary
+
+The [term module](../compiler/src/FormElm/Kernel/Term.elm) owns the
+de Bruijn syntax, lookup, traversal, shifts and simultaneous substitution.
+The checker, elaborator, tactics, bridge and tests all use those same
+definitions. Consumers of the compiler's internal Elm API now import term
+constructors and operations from `FormElm.Kernel.Term`. No public Elm or
+FormElm program syntax changed. This extraction keeps strict verification
+at module granularity. No private helper is omitted from the checks.
+
+This is a dependency refactor. The index laws remain checked. A proof of
+the traversal over entire terms still requires the termination argument
+for `mapVariables` and bounds for each intermediate index. All 121 Elm
+and 281 command-line tests passed against the extracted implementation.
 
 ## Review decisions
 

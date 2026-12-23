@@ -14,7 +14,7 @@ module FormElm.Surface exposing
 indexed GADT `type`, dependent definitions, and `by` tactic scripts).
 -}
 
-import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Literal as Literal
 
 
@@ -44,9 +44,9 @@ type Decl
         }
     | IndexedTypeDecl
         { name : String
-        , params : List ( K.Quantity, String, STerm )
-        , indices : List ( K.Quantity, String, STerm )
-        , resultLevel : K.Level
+        , params : List ( Term.Quantity, String, STerm )
+        , indices : List ( Term.Quantity, String, STerm )
+        , resultLevel : Term.Level
         , ctors : List SCtor
         }
     | DepDefDecl
@@ -58,7 +58,7 @@ type Decl
 
 type alias SCtor =
     { name : String
-    , args : List ( K.Quantity, String, STerm )
+    , args : List ( Term.Quantity, String, STerm )
     , indexArgs : List STerm
     }
 
@@ -74,9 +74,9 @@ type STerm
     | SLiteral Literal.Value
     | SNegate STerm
     | SInfix String STerm STerm
-    | SSort K.Level
-    | SPi K.Quantity String STerm STerm
-    | SLam K.Quantity String STerm STerm
+    | SSort Term.Level
+    | SPi Term.Quantity String STerm STerm
+    | SLam Term.Quantity String STerm STerm
     | SFunction (List String) STerm
     | SApp STerm STerm
     | SLet String STerm STerm STerm

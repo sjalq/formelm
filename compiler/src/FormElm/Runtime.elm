@@ -17,7 +17,8 @@ import FormElm.Elab as Elab
 import FormElm.Equality as Equality
 import FormElm.Machine as Machine
 import FormElm.Fibre as Fibre
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
 import Set exposing (Set)
 
@@ -189,7 +190,7 @@ equation ctx name ty body rev =
                 Rec r ->
                     case r.major of
                         Var i ->
-                            case K.listGet i ctx.bindings of
+                            case Term.listGet i ctx.bindings of
                                 Just (Value subject) ->
                                     recursion ctx (Just (callOn subject)) r |> Result.map output
 
@@ -295,7 +296,7 @@ signature ctx precedence ty =
                 (signature (bind Erased q name domain ctx) 0 codomain)
 
         Var i ->
-            case K.listGet i ctx.bindings of
+            case Term.listGet i ctx.bindings of
                 Just (Parameter n) ->
                     Ok n
 
@@ -450,7 +451,7 @@ expressionHelp : Context -> Term -> Result String Expr
 expressionHelp ctx term =
     case term of
         Var i ->
-            case K.listGet i ctx.bindings of
+            case Term.listGet i ctx.bindings of
                 Just (Value n) ->
                     Ok (variable n)
 
@@ -588,7 +589,7 @@ share name value body =
         (Set.union value.uses (Set.remove name body.uses))
 
 
-recursion : Context -> Maybe (String -> Expr) -> K.RecApp -> Result String Expr
+recursion : Context -> Maybe (String -> Expr) -> Term.RecApp -> Result String Expr
 recursion ctx direct r =
     let
         loop =

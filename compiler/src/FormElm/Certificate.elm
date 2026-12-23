@@ -12,6 +12,7 @@ import Dict
 import FormElm.Contract as Contract
 import FormElm.Fibre as Fibre
 import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Names as Names
 import FormElm.Portable as Portable
 import FormElm.Verify exposing (VerifyReport)
@@ -161,31 +162,31 @@ declaration decl =
             node "theorem" [ E.string name, term ty, term proof ]
 
 
-telescope : List ( K.Quantity, String, K.Term ) -> E.Value
+telescope : List ( Term.Quantity, String, Term.Term ) -> E.Value
 telescope =
     E.list (\( q, _, t ) -> E.array [ quantity q, term t ])
 
 
-quantity : K.Quantity -> E.Value
+quantity : Term.Quantity -> E.Value
 quantity q =
     case q of
-        K.QZero ->
+        Term.QZero ->
             E.int 0
 
-        K.QOne ->
+        Term.QOne ->
             E.int 1
 
-        K.QMany ->
+        Term.QMany ->
             E.string "many"
 
 
-level : K.Level -> E.Value
+level : Term.Level -> E.Value
 level l =
     case l of
-        K.LProp ->
+        Term.LProp ->
             E.string "Prop"
 
-        K.LType n ->
+        Term.LType n ->
             E.int n
 
 
@@ -194,31 +195,31 @@ node tag args =
     E.array (E.string tag :: args)
 
 
-term : K.Term -> E.Value
+term : Term.Term -> E.Value
 term t =
     case t of
-        K.Var i ->
+        Term.Var i ->
             E.int i
 
-        K.Global name ->
+        Term.Global name ->
             E.string name
 
-        K.Sort l ->
+        Term.Sort l ->
             node "sort" [ level l ]
 
-        K.Pi q _ dom cod ->
+        Term.Pi q _ dom cod ->
             node "pi" [ quantity q, term dom, term cod ]
 
-        K.Lam q _ dom body ->
+        Term.Lam q _ dom body ->
             node "lam" [ quantity q, term dom, term body ]
 
-        K.App fn arg ->
+        Term.App fn arg ->
             node "app" [ term fn, term arg ]
 
-        K.Let _ ty value body ->
+        Term.Let _ ty value body ->
             node "let" [ term ty, term value, term body ]
 
-        K.Rec r ->
+        Term.Rec r ->
             node "rec"
                 [ E.string r.indName
                 , level r.motiveLevel
@@ -229,14 +230,14 @@ term t =
                 , term r.major
                 ]
 
-        K.QuotType a r ->
+        Term.QuotType a r ->
             node "quot" (List.map term [ a, r ])
 
-        K.QuotMk a r x ->
+        Term.QuotMk a r x ->
             node "quotMk" (List.map term [ a, r, x ])
 
-        K.QuotLift a r b f h q ->
+        Term.QuotLift a r b f h q ->
             node "quotLift" (List.map term [ a, r, b, f, h, q ])
 
-        K.QuotSound a r x y h ->
+        Term.QuotSound a r x y h ->
             node "quotSound" (List.map term [ a, r, x, y, h ])

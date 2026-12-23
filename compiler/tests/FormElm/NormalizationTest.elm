@@ -1,7 +1,8 @@
 module FormElm.NormalizationTest exposing (suite)
 
 import Expect
-import FormElm.Kernel as K exposing (Closure(..), KernelError(..), Level(..), Neutral(..), Quantity(..), Term(..), Value(..))
+import FormElm.Kernel as K exposing (Closure(..), KernelError(..), Neutral(..), Value(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import Fuzz
 import Test exposing (Test, describe, fuzz, test)
 

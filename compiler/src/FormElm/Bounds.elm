@@ -12,7 +12,8 @@ and a nested binder can never inherit a fact about a different variable.
 
 import Dict exposing (Dict)
 import FormElm.Characters as Characters
-import FormElm.Kernel as K exposing (Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term exposing (Term(..))
 import FormElm.Machine as Machine
 import FormElm.Portable exposing (limit)
 

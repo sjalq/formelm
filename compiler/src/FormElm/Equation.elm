@@ -9,7 +9,7 @@ import Compiler.IR.Source as Src
 import Compiler.Lexer.Primitives as P
 import Compiler.Parse.Error as E
 import Compiler.Parse.Expression as Expression
-import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Levels as Levels
 import FormElm.Literal as Literal
 import FormElm.Surface as S exposing (STerm(..))
@@ -185,10 +185,10 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
     in
     case node of
         Src.Var _ "Prop" ->
-            Ok (SSort K.LProp)
+            Ok (SSort Term.LProp)
 
         Src.Var _ "Type" ->
-            Ok (SSort (K.LType 0))
+            Ok (SSort (Term.LType 0))
 
         Src.Var _ name ->
             if String.startsWith prefix name then
@@ -235,7 +235,7 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
             case Src.c1Value first of
                 A.At _ (Src.Int n digits) ->
                     if n >= 0 && n < Levels.limit && String.fromInt n == digits then
-                        Ok (SSort (K.LType n))
+                        Ok (SSort (Term.LType n))
 
                     else
                         invalid "Expected a universe level in decimal."

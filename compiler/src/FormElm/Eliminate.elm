@@ -5,7 +5,8 @@ specialized at its constructor's result indices. Each recursive hypothesis
 is specialized independently at the indices of its field.
 -}
 
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 
 
 type alias Binder =
@@ -104,9 +105,9 @@ abstractTerm needle targetIdx haystack =
         Var targetIdx
 
     else
-        K.mapChildren
+        Term.mapChildren
             (abstractTerm needle targetIdx)
-            (\body -> abstractTerm (K.shiftAbove 0 1 needle) (targetIdx + 1) body)
+            (\body -> abstractTerm (Term.shiftAbove 0 1 needle) (targetIdx + 1) body)
             haystack
 
 
@@ -132,7 +133,7 @@ plan env family args major level goal =
         -- The caller supplies reflexivity. Impossible branches can only
         -- disappear by constructing a proof from that equality.
         fixed ( i, index ) =
-            case ( index, K.listGet i family.indices ) of
+            case ( index, Term.listGet i family.indices ) of
                 ( Var _, _ ) ->
                     Nothing
 
@@ -152,14 +153,14 @@ plan env family args major level goal =
         assumption i ( n, index ) =
             ( QZero
             , "$index" ++ String.fromInt i
-            , App (App (App (Global "Eq") (Global "Nat")) (Var (n + i))) (K.shiftAbove 0 (depth + i) index)
+            , App (App (App (Global "Eq") (Global "Nat")) (Var (n + i))) (Term.shiftAbove 0 (depth + i) index)
             )
 
         count =
             List.length constraints
 
         shift =
-            K.shiftAbove 0 (depth + count)
+            Term.shiftAbove 0 (depth + count)
 
         abstractIndex ( i, index ) body =
             if fixed ( i, index ) == Nothing then
@@ -175,9 +176,9 @@ plan env family args major level goal =
             transport family (List.map shift params) depth count constraints
 
         shiftedGoal =
-            K.shiftAbove 0 1 (shift goal)
-                |> abstractTerm (K.shiftAbove 0 1 (shift major)) 0
-                |> K.substitute 0 [ value ]
+            Term.shiftAbove 0 1 (shift goal)
+                |> abstractTerm (Term.shiftAbove 0 1 (shift major)) 0
+                |> Term.substitute 0 [ value ]
 
         result =
             wrap Pi (List.indexedMap assumption constraints) (List.foldl abstractIndex shiftedGoal numbered)
@@ -262,12 +263,12 @@ restrict env goal split =
     in
     case ( split.level, forced split.family split.indices, split.indices ) of
         ( LType 0, Just ctor, [ Global "Zero" ] ) ->
-            Just ( ctor, { split | motive = motive (K.shiftAbove 0 depth goal) unit } )
+            Just ( ctor, { split | motive = motive (Term.shiftAbove 0 depth goal) unit } )
 
         ( LType 0, Just ctor, [ App (Global "Succ") predecessor ] ) ->
             let
                 shift =
-                    K.shiftAbove 0 (depth + 2)
+                    Term.shiftAbove 0 (depth + 2)
 
                 step =
                     case predecessor of
@@ -299,13 +300,13 @@ restrictProof env goal split =
 
                 at depth index =
                     List.foldl (\a f -> App f a) (Global split.family.name)
-                        (List.map (K.shiftAbove 0 depth) split.params ++ [ index ])
+                        (List.map (Term.shiftAbove 0 depth) split.params ++ [ index ])
 
                 predicate =
                     Pi QZero "_value" (at 3 (Var 0)) (Sort LProp)
 
                 shift =
-                    K.shiftAbove 0 5
+                    Term.shiftAbove 0 5
 
                 body =
                     shift goal
@@ -356,18 +357,18 @@ transport family params depth count constraints =
                                 Var 1
 
                             else
-                                K.listGet (n - 1) done |> Maybe.withDefault (original n) |> K.shiftAbove 0 2
+                                Term.listGet (n - 1) done |> Maybe.withDefault (original n) |> Term.shiftAbove 0 2
 
                         dest =
-                            K.shiftAbove 0 (depth + count) target
+                            Term.shiftAbove 0 (depth + count) target
 
                         familyAt =
                             List.foldl (\arg fn -> App fn arg)
                                 (Global family.name)
-                                (List.map (K.shiftAbove 0 2) params ++ List.map move positions)
+                                (List.map (Term.shiftAbove 0 2) params ++ List.map move positions)
 
                         evidence =
-                            App (App (App (Global "Eq") (Global "Nat")) (K.shiftAbove 0 1 (original position))) (Var 0)
+                            App (App (App (Global "Eq") (Global "Nat")) (Term.shiftAbove 0 1 (original position))) (Var 0)
 
                         cast =
                             Rec
@@ -405,7 +406,7 @@ specialize term =
         App fn arg ->
             case specialize fn of
                 Lam _ _ _ body ->
-                    K.substitute 0 [ arg ] body
+                    Term.substitute 0 [ arg ] body
 
                 other ->
                     App other arg
@@ -419,7 +420,7 @@ branch split ctor =
     let
         ( binders, conclusion ) =
             K.buildMinorType split.family ctor
-                |> K.substitute 0 (split.params ++ [ split.motive ])
+                |> Term.substitute 0 (split.params ++ [ split.motive ])
                 |> telescope
 
         fieldCount =

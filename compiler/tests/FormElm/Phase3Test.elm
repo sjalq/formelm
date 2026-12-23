@@ -31,7 +31,8 @@ Covers EVERY Astra + Neon Round 1 & Round 2 P0/P1 finding:
 import Compiler.Elm.Interface.Basic as Basic
 import Compiler.Elm.Package as Pkg
 import Expect
-import FormElm.Kernel as K exposing (KernelError(..), Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Verify as Verify
 import Test exposing (Test, describe, test)
 

@@ -31,6 +31,7 @@ import Dict exposing (Dict)
 import FormElm.Characters as Characters
 import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Levels as Levels
 import FormElm.Machine as Machine
 import FormElm.Surface as S
@@ -99,7 +100,7 @@ isPeano : K.VerifiedEnv -> Canonical -> Bool
 isPeano env home =
     case K.lookupDef (typeKey home "Nat") env of
         Just def ->
-            def.body == K.Global "Nat" && def.transparent
+            def.body == Term.Global "Nat" && def.transparent
 
         Nothing ->
             False

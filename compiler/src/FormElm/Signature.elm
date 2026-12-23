@@ -8,7 +8,8 @@ a missing parameter.
 
 import Dict exposing (Dict)
 import FormElm.Eliminate exposing (Binder)
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
 import FormElm.Surface exposing (STerm(..))
 import Set exposing (Set)

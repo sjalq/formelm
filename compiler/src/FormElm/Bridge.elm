@@ -41,7 +41,8 @@ import FormElm.Elab as Elab
 import FormElm.Equality as Equality
 import FormElm.Interfaces as Interfaces
 import FormElm.Machine as Machine
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Names as Names
 import Set exposing (Set)
 
@@ -599,10 +600,10 @@ liftAliasConstructor home name tvars source result env =
                             List.map (\v -> ( QZero, v, Sort (LType 0) )) tvars
 
                         binders =
-                            params ++ (args |> List.sortBy .index |> List.map (\a -> ( QMany, a.name, K.shiftAbove 0 a.index a.ty )))
+                            params ++ (args |> List.sortBy .index |> List.map (\a -> ( QMany, a.name, Term.shiftAbove 0 a.index a.ty )))
 
                         types =
-                            List.map (\a -> K.shiftAbove 0 count a.ty) args
+                            List.map (\a -> Term.shiftAbove 0 count a.ty) args
 
                         values =
                             List.map (\a -> Var (count - a.index - 1)) args
@@ -616,7 +617,7 @@ liftAliasConstructor home name tvars source result env =
                     else
                         K.checkDef env
                             { name = Names.valueKey home name
-                            , ty = List.foldr (\( q, n, t ) -> Pi q n t) (K.shiftAbove 0 count result) binders
+                            , ty = List.foldr (\( q, n, t ) -> Pi q n t) (Term.shiftAbove 0 count result) binders
                             , body = wrapLams binders (List.foldl (\a fn -> App fn a) ctor (types ++ values))
                             , transparent = True
                             }
@@ -769,7 +770,7 @@ projectField env offset ty =
         Pi _ _ arg result ->
             Maybe.map2 (Pi QMany "_")
                 (projectField env offset arg)
-                (projectField env (offset + 1) result |> Maybe.map (K.shiftAbove 0 1))
+                (projectField env (offset + 1) result |> Maybe.map (Term.shiftAbove 0 1))
 
         _ ->
             case K.unrollApp ty of
@@ -1010,7 +1011,7 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                                                     let
                                                         argBinders =
                                                             List.indexedMap
-                                                                (\i ( n, t ) -> ( QMany, n, K.shiftAbove 0 i t ))
+                                                                (\i ( n, t ) -> ( QMany, n, Term.shiftAbove 0 i t ))
                                                                 (List.map2 Tuple.pair argNames argCoreTys)
 
                                                         withArgs =
@@ -1197,7 +1198,7 @@ liftSelfRecDef baseCtx selfName tvars argNames argCanTys argCoreTys retCoreTy bo
                                                         List.length argNames
 
                                                     shiftOuter t =
-                                                        K.shiftAbove 0 numArgs t
+                                                        Term.shiftAbove 0 numArgs t
 
                                                     motiveInner =
                                                         let
@@ -1206,12 +1207,12 @@ liftSelfRecDef baseCtx selfName tvars argNames argCanTys argCoreTys retCoreTy bo
                                                         in
                                                         List.indexedMap
                                                             (\k ( _, oName, oTy ) ->
-                                                                ( QMany, oName, K.shiftAbove 0 (numArgs + 1 + k) oTy )
+                                                                ( QMany, oName, Term.shiftAbove 0 (numArgs + 1 + k) oTy )
                                                             )
                                                             otherArgs
                                                             |> List.foldr
                                                                 (\( q, n, t ) acc -> Pi q n t acc)
-                                                                (K.shiftAbove 0 (numArgs + 1 + otherCount) retCoreTy)
+                                                                (Term.shiftAbove 0 (numArgs + 1 + otherCount) retCoreTy)
 
                                                     motiveTerm =
                                                         Lam QMany "_scrut" (shiftOuter scrutCoreTy) motiveInner
@@ -1251,7 +1252,7 @@ liftSelfRecDef baseCtx selfName tvars argNames argCanTys argCoreTys retCoreTy bo
 
                                                                 argBinders =
                                                                     List.indexedMap
-                                                                        (\i ( n, t ) -> ( QMany, n, K.shiftAbove 0 i t ))
+                                                                        (\i ( n, t ) -> ( QMany, n, Term.shiftAbove 0 i t ))
                                                                         (List.map2 Tuple.pair argNames argCoreTys)
 
                                                                 withArgs =
@@ -1314,9 +1315,9 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
         instFieldTy fIdx ( q, _, rawArgTy ) =
             let
                 paramSubst =
-                    List.map (K.shiftAbove 0 numOuterArgs) paramCoreTys
+                    List.map (Term.shiftAbove 0 numOuterArgs) paramCoreTys
             in
-            ( q, K.substitute fIdx paramSubst rawArgTy )
+            ( q, Term.substitute fIdx paramSubst rawArgTy )
 
         fieldCoreTys =
             List.indexedMap instFieldTy ctor.args
@@ -1343,12 +1344,12 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
             in
             List.indexedMap
                 (\k ( _, oName, oTy ) ->
-                    ( QMany, oName, K.shiftAbove 0 (baseShift + k) oTy )
+                    ( QMany, oName, Term.shiftAbove 0 (baseShift + k) oTy )
                 )
                 otherArgs
                 |> List.foldr
                     (\( q, n, t ) acc -> Pi q n t acc)
-                    (K.shiftAbove 0 (baseShift + List.length otherArgs) retCoreTy)
+                    (Term.shiftAbove 0 (baseShift + List.length otherArgs) retCoreTy)
 
         ihBinders =
             List.indexedMap
@@ -1358,7 +1359,7 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
         otherBinders =
             List.indexedMap
                 (\k ( _, oName, oTy ) ->
-                    ( QMany, oName, K.shiftAbove 0 (numOuterArgs + numFields + numIHs + k) oTy )
+                    ( QMany, oName, Term.shiftAbove 0 (numOuterArgs + numFields + numIHs + k) oTy )
                 )
                 otherArgs
 
@@ -1373,7 +1374,7 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
                     numOuterArgs + numFields + numIHs + numOthers
 
                 pHere =
-                    List.map (K.shiftAbove 0 totalAdded) paramCoreTys
+                    List.map (Term.shiftAbove 0 totalAdded) paramCoreTys
 
                 fVars =
                     List.range 0 (numFields - 1)
@@ -1382,7 +1383,7 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
             List.foldl (\a f -> App f a) (Global ctor.name) (pHere ++ fVars)
 
         scrutTyHere =
-            K.shiftAbove 0 (numOuterArgs + numFields + numIHs + numOthers) scrutCoreTy
+            Term.shiftAbove 0 (numOuterArgs + numFields + numIHs + numOthers) scrutCoreTy
 
         varEnvAfterFields =
             List.foldl (::) ctxOuter.varEnv fieldBinders
@@ -1412,7 +1413,7 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
         column =
             { varName = scrutName
             , canTy = scrutCanTy
-            , coreTy = K.shiftAbove 0 1 scrutTyHere
+            , coreTy = Term.shiftAbove 0 1 scrutTyHere
             }
 
         rows =
@@ -1422,7 +1423,7 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
             fieldColumns added fieldBinders fieldCoreTys (ctorFieldCanTypes indDecl paramCanTys scrutCanTy ctor rows)
 
         resultTy =
-            K.shiftAbove 0 (numOuterArgs + added) retCoreTy
+            Term.shiftAbove 0 (numOuterArgs + added) retCoreTy
     in
     Result.map2 Tuple.pair columns (specializeRowsForCtor ctor column 0 rows [])
         |> Result.andThen (\( cols, specialized ) -> compileMatrix branchCtx 0 resultTy cols specialized)
@@ -1482,7 +1483,7 @@ liftExpr ctx (A.At _ info) =
                             Ok (Var idx)
 
                         Just signature ->
-                            specialize ctx info.id v (Var idx) (K.shiftAbove 0 (idx + 1) signature) []
+                            specialize ctx info.id v (Var idx) (Term.shiftAbove 0 (idx + 1) signature) []
 
                 Nothing ->
                     Err (UnsupportedConstruct ("unbound local '" ++ v ++ "'"))
@@ -1568,7 +1569,7 @@ liftExpr ctx (A.At _ info) =
                                             let
                                                 argBinders =
                                                     List.indexedMap
-                                                        (\i ( n, t ) -> ( QMany, n, K.shiftAbove 0 i t ))
+                                                        (\i ( n, t ) -> ( QMany, n, Term.shiftAbove 0 i t ))
                                                         (List.map2 Tuple.pair argNames argCoreTys)
                                             in
                                             wrapLams argBinders coreBody
@@ -1788,7 +1789,7 @@ liftExpr ctx (A.At _ info) =
                                                     { indName = "Bool"
                                                     , motiveLevel = LType 0
                                                     , params = []
-                                                    , motive = Lam QMany "_" (Global "Bool") (K.shiftAbove 0 1 cRetTy)
+                                                    , motive = Lam QMany "_" (Global "Bool") (Term.shiftAbove 0 1 cRetTy)
                                                     , minors = [ cElse, cThen ]
                                                     , indices = []
                                                     , major = cCond
@@ -1875,7 +1876,7 @@ liftLocal ctx recursive def body =
 
                             binders tys =
                                 List.map2 Tuple.pair names tys
-                                    |> List.indexedMap (\i ( n, t ) -> ( QMany, n, K.shiftAbove 0 i t ))
+                                    |> List.indexedMap (\i ( n, t ) -> ( QMany, n, Term.shiftAbove 0 i t ))
                         in
                         Result.map2 (wrapLams << binders)
                             (traverseResult localType args)
@@ -2058,7 +2059,7 @@ liftBinop ctx nodeId op lExpr rExpr =
             case Dict.get nodeId ctx.nodeTypes of
                 Just (Can.TLambda _ domCanTy _) ->
                     Result.map3
-                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cf) (App (K.shiftAbove 0 1 cg) (Var 0))))
+                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (Term.shiftAbove 0 1 cf) (App (Term.shiftAbove 0 1 cg) (Var 0))))
                         (liftCanType ctx.env ctx.varEnv domCanTy)
                         (liftExpr ctx lExpr)
                         (liftExpr ctx rExpr)
@@ -2070,7 +2071,7 @@ liftBinop ctx nodeId op lExpr rExpr =
             case Dict.get nodeId ctx.nodeTypes of
                 Just (Can.TLambda _ domCanTy _) ->
                     Result.map3
-                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cg) (App (K.shiftAbove 0 1 cf) (Var 0))))
+                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (Term.shiftAbove 0 1 cg) (App (Term.shiftAbove 0 1 cf) (Var 0))))
                         (liftCanType ctx.env ctx.varEnv domCanTy)
                         (liftExpr ctx lExpr)
                         (liftExpr ctx rExpr)
@@ -2178,7 +2179,7 @@ liftRecordAccess ctx recExpr recCanTy fieldName =
                                                             ft =
                                                                 listGet i cParamTys |> Maybe.withDefault (Sort (LType 0))
                                                         in
-                                                        ( QMany, fn, K.shiftAbove 0 i ft )
+                                                        ( QMany, fn, Term.shiftAbove 0 i ft )
                                                     )
                                                     sortedFieldTys
                                                     |> List.foldr (\( q, n, t ) acc -> Lam q n t acc) (Var (numF - 1 - fIdx))
@@ -2188,7 +2189,7 @@ liftRecordAccess ctx recExpr recCanTy fieldName =
                                                 { indName = indName
                                                 , motiveLevel = LType 0
                                                 , params = cParamTys
-                                                , motive = Lam QMany "_r" cRecTy (K.shiftAbove 0 1 cFieldTy)
+                                                , motive = Lam QMany "_r" cRecTy (Term.shiftAbove 0 1 cFieldTy)
                                                 , minors = [ minor ]
                                                 , indices = []
                                                 , major = cRec
@@ -2241,7 +2242,7 @@ liftRecordUpdate ctx recExpr recCanTy updatesMap =
                                     (\i ( fn, _ ) ->
                                         case Dict.get fn updateDict of
                                             Just newVal ->
-                                                K.shiftAbove 0 numF newVal
+                                                Term.shiftAbove 0 numF newVal
 
                                             Nothing ->
                                                 Var (numF - 1 - i)
@@ -2249,7 +2250,7 @@ liftRecordUpdate ctx recExpr recCanTy updatesMap =
                                     sortedFieldTys
 
                             shiftedParams =
-                                List.map (K.shiftAbove 0 numF) cParamTys
+                                List.map (Term.shiftAbove 0 numF) cParamTys
 
                             rebuilt =
                                 List.foldl (\a f -> App f a) (Global ctorName) (shiftedParams ++ rebuiltArgs)
@@ -2261,7 +2262,7 @@ liftRecordUpdate ctx recExpr recCanTy updatesMap =
                                             ft =
                                                 listGet i cParamTys |> Maybe.withDefault (Sort (LType 0))
                                         in
-                                        ( QMany, fn, K.shiftAbove 0 i ft )
+                                        ( QMany, fn, Term.shiftAbove 0 i ft )
                                     )
                                     sortedFieldTys
                                     |> List.foldr (\( q, n, t ) acc -> Lam q n t acc) rebuilt
@@ -2270,7 +2271,7 @@ liftRecordUpdate ctx recExpr recCanTy updatesMap =
                             { indName = indName
                             , motiveLevel = LType 0
                             , params = cParamTys
-                            , motive = Lam QMany "_r" cRecTy (K.shiftAbove 0 1 cRecTy)
+                            , motive = Lam QMany "_r" cRecTy (Term.shiftAbove 0 1 cRecTy)
                             , minors = [ minor ]
                             , indices = []
                             , major = cRec
@@ -2404,13 +2405,13 @@ liftCaseMatrix ctx caseNodeId scrutExpr branches =
                             col0 =
                                 { varName = scrutVar
                                 , canTy = scrutCanTy
-                                , coreTy = K.shiftAbove 0 1 cScrutTy
+                                , coreTy = Term.shiftAbove 0 1 cScrutTy
                                 }
 
                             rows =
                                 List.map (\(Can.CaseBranch p b) -> { pats = [ p ], bindings = [], body = b }) branches
                         in
-                        compileMatrix innerCtx 0 (K.shiftAbove 0 1 cRetTy) [ col0 ] rows
+                        compileMatrix innerCtx 0 (Term.shiftAbove 0 1 cRetTy) [ col0 ] rows
                             |> Result.map (\compiled -> Let scrutVar cScrutTy cScrut compiled)
                     )
 
@@ -2446,7 +2447,7 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                                     , recInfo = bindRecField userVar targetVar curCtx.recInfo
                                                 }
                                                 (bindDepth + 1)
-                                                |> Result.map (\inner -> Let userVar (K.shiftAbove 0 bindDepth varTy) (Var idx) inner)
+                                                |> Result.map (\inner -> Let userVar (Term.shiftAbove 0 bindDepth varTy) (Var idx) inner)
                     in
                     wrapBindings (List.reverse firstRow.bindings) ctx 0
 
@@ -2479,7 +2480,7 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                                 Just scrutIdx ->
                                                     let
                                                         motiveTerm =
-                                                            Lam QMany "_m" col0.coreTy (K.shiftAbove 0 1 retCoreTy)
+                                                            Lam QMany "_m" col0.coreTy (Term.shiftAbove 0 1 retCoreTy)
 
                                                         buildCtorMinor ctorIdx ctor =
                                                             compileMatrixCtorMinor
@@ -2602,7 +2603,7 @@ literalColumn ctx fresh ret col rest rows =
                                 { indName = "Bool"
                                 , motiveLevel = LType 0
                                 , params = []
-                                , motive = Lam QMany "_" (Global "Bool") (K.shiftAbove 0 1 ret)
+                                , motive = Lam QMany "_" (Global "Bool") (Term.shiftAbove 0 1 ret)
                                 , minors = [ no, yes ]
                                 , indices = []
                                 , major = test
@@ -2654,7 +2655,7 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
         fieldCoreTys =
             List.indexedMap
                 (\fIdx ( q, _, rawArgTy ) ->
-                    ( q, K.substitute fIdx paramCoreTys rawArgTy )
+                    ( q, Term.substitute fIdx paramCoreTys rawArgTy )
                 )
                 ctor.args
 
@@ -2675,7 +2676,7 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
         ihBinders =
             List.indexedMap
                 (\ihIdx q ->
-                    ( q, "_mih_" ++ String.fromInt (freshBase + ihIdx), K.shiftAbove 0 (numFields + ihIdx) retCoreTy )
+                    ( q, "_mih_" ++ String.fromInt (freshBase + ihIdx), Term.shiftAbove 0 (numFields + ihIdx) retCoreTy )
                 )
                 recQtys
 
@@ -2690,7 +2691,7 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
             fieldColumns totalShift fieldVars fieldCoreTys fieldCanTys
 
         shiftedRestCols =
-            List.map (\c -> { c | coreTy = K.shiftAbove 0 totalShift c.coreTy }) restCols
+            List.map (\c -> { c | coreTy = Term.shiftAbove 0 totalShift c.coreTy }) restCols
 
         -- Specialize rows for `ctor`
         specializedRowsRes =
@@ -2708,7 +2709,7 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
     Result.map2 Tuple.pair columns specializedRowsRes
         |> Result.andThen
             (\( newCols, specRows ) ->
-                compileMatrix innerCtx (freshBase + numFields + 1) (K.shiftAbove 0 totalShift retCoreTy) (newCols ++ shiftedRestCols) specRows
+                compileMatrix innerCtx (freshBase + numFields + 1) (Term.shiftAbove 0 totalShift retCoreTy) (newCols ++ shiftedRestCols) specRows
                     |> Result.map
                         (\body ->
                             let
@@ -2731,7 +2732,7 @@ fieldColumns added names types canTypes =
                 (\i ( name, ty, canTy ) ->
                     { varName = name
                     , canTy = canTy
-                    , coreTy = K.shiftAbove 0 (added - i) ty
+                    , coreTy = Term.shiftAbove 0 (added - i) ty
                     }
                 )
             |> Ok
@@ -2830,7 +2831,7 @@ specializeRowsForCtor ctor col0 totalShift rows acc =
                 pat0 :: restPats ->
                     let
                         shiftedBinds =
-                            List.map (\( u, t, ty ) -> ( u, t, K.shiftAbove 0 totalShift ty )) row.bindings
+                            List.map (\( u, t, ty ) -> ( u, t, Term.shiftAbove 0 totalShift ty )) row.bindings
                     in
                     case specializePatForCtor ctor col0 totalShift pat0 of
                         Err reason ->
@@ -2863,14 +2864,14 @@ specializePatForCtor ctor col0 totalShift (A.At region pInfo) =
             Ok (Just ( wilds, [] ))
 
         Can.PVar v ->
-            Ok (Just ( wilds, [ ( v, col0.varName, K.shiftAbove 0 totalShift col0.coreTy ) ] ))
+            Ok (Just ( wilds, [ ( v, col0.varName, Term.shiftAbove 0 totalShift col0.coreTy ) ] ))
 
         Can.PAlias inner aliasName ->
             specializePatForCtor ctor col0 totalShift inner
                 |> Result.map
                     (Maybe.map
                         (\( subs, bs ) ->
-                            ( subs, ( aliasName, col0.varName, K.shiftAbove 0 totalShift col0.coreTy ) :: bs )
+                            ( subs, ( aliasName, col0.varName, Term.shiftAbove 0 totalShift col0.coreTy ) :: bs )
                         )
                     )
 

@@ -6,7 +6,8 @@ no recursive global in the environment under construction.
 -}
 
 import FormElm.Eliminate as Eliminate exposing (Binder)
-import FormElm.Kernel as K exposing (Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Quantity(..), Term(..))
 import FormElm.Levels as Levels
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (STerm(..))
@@ -151,7 +152,7 @@ enter depth split branch def =
             depth - size
 
         recursive i ( _, _, ty ) =
-            K.isDirectRecArgWithParams split.family (K.shiftAbove 0 (size - i) ty)
+            K.isDirectRecArgWithParams split.family (Term.shiftAbove 0 (size - i) ty)
                 |> Maybe.map (Tuple.pair i)
 
         use j ( field, indices ) =
@@ -211,7 +212,7 @@ arguments env locals infer elab def supplied =
                 ( ( q, _, domain ) :: more, value :: rest ) ->
                     let
                         expected =
-                            K.substitute 0 (List.reverse rev) domain
+                            Term.substitute 0 (List.reverse rev) domain
 
                         typed =
                             case infer value of
@@ -246,7 +247,7 @@ arguments env locals infer elab def supplied =
                 use :: rest ->
                     let
                         shift =
-                            K.shiftAbove 0 (List.length locals - use.depth)
+                            Term.shiftAbove 0 (List.length locals - use.depth)
                     in
                     if matches def.parameters (List.map shift use.inputs) supplied [] then
                         Ok (shift use.result)

@@ -65,6 +65,7 @@ import FormElm.Erase as Erase
 import FormElm.Fibre as Fibre
 import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Names as Names
 import FormElm.Parse as FParse
 import FormElm.Refine as Refine
@@ -845,7 +846,7 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                                     K.sortInCtx st.env [] t
                                         |> Result.andThen
                                             (\level ->
-                                                if level == K.LProp then
+                                                if level == Term.LProp then
                                                     Ok ( hidden, t )
 
                                                 else

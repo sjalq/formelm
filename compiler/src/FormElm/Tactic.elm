@@ -30,7 +30,8 @@ Supported tactics:
 
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
@@ -554,13 +555,13 @@ instantiateEqLemmaForGoal env ctx goal proof ty =
         instantiate carrier left right args =
             let
                 lhs =
-                    K.substitute 0 args left
+                    Term.substitute 0 args left
 
                 rhs =
-                    K.substitute 0 args right
+                    Term.substitute 0 args right
 
                 eqA =
-                    K.substitute 0 args carrier
+                    Term.substitute 0 args carrier
 
                 applied =
                     List.foldl (\a f -> App f a) proof args
@@ -1389,12 +1390,12 @@ abstractDependents ctx split goal =
                 replace ( target, ( source, _ ) ) =
                     abstractTerm (Var (depth + source)) target
             in
-            List.foldl replace (K.shiftAbove 0 depth term) (List.indexedMap Tuple.pair previous)
+            List.foldl replace (Term.shiftAbove 0 depth term) (List.indexedMap Tuple.pair previous)
 
         collect index subject ( i, ( n, q, ty ) ) previous =
             let
                 full =
-                    K.shiftAbove 0 (i + 1) ty
+                    Term.shiftAbove 0 (i + 1) ty
 
                 depends =
                     List.any (\j -> K.occursVar j full) (index :: subject :: List.map Tuple.first previous)
@@ -1706,7 +1707,7 @@ discriminateUsing env ctx goalTy hypName hypIdx normHypTy =
                                             fBinders =
                                                 List.indexedMap
                                                     (\fIdx ( q, _, rawTy ) ->
-                                                        ( q, "_d" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 2) paramTerms) rawTy )
+                                                        ( q, "_d" ++ String.fromInt fIdx, Term.substitute fIdx (List.map (Term.shiftAbove 0 2) paramTerms) rawTy )
                                                     )
                                                     ctor.args
 
@@ -1895,7 +1896,7 @@ buildProjectionFn indDecl paramTerms eqTy targetCtor fieldIdx fieldTy defaultVal
                 fBinders =
                     List.indexedMap
                         (\fIdx ( q, _, rawTy ) ->
-                            ( q, "_p" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 1) paramTerms) rawTy )
+                            ( q, "_p" ++ String.fromInt fIdx, Term.substitute fIdx (List.map (Term.shiftAbove 0 1) paramTerms) rawTy )
                         )
                         ctor.args
 

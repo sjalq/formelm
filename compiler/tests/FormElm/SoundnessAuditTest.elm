@@ -8,7 +8,8 @@ import Compiler.Elm.Interface.Basic as Basic
 import Compiler.Elm.Package as Pkg
 import Expect
 import FormElm.Elab as Elab
-import FormElm.Kernel as K exposing (KernelError(..), Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Parse as FParse
 import FormElm.Verify as Verify
 import Test exposing (Test, describe, test)

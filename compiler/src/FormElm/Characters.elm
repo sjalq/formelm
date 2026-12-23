@@ -6,7 +6,7 @@ kernel, in patterns and in projected source.
 -}
 
 import Compiler.IR.Source.StringLiteral as Source
-import FormElm.Kernel exposing (Term(..))
+import FormElm.Kernel.Term exposing (Term(..))
 import FormElm.Literal exposing (Value(..))
 import FormElm.Machine as Machine
 import Hex

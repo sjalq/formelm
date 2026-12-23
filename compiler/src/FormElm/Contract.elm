@@ -8,7 +8,8 @@ then check the resulting proof in the kernel. Proof search is untrusted.
 
 import Dict
 import FormElm.Elab as Elab
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
 import FormElm.Signature as Signature
 import FormElm.Surface as S exposing (STerm(..), Tactic(..))
@@ -178,7 +179,7 @@ nonempty env params =
                             List.length rest
 
                         ty =
-                            K.shiftAbove 0 (index + 1) dom
+                            Term.shiftAbove 0 (index + 1) dom
                     in
                     case splitApp ty of
                         ( Global "List", [ a ] ) ->
@@ -227,7 +228,7 @@ prove env ctx caller line spec call =
             List.take arity args
 
         goal =
-            K.substitute 0 actual spec.goal
+            Term.substitute 0 actual spec.goal
 
         binders =
             List.reverse ctx.locals |> List.map (\( name, q, ty ) -> ( q, name, ty ))

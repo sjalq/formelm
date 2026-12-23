@@ -6,7 +6,7 @@ refer to checked definitions loaded from FormElm.Integer and FormElm.Count.
 -}
 
 import FormElm.Integer exposing (Digits(..), Whole(..))
-import FormElm.Kernel exposing (Term(..))
+import FormElm.Kernel.Term exposing (Term(..))
 import FormElm.Portable as Portable
 
 

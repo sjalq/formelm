@@ -13,7 +13,8 @@ import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
 import FormElm.Contract as Contract exposing (application)
 import FormElm.Elab as Elab
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
 
 
@@ -300,7 +301,7 @@ letScope scope def =
                     case Elab.inferCoreInElabCtx scope.env scope.ctx term of
                         Ok ty ->
                             extend name QMany ty scope
-                                |> fact (equality (K.shiftAbove 0 1 ty) (Var 0) (K.shiftAbove 0 1 term))
+                                |> fact (equality (Term.shiftAbove 0 1 ty) (Var 0) (Term.shiftAbove 0 1 term))
 
                         Err _ ->
                             scope
@@ -355,7 +356,7 @@ assumeBool term truth scope =
                 scope
 
         under t current =
-            K.shiftAbove 0 (List.length current.ctx.locals - List.length scope.ctx.locals) t
+            Term.shiftAbove 0 (List.length current.ctx.locals - List.length scope.ctx.locals) t
 
         both a b =
             let

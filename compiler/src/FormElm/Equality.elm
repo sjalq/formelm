@@ -10,7 +10,8 @@ comparison, even if it appears in only one constructor.
 import FormElm.Characters as Characters
 import FormElm.Eliminate as Eliminate
 import FormElm.Interfaces as Interfaces
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Machine as Machine
 
 

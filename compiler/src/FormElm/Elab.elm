@@ -40,7 +40,8 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 
 import FormElm.Equality as Equality
 import FormElm.Eliminate as Eliminate
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
 import FormElm.Machine as Machine
 import FormElm.Characters as Characters
@@ -1179,7 +1180,7 @@ implicitArguments env ctx signature args expected =
                             in
                             case List.range 0 (count - 1) |> List.map (\i -> lookupAssoc i inferred) |> sequenceMaybes of
                                 Just params ->
-                                    unifyTypeArgs n prior template (K.substitute 0 params body) known
+                                    unifyTypeArgs n prior template (Term.substitute 0 params body) known
 
                                 Nothing ->
                                     known
@@ -1322,7 +1323,7 @@ partialType count prior known ty =
                 |> Maybe.map (shiftCore 0 count)
                 |> Maybe.withDefault (Var (count - 1 - i))
     in
-    K.substitute prior (List.map fill (List.range 0 (count - 1))) ty
+    Term.substitute prior (List.map fill (List.range 0 (count - 1))) ty
 
 
 {-| When xs fixes the input to filterMap, infer the output of
@@ -1510,10 +1511,10 @@ elmShape env term =
                                 |> List.foldl (\arg fn -> App fn (elmShape env arg)) (Global name)
 
                         Nothing ->
-                            K.mapChildren (elmShape env) (elmShape env) term
+                            Term.mapChildren (elmShape env) (elmShape env) term
 
                 _ ->
-                    K.mapChildren (elmShape env) (elmShape env) term
+                    Term.mapChildren (elmShape env) (elmShape env) term
 
         _ ->
             term
@@ -2165,12 +2166,12 @@ findFieldIndex target args =
 
 shiftCore : Int -> Int -> Term -> Term
 shiftCore =
-    K.shiftAbove
+    Term.shiftAbove
 
 
 substCore0 : Term -> Term -> Term
 substCore0 replacement =
-    K.substitute 0 [ replacement ]
+    Term.substitute 0 [ replacement ]
 
 
 lookupAssoc : k -> List ( k, v ) -> Maybe v

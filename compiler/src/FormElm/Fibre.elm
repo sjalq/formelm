@@ -8,7 +8,8 @@ first element and its remaining vector.
 -}
 
 import FormElm.Eliminate as Eliminate
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 
 
 type alias Shape =
@@ -18,7 +19,7 @@ type alias Shape =
     }
 
 
-restricted : K.RecApp -> Bool
+restricted : Term.RecApp -> Bool
 restricted r =
     case r.motive of
         Lam _ _ _ (Lam _ _ _ (Rec byIndex)) ->
@@ -123,7 +124,7 @@ components selected domain =
                         Err "An erased or dependent field cannot be placed in this product."
 
                     else
-                        Ok (K.substitute 0 prefix (K.shiftAbove i -i ty))
+                        Ok (Term.substitute 0 prefix (Term.shiftAbove i -i ty))
             in
             List.indexedMap field fields
                 |> List.foldr (Result.map2 (::)) (Ok [])
@@ -164,7 +165,7 @@ adapt env def =
             labels def.body
 
         weaken =
-            K.shiftAbove 0 1
+            Term.shiftAbove 0 1
 
         -- Apply the actual checked definition to a reconstructed value.
         -- This checks the injection even if the original body ignores its
@@ -179,10 +180,10 @@ adapt env def =
                         intro arg constructed rest =
                             let
                                 next =
-                                    K.substitute 0 [ constructed ] (K.shiftAbove 1 1 cod)
+                                    Term.substitute 0 [ constructed ] (Term.shiftAbove 1 1 cod)
                             in
                             change (index + 1) rest next (App (weaken fn) constructed)
-                                |> Result.map (\( t, b ) -> ( Pi q name arg t, Lam q (K.listGet index original |> Maybe.withDefault name) arg b ))
+                                |> Result.map (\( t, b ) -> ( Pi q name arg t, Lam q (Term.listGet index original |> Maybe.withDefault name) arg b ))
 
                         fromProduct parts =
                             intro (product parts.fields)

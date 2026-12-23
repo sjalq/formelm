@@ -17,7 +17,7 @@ equations. Ordinary Elm files bypass this grammar entirely.
 
 import Dict exposing (Dict)
 import FormElm.Equation as Equation
-import FormElm.Kernel as K
+import FormElm.Kernel.Term as Term
 import FormElm.Levels as Levels
 import FormElm.Literal as Literal
 import FormElm.Portable as Portable
@@ -818,7 +818,7 @@ equationArguments ty args =
     let
         leading term acc =
             case term of
-                SPi K.QZero n _ cod ->
+                SPi Term.QZero n _ cod ->
                     leading cod (n :: acc)
 
                 _ ->
@@ -960,7 +960,7 @@ parseIndexedTypeBlock families block =
                 typeName :: paramNames ->
                     let
                         params =
-                            List.map (\p -> ( K.QZero, p, SSort (K.LType 0) )) paramNames
+                            List.map (\p -> ( Term.QZero, p, SSort (Term.LType 0) )) paramNames
                     in
                     parseIndexSignature block.startLine (String.trim rhs)
                         |> Result.andThen
@@ -998,7 +998,7 @@ parseIndexedTypeBlock families block =
 
                                                                 runtimeArgs =
                                                                     c.args
-                                                                        |> List.filter (\( q, _, _ ) -> q /= K.QZero)
+                                                                        |> List.filter (\( q, _, _ ) -> q /= Term.QZero)
                                                                         |> List.map (\( _, _, t ) -> eraseTypeToElm families t)
                                                             in
                                                             prefix ++ String.join " " (c.name :: runtimeArgs)
@@ -1019,7 +1019,7 @@ parseIndexedTypeBlock families block =
                             )
 
 
-parseIndexSignature : Int -> String -> Result ParseError ( List ( K.Quantity, String, STerm ), K.Level )
+parseIndexSignature : Int -> String -> Result ParseError ( List ( Term.Quantity, String, STerm ), Term.Level )
 parseIndexSignature lineNum sigStr =
     parseTermString lineNum sigStr
         |> Result.andThen
@@ -1028,7 +1028,7 @@ parseIndexSignature lineNum sigStr =
                     peel t acc =
                         case t of
                             SPi _ name dom cod ->
-                                peel cod (( K.QZero, name, dom ) :: acc)
+                                peel cod (( Term.QZero, name, dom ) :: acc)
 
                             SSort lvl ->
                                 Ok ( List.reverse acc, lvl )
@@ -1144,7 +1144,7 @@ eraseTypeToElm families term =
         ( STriple a b c, [] ) ->
             application "Triple" [ project a, project b, project c ]
 
-        ( SPi K.QZero _ _ cod, [] ) ->
+        ( SPi Term.QZero _ _ cod, [] ) ->
             project cod
 
         ( SPi _ _ dom cod, [] ) ->
@@ -1531,7 +1531,7 @@ parseTypedLambda lineNum toks =
             Err { line = lineNum, message = "Expected '->' in lambda" }
 
 
-parseBinderList : Int -> List Tok -> List ( K.Quantity, String, STerm ) -> Result ParseError ( List ( K.Quantity, String, STerm ), List Tok )
+parseBinderList : Int -> List Tok -> List ( Term.Quantity, String, STerm ) -> Result ParseError ( List ( Term.Quantity, String, STerm ), List Tok )
 parseBinderList lineNum toks acc =
     case toks of
         TLParen :: rest ->
@@ -1545,7 +1545,7 @@ parseBinderList lineNum toks acc =
             Ok ( List.reverse acc, toks )
 
 
-tryParsePiBinder : Int -> List Tok -> Maybe (Result ParseError ( List ( K.Quantity, String, STerm ), List Tok ))
+tryParsePiBinder : Int -> List Tok -> Maybe (Result ParseError ( List ( Term.Quantity, String, STerm ), List Tok ))
 tryParsePiBinder lineNum toks =
     case toks of
         TLParen :: TNumber 0 :: TIdent _ :: TColon :: _ ->
@@ -1561,7 +1561,7 @@ tryParsePiBinder lineNum toks =
             Nothing
 
 
-parsePiBindersThenArrow : Int -> List Tok -> Result ParseError ( List ( K.Quantity, String, STerm ), List Tok )
+parsePiBindersThenArrow : Int -> List Tok -> Result ParseError ( List ( Term.Quantity, String, STerm ), List Tok )
 parsePiBindersThenArrow lineNum toks =
     case toks of
         TLParen :: rest ->
@@ -1580,19 +1580,19 @@ parsePiBindersThenArrow lineNum toks =
             Err { line = lineNum, message = "Expected '(' starting dependent binder" }
 
 
-parseOneParenBinder : Int -> List Tok -> Result ParseError ( ( K.Quantity, String, STerm ), List Tok )
+parseOneParenBinder : Int -> List Tok -> Result ParseError ( ( Term.Quantity, String, STerm ), List Tok )
 parseOneParenBinder lineNum toks =
     let
         ( qty, afterQty ) =
             case toks of
                 TNumber 0 :: r ->
-                    ( K.QZero, r )
+                    ( Term.QZero, r )
 
                 TNumber 1 :: r ->
-                    ( K.QOne, r )
+                    ( Term.QOne, r )
 
                 _ ->
-                    ( K.QMany, toks )
+                    ( Term.QMany, toks )
     in
     case afterQty of
         TIdent name :: TColon :: tyToks ->
@@ -1619,7 +1619,7 @@ parseArrow lineNum toks =
                 case rest of
                     TArrow :: afterArrow ->
                         parseTerm lineNum afterArrow
-                            |> Result.map (\( rhs, rem ) -> ( SPi K.QMany "_" lhs rhs, rem ))
+                            |> Result.map (\( rhs, rem ) -> ( SPi Term.QMany "_" lhs rhs, rem ))
 
                     _ ->
                         Ok ( lhs, rest )
@@ -1870,11 +1870,11 @@ parseAtom lineNum toks =
             Ok ( SHole name, rest )
 
         TIdent "Prop" :: rest ->
-            Ok ( SSort K.LProp, rest )
+            Ok ( SSort Term.LProp, rest )
 
         TIdent "Type" :: TNumber n :: rest ->
             if n < Levels.limit then
-                Ok ( SSort (K.LType n), rest )
+                Ok ( SSort (Term.LType n), rest )
 
             else
                 Err { line = lineNum, message = "Invalid universe level " ++ String.fromInt n ++ "." }
@@ -1889,7 +1889,7 @@ parseAtom lineNum toks =
             parsePostfix lineNum rest |> Result.map (Tuple.mapFirst SNegate)
 
         TIdent "Type" :: rest ->
-            Ok ( SSort (K.LType 0), rest )
+            Ok ( SSort (Term.LType 0), rest )
 
         TIdent name :: rest ->
             Ok ( SVar name, rest )
