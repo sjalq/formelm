@@ -123,6 +123,7 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Data.Set as EverySet
 import Dict exposing (Dict)
+import FormElm.Parse as FormElmParse
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar(..))
 import Task exposing (Task)
@@ -885,11 +886,33 @@ crawlModule ((Env envData) as env) mvar ((DocsNeed needsDocs) as docsNeed) name 
         elmFileName : String
         elmFileName =
             ModuleName.toFilePath name ++ ".elm"
+
+        felmFileName : String
+        felmFileName =
+            ModuleName.toFilePath name ++ ".felm"
     in
     FEStats.withModuleStage envData.stats FEStats.Crawl name <|
         (findModulePaths envData.srcDirs elmFileName
+            |> Task.andThen
+                (\elmPaths ->
+                    if List.isEmpty elmPaths then
+                        findModulePaths envData.srcDirs felmFileName
+
+                    else
+                        Task.succeed elmPaths
+                )
             |> Task.andThen (crawlFoundPaths env mvar docsNeed name needsDocs envData.root envData.projectType envData.buildID envData.locals envData.foreigns)
         )
+
+
+parseElmOrFelm : Parse.ProjectType -> String -> Result Syntax.Error Src.Module
+parseElmOrFelm projectType source =
+    case FormElmParse.parseSource source of
+        Ok parsed ->
+            Parse.fromByteString projectType parsed.erasedElm
+
+        Err _ ->
+            Parse.fromByteString projectType source
 
 
 {-| Returns the paths of the source directories' files named `elmFileName` that
@@ -1038,7 +1061,7 @@ crawlFile ((Env envData) as env) mvar docsNeed expectedName path time lastChange
     File.readUtf8 (Utils.fpCombine envData.root path)
         |> Task.andThen
             (\source ->
-                case Parse.fromByteString envData.projectType source of
+                case parseElmOrFelm envData.projectType source of
                     Err err ->
                         SBadSyntax path time source err |> Task.succeed
 
@@ -1260,7 +1283,7 @@ handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name p
             File.readUtf8 (Utils.fpCombine root path)
                 |> Task.map
                     (\source ->
-                        case Parse.fromByteString projectType source of
+                        case parseElmOrFelm projectType source of
                             Ok (Src.Module srcData) ->
                                 Error.BadImports (toImportErrors env resultDict srcData.imports problems) |> ModuleError.Module name path time source |> RProblem
 
@@ -1340,7 +1363,7 @@ recompileCachedModule :
     -> String
     -> Task Never BResult
 recompileCachedModule env projectType name path time deps ifaces source =
-    case Parse.fromByteString projectType source of
+    case parseElmOrFelm projectType source of
         Err err ->
             Error.BadSyntax err |> ModuleError.Module name path time source |> RProblem |> Task.succeed
 
@@ -2647,7 +2670,7 @@ getRootInfoHelp (Env envData) path absolutePath =
         ( final, ext ) =
             Utils.fpSplitExtension file
     in
-    if ext == ".elm" then
+    if ext == ".elm" || ext == ".felm" then
         let
             absoluteSegments : List String
             absoluteSegments =
@@ -2806,7 +2829,7 @@ crawlRoot ((Env envData) as env) mvar root =
                         File.readUtf8 path
                             |> Task.andThen
                                 (\source ->
-                                    case Parse.fromByteString envData.projectType source of
+                                    case parseElmOrFelm envData.projectType source of
                                         Ok ((Src.Module srcData) as modul) ->
                                             let
                                                 deps : List Name.Name

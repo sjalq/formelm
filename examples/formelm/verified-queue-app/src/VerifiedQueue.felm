@@ -1,0 +1,150 @@
+module VerifiedQueue exposing (main)
+
+{-| FormElm (.felm) module importing pure Elm `Queue.elm`, proving all 9 FIFO
+queue correctness theorems + indexed GADT `Vec` + `refine peek0`, and compiling
+to a runnable program with all proofs erased at zero runtime cost.
+-}
+
+import Basics exposing (Bool(..))
+import List exposing ((::))
+import Maybe exposing (Maybe(..))
+import Platform exposing (Program)
+import Platform.Cmd as Cmd
+import Platform.Sub as Sub
+import Queue exposing (Nat(..), Queue(..), append, contents, empty, head, peek0, pop, push, revAcc, reverse)
+
+
+type Vec a : Nat -> Type
+    = VNil : Vec a Zero
+    | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
+
+
+refine peek0 : (q : Queue Nat) -> Nat
+
+
+demoPeek : Nat
+demoPeek =
+    peek0 (push (Succ (Succ Zero)) (push (Succ Zero) empty))
+
+
+main : Program () Nat ()
+main =
+    Platform.worker
+        { init = \_ -> ( demoPeek, Cmd.none )
+        , update = \_ model -> ( model, Cmd.none )
+        , subscriptions = \_ -> Sub.none
+        }
+
+
+theorem appendAssoc : (0 a : Type) -> (xs : List a) -> (ys : List a) -> (zs : List a) -> append (append xs ys) zs == append xs (append ys zs) =
+    by
+        intro a xs ys zs
+        induction xs
+        case Nil -> refl
+        case Cons h t ih ->
+            rewrite ih
+            refl
+
+
+theorem appendNilRight : (0 a : Type) -> (xs : List a) -> append xs [] == xs =
+    by
+        intro a xs
+        induction xs
+        case Nil -> refl
+        case Cons h t ih ->
+            rewrite ih
+            refl
+
+
+theorem revAccSpec : (0 a : Type) -> (xs : List a) -> (acc : List a) -> revAcc xs acc == append (reverse xs) acc =
+    by
+        intro a xs
+        induction xs
+        case Nil ->
+            intro acc
+            refl
+        case Cons h t ih ->
+            intro acc
+            rewrite (ih (h :: acc))
+            rewrite (ih [ h ])
+            rewrite (appendAssoc a (reverse t) [ h ] acc)
+            refl
+
+
+theorem reverseCons : (0 a : Type) -> (h : a) -> (t : List a) -> reverse (h :: t) == append (reverse t) [ h ] =
+    by
+        intro a h t
+        exact (revAccSpec a t [ h ])
+
+
+theorem reverseAppend : (0 a : Type) -> (xs : List a) -> (ys : List a) -> reverse (append xs ys) == append (reverse ys) (reverse xs) =
+    by
+        intro a xs ys
+        induction xs
+        case Nil ->
+            rewrite (appendNilRight a (reverse ys))
+            refl
+        case Cons h t ih ->
+            rewrite (reverseCons a h (append t ys))
+            rewrite ih
+            rewrite (reverseCons a h t)
+            rewrite (appendAssoc a (reverse ys) (reverse t) [ h ])
+            refl
+
+
+theorem reverseInvolutive : (0 a : Type) -> (xs : List a) -> reverse (reverse xs) == xs =
+    by
+        intro a xs
+        induction xs
+        case Nil -> refl
+        case Cons h t ih ->
+            rewrite (reverseCons a h t)
+            rewrite (reverseAppend a (reverse t) [ h ])
+            rewrite ih
+            refl
+
+
+theorem pushCorrect : (0 a : Type) -> (x : a) -> (q : Queue a) -> contents (push x q) == append (contents q) [ x ] =
+    by
+        intro a x q
+        cases q
+        case Q front back ->
+            rewrite (reverseCons a x back)
+            rewrite <- (appendAssoc a front (reverse back) [ x ])
+            refl
+
+
+theorem popEmpty : (0 a : Type) -> pop (Q [] []) == Nothing =
+    by
+        intro a
+        refl
+
+
+theorem popCorrect : (0 a : Type) -> (q : Queue a) -> (x : a) -> (q2 : Queue a) -> (h : pop q == Just ( x, q2 )) -> contents q == x :: contents q2 =
+    by
+        intro a q
+        cases q
+        case Q front back ->
+            cases front
+            case Nil ->
+                generalize (reverse back) as rb
+                intro rb
+                cases rb
+                case Nil ->
+                    intro x q2 h
+                    discriminate h
+                case Cons y rest ->
+                    intro x q2 h
+                    injection h as hp
+                    injection hp as hx hq
+                    rewrite hx
+                    rewrite <- hq
+                    rewrite (appendNilRight a rest)
+                    refl
+            case Cons y rest ->
+                intro x q2 h
+                injection h as hp
+                injection hp as hx hq
+                rewrite hx
+                rewrite <- hq
+                refl

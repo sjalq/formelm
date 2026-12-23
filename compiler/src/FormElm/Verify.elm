@@ -1,6 +1,7 @@
 module FormElm.Verify exposing
     ( VerifyReport
     , verifySource
+    , verifySources
     , verifyCanonical
     , formatReport
     )
@@ -103,6 +104,50 @@ verifySource :
     -> String
     -> Result (List String) VerifyReport
 verifySource pkg ifaces source =
+    verifySourceIn pkg ifaces K.emptyEnv Dict.empty source
+        |> Result.map (\r -> r.report)
+
+
+{-| Verifies an ordered list of `( label, source )` modules (e.g., pure `.elm`
+modules followed by `.felm` modules that import them), threading both Eco's
+`I.Interface` map, `FormElm.Kernel.VerifiedEnv`, and `RefineSpec`s across
+module boundaries.
+-}
+verifySources :
+    Pkg.Name
+    -> Dict ModuleName.Raw I.Interface
+    -> List ( String, String )
+    -> Result (List String) (List VerifyReport)
+verifySources pkg initialIfaces modules =
+    let
+        step ( label, src ) accRes =
+            accRes
+                |> Result.andThen
+                    (\st ->
+                        verifySourceIn pkg st.ifaces st.env st.refines src
+                            |> Result.mapError (List.map (\e -> label ++ ": " ++ e))
+                            |> Result.map
+                                (\res ->
+                                    { ifaces = Dict.insert res.report.moduleName res.iface st.ifaces
+                                    , env = res.report.env
+                                    , refines = res.refines
+                                    , reports = res.report :: st.reports
+                                    }
+                                )
+                    )
+    in
+    List.foldl step (Ok { ifaces = initialIfaces, env = K.emptyEnv, refines = Dict.empty, reports = [] }) modules
+        |> Result.map (\st -> List.reverse st.reports)
+
+
+verifySourceIn :
+    Pkg.Name
+    -> Dict ModuleName.Raw I.Interface
+    -> K.VerifiedEnv
+    -> Dict String Refine.RefineSpec
+    -> String
+    -> Result (List String) { report : VerifyReport, iface : I.Interface, refines : Dict String Refine.RefineSpec }
+verifySourceIn pkg ifaces env0 refines0 source =
     case FParse.parseSource source of
         Err parseErr ->
             Err [ FParse.errorToString parseErr ]
@@ -151,13 +196,17 @@ verifySource pkg ifaces source =
                                             Array.toIndexedList postSolved.nodeTypes
                                                 |> List.filterMap (\( i, maybeT ) -> Maybe.map (\t -> ( i, t )) maybeT)
                                                 |> Dict.fromList
+
+                                        iface =
+                                            I.fromModule pkg canMod solvedAnns
                                     in
                                     case PatternMatches.check canMod of
                                         Err _ ->
                                             Err [ "Eco pattern exhaustiveness error in module" ]
 
                                         Ok () ->
-                                            verifyCanonical (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
+                                            verifyCanonicalWith env0 refines0 (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
+                                                |> Result.map (\( rep, nextRefines ) -> { report = rep, iface = iface, refines = nextRefines })
 
 
 {-| Verifies an already-canonicalized and typed Eco module against its parsed
@@ -171,6 +220,20 @@ verifyCanonical :
     -> S.Module
     -> Result (List String) VerifyReport
 verifyCanonical modName canMod annotations nodeTypes surface =
+    verifyCanonicalWith K.emptyEnv Dict.empty modName canMod annotations nodeTypes surface
+        |> Result.map Tuple.first
+
+
+verifyCanonicalWith :
+    K.VerifiedEnv
+    -> Dict String Refine.RefineSpec
+    -> String
+    -> Can.Module
+    -> Dict Name (Can.Annotation Name)
+    -> Dict Int (Can.Type Name)
+    -> S.Module
+    -> Result (List String) ( VerifyReport, Dict String Refine.RefineSpec )
+verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
     let
         -- 1. First elaborate and check any IndexedTypeDecl (GADTs) so they are in VerifiedEnv
         --    before lifting Elm functions or theorems.
@@ -194,7 +257,7 @@ verifyCanonical modName canMod annotations nodeTypes surface =
                         _ ->
                             accRes
                 )
-                (Ok ( K.emptyEnv, [] ))
+                (Ok ( env0, [] ))
                 surface.decls
     in
     case indexedResult of
@@ -275,7 +338,7 @@ verifyCanonical modName canMod annotations nodeTypes surface =
 
                 stepResult =
                     List.foldl stepDecl
-                        { env = bridgeRes.env, refines = Dict.empty, thms = [], errs = [] }
+                        { env = bridgeRes.env, refines = refines0, thms = [], errs = [] }
                         surface.decls
 
                 finalEnv =
@@ -328,14 +391,16 @@ verifyCanonical modName canMod annotations nodeTypes surface =
                                 )
                 in
                 Ok
-                    { moduleName = modName
-                    , certifiedDefs = certified
-                    , uncertifiedDefs = uncertified
-                    , verifiedTheorems = List.reverse verifiedThmsRev
-                    , verifiedInductives = List.reverse gadtNamesRev
-                    , checkedRefinements = Dict.keys refineSpecs
-                    , env = finalEnv
-                    }
+                    ( { moduleName = modName
+                      , certifiedDefs = certified
+                      , uncertifiedDefs = uncertified
+                      , verifiedTheorems = List.reverse verifiedThmsRev
+                      , verifiedInductives = List.reverse gadtNamesRev
+                      , checkedRefinements = Dict.keys refineSpecs
+                      , env = finalEnv
+                      }
+                    , refineSpecs
+                    )
 
 
 countValuePis : K.Term -> Int

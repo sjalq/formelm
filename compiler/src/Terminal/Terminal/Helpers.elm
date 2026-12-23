@@ -153,7 +153,11 @@ checked.
 -}
 parseElmFile : String -> Maybe FilePath
 parseElmFile chars =
-    if Utils.fpTakeExtension chars == ".elm" then
+    let
+        ext =
+            Utils.fpTakeExtension chars
+    in
+    if ext == ".elm" || ext == ".felm" then
         Just chars
 
     else

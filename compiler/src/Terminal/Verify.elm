@@ -1,6 +1,7 @@
 module Terminal.Verify exposing
     ( run
     , Flags(..)
+    , verifyPathsForMake
     )
 
 {-| The `eco verify` command: checks FormElm `.felm` (and `.elm`) files with
@@ -34,43 +35,30 @@ run : List FilePath -> Flags -> Task Never ()
 run paths (Flags flags) =
     case paths of
         [] ->
-            IO.writeLn IO.stderr "Usage: eco verify <file.felm> [--erase=<out.elm>]"
+            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>]"
                 |> Task.andThen (\_ -> Exit.exitFailure)
 
         _ ->
-            verifyFiles paths flags.eraseOutput True
-
-
-verifyFiles : List FilePath -> Maybe FilePath -> Bool -> Task Never ()
-verifyFiles paths maybeErase allOk =
-    case paths of
-        [] ->
-            if allOk then
-                Task.succeed ()
-
-            else
-                Exit.exitFailure
-
-        path :: rest ->
-            File.readUtf8OrError path
-                |> Task.map Ok
-                |> Task.onError (\_ -> Task.succeed (Err "file could not be read"))
+            readAllSources paths []
                 |> Task.andThen
                     (\readRes ->
                         case readRes of
                             Err err ->
-                                IO.writeLn IO.stderr ("Could not read '" ++ path ++ "': " ++ err)
-                                    |> Task.andThen (\_ -> verifyFiles rest maybeErase False)
+                                IO.writeLn IO.stderr err
+                                    |> Task.andThen (\_ -> Exit.exitFailure)
 
-                            Ok src ->
-                                case Verify.verifySource Pkg.core coreIfaces src of
-                                    Ok report ->
-                                        IO.writeLn IO.stdout (Verify.formatReport report)
+                            Ok sources ->
+                                case Verify.verifySources Pkg.core coreIfaces sources of
+                                    Ok reports ->
+                                        List.foldl
+                                            (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
+                                            (Task.succeed ())
+                                            reports
                                             |> Task.andThen
                                                 (\_ ->
-                                                    case maybeErase of
-                                                        Just outPath ->
-                                                            case FParse.parseSource src of
+                                                    case ( flags.eraseOutput, List.reverse sources ) of
+                                                        ( Just outPath, ( _, lastSrc ) :: _ ) ->
+                                                            case FParse.parseSource lastSrc of
                                                                 Ok parsed ->
                                                                     File.writeUtf8 outPath parsed.erasedElm
                                                                         |> Task.andThen (\_ -> IO.writeLn IO.stdout ("  Wrote proof-erased Elm -> " ++ outPath))
@@ -78,13 +66,12 @@ verifyFiles paths maybeErase allOk =
                                                                 Err _ ->
                                                                     Task.succeed ()
 
-                                                        Nothing ->
+                                                        _ ->
                                                             Task.succeed ()
                                                 )
-                                            |> Task.andThen (\_ -> verifyFiles rest maybeErase allOk)
 
                                     Err errs ->
-                                        IO.writeLn IO.stderr ("FormElm verification FAILED for '" ++ path ++ "':")
+                                        IO.writeLn IO.stderr "FormElm verification FAILED:"
                                             |> Task.andThen
                                                 (\_ ->
                                                     List.foldl
@@ -92,7 +79,140 @@ verifyFiles paths maybeErase allOk =
                                                         (Task.succeed ())
                                                         errs
                                                 )
-                                            |> Task.andThen (\_ -> verifyFiles rest maybeErase False)
+                                            |> Task.andThen (\_ -> Exit.exitFailure)
+                    )
+
+
+{-| Called by `eco make` when any entry path is a `.felm` file. Resolves
+sibling `.elm` imports in the same directory, verifies all proofs/refinements,
+and exits with failure if verification fails.
+-}
+verifyPathsForMake : List FilePath -> Task Never ()
+verifyPathsForMake paths =
+    let
+        felmPaths =
+            List.filter (String.endsWith ".felm") paths
+    in
+    if List.isEmpty felmPaths then
+        Task.succeed ()
+
+    else
+        readAllSources felmPaths []
+            |> Task.andThen
+                (\res ->
+                    case res of
+                        Err err ->
+                            IO.writeLn IO.stderr err
+                                |> Task.andThen (\_ -> Exit.exitFailure)
+
+                        Ok felmSources ->
+                            loadSiblingElmImports felmSources
+                                |> Task.andThen
+                                    (\allSources ->
+                                        case Verify.verifySources Pkg.core coreIfaces allSources of
+                                            Ok reports ->
+                                                List.foldl
+                                                    (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
+                                                    (Task.succeed ())
+                                                    reports
+
+                                            Err errs ->
+                                                IO.writeLn IO.stderr "FormElm verification FAILED (blocking eco make):"
+                                                    |> Task.andThen
+                                                        (\_ ->
+                                                            List.foldl
+                                                                (\e acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stderr ("  - " ++ e)))
+                                                                (Task.succeed ())
+                                                                errs
+                                                        )
+                                                    |> Task.andThen (\_ -> Exit.exitFailure)
+                                    )
+                )
+
+
+loadSiblingElmImports : List ( FilePath, String ) -> Task Never (List ( FilePath, String ))
+loadSiblingElmImports felmSources =
+    let
+        extractImportedNames src =
+            String.lines src
+                |> List.filter (String.startsWith "import ")
+                |> List.filterMap
+                    (\line ->
+                        String.dropLeft 7 line
+                            |> String.words
+                            |> List.head
+                            |> Maybe.andThen
+                                (\modName ->
+                                    if Dict.member modName coreIfaces || modName == "Html" || modName == "Platform" then
+                                        Nothing
+
+                                    else
+                                        Just modName
+                                )
+                    )
+
+        dirOf path =
+            case List.reverse (String.split "/" path) of
+                _ :: revRest ->
+                    String.join "/" (List.reverse revRest)
+
+                [] ->
+                    ""
+
+        candidatePaths =
+            List.concatMap
+                (\( p, src ) ->
+                    let
+                        dir =
+                            dirOf p
+                    in
+                    List.map
+                        (\m ->
+                            let
+                                rel =
+                                    String.replace "." "/" m ++ ".elm"
+                            in
+                            if String.isEmpty dir then
+                                rel
+
+                            else
+                                dir ++ "/" ++ rel
+                        )
+                        (extractImportedNames src)
+                )
+                felmSources
+
+        tryReadOne path accTask =
+            accTask
+                |> Task.andThen
+                    (\acc ->
+                        File.readUtf8OrError path
+                            |> Task.map (\s -> ( path, s ) :: acc)
+                            |> Task.onError (\_ -> Task.succeed acc)
+                    )
+    in
+    List.foldl tryReadOne (Task.succeed []) candidatePaths
+        |> Task.map (\elmDeps -> List.reverse elmDeps ++ felmSources)
+
+
+readAllSources : List FilePath -> List ( FilePath, String ) -> Task Never (Result String (List ( FilePath, String )))
+readAllSources paths acc =
+    case paths of
+        [] ->
+            Task.succeed (Ok (List.reverse acc))
+
+        path :: rest ->
+            File.readUtf8OrError path
+                |> Task.map Ok
+                |> Task.onError (\_ -> Task.succeed (Err ("Could not read '" ++ path ++ "'")))
+                |> Task.andThen
+                    (\res ->
+                        case res of
+                            Err err ->
+                                Task.succeed (Err err)
+
+                            Ok src ->
+                                readAllSources rest (( path, src ) :: acc)
                     )
 
 
@@ -169,10 +289,97 @@ coreIfaces =
                 , aliases = Dict.empty
                 , binops = Dict.empty
                 }
+
+        programUnion =
+            Can.Union
+                { vars = [ "flags", "model", "msg" ]
+                , alts = []
+                , numAlts = 0
+                , opts = Can.Normal
+                }
+
+        cmdUnion =
+            Can.Union
+                { vars = [ "msg" ]
+                , alts = []
+                , numAlts = 0
+                , opts = Can.Normal
+                }
+
+        subUnion =
+            Can.Union
+                { vars = [ "msg" ]
+                , alts = []
+                , numAlts = 0
+                , opts = Can.Normal
+                }
+
+        cmdType m =
+            Can.TType ModuleName.cmd "Cmd" [ m ]
+
+        subType m =
+            Can.TType ModuleName.sub "Sub" [ m ]
+
+        programType f m msg =
+            Can.TType ModuleName.platform "Program" [ f, m, msg ]
+
+        workerAnnotation =
+            let
+                f =
+                    Can.TVar "flags"
+
+                m =
+                    Can.TVar "model"
+
+                msg =
+                    Can.TVar "msg"
+
+                cfgRecord =
+                    Can.TRecord
+                        (Dict.fromList
+                            [ ( "init", Can.FieldType 0 (Can.tLambda f (Can.TTuple m (cmdType msg) Nothing)) )
+                            , ( "update", Can.FieldType 1 (Can.tLambda msg (Can.tLambda m (Can.TTuple m (cmdType msg) Nothing))) )
+                            , ( "subscriptions", Can.FieldType 2 (Can.tLambda m (subType msg)) )
+                            ]
+                        )
+                        Nothing
+            in
+            Can.Forall (Dict.fromList [ ( "flags", () ), ( "model", () ), ( "msg", () ) ])
+                (Can.tLambda cfgRecord (programType f m msg))
+
+        platformIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.singleton "worker" workerAnnotation
+                , unions = Dict.singleton "Program" (I.ClosedUnion programUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
+
+        cmdIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.singleton "none" (Can.Forall (Dict.singleton "msg" ()) (cmdType (Can.TVar "msg")))
+                , unions = Dict.singleton "Cmd" (I.ClosedUnion cmdUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
+
+        subIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.singleton "none" (Can.Forall (Dict.singleton "msg" ()) (subType (Can.TVar "msg")))
+                , unions = Dict.singleton "Sub" (I.ClosedUnion subUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
     in
     Dict.fromList
         [ ( "Basics", basicsIface )
         , ( "List", listIface )
         , ( "Maybe", maybeIface )
         , ( "Tuple", tupleIface )
+        , ( "Platform", platformIface )
+        , ( "Platform.Cmd", cmdIface )
+        , ( "Platform.Sub", subIface )
         ]
