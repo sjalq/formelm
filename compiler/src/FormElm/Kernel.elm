@@ -85,6 +85,7 @@ import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Application as Application
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
+import FormElm.Kernel.Direct as Direct
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.EvaluationList as EvaluationList
 import FormElm.Kernel.Quotation as Quotation
@@ -2090,35 +2091,13 @@ applyRecursiveIHs env ind r ctorArgs fieldVals start =
 
 
 isDirectRecArgWithParams : IndDecl -> Term -> Maybe (List Term)
-isDirectRecArgWithParams ind ty =
-    let
-        ( head, args ) =
-            unrollApp ty
-    in
-    case head of
-        Global g ->
-            if g == ind.name then
-                Just (List.drop (List.length ind.params) args)
-
-            else
-                Nothing
-
-        _ ->
-            Nothing
+isDirectRecArgWithParams ind =
+    Direct.classify ind.name (List.length ind.params)
 
 
 unrollApp : Term -> ( Term, List Term )
-unrollApp term =
-    let
-        go t acc =
-            case t of
-                App f a ->
-                    go f (a :: acc)
-
-                _ ->
-                    ( t, acc )
-    in
-    go term []
+unrollApp =
+    Direct.unroll
 
 
 

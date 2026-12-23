@@ -152,8 +152,9 @@ why. The [argument checker](compiler/proofs/TelescopeSoundnessProofs.felm)
 uses earlier values to determine later types. The proofs state what
 checking and evaluating each smaller expression must guarantee.
 
-When a case expression is waiting for an unknown value, the evaluator
-[keeps all its branches](compiler/proofs/RecursorProofs.felm).
+For a recursive field `Vec a n`, the [kernel](compiler/proofs/DirectProofs.felm)
+drops the parameter `a` and keeps the index `n`. If a case expression
+is waiting for its input, the evaluator [keeps every branch](compiler/proofs/RecursorProofs.felm).
 [Quotation](compiler/proofs/QuotationProofs.felm) rebuilds the expression
 in order, passing the fuel left by each child to the next.
 
@@ -167,7 +168,7 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **882 theorems in 53 suites** and independently replays
+The build checks **906 theorems in 54 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 Explore the [reviewed statements](compiler/proofs/obligations.json),

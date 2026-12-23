@@ -19,7 +19,8 @@ import Expect
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
-import Test exposing (Test, describe, test)
+import Fuzz
+import Test exposing (Test, describe, fuzz2, test)
 
 
 suite : Test
@@ -42,6 +43,27 @@ positiveTests =
                 ]
                     |> List.all ((/=) Nothing)
                     |> Expect.equal True
+        , fuzz2 (Fuzz.list Fuzz.asciiString) (Fuzz.list (Fuzz.intRange 0 64)) "recursive fields keep their indices in order" <|
+            \names variables ->
+                let
+                    family =
+                        { vecDecl | params = List.map (\name -> ( QZero, name, Sort (LType 0) )) names }
+
+                    args =
+                        List.map (\i -> App (Global "Succ") (Var i)) variables
+
+                    apply head =
+                        List.foldl (\arg fn -> App fn arg) head args
+
+                    field =
+                        apply (Global family.name)
+
+                    classify =
+                        K.isDirectRecArgWithParams family
+                in
+                Expect.equal
+                    ( ( Global family.name, args ), Just (List.drop (List.length names) args), [ Nothing, Nothing ] )
+                    ( K.unrollApp field, classify field, [ classify (apply (Global "Other")), classify (apply (Var 0)) ] )
         , test "Vec GADT passes checkInductive" <|
             \_ ->
                 K.checkInductive K.emptyEnv vecDecl

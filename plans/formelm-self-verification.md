@@ -1258,6 +1258,40 @@ Timing noise alone stays advisory. Publish the instrumentation, regression
 checks and first measured optimization separately. Judge proof-writing
 speed on new paired exercises with attempts, replay and faults included.
 
+### Direct recursive fields
+
+The first batch in the [kernel integration plan](formelm-kernel-integration.md)
+adds 24 [claims](../compiler/proofs/DirectProofs.felm) about the imported
+[implementation](../compiler/src/FormElm/Kernel/Direct.elm). Gathering and
+reapplying the arguments reconstructs the term. The head is never an
+application. Matching the family and dropping a full parameter prefix
+returns the indices in order. A different family or a nonglobal head fails
+the match. A matching short application returns `Just []`.
+
+`Kernel.unrollApp` aliases `Direct.unroll`. The remaining wrapper equation
+is `isDirectRecArgWithParams ind ty == Direct.classify ind.name
+(List.length ind.params) ty`. Inspection and differential tests check the
+wiring. The proof imports the helper, so the wrapper equation itself still
+needs a formal connection. The kernel uses this result for induction
+hypotheses in `applyRecursiveIHs`, checking and constructing minor types,
+and counting hypotheses in `terminationView`. Registration separately calls
+`checkOccurrences` and `Rules.checkRecursiveUse` to reject nested uses,
+wrong arity and nonuniform parameters. Using `indices` for an accepted
+declaration requires those registration facts and valid context shifts.
+
+The existing 882 statements and their reviewed bodies are unchanged.
+Reversing the arguments, inverting the family match and taking the
+prefix each broke the corresponding proof independently of the inventory.
+Next, connect evaluator dispatch to saved environments and global lookup,
+and use the field classification when proving minor selection.
+
+All four JavaScript stages ran the full gate. Each checked 906 claims
+in 54 suites with zero assumptions and independently replayed the batch
+and all 54 closures. Ninja recorded 537.853, 752.114, 438.381 and 171.056
+seconds under concurrent load, plus 0.054 seconds for the byte comparison.
+The final two outputs matched. All 137 Elm and 472 CLI tests passed.
+Queue checked 11 claims and Multiverse checked 19 with zero assumptions.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

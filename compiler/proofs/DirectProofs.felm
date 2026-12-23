@@ -1,0 +1,442 @@
+module DirectProofs exposing (..)
+
+import FormElm.Kernel.Direct exposing (classify, gather, unroll)
+import FormElm.Kernel.Term exposing (Term(..))
+import LinearProofs as Linear
+import SequenceProofs exposing (appendEmpty, foldLeftAppend)
+
+
+-- The accumulator holds precisely the arguments still to apply.
+
+
+theorem gathered :
+    (term : Term) -> (rest : List Term) -> (head : Term) -> (args : List Term)
+    -> gather term rest == ( head, args )
+    -> (List.foldl (\arg fn -> App fn arg) head args == List.foldl (\arg fn -> App fn arg) term rest)
+        /\ ((fn : Term) -> (arg : Term) -> head /= App fn arg)
+gathered term =
+    by
+        induction term
+        case App fn arg first _ ->
+            intro rest head args
+            exact (first (arg :: rest) head args)
+
+        case _ ->
+            intro rest head args result
+            injection result as start order
+            rewrite <- start
+            rewrite <- order
+            split
+            case Left -> refl
+            case Right ->
+                intro fn arg impossible
+                discriminate impossible
+
+
+theorem reconstruct :
+    (term : Term) -> (head : Term) -> (args : List Term)
+    -> unroll term == ( head, args )
+    -> List.foldl (\arg fn -> App fn arg) head args == term
+reconstruct term head args result =
+    by
+        destruct gathered term [] head args result as original _
+        exact original
+
+
+theorem headIsNotApplication :
+    (term : Term) -> (head : Term) -> (args : List Term)
+    -> unroll term == ( head, args )
+    -> (fn : Term) -> (arg : Term) -> head /= App fn arg
+headIsNotApplication term head args result =
+    by
+        destruct gathered term [] head args result as _ headShape
+        exact headShape
+
+
+theorem gatherApplications :
+    (args : List Term) -> (head : Term) -> (rest : List Term)
+    -> gather (List.foldl (\arg fn -> App fn arg) head args) rest
+        == gather head (args ++ rest)
+gatherApplications args =
+    by
+        induction args
+        case Nil -> auto
+        case Cons arg more ih ->
+            intro head rest
+            exact (ih (App head arg) rest)
+
+
+theorem unrollApplications :
+    (head : Term) -> (args : List Term)
+    -> ((fn : Term) -> (arg : Term) -> head /= App fn arg)
+    -> unroll (List.foldl (\arg fn -> App fn arg) head args) == ( head, args )
+unrollApplications head args =
+    by
+        simp [unroll]
+        rewrite gatherApplications args head []
+        rewrite appendEmpty args
+        cases head
+        case App fn arg ->
+            intro headShape
+            let
+                impossible =
+                    headShape fn arg (Refl Term (App fn arg))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+theorem unrollGlobal :
+    (name : String) -> (args : List Term)
+    -> unroll (List.foldl (\arg fn -> App fn arg) (Global name) args) == ( Global name, args )
+unrollGlobal name args =
+    by
+        apply unrollApplications (Global name) args
+        intro fn arg impossible
+        discriminate impossible
+
+
+-- Extending an existing application keeps its head and appends
+-- precisely the new arguments, even when they are applications.
+
+
+theorem unrollFurther :
+    (term : Term) -> (head : Term) -> (args : List Term)
+    -> unroll term == ( head, args )
+    -> (more : List Term)
+    -> unroll (List.foldl (\arg fn -> App fn arg) term more) == ( head, args ++ more )
+unrollFurther term head args result more =
+    by
+        rewrite <- reconstruct term head args result
+        rewrite <- foldLeftAppend (\arg fn -> App fn arg) args more head
+        exact (unrollApplications head (args ++ more) (headIsNotApplication term head args result))
+
+
+theorem unrollApp :
+    (fn : Term) -> (arg : Term) -> (head : Term) -> (args : List Term)
+    -> unroll fn == ( head, args )
+    -> unroll (App fn arg) == ( head, args ++ [ arg ] )
+unrollApp fn arg head args result =
+    unrollFurther fn head args result [ arg ]
+
+
+-- Family identifiers compare character by character.
+
+
+sameName : String -> String -> Bool
+sameName a b =
+    a == b
+
+
+theorem nameReflexive :
+    (name : String) -> sameName name name == True
+nameReflexive name =
+    by
+        destruct name as letters
+        induction letters
+        case Nil -> refl
+        case Cons first rest ih ->
+            destruct first as point
+            rewrite Linear.proveEqual point point (Refl Int point)
+            exact ih
+
+
+theorem sameCharacters :
+    (xs : List Char) -> (ys : List Char)
+    -> sameName (String.fromList xs) (String.fromList ys) == True
+    -> xs == ys
+sameCharacters xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            cases ys
+            case _ -> auto
+
+        case Cons x rest ih ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y others ->
+                destruct x as a
+                destruct y as b
+                let
+                    both :
+                        (p : Bool) -> (q : Bool)
+                        -> (p && q) == True -> (p == True) /\ (q == True)
+                    both p =
+                        by induction p
+                in
+                intro same
+                destruct
+                    both (Int.equal a b)
+                        (sameName (String.fromList rest) (String.fromList others)) same
+                    as first tail
+                rewrite Linear.reflectEqual a b first
+                rewrite ih others tail
+                refl
+
+
+theorem nameEqual :
+    (x : String) -> (y : String) -> sameName x y == True -> x == y
+nameEqual x y =
+    by
+        destruct x as xs
+        destruct y as ys
+        intro same
+        rewrite sameCharacters xs ys same
+        refl
+
+
+theorem namesDiffer :
+    (x : String) -> (y : String) -> x /= y -> sameName x y == False
+namesDiffer x y distinct =
+    by
+        let
+            decideName : (b : Bool) -> sameName x y == b -> b == False
+            decideName b =
+                by
+                    cases b
+                    case False -> auto
+                    case True ->
+                        intro same
+                        let
+                            equal =
+                                nameEqual x y same
+                        in
+                        contradiction
+        in
+        exact (decideName (sameName x y) (Refl Bool (sameName x y)))
+
+
+-- A successful classification singles out exactly one global.
+-- No condition on the number of available arguments is necessary.
+
+
+theorem namedHead :
+    (family : String) -> (parameters : Int) -> (term : Term) -> (args : List Term)
+    -> unroll term == ( Global family, args )
+    -> classify family parameters term == Just (List.drop parameters args)
+namedHead family parameters term args result =
+    by
+        simp [classify, result]
+        rewrite nameReflexive family
+        refl
+
+
+theorem otherHead :
+    (family : String) -> (parameters : Int) -> (term : Term) -> (head : Term) -> (args : List Term)
+    -> unroll term == ( head, args )
+    -> head /= Global family
+    -> classify family parameters term == Nothing
+otherHead family parameters term head args result =
+    by
+        simp [classify, result]
+        cases head
+        case Global other ->
+            intro different
+            let
+                distinct : other /= family
+                distinct =
+                    by
+                        intro equal
+                        let
+                            same : Global other == Global family
+                            same =
+                                by
+                                    rewrite equal
+                                    refl
+                        in
+                        contradiction
+            in
+            rewrite namesDiffer other family distinct
+            refl
+
+        case _ -> auto
+
+
+theorem classified :
+    (family : String) -> (parameters : Int) -> (term : Term) -> (head : Term) -> (args : List Term)
+    -> unroll term == ( head, args )
+    -> (indices : List Term)
+    -> classify family parameters term == Just indices
+    -> (head == Global family) /\ (List.drop parameters args == indices)
+classified family parameters term head args =
+    by
+        cases head
+        case Global name ->
+            intro result indices
+            let
+                compare :
+                    (matched : Bool) -> sameName name family == matched
+                    -> classify family parameters term == Just indices
+                    -> (Global name == Global family) /\ (List.drop parameters args == indices)
+                compare matched =
+                    by
+                        cases matched
+                        case True ->
+                            intro same
+                            simp [classify, result]
+                            rewrite same
+                            intro success
+                            injection success as found
+                            rewrite nameEqual name family same
+                            auto
+
+                        case False ->
+                            intro same
+                            simp [classify, result]
+                            rewrite same
+                            auto
+            in
+            exact (compare (sameName name family) (Refl Bool (sameName name family)))
+
+        case _ ->
+            intro result indices
+            simp [classify, result]
+            auto
+
+
+theorem matching :
+    (family : String) -> (parameters : Int) -> (args : List Term)
+    -> classify family parameters (List.foldl (\arg fn -> App fn arg) (Global family) args)
+        == Just (List.drop parameters args)
+matching family parameters args =
+    namedHead family parameters
+        (List.foldl (\arg fn -> App fn arg) (Global family) args) args
+        (unrollGlobal family args)
+
+
+theorem otherFamily :
+    (family : String) -> (other : String) -> (parameters : Int) -> (args : List Term)
+    -> other /= family
+    -> classify family parameters (List.foldl (\arg fn -> App fn arg) (Global other) args)
+        == Nothing
+otherFamily family other parameters args distinct =
+    by
+        apply
+            otherHead family parameters
+                (List.foldl (\arg fn -> App fn arg) (Global other) args) (Global other) args
+                (unrollGlobal other args)
+        intro same
+        injection same as equal
+        contradiction
+
+
+-- The parameter count comes from a separate telescope. When there
+-- are enough arguments, dropping its prefix leaves exactly the indices.
+
+
+theorem lengthCons :
+    (x : a) -> (xs : List a)
+    -> List.length (x :: xs) == List.length xs + 1
+lengthCons x xs =
+    by
+        rewrite Linear.plusOne (List.length xs)
+        refl
+
+
+theorem nonnegative :
+    (xs : List a) -> (0 <= List.length xs) == True
+nonnegative xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            rewrite lengthCons x rest
+            omega
+
+
+theorem dropOne :
+    (count : Int) -> (x : a) -> (xs : List a)
+    -> (0 < count) == True
+    -> List.drop count (x :: xs) == List.drop (count - 1) xs
+dropOne count x xs =
+    by
+        rewrite Linear.minusOne count
+        cases count
+        case _ -> auto
+
+
+theorem dropPrefix :
+    (prefix : List a) -> (rest : List a)
+    -> List.drop (List.length prefix) (prefix ++ rest) == rest
+dropPrefix prefix =
+    by
+        induction prefix
+        case Nil ->
+            intro rest
+            cases rest
+            case _ -> auto
+
+        case Cons x xs ih ->
+            intro rest
+            let
+                lower =
+                    nonnegative xs
+
+                positive : (0 < List.length (x :: xs)) == True
+                positive =
+                    by
+                        rewrite lengthCons x xs
+                        omega
+
+                previous : List.length (x :: xs) - 1 == List.length xs
+                previous =
+                    by
+                        rewrite lengthCons x xs
+                        omega
+            in
+            rewrite dropOne (List.length (x :: xs)) x (xs ++ rest) positive
+            rewrite previous
+            exact (ih rest)
+
+
+theorem dropShort :
+    (args : List a) -> (count : Int)
+    -> (List.length args <= count) == True
+    -> List.drop count args == []
+dropShort args =
+    by
+        induction args
+        case Nil -> auto
+        case Cons x xs ih ->
+            intro count
+            rewrite lengthCons x xs
+            intro enough
+            let
+                lower =
+                    nonnegative xs
+
+                positive : (0 < count) == True
+                positive =
+                    by omega
+            in
+            rewrite dropOne count x xs positive
+            apply ih (count - 1)
+            omega
+
+
+theorem indices :
+    (family : String) -> (params : List Term) -> (remaining : List Term)
+    -> classify family (List.length params)
+        (List.foldl (\arg fn -> App fn arg) (Global family) (params ++ remaining))
+        == Just remaining
+indices family params remaining =
+    by
+        rewrite matching family (List.length params) (params ++ remaining)
+        rewrite dropPrefix params remaining
+        refl
+
+
+theorem shortApplication :
+    (family : String) -> (parameters : Int) -> (args : List Term)
+    -> (List.length args <= parameters) == True
+    -> classify family parameters (List.foldl (\arg fn -> App fn arg) (Global family) args)
+        == Just []
+shortApplication family parameters args short =
+    by
+        rewrite matching family parameters args
+        rewrite dropShort args parameters short
+        refl

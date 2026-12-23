@@ -305,6 +305,11 @@ mutation("TelescopeCheckProofs", "Err (InvalidRecursorArity \"telescope length m
 changedLaw("TelescopeSoundnessProofs", "relates expected (parallel f a)\n           )",
   "relates expected a\n           )", "domainValue");
 
+const direct = "src/FormElm/Kernel/Direct.elm";
+mutation("DirectProofs", "gather fn (arg :: args)", "gather fn (args ++ [ arg ])", "gathered", direct);
+mutation("DirectProofs", "name == family", "name /= family", "otherHead", direct);
+mutation("DirectProofs", "List.drop parameters args", "List.take parameters args", "namedHead", direct);
+
 const application = "src/FormElm/Kernel/Application.elm";
 const spine = "src/FormElm/Kernel/Spine.elm";
 const recursor = "src/FormElm/Kernel/Recursor.elm";
