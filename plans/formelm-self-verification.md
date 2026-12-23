@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Production binding and kernel proofs, projects, checked erasure and compilation semantics."
+remaining: "Proof foundations, whole-term binding, kernel proofs, erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -178,6 +178,31 @@ Exercise changes against the compiler proofs, queue, Multiverse and Zed.
   definitions. Never insert a crash, a debugging expression or a loop to fill
   an impossible case. Keep erased definitions distinct from the original
   checked declarations. Protect the queue, Multiverse and editor workflows.
+
+### Proof foundations for the next two production laws
+
+Follow [the foundations brief](../docs/formelm-proof-foundations.md).
+Extend checked families to whole mutually recursive groups, then
+derive joint induction including nested children. Use the existing Elm
+dependency groups for functions. Infer structural or measured descent
+and recheck evidence for every recursive cycle. Derive equality over the
+same types. Keep the surface language unchanged wherever that suffices.
+Test both ordinary Elm implementations and their companions.
+
+Compare proof computation with a representative derivation from
+[Elm Exactly, draft 0.4](https://elm-test-suite.netlify.app/standard/)
+and its [pinned mechanisation](https://github.com/eco-lang/elm-test-suite/tree/740bcf6a8051a2aa939345391109b51eeab27400/definition/mechanisation/standard-elm-mech).
+Keep changes to premises, conclusions and the treatment of primitive
+operations visible. Measure verification and independent replay. Add
+inferred universe variables with explicit level expressions only where
+needed, and check substitution and instantiation in both checkers.
+
+Two production results will exercise this work. Prove that substitution
+cancels a shift for every well-scoped term at a valid cutoff within
+machine bounds. Prove that the level normalizer preserves an independently
+defined interpretation at every admissible assignment. Import the actual
+algorithms and require each proof to reject a changed implementation.
+Track these separately from the earlier index and concrete universe laws.
 
 ## 5. Establish kernel correctness against a separate specification
 

@@ -368,6 +368,144 @@ it. For example, `simp [outer, once]` can expose an addition and simplify
 it in the same step. Plain `simp` still reduces all transparent definitions.
 An unknown entry or a rewrite cycle is an error.
 
+## Work with Elm libraries
+
+### Lists and results
+
+Use pipelines, lambdas, and `++` in companion proofs. This is a checked
+law from [SequenceProofs](../compiler/proofs/SequenceProofs.felm), where
+`reverseTwice` proves the general case by induction over a list.
+
+```elm
+theorem elmRoundTrip :
+    (xs : List a)
+    -> (xs |> List.reverse |> List.reverse) == xs
+elmRoundTrip xs =
+    by exact (reverseTwice xs)
+```
+
+The checked library includes `List.map`, `List.filterMap`, both folds,
+`List.length`, `List.range`, `List.take`, `List.drop`, `List.indexedMap`,
+`Maybe.map`, `Result.andThen`, and the other operations in
+[Sequence](../compiler/src/FormElm/Sequence.elm). See
+[the mapping to elm/core](../compiler/src/FormElm/Interfaces.elm) for their Elm names.
+
+A local `let` can destructure a tuple or record and define a recursive
+helper. A recursive call must consume a direct subterm such as the tail
+of the matched list. A helper can capture outer variables and have its
+own type parameters.
+
+Use `==`, `/=` and `List.member` to test concrete data. The checker
+derives Boolean equality from the constructors and rejects comparisons
+that could reach a function field. In a theorem, `==` still states a
+proposition. No equality instance or new declaration is required.
+
+### Strings and characters
+
+Use Elm literals, patterns and `String` functions in both modules. To
+reason about the letters of a string, open it once with `destruct`.
+
+```elm
+theorem elmRoundTrip :
+    (s : String)
+    -> (s |> String.toList |> String.fromList) == s
+elmRoundTrip s =
+    by
+        destruct s as letters
+        refl
+```
+
+`String.toList "😀"` gives one character. `String.length "😀"` counts
+two UTF-16 units. The checked subset models Unicode scalar values and
+supports `String.split` with a one-character literal separator.
+[TextProofs](../compiler/proofs/TextProofs.felm) also covers concatenation,
+reversal and decimal rendering.
+
+For executable `String.toInt`, show that the input has at most 15 UTF-16
+units. This keeps every decimal step within the exact integer range. An Elm
+guard suffices, as in [Levels](../compiler/src/FormElm/Levels.elm).
+
+```elm
+parseLevel : String -> Maybe Int
+parseLevel token =
+    if String.length token <= 6 then
+        String.toInt token
+
+    else
+        Nothing
+```
+
+[CountProofs](../compiler/proofs/CountProofs.felm) connects the checked
+arithmetic to list positions, decimal parsing and multiplication.
+
+### Integer arithmetic
+
+Use Elm integers in ordinary implementations and companion proofs. For
+example, this function can live in `Counter.elm`.
+
+```elm
+towardZero : Int -> Int
+towardZero n =
+    if n < 0 then
+        n + 1
+
+    else if n > 0 then
+        n - 1
+
+    else
+        0
+```
+
+Import it in a companion.
+
+```elm
+module Counter.Proofs exposing (..)
+
+import Counter exposing (towardZero)
+
+
+theorem negativeStep : towardZero (-2) == -1
+negativeStep =
+    by refl
+```
+
+The proof model uses signed binary integers. Executable inputs, results
+and intermediate sums, differences or products must fit between -9007199254740991
+and 9007199254740991. Branches and local bindings can establish bounds.
+For example, an unrestricted `n + 1` could overflow. Strict verification
+rejects it in ordinary Elm. A dependent definition with that body
+can still be used in mathematics and appears under `proofOnly` in
+`--report=evidence`. The range check is conservative. It can reject a
+safe program when the bounds do not follow from the comparisons it sees.
+
+## Check a project
+
+```sh
+eco verify src/Stack/Proofs.felm --strict --certificate=stack.json
+node compiler/scripts/formelm-replay.js --report=json stack.json
+```
+
+The commands above assume a FormElm build of `eco` and the replay script
+from the same checkout. You can also use `node compiler/bin/index.js`
+from the repository root. FormElm resolves the project's `elm.json` from
+the input. Use `--project=../app` for an external companion or
+`--standalone` for explicitly supplied sources with the built-in core
+interfaces. Use `--builddir`, `--kernel-package` and `--local-package` as
+in `make`.
+
+A package interface makes an import visible. Proving a law about a
+function still requires its checked implementation. A `Foo.Proofs`
+companion in the same package can refer to `Foo.privateHelper` in proofs.
+`--strict` checks the entire local graph and rejects quotient assumptions.
+Use `--report=evidence` to inspect coverage or `--report=json` for editor
+diagnostics. The default reduction budget is 500000. A smaller
+`--proof-fuel` limits tactics. A larger value also pays for conversion of
+the generated proof. Exhaustion fails the check.
+
+When building a companion, `make` checks the current sources and compiles
+that snapshot. Ordinary Elm builds keep their incremental cache.
+`--erase=out/Vectors.elm` exports the executable code of a companion.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.
