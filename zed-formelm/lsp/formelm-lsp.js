@@ -109,8 +109,16 @@ function indexDefinitions(filePath, text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
+    // A qualified signature strengthens an existing Elm function.
+    let m = line.match(/^(?:refine\s+)?((?:[A-Z]\w*\.)+[a-z][A-Za-z0-9_']*)\s*:/);
+    if (m) {
+      defs.push({ name: m[1], kind: 11, detail: signatureAt(lines, i),
+        filePath, line: i, col: line.indexOf(m[1]) });
+      continue;
+    }
+
     // theorem / def / refine / total
-    let m = line.match(/^(theorem|def|refine|total)\s+([a-z][A-Za-z0-9_']*)\b/);
+    m = line.match(/^(theorem|def|refine|total)\s+([a-z][A-Za-z0-9_']*)\b/);
     if (m) {
       defs.push({
         name: m[2],
@@ -199,7 +207,7 @@ function wordAtPosition(text, lineNum, charNum) {
 function findDefinitionsForWord(uri, { word, qualifier }) {
   const filePath = uriToPath(uri);
   const text = readDocText(uri);
-  const filesToSearch = qualifier ? [] : [{ path: filePath, text }];
+  const filesToSearch = [{ path: filePath, text }];
   for (const imp of importedFiles(filePath, text, qualifier)) {
     try {
       filesToSearch.push({ path: imp, text: readDocText(pathToUri(imp)) });
@@ -209,7 +217,7 @@ function findDefinitionsForWord(uri, { word, qualifier }) {
   const matches = [];
   for (const f of filesToSearch) {
     for (const d of indexDefinitions(f.path, f.text)) {
-      if (d.name === word) {
+      if (d.name === (qualifier && f.path === filePath ? qualifier + "." + word : word)) {
         matches.push(d);
       }
     }

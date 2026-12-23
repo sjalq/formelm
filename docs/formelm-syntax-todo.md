@@ -10,7 +10,7 @@ or makes a guarantee easier to understand.
   signature specify which arguments are linear or erased.
 - [x] Explore automatic totality checking for definitions used in proofs.
   Preserve the ability to demand totality even when no proof uses a function.
-- [ ] Explore stronger signatures for imported Elm functions in companion
+- [x] Explore stronger signatures for imported Elm functions in companion
   files. Make the precondition explicit, prove the implementation meets the
   contract and check callers. Reject ambiguous names and unproved assumptions.
 
@@ -63,12 +63,67 @@ name such as `Type`, a record field or a comment would change valid Elm.
 An unused declaration can still demand termination with `total`. A proof
 already requires checked definitions for everything it uses.
 
+## Borrow a signature
+
+Keep the module name on an imported contract. It distinguishes the contract
+from a new definition, even when you also expose the function unqualified.
+
+```elm
+import Queue exposing (Nat(..), Queue, peek0, pop)
+
+
+Queue.peek0 : (q : Queue Nat) -> Nat
+    requires pop q /= Nothing
+
+
+firstOrZero q =
+    case pop q of
+        Nothing ->
+            Zero
+
+        Just _ ->
+            peek0 q
+
+
+theorem peekWhenPresent :
+    (q : Queue Nat)
+    -> (x : Nat)
+    -> (rest : Queue Nat)
+    -> pop q == Just ( x, rest )
+    -> peek0 q == x
+peekWhenPresent q x rest found =
+    by
+        rewrite found
+        refl
+```
+
+The signature must match a certified definition. Use a proposition or a
+`Bool` on the indented `requires` line. The slash in `/=` is Elm's familiar
+inequality. Inside a proposition it means that equality leads to a
+contradiction. An unqualified, bodyless Elm annotation would hide a
+missing equation. A type alone cannot say which argument needs a check.
+This is why `requires` has a meaning only on a contract line and remains
+a legal value name in Elm. Keep `refine peek0` for local contracts.
+The original form without a predicate checks nonemptiness of a list or
+a product of two lists of the same type.
+
+The branch in `firstOrZero` establishes the precondition. A proof about
+`peek0` can also describe its total behaviour outside that precondition.
+An unsaturated use such as `List.map peek0` cannot carry evidence for each
+element. Write a function that handles the empty case first.
+
+The check covers the union of the supplied modules and their local imports.
+A different client that is absent from that graph is outside the check.
+A certificate records the predicate, each application and its path facts.
+Replay checks the proof under those hypotheses. Extracting those facts from
+the original program still depends on the compiler.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.
   Existing `.felm` files must keep working, including indexed GADTs, dependent
   types, linearity, erasure, refinements, tactics and proof holes.
-- [ ] Compare old and proposed forms using the compiler proofs, queue and
+- [x] Compare old and proposed forms using the compiler proofs, queue and
   Multiverse examples. Check equivalent elaboration, proof obligations and
   erased output. Keep negative tests for dropped or duplicated linear values,
   invalid vector lengths, nontermination and calls that violate a contract.

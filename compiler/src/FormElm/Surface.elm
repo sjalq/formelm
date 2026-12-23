@@ -35,6 +35,7 @@ type Decl
     | RefineDecl
         { name : String
         , ty : STerm
+        , requires : Maybe STerm
         }
     | TotalDecl
         { name : String
@@ -77,6 +78,7 @@ type STerm
     | SCons STerm STerm
     | SPair STerm STerm
     | SEq STerm STerm
+    | SNotEqual STerm STerm
     | SAnd STerm STerm
     | SOr STerm STerm
     | SRecord (List ( String, STerm ))

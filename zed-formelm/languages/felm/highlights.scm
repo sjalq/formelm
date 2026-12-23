@@ -228,7 +228,7 @@
 ; =============================================================================
 
 ((lower_case_identifier) @keyword
-  (#any-of? @keyword "theorem" "refine" "total" "def" "by"))
+  (#any-of? @keyword "theorem" "refine" "requires" "total" "def" "by"))
 
 ((lower_case_identifier) @function.builtin
   (#any-of? @function.builtin

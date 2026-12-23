@@ -46,6 +46,7 @@ hasFormElmSyntax src =
 isProofBlock : RawBlock -> Bool
 isProofBlock block =
     isFormElmHeaderLine (List.head block.lines |> Maybe.withDefault "")
+        || isContract block
         || hasDependentSignature block
 
 
@@ -78,6 +79,43 @@ hasDependentSignature block =
 isValueName : String -> Bool
 isValueName name =
     isLowerIdent name && String.all (isIdentContinue False) name
+
+
+{-| A qualified value cannot be defined in ordinary Elm. A signature for
+one is an imported contract. The original local refine form remains valid.
+-}
+isContract : RawBlock -> Bool
+isContract block =
+    case splitOnce ":" (String.join "\n" block.lines) of
+        Just ( head, _ ) ->
+            let
+                name =
+                    String.trim head
+            in
+            isQualifiedValue name
+                || (String.startsWith "refine " name && isQualifiedValue (String.dropLeft 7 name |> String.trim))
+
+        Nothing ->
+            False
+
+
+isQualifiedValue : String -> Bool
+isQualifiedValue value =
+    let
+        isModule name =
+            case String.uncons name of
+                Just ( first, _ ) ->
+                    Char.isUpper first && String.all (isIdentContinue False) name
+
+                Nothing ->
+                    False
+    in
+    case List.reverse (String.split "." value) of
+        name :: mod :: rest ->
+            isValueName name && List.all isModule (mod :: rest)
+
+        _ ->
+            False
 
 
 isFormElmHeaderLine : String -> Bool
@@ -337,7 +375,7 @@ processBlocks blocks declsAcc erasedAcc thmNames =
             if isKeywordDeclHeader "theorem" firstLine then
                 processEquation Claim block rest declsAcc erasedAcc thmNames
 
-            else if isKeywordDeclHeader "refine" firstLine then
+            else if isKeywordDeclHeader "refine" firstLine || isContract block then
                 parseRefineBlock block
                     |> Result.andThen
                         (\decl ->
@@ -705,22 +743,66 @@ parseRefineBlock : RawBlock -> Result ParseError Decl
 parseRefineBlock block =
     let
         fullText =
-            String.join "\n" block.lines
+            String.join "\n" block.lines |> stripComments
+
+        explicit =
+            String.startsWith "refine " fullText
 
         withoutKw =
-            String.dropLeft (String.length "refine ") fullText |> String.trimLeft
+            if explicit then
+                String.dropLeft 7 fullText |> String.trimLeft
+
+            else
+                fullText
+
+        splitRequirement lines before =
+            case lines of
+                [] ->
+                    ( String.join "\n" (List.reverse before), Nothing )
+
+                line :: rest ->
+                    case String.words line of
+                        "requires" :: _ ->
+                            let
+                                predicate =
+                                    String.trimLeft line |> String.dropLeft 8
+                            in
+                            ( String.join "\n" (List.reverse before), Just (String.join "\n" (predicate :: rest)) )
+
+                        _ ->
+                            splitRequirement rest (line :: before)
     in
     case splitOnce ":" withoutKw of
         Nothing ->
-            Err { line = block.startLine, message = "Expected ':' in refine declaration" }
+            Err { line = block.startLine, message = "Expected a signature for the refined function." }
 
-        Just ( rawName, tyStr ) ->
+        Just ( rawName, body ) ->
             let
                 name =
                     String.trim rawName
+
+                ( signature, requirement ) =
+                    splitRequirement (String.lines body) []
+
+                predicate =
+                    case requirement of
+                        Just text ->
+                            parseTermString (block.startLine + newlineCount signature + 1) text |> Result.map Just
+
+                        Nothing ->
+                            if explicit then
+                                Ok Nothing
+
+                            else
+                                Err { line = block.startLine, message = "Give the imported signature a precondition on the next line, such as `requires xs /= []`." }
             in
-            parseTermString block.startLine tyStr
-                |> Result.map (\tyTerm -> RefineDecl { name = name, ty = tyTerm })
+            if isQualifiedValue name || (explicit && isValueName name) then
+                Result.map2 (\ty requires -> RefineDecl { name = name, ty = ty, requires = requires })
+                    (parseTermString block.startLine signature)
+                    predicate
+
+            else
+                Err { line = block.startLine, message = "Use an Elm function name such as Queue.peek." }
 
 
 {-| Parses an indexed GADT declaration like:
@@ -976,6 +1058,7 @@ type Tok
     | TArrow
     | TLArrow
     | TEqEq
+    | TNotEqual
     | TEq
     | TConsOp
     | TBackslash
@@ -1064,6 +1147,9 @@ tokenize lineNum input =
 
                 '+' :: rest ->
                     go rest (TPlusOp :: acc)
+
+                '/' :: '=' :: rest ->
+                    go rest (TNotEqual :: acc)
 
                 '=' :: '=' :: rest ->
                     go rest (TEqEq :: acc)
@@ -1443,6 +1529,10 @@ parseEq lineNum toks =
                     TEqEq :: afterEq ->
                         parseAdd lineNum afterEq
                             |> Result.map (\( rhs, rem ) -> ( SEq lhs rhs, rem ))
+
+                    TNotEqual :: afterEq ->
+                        parseAdd lineNum afterEq
+                            |> Result.map (\( rhs, rem ) -> ( SNotEqual lhs rhs, rem ))
 
                     TLeOp :: afterLe ->
                         parseAdd lineNum afterLe

@@ -1,305 +1,582 @@
-module FormElm.Refine exposing
-    ( RefineSpec
-    , RefineError(..)
-    , checkRefinements
-    , errorToString
-    )
+module FormElm.Refine exposing (Source, checkRefinements)
 
-{-| Call-site refinement obligation checker for FormElm.
-
-Enforces every `refine <fn> : ...` contract at EVERY use of `<fn>` in a module:
-  - Direct fully-applied calls `fn e1 ... en`: checks the precondition under
-    enclosing `case`-branch path conditions and requires a kernel-checked proof.
-  - Bare/partial/higher-order escapes (`alias = fn`, `List.map fn xs`, storing
-    `fn` in a tuple/list/record/update): REJECTED with `UncheckedRefinedEscape`
-    so an unrestricted HM function can never silently bypass a refined domain.
-
+{-| Discharge contracts only after the entire import graph has been checked.
+Walk the canonical syntax even for callers outside the certified fragment.
+An opaque caller can contain a closed, provably safe call. An opaque argument
+cannot supply evidence for a precondition.
 -}
 
 import Compiler.Core.Annotation as A
 import Compiler.IR.Canonical as Can
 import Data.Map
 import Dict exposing (Dict)
-import FormElm.Kernel as K exposing (Term(..))
+import FormElm.Bridge as Bridge
+import FormElm.Contract as Contract exposing (application)
+import FormElm.Elab as Elab
+import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
-import Set exposing (Set)
 
 
-type alias RefineSpec =
-    { name : String
-    , valueArity : Int
-    , preconditionName : String
-    , fullType : Term
+type alias Source =
+    { canMod : Can.Module
+    , annotations : Dict String (Can.Annotation String)
+    , nodeTypes : Dict Int (Can.Type String)
+    , dependent : List String
     }
 
 
-type RefineError
-    = UncheckedRefinedEscape String String
-    | RefinementObligationFailed String String String
+type alias Scope =
+    { env : K.VerifiedEnv
+    , specs : Dict String Contract.Spec
+    , ctx : Elab.ElabCtx
+    , nodeTypes : Dict Int (Can.Type String)
+    , caller : String
+    }
 
 
-errorToString : RefineError -> String
-errorToString err =
-    case err of
-        UncheckedRefinedEscape caller fnName ->
-            "FormElm refinement error in '"
-                ++ caller
-                ++ "': refined function '"
-                ++ fnName
-                ++ "' cannot escape unapplied or into a higher-order argument without proving its precondition"
-
-        RefinementObligationFailed caller fnName reason ->
-            "FormElm refinement error in '"
-                ++ caller
-                ++ "': call to '"
-                ++ fnName
-                ++ "' failed precondition check ("
-                ++ reason
-                ++ ")"
+type alias Checks =
+    List (Result String Contract.Proof)
 
 
-{-| Checks every top-level definition in `canMod` against all `refineSpecs`.
--}
-checkRefinements : K.VerifiedEnv -> Dict String RefineSpec -> Can.Module -> List RefineError
-checkRefinements env specs (Can.Module modData) =
-    if Dict.isEmpty specs then
-        []
-
-    else
-        walkDecls env specs modData.decls []
-
-
-walkDecls : K.VerifiedEnv -> Dict String RefineSpec -> Can.Decls -> List RefineError -> List RefineError
-walkDecls env specs decls acc =
-    case decls of
-        Can.SaveTheEnvironment ->
-            List.reverse acc
-
-        Can.Declare def rest ->
-            walkDecls env specs rest (checkDef env specs def ++ acc)
-
-        Can.DeclareRec first others rest ->
-            let
-                errs =
-                    List.concatMap (checkDef env specs) (first :: others)
-            in
-            walkDecls env specs rest (errs ++ acc)
-
-
-checkDef : K.VerifiedEnv -> Dict String RefineSpec -> Can.Def -> List RefineError
-checkDef env specs def =
+checkRefinements : K.VerifiedEnv -> Dict String Contract.Spec -> Source -> Result (List String) (List Contract.Proof)
+checkRefinements env specs { canMod, annotations, nodeTypes, dependent } =
     let
-        ( caller, body ) =
-            case def of
-                Can.Def (A.At _ n) _ b ->
-                    ( n, b )
+        (Can.Module data) =
+            canMod
 
-                Can.TypedDef (A.At _ n) _ _ b _ ->
-                    ( n, b )
-    in
-    checkExpr env specs caller Set.empty body
-
-
-checkExpr : K.VerifiedEnv -> Dict String RefineSpec -> String -> Set String -> Can.Expr -> List RefineError
-checkExpr env specs caller knownNonEmpty (A.At _ info) =
-    case info.node of
-        Can.VarTopLevel home name ->
-            if Dict.member (Names.valueKey home name) specs then
-                [ UncheckedRefinedEscape caller name ]
-
-            else
-                []
-
-        Can.VarForeign home name _ ->
-            if Dict.member (Names.valueKey home name) specs then
-                [ UncheckedRefinedEscape caller name ]
-
-            else
-                []
-
-        Can.Call fnExpr args ->
+        scope name =
             let
-                argErrs =
-                    List.concatMap (checkExpr env specs caller knownNonEmpty) args
+                variable v =
+                    Elab.extendElabCtx ("$tv_" ++ v) QZero (Sort (LType 0))
+
+                ctx =
+                    case Dict.get name annotations of
+                        Just (Can.Forall vars _) ->
+                            List.foldl variable Elab.emptyElabCtx (Dict.keys vars)
+
+                        Nothing ->
+                            Elab.emptyElabCtx
             in
-            case extractRefinedCallee specs fnExpr of
-                Just spec ->
-                    if List.length args < spec.valueArity then
-                        UncheckedRefinedEscape caller spec.name :: argErrs
+            Scope env specs ctx nodeTypes (Names.valueKey data.name name)
 
-                    else
-                        case checkCallObligation env spec knownNonEmpty args of
-                            Ok () ->
-                                argErrs
+        checkDef def =
+            let
+                ( name, args, body ) =
+                    definition def
+            in
+            walk (List.foldl bindPattern (scope name) args) body
 
-                            Err reason ->
-                                RefinementObligationFailed caller spec.name reason :: argErrs
+        declarations decls rev =
+            case decls of
+                Can.SaveTheEnvironment ->
+                    List.concat (List.reverse rev)
+
+                Can.Declare def rest ->
+                    declarations rest (checkDef def :: rev)
+
+                Can.DeclareRec first others rest ->
+                    declarations rest (List.concatMap checkDef (first :: others) :: rev)
+
+        checkDependent name =
+            let
+                here =
+                    scope name
+            in
+            case K.lookupDef here.caller env of
+                Just def ->
+                    walkCore here def.body
 
                 Nothing ->
-                    checkExpr env specs caller knownNonEmpty fnExpr ++ argErrs
+                    [ Err ("Missing checked body for " ++ name) ]
 
-        Can.Binop _ _ _ _ l r ->
-            checkExpr env specs caller knownNonEmpty l
-                ++ checkExpr env specs caller knownNonEmpty r
+        collect result acc =
+            case ( result, acc ) of
+                ( Ok proof, Ok proofs ) ->
+                    Ok (proof :: proofs)
 
-        Can.List elems ->
-            List.concatMap (checkExpr env specs caller knownNonEmpty) elems
+                ( Err e, Ok _ ) ->
+                    Err [ e ]
 
-        Can.Tuple a b maybeC ->
-            checkExpr env specs caller knownNonEmpty a
-                ++ checkExpr env specs caller knownNonEmpty b
-                ++ (maybeC |> Maybe.map (checkExpr env specs caller knownNonEmpty) |> Maybe.withDefault [])
+                ( Err e, Err errors ) ->
+                    Err (e :: errors)
 
-        Can.Lambda _ body ->
-            checkExpr env specs caller knownNonEmpty body
+                ( Ok _, Err errors ) ->
+                    Err errors
+    in
+    if Dict.isEmpty specs then
+        Ok []
 
-        Can.If branches elseExpr ->
-            List.concatMap (\( c, t ) -> checkExpr env specs caller knownNonEmpty c ++ checkExpr env specs caller knownNonEmpty t) branches
-                ++ checkExpr env specs caller knownNonEmpty elseExpr
+    else
+        List.foldr collect (Ok []) (declarations data.decls [] ++ List.concatMap checkDependent dependent)
 
-        Can.Let def body ->
-            let
-                defBody =
-                    case def of
-                        Can.Def _ _ b ->
-                            b
 
-                        Can.TypedDef _ _ _ b _ ->
-                            b
-            in
-            checkExpr env specs caller knownNonEmpty defBody
-                ++ checkExpr env specs caller knownNonEmpty body
+definition : Can.Def -> ( String, List Can.Pattern, Can.Expr )
+definition def =
+    case def of
+        Can.Def (A.At _ n) args body ->
+            ( n, args, body )
 
-        Can.LetRec defs body ->
-            List.concatMap (checkDef env specs) defs
-                ++ checkExpr env specs caller knownNonEmpty body
+        Can.TypedDef (A.At _ n) _ args body _ ->
+            ( n, List.map Tuple.first args, body )
 
-        Can.LetDestruct _ val body ->
-            checkExpr env specs caller knownNonEmpty val
-                ++ checkExpr env specs caller knownNonEmpty body
 
-        Can.Case scrut branches ->
-            let
-                scrutErrs =
-                    checkExpr env specs caller knownNonEmpty scrut
+extend : String -> Quantity -> Term -> Scope -> Scope
+extend name q ty scope =
+    { scope | ctx = Elab.extendElabCtx name q ty scope.ctx }
 
-                scrutVar =
-                    case scrut of
-                        A.At _ sInfo ->
-                            case sInfo.node of
-                                Can.VarLocal v ->
-                                    Just v
 
-                                _ ->
-                                    Nothing
+variables : Scope -> List String
+variables scope =
+    List.map (\( n, _, _ ) -> n) scope.ctx.locals
 
-                checkBranch (Can.CaseBranch pat branchBody) =
-                    let
-                        nextKnown =
-                            case scrutVar of
-                                Just v ->
-                                    if patternProvesNonEmpty pat then
-                                        Set.insert v knownNonEmpty
 
-                                    else
-                                        knownNonEmpty
+lift : Scope -> Can.Expr -> Result String Term
+lift scope =
+    Bridge.liftExpression scope.env scope.nodeTypes (variables scope)
 
-                                Nothing ->
-                                    knownNonEmpty
-                    in
-                    checkExpr env specs caller nextKnown branchBody
-            in
-            scrutErrs ++ List.concatMap checkBranch branches
 
-        Can.Record fields ->
-            Data.Map.values fields
-                |> List.concatMap (checkExpr env specs caller knownNonEmpty)
+nodeType : Scope -> Int -> Maybe Term
+nodeType scope id =
+    Dict.get id scope.nodeTypes
+        |> Maybe.andThen (Bridge.liftCanType scope.env (variables scope) >> Result.toMaybe)
 
-        Can.Update recExpr updates ->
-            checkExpr env specs caller knownNonEmpty recExpr
-                ++ (Data.Map.values updates
-                        |> List.concatMap (\(Can.FieldUpdate _ e) -> checkExpr env specs caller knownNonEmpty e)
-                   )
 
-        Can.Access recExpr _ ->
-            checkExpr env specs caller knownNonEmpty recExpr
+check : Scope -> Int -> Contract.Spec -> Result String Term -> Result String Contract.Proof
+check scope line spec call =
+    let
+        location =
+            if line > 0 then
+                " (line " ++ String.fromInt line ++ ")"
+
+            else
+                ""
+    in
+    call
+        |> Result.andThen (Contract.prove scope.env scope.ctx scope.caller line spec)
+        |> Result.mapError
+            (\err ->
+                "FormElm refinement error in '"
+                    ++ Names.local scope.caller
+                    ++ "'"
+                    ++ location
+                    ++ " for '"
+                    ++ Names.display spec.target
+                    ++ "'. "
+                    ++ err
+            )
+
+
+{-| Peel an entire application before visiting its head, including nested
+parentheses and pipelines. Visiting an inner partial application separately
+would incorrectly report an escape.
+-}
+spine : Can.Expr -> List Can.Expr -> ( Can.Expr, List Can.Expr )
+spine ((A.At _ info) as expr) tail =
+    case info.node of
+        Can.Call fn args ->
+            spine fn (args ++ tail)
+
+        Can.Binop "|>" _ _ _ x fn ->
+            spine fn (x :: tail)
+
+        Can.Binop "<|" _ _ _ fn x ->
+            spine fn (x :: tail)
 
         _ ->
+            ( expr, tail )
+
+
+walk : Scope -> Can.Expr -> Checks
+walk scope expr =
+    let
+        ( A.At (A.Region (A.Position row _) _) info, args ) =
+            spine expr []
+
+        reference home n =
+            case Dict.get (Names.valueKey home n) scope.specs of
+                Nothing ->
+                    []
+
+                Just spec ->
+                    [ check scope row spec (lift scope expr) ]
+
+        visit =
+            walk scope
+
+        nested def =
+            let
+                ( _, pats, body ) =
+                    definition def
+            in
+            walk (List.foldl bindPattern scope pats) body
+
+        branches current arms fallback =
+            case arms of
+                [] ->
+                    walk current fallback
+
+                ( condition, yes ) :: rest ->
+                    walk current condition
+                        ++ walk (assuming current condition True) yes
+                        ++ branches (assuming current condition False) rest fallback
+
+        head =
+            case info.node of
+                Can.VarTopLevel home n ->
+                    reference home n
+
+                Can.VarForeign home n _ ->
+                    reference home n
+
+                Can.VarOperator _ home n _ ->
+                    reference home n
+
+                Can.Binop op home n _ left right ->
+                    let
+                        rightScope =
+                            case ( op, Names.valueName scope.env home n ) of
+                                ( "&&", "andBool" ) ->
+                                    assuming scope left True
+
+                                ( "||", "orBool" ) ->
+                                    assuming scope left False
+
+                                _ ->
+                                    scope
+                    in
+                    reference home n ++ visit left ++ walk rightScope right
+
+                Can.List values ->
+                    List.concatMap visit values
+
+                Can.Negate body ->
+                    visit body
+
+                Can.Tuple a b c ->
+                    visit a ++ visit b ++ Maybe.withDefault [] (Maybe.map visit c)
+
+                Can.Lambda pats body ->
+                    walk (List.foldl bindPattern scope pats) body
+
+                Can.If arms fallback ->
+                    branches scope arms fallback
+
+                Can.Let def body ->
+                    nested def ++ walk (letScope scope def) body
+
+                Can.LetRec defs body ->
+                    List.concatMap nested defs ++ visit body
+
+                Can.LetDestruct pat value body ->
+                    visit value ++ walk (matching scope value pat) body
+
+                Can.Case scrut arms ->
+                    visit scrut ++ cases scope scrut arms
+
+                Can.Record fields ->
+                    List.concatMap visit (Data.Map.values fields)
+
+                Can.Update record fields ->
+                    visit record ++ List.concatMap (\(Can.FieldUpdate _ v) -> visit v) (Data.Map.values fields)
+
+                Can.Access record _ ->
+                    visit record
+
+                _ ->
+                    []
+    in
+    head ++ List.concatMap visit args
+
+
+{-| A let-bound value has an equality with its definition. Functions
+and recursive bindings need separate termination evidence.
+-}
+letScope : Scope -> Can.Def -> Scope
+letScope scope def =
+    case definition def of
+        ( name, [], value ) ->
+            case lift scope value of
+                Ok term ->
+                    case Elab.inferCoreInElabCtx scope.env scope.ctx term of
+                        Ok ty ->
+                            extend name QMany ty scope
+                                |> fact (equality (K.shiftAbove 0 1 ty) (Var 0) (K.shiftAbove 0 1 term))
+
+                        Err _ ->
+                            scope
+
+                Err _ ->
+                    scope
+
+        _ ->
+            scope
+
+
+equality : Term -> Term -> Term -> Term
+equality ty lhs rhs =
+    application (Global "Eq") [ ty, lhs, rhs ]
+
+
+fact : Term -> Scope -> Scope
+fact proposition scope =
+    if K.sortInCtx scope.env scope.ctx.locals proposition == Ok LProp then
+        extend ("$path" ++ String.fromInt (List.length scope.ctx.locals)) QZero proposition scope
+
+    else
+        scope
+
+
+assuming : Scope -> Can.Expr -> Bool -> Scope
+assuming scope condition truth =
+    case lift scope condition of
+        Ok term ->
+            assumeBool term truth scope
+
+        Err _ ->
+            scope
+
+
+assumeBool : Term -> Bool -> Scope -> Scope
+assumeBool term truth scope =
+    let
+        after =
+            fact
+                (equality (Global "Bool")
+                    term
+                    (Global
+                        (if truth then
+                            "True"
+
+                         else
+                            "False"
+                        )
+                    )
+                )
+                scope
+
+        under t current =
+            K.shiftAbove 0 (List.length current.ctx.locals - List.length scope.ctx.locals) t
+
+        both a b =
+            let
+                next =
+                    assumeBool (under a after) truth after
+            in
+            assumeBool (under b next) truth next
+    in
+    case term of
+        App (Global "notBool") arg ->
+            assumeBool (under arg after) (not truth) after
+
+        App (App (Global "andBool") a) b ->
+            if truth then
+                both a b
+
+            else
+                after
+
+        App (App (Global "orBool") a) b ->
+            if truth then
+                after
+
+            else
+                both a b
+
+        _ ->
+            after
+
+
+cases : Scope -> Can.Expr -> List Can.CaseBranch -> Checks
+cases scope scrut arms =
+    case arms of
+        [] ->
             []
 
+        (Can.CaseBranch pat body) :: rest ->
+            let
+                -- Only a fully determined pattern can exclude a single
+                -- value without binding any new variables, e.g. [].
+                next =
+                    case patternEquality scope scrut pat of
+                        Just eq ->
+                            fact (App (Global "Not") eq) scope
 
-extractRefinedCallee : Dict String RefineSpec -> Can.Expr -> Maybe RefineSpec
-extractRefinedCallee specs (A.At _ info) =
+                        Nothing ->
+                            scope
+            in
+            walk (matching scope scrut pat) body ++ cases next scrut rest
+
+
+matching : Scope -> Can.Expr -> Can.Pattern -> Scope
+matching scope value pat =
+    let
+        bound =
+            bindPattern pat scope
+    in
+    case patternEquality bound value pat of
+        Just eq ->
+            fact eq bound
+
+        Nothing ->
+            bound
+
+
+patternEquality : Scope -> Can.Expr -> Can.Pattern -> Maybe Term
+patternEquality scope ((A.At _ info) as value) pat =
+    Maybe.map3 equality
+        (nodeType scope info.id)
+        (Result.toMaybe (lift scope value))
+        (patternTerm scope pat)
+
+
+anonymous : Int -> String
+anonymous id =
+    "$any" ++ String.fromInt id
+
+
+bindPattern : Can.Pattern -> Scope -> Scope
+bindPattern (A.At _ info) scope =
+    let
+        bind n =
+            case nodeType scope info.id of
+                Just ty ->
+                    extend n QMany ty scope
+
+                Nothing ->
+                    scope
+    in
     case info.node of
-        Can.VarTopLevel home name ->
-            Dict.get (Names.valueKey home name) specs
+        Can.PAnything ->
+            bind (anonymous info.id)
 
-        Can.VarForeign home name _ ->
-            Dict.get (Names.valueKey home name) specs
+        Can.PVar n ->
+            bind n
+
+        Can.PAlias pat n ->
+            bindPattern pat (bind n)
+
+        Can.PTuple a b c ->
+            List.foldl bindPattern scope (a :: b :: Maybe.withDefault [] (Maybe.map List.singleton c))
+
+        Can.PList elements ->
+            List.foldl bindPattern scope elements
+
+        Can.PCons x xs ->
+            bindPattern xs (bindPattern x scope)
+
+        Can.PCtor r ->
+            List.foldl (\(Can.PatternCtorArg _ _ p) -> bindPattern p) scope r.args
+
+        _ ->
+            scope
+
+
+patternTerm : Scope -> Can.Pattern -> Maybe Term
+patternTerm scope (A.At _ info) =
+    let
+        local name =
+            variables scope |> List.indexedMap Tuple.pair |> List.filter (\( _, n ) -> name == n) |> List.head |> Maybe.map (Tuple.first >> Var)
+
+        params =
+            nodeType scope info.id |> Maybe.map (Contract.splitApp >> Tuple.second)
+
+        cons a =
+            application (Global "Cons") [ a ]
+
+        ctor name fields =
+            Maybe.map2 (\ts values -> application (Global name) (ts ++ values))
+                params
+                (List.foldr (\pat -> Maybe.map2 (::) (patternTerm scope pat)) (Just []) fields)
+    in
+    case info.node of
+        Can.PAnything ->
+            local (anonymous info.id)
+
+        Can.PVar n ->
+            local n
+
+        Can.PAlias pat _ ->
+            patternTerm scope pat
+
+        Can.PUnit ->
+            Just (Global "TT")
+
+        Can.PBool _ b ->
+            Just
+                (Global
+                    (if b then
+                        "True"
+
+                     else
+                        "False"
+                    )
+                )
+
+        Can.PTuple a b Nothing ->
+            ctor "MkPair" [ a, b ]
+
+        Can.PTuple a b (Just c) ->
+            ctor "MkTriple" [ a, b, c ]
+
+        Can.PCons x xs ->
+            ctor "Cons" [ x, xs ]
+
+        Can.PList elements ->
+            case params of
+                Just [ a ] ->
+                    List.foldr
+                        (\pat -> Maybe.map2 (\x xs -> App (App (cons a) x) xs) (patternTerm scope pat))
+                        (Just (App (Global "Nil") a))
+                        elements
+
+                _ ->
+                    Nothing
+
+        Can.PCtor r ->
+            ctor (Names.valueName scope.env r.home r.name) (List.map (\(Can.PatternCtorArg _ _ p) -> p) r.args)
 
         _ ->
             Nothing
 
 
-checkCallObligation : K.VerifiedEnv -> RefineSpec -> Set String -> List Can.Expr -> Result String ()
-checkCallObligation _ _ knownNonEmpty args =
-    case args of
-        arg :: _ ->
-            if exprProvesNonEmpty knownNonEmpty arg then
-                Ok ()
+{-| Checked dependent equations have a Core body even when they have
+no ordinary Elm body. Types, motives and proof statements are erased.
+-}
+walkCore : Scope -> Term -> Checks
+walkCore scope term =
+    let
+        ( head, args ) =
+            Contract.splitApp term
 
-            else
-                Err "cannot prove argument satisfies NonEmpty precondition"
+        visit =
+            walkCore scope
 
-        [] ->
-            Err "missing argument for refined call"
+        result =
+            case head of
+                Global n ->
+                    case Dict.get n scope.specs of
+                        Just spec ->
+                            [ check scope 0 spec (Ok term) ]
 
+                        Nothing ->
+                            []
 
-exprProvesNonEmpty : Set String -> Can.Expr -> Bool
-exprProvesNonEmpty knownNonEmpty (A.At _ info) =
-    case info.node of
-        Can.VarLocal v ->
-            Set.member v knownNonEmpty
+                Lam q n dom body ->
+                    walkCore (extend n q dom scope) body
 
-        Can.List (_ :: _) ->
-            True
+                Let n ty value body ->
+                    visit value ++ walkCore (extend n QMany ty scope) body
 
-        Can.Binop "::" _ _ _ _ _ ->
-            True
+                Rec rec ->
+                    visit rec.major ++ List.concatMap visit rec.minors
 
-        Can.Call (A.At _ fnInfo) args ->
-            case ( fnInfo.node, args ) of
-                ( Can.VarTopLevel _ "push", [ _, _ ] ) ->
-                    True
+                QuotMk _ _ value ->
+                    visit value
 
-                ( Can.VarForeign _ "push" _, [ _, _ ] ) ->
-                    True
-
-                ( Can.VarCtor _ _ "Q" _ _, [ front, back ] ) ->
-                    exprProvesNonEmpty knownNonEmpty front || exprProvesNonEmpty knownNonEmpty back
+                QuotLift _ _ _ fn _ value ->
+                    visit fn ++ visit value
 
                 _ ->
-                    False
-
-        _ ->
-            False
-
-
-patternProvesNonEmpty : Can.Pattern -> Bool
-patternProvesNonEmpty (A.At _ pInfo) =
-    case pInfo.node of
-        Can.PCons _ _ ->
-            True
-
-        Can.PList (_ :: _) ->
-            True
-
-        Can.PCtor r ->
-            if r.name == "Q" then
-                List.any (\(Can.PatternCtorArg _ _ sub) -> patternProvesNonEmpty sub) r.args
-
-            else
-                False
-
-        _ ->
-            False
+                    []
+    in
+    result ++ List.concatMap visit args

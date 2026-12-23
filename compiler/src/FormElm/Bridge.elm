@@ -5,6 +5,7 @@ module FormElm.Bridge exposing
     , liftModule
     , liftWithIndexed
     , liftCanType
+    , liftExpression
     , certificationToString
     )
 
@@ -1183,6 +1184,15 @@ buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy param
 
 
 -- ====== EXPRESSION LIFTING ======
+
+
+{-| Lift the exact argument of a contract, with the same solved types,
+implicit arguments and global identities as its implementation.
+-}
+liftExpression : K.VerifiedEnv -> Dict Int (Can.Type Name) -> List String -> Can.Expr -> Result String Term
+liftExpression env nodeTypes varEnv expr =
+    liftExpr { env = env, nodeTypes = nodeTypes, varEnv = varEnv, recInfo = Nothing } expr
+        |> Result.mapError reasonToString
 
 
 liftExpr : LiftCtx -> Can.Expr -> Result UncertifiedReason Term

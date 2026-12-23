@@ -26,7 +26,7 @@ Pipeline:
      assertions, `refine` contracts, and `theorem` proofs, submitting every
      declaration and proof term to `FormElm.Kernel` for independent checking.
   5. `FormElm.Refine.checkRefinements` checks uses of the contracts in
-     scope for the current module.
+     the graph after all contracts are known.
 
 -}
 
@@ -58,6 +58,7 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
+import FormElm.Contract as Contract
 import FormElm.Elab as Elab
 import FormElm.Erase as Erase
 import FormElm.Kernel as K
@@ -80,7 +81,8 @@ type alias VerifyReport =
     , verifiedTheorems : List String
     , verifiedInductives : List String
     , checkedRefinements : List String
-    , refinementKeys : List String
+    , contracts : List Contract.Spec
+    , checks : List Contract.Proof
     , env : K.VerifiedEnv
     }
 
@@ -179,12 +181,18 @@ verifySource pkg ifaces source =
                 initialize
                     |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty input)
             )
-        |> Result.map .report
+        |> Result.andThen (\res -> checkCalls res.report.env res.refines res.source res.report)
+
+
+checkCalls : K.VerifiedEnv -> Dict String Contract.Spec -> Refine.Source -> VerifyReport -> Result (List String) VerifyReport
+checkCalls env specs source report =
+    Refine.checkRefinements env specs source
+        |> Result.map (\checks -> { report | checks = checks })
 
 
 {-| Verifies an ordered list of `( label, source )` modules (e.g., pure `.elm`
 modules followed by `.felm` modules that import them), threading both Eco's
-`I.Interface` map, `FormElm.Kernel.VerifiedEnv`, and `RefineSpec`s across
+`I.Interface` map, `FormElm.Kernel.VerifiedEnv`, and contracts across
 module boundaries.
 -}
 verifySources :
@@ -224,7 +232,7 @@ verifyProject pkg initialIfaces modules =
                                             , scopes = Dict.insert res.report.moduleName res.scope st.scopes
                                             , env = res.report.env
                                             , refines = res.refines
-                                            , reports = res.report :: st.reports
+                                            , reports = ( label, res.source, res.report ) :: st.reports
                                             }
                                 )
                     )
@@ -232,7 +240,18 @@ verifyProject pkg initialIfaces modules =
     List.foldl step
         (Result.map (\env -> { ifaces = initialIfaces, scopes = Dict.map Names.fromDependency initialIfaces, env = env, refines = Dict.empty, reports = [] }) initialize)
         modules
-        |> Result.map (\st -> List.reverse st.reports)
+        |> Result.andThen
+            (\st ->
+                let
+                    finish ( label, source, report ) acc =
+                        Result.map2 (::)
+                            (checkCalls st.env st.refines source report
+                                |> Result.mapError (List.map (\err -> label ++ ": " ++ err))
+                            )
+                            acc
+                in
+                List.foldl finish (Ok []) st.reports
+            )
 
 
 verifySourceIn :
@@ -240,9 +259,9 @@ verifySourceIn :
     -> Dict ModuleName.Raw I.Interface
     -> Dict ModuleName.Raw Names.Interface
     -> K.VerifiedEnv
-    -> Dict String Refine.RefineSpec
+    -> Dict String Contract.Spec
     -> Input
-    -> Result (List String) { report : VerifyReport, iface : I.Interface, scope : Names.Interface, refines : Dict String Refine.RefineSpec }
+    -> Result (List String) { report : VerifyReport, source : Refine.Source, iface : I.Interface, scope : Names.Interface, refines : Dict String Contract.Spec }
 verifySourceIn pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
     let
         (Src.Module data) =
@@ -343,7 +362,7 @@ verifySourceIn pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
                                                 Elab.scoped (Names.scope inProof scopes data.imports self)
                                         in
                                         verifyCanonicalWith env0 refines0 (names False) (names True) (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
-                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports, erasedElm = erasedElm }, iface = iface, scope = self, refines = nextRefines })
+                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports, erasedElm = erasedElm }, source = Refine.Source canMod solvedAnns nodeTypesDict rep.verifiedDefinitions, iface = iface, scope = self, refines = nextRefines })
 
 
 type alias Input =
@@ -417,12 +436,12 @@ verifyCanonical modName canMod annotations nodeTypes surface =
     in
     initialize
         |> Result.andThen (\env -> verifyCanonicalWith env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
-        |> Result.map Tuple.first
+        |> Result.andThen (\( rep, specs ) -> checkCalls rep.env specs (Refine.Source canMod annotations nodeTypes rep.verifiedDefinitions) rep)
 
 
 verifyCanonicalWith :
     K.VerifiedEnv
-    -> Dict String Refine.RefineSpec
+    -> Dict String Contract.Spec
     -> Elab.ElabCtx
     -> Elab.ElabCtx
     -> String
@@ -430,7 +449,7 @@ verifyCanonicalWith :
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> S.Module
-    -> Result (List String) ( VerifyReport, Dict String Refine.RefineSpec )
+    -> Result (List String) ( VerifyReport, Dict String Contract.Spec )
 verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
     let
         value =
@@ -496,30 +515,21 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                                             ("FormElm totality error: unknown function '" ++ name ++ "'") :: st.errs
                                     }
 
-                        S.RefineDecl { name, ty } ->
+                        S.RefineDecl contract ->
                             let
-                                target =
-                                    Names.resolve ctx.names False name
-                                        |> Result.andThen
-                                            (\key ->
-                                                K.lookupDef key st.env
-                                                    |> Result.fromMaybe ("unknown function '" ++ name ++ "'")
-                                            )
+                                error message =
+                                    { st | errs = ("refine " ++ contract.name ++ " " ++ message) :: st.errs }
                             in
-                            case Result.map2 Tuple.pair target (Elab.elabType st.env ctx ty) of
+                            case Contract.elaborate st.env ctx contract of
                                 Err e ->
-                                    { st | errs = ("refine " ++ name ++ ": " ++ e) :: st.errs }
+                                    error e
 
-                                Ok ( declInfo, cTy ) ->
-                                    let
-                                        spec =
-                                            { name = name
-                                            , valueArity = countValuePis cTy
-                                            , preconditionName = "NonEmpty"
-                                            , fullType = cTy
-                                            }
-                                    in
-                                    { st | refines = Dict.insert declInfo.name spec st.refines }
+                                Ok spec ->
+                                    if Dict.member spec.target st.refines then
+                                        error ("Duplicate contract for " ++ Names.display spec.target ++ ".")
+
+                                    else
+                                        { st | refines = Dict.insert spec.target spec st.refines }
 
                         S.TheoremDecl { name, ty, proof } ->
                             let
@@ -599,13 +609,11 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                 declErrors =
                     stepResult.errs
 
-                -- 4. Check the refinement contracts currently in scope.
-                refineErrs =
-                    Refine.checkRefinements finalEnv refineSpecs canMod
-                        |> List.map Refine.errorToString
+                localSpecs =
+                    Dict.diff refineSpecs refines0 |> Dict.values
 
                 allErrors =
-                    List.reverse declErrors ++ refineErrs
+                    List.reverse declErrors
             in
             if not (List.isEmpty allErrors) then
                 Err allErrors
@@ -660,25 +668,10 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                       , uncertifiedDefs = uncertified ++ effectIssues
                       , verifiedTheorems = List.reverse verifiedThmsRev
                       , verifiedInductives = List.reverse gadtNamesRev
-                      , checkedRefinements = Dict.values refineSpecs |> List.map .name
-                      , refinementKeys = Dict.keys refineSpecs
+                      , checkedRefinements = List.map .name localSpecs
+                      , contracts = localSpecs
+                      , checks = []
                       , env = finalEnv
                       }
                     , refineSpecs
                     )
-
-
-countValuePis : K.Term -> Int
-countValuePis term =
-    case term of
-        K.Pi K.QMany _ _ cod ->
-            1 + countValuePis cod
-
-        K.Pi K.QOne _ _ cod ->
-            1 + countValuePis cod
-
-        K.Pi K.QZero _ _ cod ->
-            countValuePis cod
-
-        _ ->
-            0

@@ -142,28 +142,32 @@ test("ordinary Elm records, comments and names remain ordinary Elm", t => {
   assert.match(rejected.diagnostics[0].message, /ELM/);
 });
 
-test("Zed indexes the full signature once and resolves the equation to it", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-editor-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "Example.felm");
-  const signature = "keep :\n    (0 a : Type) -> (1 x : a) -> a";
-  fs.writeFileSync(file, header + signature + "\nkeep x =\n    x\n");
-  const textDocument = { uri: require("node:url").pathToFileURL(file).href };
-  const position = { line: 4, character: 2 };
-  const input = ["documentSymbol", "definition", "hover"].map((method, id) => {
-    const request = JSON.stringify({
-      jsonrpc: "2.0", id, method: "textDocument/" + method, params: { textDocument, position },
-    });
-    return "Content-Length: " + Buffer.byteLength(request) + "\r\n\r\n" + request;
-  }).join("");
-  const result = spawnSync(process.execPath, [path.join(compiler, "../zed-formelm/lsp/formelm-lsp.js")],
-    { input, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-  const [symbols, locations, hover] = result.stdout.split(/Content-Length: \d+\r\n\r\n/)
-    .filter(Boolean).map(message => JSON.parse(message).result);
-  assert.equal(symbols.length, 1);
-  assert.equal(symbols[0].detail, signature);
-  assert.equal(symbols[0].range.end.line, 3);
-  assert.equal(locations[0].range.start.line, 2);
-  assert.ok(hover.contents.value.includes(signature));
-});
+for (const [name, signature, equation, character] of [
+  ["an equation", "keep :\n    (0 a : Type) -> (1 x : a) -> a", "keep x =\n    x", 2],
+  ["a qualified contract", "Q.peek : (xs : List Bool) -> Bool\n    requires xs /= []", "ok = Q.peek [True]", 8],
+]) {
+  test("Zed indexes the full signature and resolves " + name + " to it", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-editor-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "Example.felm");
+    fs.writeFileSync(file, header + signature + "\n" + equation + "\n");
+    const textDocument = { uri: require("node:url").pathToFileURL(file).href };
+    const position = { line: 4, character };
+    const input = ["documentSymbol", "definition", "hover"].map((method, id) => {
+      const request = JSON.stringify({
+        jsonrpc: "2.0", id, method: "textDocument/" + method, params: { textDocument, position },
+      });
+      return "Content-Length: " + Buffer.byteLength(request) + "\r\n\r\n" + request;
+    }).join("");
+    const result = spawnSync(process.execPath, [path.join(compiler, "../zed-formelm/lsp/formelm-lsp.js")],
+      { input, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const [symbols, locations, hover] = result.stdout.split(/Content-Length: \d+\r\n\r\n/)
+      .filter(Boolean).map(message => JSON.parse(message).result);
+    assert.equal(symbols.length, 1);
+    assert.equal(symbols[0].detail, signature);
+    assert.equal(symbols[0].range.end.line, 3);
+    assert.equal(locations[0].range.start.line, 2);
+    assert.ok(hover.contents.value.includes(signature));
+  });
+}

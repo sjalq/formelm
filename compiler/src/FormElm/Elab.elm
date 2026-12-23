@@ -245,6 +245,9 @@ elabAs asType env ctx maybeExpected sterm =
                                 )
                     )
 
+        SNotEqual lhs rhs ->
+            elabTerm env ctx (SEq lhs rhs) |> Result.map (App (Global "Not"))
+
         SAnd p q ->
             Result.map2
                 (\cp cq -> App (App (Global "And") cp) cq)

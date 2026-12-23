@@ -1,8 +1,7 @@
 module VerifiedQueue exposing (main)
 
-{-| FormElm (.felm) module importing pure Elm `Queue.elm`, proving all 9 FIFO
-queue correctness theorems + indexed GADT `Vec` + `refine peek0`, and compiling
-to a runnable program with all proofs erased at zero runtime cost.
+{-| This worker imports ordinary Elm. Eleven theorems describe its queue.
+The contract below checks each call to peek0 in the supplied modules.
 -}
 
 import Basics exposing (Bool(..))
@@ -19,7 +18,8 @@ type Vec a : Nat -> Type
     | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
 
 
-refine peek0 : (q : Queue Nat) -> Nat
+Queue.peek0 : (q : Queue Nat) -> Nat
+    requires pop q /= Nothing
 
 
 demoPeek : Nat
@@ -150,3 +150,18 @@ theorem popCorrect : (0 a : Type) -> (q : Queue a) -> (x : a) -> (q2 : Queue a) 
                 rewrite hx
                 rewrite <- hq
                 refl
+
+theorem peekWhenPresent :
+    (q : Queue Nat)
+    -> (x : Nat)
+    -> (rest : Queue Nat)
+    -> pop q == Just ( x, rest )
+    -> peek0 q == x
+peekWhenPresent q x rest found =
+    by
+        rewrite found
+        refl
+
+theorem peekSingleton : (x : Nat) -> peek0 (push x empty) == x
+peekSingleton x =
+    by refl

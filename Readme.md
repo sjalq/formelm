@@ -30,7 +30,7 @@ cd examples/formelm/multiverse-verified
 eco verify src/VerifiedMultiverse.felm
 eco make src/VerifiedMultiverse.felm --output=dist/multiverse.js
 
-# Verify the persistent two-list FIFO Queue + Vec GADT showcase (9 theorems + refine)
+# Verify the persistent two-list FIFO Queue + Vec GADT showcase (11 theorems and a checked contract)
 cd ../verified-queue-app
 eco verify src/VerifiedQueue.felm
 eco make src/VerifiedQueue.felm --output=dist/app.js
@@ -85,6 +85,24 @@ Explicit `def` and direct proof terms still work. See the
 [syntax examples](docs/formelm-syntax-todo.md) and
 [verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm).
 
+An imported signature can require evidence from each caller.
+
+```elm
+Queue.peek0 : (q : Queue Nat) -> Nat
+    requires pop q /= Nothing
+
+
+theorem peekSingleton : (x : Nat) -> peek0 (push x empty) == x
+peekSingleton x =
+    by refl
+```
+
+The signature must match the checked implementation. A precondition says
+when callers can use it. A theorem says what the implementation does.
+The compiler checks all calls in the local graph reached from the inputs,
+including calls in `Queue.elm`. Include other clients as inputs to check
+them too. Compiling an Elm client on its own leaves it unchanged.
+
 ## Core Architecture
 
 - **Trusted Kernel (`compiler/src/FormElm/Kernel.elm` + `compiler/src/FormElm/CoreRules.elm`)**:
@@ -106,7 +124,7 @@ Explicit `def` and direct proof terms still work. See the
 |---|---|---|
 | **Compiler rules** | [Obligations](compiler/proofs/obligations.json), [plan and trust boundary](plans/formelm-self-verification.md) | Checked laws about core helpers, indexed types and linear definitions. Kernel correctness and end-to-end compilation remain open. |
 | **Multiverse 80/20 Showcase** | `examples/formelm/multiverse-verified/` | 19 theorems proving delegation ceilings, fail-closed `ModelAccess` policy, staged-before-publish transaction MITI, B19 blocking-holes gate, and natural-number rank lemmas |
-| **Verified FIFO Queue** | `examples/formelm/verified-queue-app/` | 9 theorems + `Vec` GADT + `refine peek0` call-site contract, 0 axioms |
+| **Verified FIFO Queue** | `examples/formelm/verified-queue-app/` | 11 theorems, `Vec` GADT and a `Queue.peek0` contract, 0 axioms |
 
 ---
 

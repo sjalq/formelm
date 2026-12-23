@@ -9,6 +9,7 @@ consumer can reconstruct all types without the parser or tactic engine.
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Json.Encode as E
 import Dict
+import FormElm.Contract as Contract
 import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Verify exposing (VerifyReport)
@@ -63,7 +64,9 @@ moduleReport report =
         , ( "indexed", E.list E.string report.verifiedInductives )
         , ( "definitions", E.list E.string report.verifiedDefinitions )
         , ( "theorems", E.list theorem report.verifiedTheorems )
-        , ( "refinements", E.list E.string report.refinementKeys )
+        , ( "refinements", E.list (.target >> E.string) report.contracts )
+        , ( "contracts", E.list contract report.contracts )
+        , ( "checks", E.list callProof report.checks )
         , ( "assumptions"
           , E.list E.string
                 (if K.usesQuotient report.env then
@@ -74,6 +77,28 @@ moduleReport report =
                 )
           )
         , ( "through", E.int (List.length (K.declarations report.env)) )
+        ]
+
+
+contract : Contract.Spec -> E.Value
+contract spec =
+    E.object
+        [ ( "target", E.string spec.target )
+        , ( "type", term spec.signature )
+        , ( "parameters", telescope spec.parameters )
+        , ( "goal", term spec.goal )
+        ]
+
+
+callProof : Contract.Proof -> E.Value
+callProof check =
+    E.object
+        [ ( "caller", E.string check.caller )
+        , ( "target", E.string check.target )
+        , ( "line", E.int check.line )
+        , ( "context", telescope check.context )
+        , ( "arguments", E.list term check.arguments )
+        , ( "body", term check.body )
         ]
 
 

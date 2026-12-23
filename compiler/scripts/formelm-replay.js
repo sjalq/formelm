@@ -568,6 +568,69 @@ function checkReport(module, entries, legacy) {
   assert.deepEqual(claims, theorems, "The theorem statements in " + name + " differ from their derivations");
 }
 
+// These are Core proofs over the caller's locals and branch hypotheses.
+// Checking that a hypothesis describes the original source branch is the
+// bridge's job. Replay checks the proposition, its instantiation, the
+// calling declaration and the proof, without rerunning any tactic.
+function checkContracts(checker, modules, declarations) {
+  const specs = new Map();
+  const bodies = new Map(declarations.filter(d => d[0] === "def").map(d => [d[1], d[3]]));
+  const wrap = (tag, params, goal) => list(params).reduceRight((body, param) => {
+    const [q, type] = tuple(param, 2);
+    return [tag, quantity(q), type, body];
+  }, goal);
+  for (const module of modules) {
+    const contracts = list(module.contracts ?? []);
+    assert.deepEqual(contracts.map(c => c.target), module.refinements ?? [], "Missing contract specification");
+    for (const spec of contracts) {
+      const { target, parameters, goal } = spec;
+      requireThat(!specs.has(target) && bodies.has(target) && target.includes(":value:"),
+        "Unknown or duplicate contract " + target);
+      let tail = spec.type;
+      for (const binder of list(parameters)) {
+        requireThat(is(tail, "pi"), "Contract arity mismatch");
+        assert.deepEqual(tuple(binder, 2), tail.slice(1, 3), "Contract parameter mismatch");
+        tail = tail[3];
+      }
+      requireThat(!is(tail, "pi") && parameters.some(b => b[0] !== 0), "Incomplete contract");
+      const signature = checker.term(spec.type, []);
+      checker.sortOf(EMPTY, signature);
+      requireThat(checker.equal(EMPTY, signature, checker.globals.get(target).type), "Wrong contract signature");
+      const predicate = checker.term(wrap("pi", parameters, goal), []);
+      requireThat(checker.sortOf(EMPTY, predicate) === PROP, "Expected a proposition");
+      specs.set(target, spec);
+    }
+  }
+
+  const proved = new Map();
+  for (const module of modules) {
+    for (const call of list(module.checks ?? [])) {
+      const { caller, target, line, context, body } = call;
+      const spec = specs.get(target);
+      requireThat(spec && bodies.has(caller) && caller.startsWith(module.identity + ":value:")
+        && Number.isInteger(line) && line >= 0, "Invalid contract caller or target");
+      const args = list(call.arguments);
+      requireThat(args.length === spec.parameters.length, "Incomplete contract application");
+      const claim = wrap("pi", context, apply(wrap("lam", spec.parameters, spec.goal), args));
+      const type = checker.term(claim, []);
+      requireThat(checker.sortOf(EMPTY, type) === PROP, "Invalid contract application");
+      unrestricted(checker.check(EMPTY, checker.term(body, []), type, true));
+      if (!proved.has(caller)) proved.set(caller, new Set());
+      proved.get(caller).add(target);
+    }
+  }
+
+  // Each surviving reference must have evidence from that caller. Lifting
+  // may drop dead branches or duplicate a fallback, so counts can differ.
+  for (const [caller, body] of bodies) {
+    for (const target of specs.keys()) {
+      if (mentions(body, target)) {
+        requireThat(proved.get(caller)?.has(target), "Missing call proof for " + target + " in " + caller);
+      }
+    }
+  }
+}
+
 function audit(certificate) {
   const legacy = certificate.format === "formelm-core-v1";
   requireThat(legacy || certificate.format === "formelm-core-v2", "Unsupported certificate version");
@@ -592,7 +655,7 @@ function audit(certificate) {
     offset = end;
   }
   requireThat(offset === declarations.length, "Trailing declarations");
-  return declarations.map(decl => {
+  const checked = declarations.map(decl => {
     try {
       checker.declare(decl);
       const [kind, name] = decl;
@@ -603,6 +666,8 @@ function audit(certificate) {
       throw new Error((decl && decl[1]) + ": " + error.message);
     }
   });
+  checkContracts(checker, modules, declarations);
+  return checked;
 }
 
 function replay(certificate) {

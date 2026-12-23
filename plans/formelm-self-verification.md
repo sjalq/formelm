@@ -429,6 +429,18 @@ interfaces provide types. A foreign function with no checked definition
 cannot establish a theorem. The self-verification gate still covers the
 reviewed source slices, independently of this partial measurement.
 
+For C010, a qualified signature with a `requires` line checks the
+implementation's actual type and establishes a call obligation. All
+modules contribute contracts before any use is checked. The kernel checks
+each proof, including proofs under branch conditions. Replay independently
+checks those propositions. The compiler remains responsible for extracting
+the right applications and branch facts. Both a `push` that returns an
+empty queue and a `peek0` that always returns zero now fail. The queue has
+eleven theorems. The two optimized workers matched the programs before
+the syntax changes, byte for byte. All 94 Elm tests and 120 CLI tests
+passed. All four JS stages replayed the 105 compiler theorems and the last
+two matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

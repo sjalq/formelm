@@ -106,6 +106,7 @@ peek0 q =
 
 
 refine peek0 : (q : Queue Nat) -> Nat
+    requires pop q /= Nothing
 
 
 demoPeek : Nat
@@ -229,3 +230,18 @@ theorem popCorrect : (0 a : Type) -> (q : Queue a) -> (x : a) -> (q2 : Queue a) 
                 rewrite hx
                 rewrite <- hq
                 refl
+
+theorem peekWhenPresent :
+    (q : Queue Nat)
+    -> (x : Nat)
+    -> (rest : Queue Nat)
+    -> pop q == Just ( x, rest )
+    -> peek0 q == x
+peekWhenPresent q x rest found =
+    by
+        rewrite found
+        refl
+
+theorem peekSingleton : (x : Nat) -> peek0 (push x empty) == x
+peekSingleton x =
+    by refl

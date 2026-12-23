@@ -74,10 +74,16 @@ classifyError path source rawMsg =
                 , Just "Functions marked `total` must terminate structurally and avoid unsupported constructs (`Debug.todo`, mutual recursion, or non-positive types)."
                 )
 
+            else if String.startsWith "refine " msg then
+                ( "INVALID REFINEMENT CONTRACT"
+                , "error"
+                , Just "Match the original Elm signature. Use its named arguments in a Bool or a proposition after `requires`."
+                )
+
             else if String.startsWith "FormElm refinement error" msg then
                 ( "REFINEMENT CONTRACT VIOLATION"
                 , "error"
-                , Just "Prove the function's precondition at this call site (for example, via a `case` branch or constructor like `push`) and avoid passing refined functions unapplied."
+                , Just "Supply all arguments. A `case` or `if` branch can establish the precondition before you call the function."
                 )
 
             else if String.contains "erased (0-quantity)" msg then
@@ -208,7 +214,11 @@ findDeclLine source kw name =
                 trimmed =
                     String.trimLeft line
             in
-            if kw == "any" || kw == "def" then
+            if kw == "refine" then
+                String.startsWith ("refine " ++ name) line
+                    || (String.contains "." name && (String.startsWith (name ++ " ") line || String.startsWith (name ++ ":") line))
+
+            else if kw == "any" || kw == "def" then
                 String.startsWith ("def " ++ name ++ " ") line
                     || String.startsWith ("def " ++ name ++ ":") line
                     || String.startsWith ("total " ++ name) line
