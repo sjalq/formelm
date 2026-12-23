@@ -3,11 +3,13 @@ module FormElm.Elab exposing
     , Motive
     , emptyElabCtx
     , extendElabCtx
+    , withLevels
     , elabTerm
     , elabType
     , scoped
     , elabTermWithExpected
     , elabDefinition
+    , checkDefinition
     , elabSignature
     , elabIndexedType
     , instantiateTypes
@@ -40,10 +42,14 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 -}
 
 import FormElm.Equality as Equality
+import FormElm.CoreRules exposing (Nat(..))
 import FormElm.Eliminate as Eliminate
+import FormElm.InferLevels as InferLevels
 import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.LevelSyntax as LevelSyntax
 import FormElm.Levels as Levels
+import FormElm.Sort as Sorts
 import FormElm.Machine as Machine
 import FormElm.Characters as Characters
 import FormElm.Literal as Literal
@@ -52,6 +58,7 @@ import FormElm.Match as Match
 import FormElm.Names as Names
 import FormElm.Signature as Signature
 import FormElm.Surface as S exposing (STerm(..))
+import FormElm.Universe as Universe
 
 
 {-| The local proof abstracted over by a joint induction, the arguments
@@ -68,6 +75,7 @@ type alias Motive =
 type alias ElabCtx =
     { locals : List ( String, Quantity, Term )
     , names : Names.Scope
+    , levels : List String
     , definition : Maybe Match.Definition
     , motives : List Motive
     , proofFuel : Int
@@ -83,12 +91,18 @@ emptyElabCtx =
 scoped : Names.Scope -> ElabCtx
 scoped names =
     { names = names
+    , levels = []
     , locals = []
     , definition = Nothing
     , motives = []
     , proofFuel = K.defaultFuel
     , decisionBudget = K.defaultFuel
     }
+
+
+withLevels : STerm -> ElabCtx -> ElabCtx
+withLevels signature ctx =
+    { ctx | levels = LevelSyntax.names signature }
 
 
 extendElabCtx : String -> Quantity -> Term -> ElabCtx -> ElabCtx
@@ -123,15 +137,95 @@ elabTerm env ctx sterm =
 
 elabSignature : K.VerifiedEnv -> ElabCtx -> Signature.Kind -> STerm -> Result String ( List String, Term )
 elabSignature env ctx kind surface =
+    inferLevels env ctx kind surface identity
+        (\(( _, ty ) as result) ->
+            K.sortInCtx env ctx.locals ty
+                |> Result.mapError K.errorToString
+                |> Result.map (always result)
+        )
+
+
+checkDefinition : K.VerifiedEnv -> ElabCtx -> String -> String -> STerm -> STerm -> Result String K.VerifiedEnv
+checkDefinition env outer key name ty body =
+    let
+        ctx =
+            withLevels ty outer
+
+        check ( hidden, coreTy ) =
+            elabDefinition env ctx name coreTy (SFunction hidden body)
+                |> Result.mapError ((++) "body error: ")
+                |> Result.andThen
+                    (\coreBody ->
+                        K.checkDef env { name = key, ty = coreTy, body = coreBody, transparent = True }
+                            |> Result.mapError (K.errorToString >> (++) "kernel rejected: ")
+                    )
+    in
+    inferLevels env ctx Signature.Function ty ((++) "type error: ") check
+
+
+inferLevels :
+    K.VerifiedEnv
+    -> ElabCtx
+    -> Signature.Kind
+    -> STerm
+    -> (String -> String)
+    -> (( List String, Term ) -> Result String a)
+    -> Result String a
+inferLevels env ctx kind surface typeError check =
+    let
+        elaborate binders =
+            let
+                extended =
+                    List.foldl (\( q, n, t ) -> extendElabCtx n q t) ctx binders
+            in
+            elabType env extended surface
+                |> Result.map (\ty -> ( List.map (\( _, n, _ ) -> n) binders, Eliminate.wrap Pi binders ty ))
+                |> Result.mapError typeError
+                |> Result.andThen check
+
+        -- Generalize each free type variable at the signature, before
+        -- seeing a proof. An imported Elm value or an indexed parameter
+        -- can require a particular universe. Contracts always match Elm.
+        generalize prefix index rest =
+            case rest of
+                [] ->
+                    elaborate (List.reverse prefix)
+
+                (( q, name, domain ) as binder) :: more ->
+                    let
+                        fixed () =
+                            generalize (binder :: prefix) index more
+                    in
+                    if domain == Sort (LType 0) then
+                        let
+                            level =
+                                Universe.normalize (Universe.Parameter index) |> Sorts.fromNormal
+
+                            proposed =
+                                ( q, name, Sort level ) :: prefix
+                        in
+                        case elaborate (List.reverse proposed ++ more) of
+                            Ok checked ->
+                                if List.isEmpty more then
+                                    Ok checked
+
+                                else
+                                    generalize proposed (Succ index) more
+
+                            Err _ ->
+                                fixed ()
+
+                    else
+                        fixed ()
+    in
     Signature.infer env ctx.names kind surface
+        |> Result.mapError typeError
         |> Result.andThen
-            (\binders ->
-                let
-                    extended =
-                        List.foldl (\( q, n, t ) -> extendElabCtx n q t) ctx binders
-                in
-                elabType env extended surface
-                    |> Result.map (\ty -> ( List.map (\( _, n, _ ) -> n) binders, Eliminate.wrap Pi binders ty ))
+            (if kind == Signature.Contract then
+                elaborate
+
+             else
+                generalize [] (List.foldl (\_ i -> Succ i) Zero ctx.levels)
             )
 
 
@@ -182,6 +276,9 @@ elabAs asType env ctx maybeExpected sterm =
 
         SSort lvl ->
             Ok (Sort lvl)
+
+        SLevel expr ->
+            LevelSyntax.elaborate ctx.levels expr |> Result.map Sort
 
         SLiteral value ->
             Characters.encode value
@@ -742,7 +839,7 @@ elabTuple env ctx asType expected family items =
         domains =
             case Maybe.map K.unrollApp expected of
                 Just ( Global key, types ) ->
-                    if Levels.base key == family && List.length types == List.length items then
+                    if Sorts.base key == family && List.length types == List.length items then
                         List.map Just types
 
                     else
@@ -903,33 +1000,19 @@ chooseInstance env ctx expected name args =
         -- Its expected domains then determine the remaining levels.
         domains ty =
             case ty of
-                Pi QZero _ (Sort (LType n)) rest ->
-                    Just n :: domains rest
-
-                Pi QZero _ (Sort LProp) rest ->
-                    Just -1 :: domains rest
+                Pi QZero _ (Sort l) rest ->
+                    Just l :: domains rest
 
                 _ ->
                     []
 
         level ty =
             case inferCoreInElabCtx env ctx ty of
-                Ok (Sort LProp) ->
-                    Just -1
-
-                Ok (Sort (LType n)) ->
-                    Just n
+                Ok (Sort l) ->
+                    Just l
 
                 _ ->
-                    case K.sortInCtx env ctx.locals ty of
-                        Ok LProp ->
-                            Just -1
-
-                        Ok (LType n) ->
-                            Just n
-
-                        Err _ ->
-                            Nothing
+                    K.sortInCtx env ctx.locals ty |> Result.toMaybe
     in
     case Levels.owner name of
         Just ( family, count ) ->
@@ -949,8 +1032,8 @@ chooseInstance env ctx expected name args =
             in
             case sequenceMaybes levels of
                 Just ns ->
-                    if List.length ns == count && List.all (Levels.valid family) ns then
-                        Levels.key name ns
+                    if List.length ns == count && List.all (Sorts.validArgument family) ns then
+                        Sorts.key name ns
 
                     else
                         name
@@ -959,7 +1042,14 @@ chooseInstance env ctx expected name args =
                     name
 
         Nothing ->
-            name
+            case K.levelTemplate name env of
+                Just ( arity, signature ) ->
+                    InferLevels.instance name arity signature
+                        (List.map (inferCoreInElabCtx env ctx >> Result.toMaybe) args)
+                        expected
+
+                Nothing ->
+                    name
 
 
 specialize : K.VerifiedEnv -> ElabCtx -> Maybe Term -> Term -> Term
@@ -990,7 +1080,10 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
         Just gTy ->
             let
                 hidden =
-                    implicitArguments env ctx gTy sArgs maybeExpected
+                    implicitArguments env ctx
+                        (K.levelTemplate gName env |> Maybe.map Tuple.second |> Maybe.withDefault gTy)
+                        sArgs
+                        maybeExpected
                         |> Maybe.withDefault []
 
                 fn =
@@ -1059,6 +1152,7 @@ applyEvidence env ctx name signature supplied normal =
                 |> List.map (\i -> lookupAssoc i solutions)
                 |> sequenceMaybes
                 |> Maybe.map (\args -> List.foldl (\arg fn -> App fn arg) (Global name) (args ++ values))
+                |> Maybe.map (specialize env ctx Nothing)
                 |> Maybe.andThen (checked >> Result.toMaybe)
     in
     if missing <= 0 || K.lookupTheorem name env == Nothing then
@@ -1223,7 +1317,7 @@ implicitArguments env ctx signature args expected =
 
                 resolution k =
                     case ( lookupAssoc k knownAll, signature ) of
-                        ( Nothing, Pi QZero _ (Sort (LType 0)) _ ) ->
+                        ( Nothing, Pi QZero _ (Sort _) _ ) ->
                             if n == 1 && supplied > 0 && List.all isAmbiguousEmpty args then
                                 case List.filterMap identity (List.indexedMap typeVariable ctx.locals) of
                                     [ variable ] ->
@@ -1239,11 +1333,15 @@ implicitArguments env ctx signature args expected =
                             other
 
                 typeVariable i ( _, _, localType ) =
-                    if localType == Sort (LType 0) then
-                        Just (Var i)
+                    case localType of
+                        Sort LProp ->
+                            Nothing
 
-                    else
-                        Nothing
+                        Sort _ ->
+                            Just (Var i)
+
+                        _ ->
+                            Nothing
             in
             List.range 0 (n - 1)
                 |> List.map resolution
@@ -1265,7 +1363,7 @@ implicitArguments env ctx signature args expected =
         -- explicit, even on a partially applied constructor.
         explicit =
             case ( signature, args ) of
-                ( Pi QZero _ (Sort (LType _)) _, arg :: _ ) ->
+                ( Pi QZero _ (Sort _) _, arg :: _ ) ->
                     case unrollSApp arg of
                         ( SVar name, suppliedArgs ) ->
                             let
@@ -1307,6 +1405,9 @@ implicitArguments env ctx signature args expected =
                         ( SSort _, _ ) ->
                             True
 
+                        ( SLevel _, _ ) ->
+                            True
+
                         _ ->
                             False
 
@@ -1316,15 +1417,26 @@ implicitArguments env ctx signature args expected =
         -- A type can itself be data. In "some : Maybe Type", "Just Bool"
         -- supplies the value Bool. A bare "Just Bool" can still denote
         -- the partial function from Bool to Maybe Bool.
+        typeAsValue =
+            case ( signature, expected ) of
+                ( Pi QZero _ (Sort (LSymbolic _)) _, Just (Pi _ _ _ _) ) ->
+                    False
+
+                ( Pi QZero _ (Sort (LSymbolic _)) _, _ ) ->
+                    True
+
+                _ ->
+                    False
+
         higherResult =
             case Maybe.map K.unrollApp expected of
                 Just ( Global family, _ ) ->
-                    Levels.reserved family
+                    Sorts.reserved family
 
                 _ ->
                     False
     in
-    if maxHidden <= 0 || (explicit && not higherResult) then
+    if maxHidden <= 0 || (explicit && not higherResult && not typeAsValue) then
         Nothing
 
     else
@@ -1442,7 +1554,15 @@ elabArguments env ctx fn ty args =
         arg :: rest ->
             case ty of
                 Pi _ _ dom cod ->
-                    elabTermWithExpected env ctx (Just dom) arg
+                    (case dom of
+                        Sort _ ->
+                            -- A type argument determines the universe of a
+                            -- container. Its default level is not a constraint.
+                            elabType env ctx arg
+
+                        _ ->
+                            elabTermWithExpected env ctx (Just dom) arg
+                    )
                         |> Result.andThen
                             (\value ->
                                 elabArguments env ctx (App fn value) (substCore0 value cod) rest
@@ -1835,8 +1955,8 @@ formatHelp ctx term =
         Sort (LType 0) ->
             "Type"
 
-        Sort (LType n) ->
-            "Type " ++ String.fromInt n
+        Sort level ->
+            Sorts.name ctx.levels level
 
         Pi q n dom cod ->
             let
@@ -1869,7 +1989,7 @@ formatHelp ctx term =
             "\\(" ++ n ++ " : " ++ tyStr ++ ") -> " ++ bodyStr
 
         App ((App (App (Global name) _) lhs) as fn) rhs ->
-            if Levels.base name == "Eq" then
+            if Sorts.base name == "Eq" then
                 "(" ++ formatCoreTerm ctx lhs ++ " == " ++ formatCoreTerm ctx rhs ++ ")"
 
             else
@@ -1920,7 +2040,7 @@ peelLeadingTypeImplicits ty =
     let
         go t acc =
             case t of
-                Pi QZero name (Sort (LType _)) cod ->
+                Pi QZero name (Sort _) cod ->
                     go cod (name :: acc)
 
                 _ ->
@@ -2010,7 +2130,7 @@ extractListElemTy : Term -> Maybe Term
 extractListElemTy ty =
     case ty of
         App (Global name) elemTy ->
-            if Levels.base name == "List" then
+            if Sorts.base name == "List" then
                 Just elemTy
 
             else

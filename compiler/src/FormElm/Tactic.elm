@@ -33,7 +33,7 @@ import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
-import FormElm.Levels as Levels
+import FormElm.Sort as Sorts
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
 import Set exposing (Set)
@@ -350,7 +350,7 @@ proveReflexive env ctx normGoal =
                     Elab.instanceName env ctx "Refl" [ eqTy ]
 
                 conversion =
-                    if witness == Levels.key "Refl" [ -1 ] then
+                    if witness == Sorts.key "Refl" [ LProp ] then
                         -- Proof arguments of a proposition are irrelevant.
                         -- Checking Refl still verifies both endpoints.
                         Ok ()
@@ -844,7 +844,7 @@ destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
                             -- Specialize the goal just as a single named case does.
                             -- This also handles dependent fields and erased indices.
                             casesUsing env ctx goalTy hypName False
-                                [ { ctorName = Levels.base ctor.name, binders = binders, tactics = rest } ]
+                                [ { ctorName = Sorts.base ctor.name, binders = binders, tactics = rest } ]
                                 hypIdx
                                 normHypTy
 
@@ -1256,7 +1256,7 @@ alignField env ctx goal source result =
     in
     case goal of
         App (App ((App (Global eq) _) as family) left) right ->
-            if Levels.base eq == "Eq" then
+            if Sorts.base eq == "Eq" then
                 case align left right of
                     Just next ->
                         Just (App (App family next) right)
@@ -1427,7 +1427,7 @@ casesUsing env ctx goalTy varName withIH arms varIdx varTy =
                 Just indDecl ->
                     let
                         validCtorNames =
-                            List.map (.name >> Levels.base) indDecl.ctors
+                            List.map (.name >> Sorts.base) indDecl.ctors
 
                         armNames =
                             List.map .ctorName arms
@@ -1461,7 +1461,7 @@ casesUsing env ctx goalTy varName withIH arms varIdx varTy =
                             buildArm reintroduce current ctor =
                                 let
                                     explicit =
-                                        findArm (Levels.base ctor.name) arms
+                                        findArm (Sorts.base ctor.name) arms
 
                                     selected =
                                         case explicit of
@@ -2256,7 +2256,7 @@ extractEq : Term -> Maybe ( Term, Term, Term )
 extractEq term =
     case term of
         App (App (App (Global name) ty) lhs) rhs ->
-            if Levels.base name == "Eq" then
+            if Sorts.base name == "Eq" then
                 Just ( ty, lhs, rhs )
 
             else

@@ -30,14 +30,101 @@ function quantity(q) {
   return q;
 }
 
+// Closed levels stay numeric. For an open one, entry zero is the
+// constant and entry i+1 is the offset on parameter i. A missing
+// variable is below every possible offset.
+function vector(u) {
+  if (typeof u === "number") {
+    requireThat(Number.isInteger(u) && u >= 0 && u < 1000000, "Invalid universe");
+    return [u];
+  }
+  requireThat(typeof u === "string" && u.includes("."), "Invalid universe");
+  const fields = u.split(".").map(n => {
+    if (n === "_") return -1;
+    requireThat(/^(0|[1-9]\d{0,5})$/.test(n), "Invalid universe offset");
+    return Number(n);
+  });
+  requireThat(fields[0] >= 0 && fields.at(-1) >= 0 && fields.every(n => n <= fields[0]),
+    "Non-canonical universe");
+  return fields;
+}
+
+function canonical(fields) {
+  while (fields.at(-1) === -1) fields.pop();
+  requireThat(fields[0] >= 0 && fields[0] < 1000000, "Invalid universe");
+  return fields.length === 1 ? fields[0] : fields.map(n => n === -1 ? "_" : n).join(".");
+}
+
 function level(u) {
-  requireThat(u === PROP || (Number.isInteger(u) && u >= 0 && u < 1000000), "Invalid universe");
+  if (u !== PROP) vector(u);
   return u;
 }
 
+function raise(u, amount = 1) {
+  if (u === PROP) return 0;
+  return canonical(vector(u).map(n => n < 0 ? n : n + amount));
+}
+
+function imax(a, b) {
+  if (a === PROP || b === PROP) return b;
+  const x = vector(a), y = vector(b);
+  return canonical(Array.from({ length: Math.max(x.length, y.length) },
+    (_, i) => Math.max(x[i] ?? -1, y[i] ?? -1)));
+}
+
+function instantiateLevel(u, values) {
+  if (u === PROP || typeof u === "number") return u;
+  const [floor, ...offsets] = vector(u);
+  return offsets.reduce((result, n, i) => n < 0 ? result : imax(result, raise(values[i], n)), floor);
+}
+
+function parseLevels(digits, allowProp) {
+  return digits.split(",").map(token => {
+    if (allowProp && token === "-1") return PROP;
+    if (token.includes(".")) return level(token);
+    requireThat(/^(0|[1-9]\d{0,5})$/.test(token), "Invalid universe instance " + token);
+    return Number(token);
+  });
+}
+
+function instanceName(member, levels, builtin) {
+  if (levels.every(n => n === 0)) return member;
+  const args = levels.map(n => n === PROP ? "-1" : n).join(",");
+  return builtin ? "$u:" + member + ":" + args : "$p:" + args + ":" + member;
+}
+
+function splitInstance(name) {
+  if (name.startsWith("$p:")) {
+    const end = name.indexOf(":", 3);
+    requireThat(end > 3 && end < name.length - 1, "Malformed polymorphic instance");
+    return [name.slice(end + 1), parseLevels(name.slice(3, end), false), false];
+  }
+  if (name.startsWith("$u:")) {
+    const [, member, digits, ...extra] = name.split(":");
+    requireThat(digits && !extra.length, "Invalid universe instance " + name);
+    return [member, parseLevels(digits, member === "Eq" || member === "Refl"), true];
+  }
+}
+
+// Operate on the raw tree first. Decoding the result gives each instance
+// fresh local binders, independently of the symbols in its template.
+function specializeTerm(t, values) {
+  const visit = x => specializeTerm(x, values);
+  const at = u => instantiateLevel(u, values);
+  if (typeof t === "string") {
+    const instance = splitInstance(t);
+    return instance ? instanceName(instance[0], instance[1].map(at), instance[2]) : t;
+  }
+  if (typeof t === "number") return t;
+  switch (t[0]) {
+    case "sort": return ["sort", at(t[1])];
+    case "rec": return ["rec", visit(t[1]), at(t[2]), t[3].map(visit), visit(t[4]),
+      t[5].map(visit), t[6].map(visit), visit(t[7])];
+    default: return [t[0], ...t.slice(1).map(visit)];
+  }
+}
+
 const sort = u => ["sort", level(u)];
-const height = u => u === PROP ? -1 : u;
-const imax = (a, b) => b === PROP ? PROP : Math.max(height(a), b);
 const application = (fn, arg) => ["app", fn, arg];
 const apply = (fn, args) => args.reduce(application, fn);
 const pi = (args, result) => args.reduceRight((body, { q, type, id }) => ["pi", q, type, id, body], result);
@@ -146,7 +233,9 @@ const largeElimination = new Map([
 ]);
 
 class Checker {
-  constructor(prefix, nested) {
+  constructor(prefix, nested, symbolic) {
+    this.symbolic = symbolic;
+    this.schemes = new Map();
     this.nested = nested;
     this.heads = new WeakMap();
     this.templates = new Map();
@@ -164,32 +253,74 @@ class Checker {
 
   fresh(name, derived = false) {
     requireThat(typeof name === "string" && name.length && !this.globals.has(name) &&
-      (derived || !name.startsWith("$u:")),
+      (derived || (!name.startsWith("$u:") && !name.startsWith("$p:"))),
       "Invalid or duplicate global " + name);
   }
 
-  // Reconstruct the template only from the checked, pinned prelude. No
-  // declaration in a certificate can confer special elimination rights.
+  recordLevel(u, cost = 1) {
+    if (typeof u !== "string" || u === PROP) return u;
+    requireThat(this.symbolic && this.parameters, "Unbound universe parameter");
+    vector(u).slice(1).forEach((n, i) => {
+      if (n >= 0) this.parameters.set(i, Math.max(this.parameters.get(i) ?? 0, n + cost));
+    });
+    return u;
+  }
+
+  // A signature is checked at arbitrary, independent parameters first.
+  // Every used instance is then checked again after simultaneous substitution.
+  instantiate(name, scheme, values) {
+    const { signature, raw, proof, transparent, bounds } = scheme;
+    requireThat(values.length === bounds.length &&
+      values.every((u, i) => vector(u)[0] + bounds[i] < 1000000), "Invalid universe arguments for " + name);
+    const outer = this.references, saved = this.parameters;
+    this.references = new Set();
+    this.parameters = new Map();
+    try {
+      const type = this.term(specializeTerm(signature, values), []);
+      const u = this.sortOf(EMPTY, type);
+      requireThat(!proof || u === PROP, "Instantiated theorem must state a proposition");
+      const body = this.term(specializeTerm(raw, values), []);
+      unrestricted(this.check(EMPTY, body, type, proof));
+      this.globals.set(name, { type, body, transparent });
+    } finally {
+      this.references = outer;
+      this.parameters = saved;
+    }
+  }
+
+  // Reconstruct only the exact template the owner checked. A derived
+  // family gets elimination rights only from the pinned prelude.
   ensure(name) {
-    if (this.globals.has(name) || typeof name !== "string" || !name.startsWith("$u:")) return;
-    const [, member, digits, ...extra] = name.split(":");
+    if (typeof name !== "string") return;
+    const instance = splitInstance(name);
+    if (!instance) return;
+    const [member, levels, builtin] = instance;
+    requireThat(instanceName(member, levels, builtin) === name, "Invalid universe instance " + name);
+    if (!builtin) {
+      const scheme = this.schemes.get(member);
+      requireThat(this.symbolic && scheme && levels.length === scheme.bounds.length,
+        "Unknown or malformed polymorphic instance " + name);
+      levels.forEach((u, i) => this.recordLevel(u, scheme.bounds[i]));
+      if (!this.globals.has(name)) {
+        this.instantiate(name, scheme, levels);
+        this.owners.set(name, member);
+      }
+      return;
+    }
+    levels.forEach(u => this.recordLevel(u));
+    if (this.globals.has(name)) return;
     const template = this.templates.get(member);
-    requireThat(template && digits && !extra.length, "Invalid universe instance " + name);
+    requireThat(template, "Invalid universe instance " + name);
     const [, base, params, indices, result, ctors] = template;
-    const levels = digits.split(",").map(Number);
-    requireThat(levels.length === (base === "Eq" ? 1 : params.length) &&
-      levels.join(",") === digits && levels.some(u => u !== 0) &&
-      levels.every(u => Number.isInteger(u) && ((u >= 0 && u < 1000000) || (base === "Eq" && u === -1))),
-    "Invalid universe instance " + name);
-    const key = id => "$u:" + id + ":" + digits;
+    requireThat(levels.length === (base === "Eq" ? 1 : params.length), "Invalid universe instance " + name);
+    const key = id => instanceName(id, levels, true);
     const family = key(base);
     const rename = t => Array.isArray(t) ? t.map(rename) : t === base ? family : t;
-    const binders = params.map(([q, type], i) =>
-      [q, i < levels.length ? sort(levels[i] === -1 ? PROP : levels[i]) : type]);
+    const binders = params.map(([q, type], i) => [q, i < levels.length ? sort(levels[i]) : type]);
     const constructors = ctors.map(([id, fields, args]) => [key(id), rename(fields), rename(args)]);
     this.fresh(family, true);
     this.owners.set(family, base);
-    this.inductive(["ind", family, binders, indices, result === PROP ? PROP : Math.max(...levels), constructors], true);
+    this.inductive(["ind", family, binders, indices, result === PROP ? PROP : levels.reduce(imax, 0), constructors], true);
     if (base === "Eq") this.equalities.add(family);
     for (const [ctor] of constructors) this.owners.set(ctor, base);
   }
@@ -212,7 +343,7 @@ class Checker {
     switch (tag) {
       case "sort":
         tuple(raw, 2);
-        return sort(raw[1]);
+        return sort(this.recordLevel(raw[1]));
       case "pi":
       case "lam": {
         tuple(raw, 4);
@@ -232,7 +363,7 @@ class Checker {
         this.ensure(raw[1]);
         requireThat(this.families.has(raw[1]), "Missing recursor for " + raw[1]);
         this.references.add(this.owners.get(raw[1]) || raw[1]);
-        return [tag, raw[1], level(raw[2]), list(raw[3]).map(read), read(raw[4]),
+        return [tag, raw[1], level(this.recordLevel(raw[2])), list(raw[3]).map(read), read(raw[4]),
           list(raw[5]).map(read), list(raw[6]).map(read), read(raw[7])];
       default:
         throw new Error("Unsupported proof term " + tag);
@@ -386,7 +517,7 @@ class Checker {
     }
     switch (t[0]) {
       case "sort":
-        return { type: sort(height(t[1]) + 1), usage: none };
+        return { type: sort(raise(t[1])), usage: none };
       case "pi": {
         const domain = this.sortOf(ctx, t[2]);
         const x = binder(t[1], t[2]);
@@ -513,7 +644,7 @@ class Checker {
       const parameters = this.telescope(rawParams, EMPTY);
       const params = parameters.variables;
       const indices = this.telescope(rawIndices, parameters.ctx).variables;
-      groups.set(name, { params, indices, level: level(u), rawCtors: list(rawCtors), ctx: parameters.ctx,
+      groups.set(name, { params, indices, level: level(this.recordLevel(u)), rawCtors: list(rawCtors), ctx: parameters.ctx,
         references: this.references, recursive: false, positive: params.map(() => true) });
     }
     const names = [...groups.keys()];
@@ -538,7 +669,7 @@ class Checker {
         const { ctx, variables: fields } = this.telescope(rawArgs, family.ctx);
         const recursive = [];
         fields.forEach(({ q, type, level: fieldLevel }, position) => {
-          requireThat(u === PROP || height(fieldLevel) <= height(u), "Constructor field exceeds universe");
+          requireThat(u === PROP || imax(fieldLevel, u) === u, "Constructor field exceeds universe");
           if (!occurs(type)) return;
           family.recursive = true;
           requireThat(q !== 1, "Linear recursive field");
@@ -632,7 +763,7 @@ class Checker {
         // Abstract effect families have no inhabitants or elimination rules
         // supplied by the checker. They cannot be used as proof axioms.
         requireThat(decl[3] !== PROP, "Opaque proposition");
-        this.globals.set(name, { type: pi(variables, sort(decl[3])) });
+        this.globals.set(name, { type: pi(variables, sort(this.recordLevel(decl[3]))) });
         break;
       }
       case "theorem":
@@ -640,12 +771,26 @@ class Checker {
         const proof = tag === "theorem";
         tuple(decl, proof ? 4 : 5);
         requireThat(proof || typeof decl[4] === "boolean", "Missing transparency");
+        this.parameters = new Map();
         const type = this.term(decl[2], []);
+        const arity = this.parameters.size;
+        const bounds = Array.from({ length: arity }, (_, i) => i);
+        requireThat(bounds.every(i => this.parameters.has(i)), "Unused universe parameter");
         const u = this.sortOf(EMPTY, type);
         requireThat(!proof || u === PROP, "Theorem must state a proposition");
         const body = this.term(decl[3], []);
         unrestricted(this.check(EMPTY, body, type, proof));
-        this.globals.set(name, { type, body, transparent: !proof && decl[4] });
+        requireThat(arity === this.parameters.size, "Universe variable escapes its signature");
+        const transparent = !proof && decl[4];
+        if (arity === 0) {
+          this.globals.set(name, { type, body, transparent });
+        } else {
+          const scheme = { signature: decl[2], raw: decl[3], proof, transparent,
+            bounds: bounds.map(i => this.parameters.get(i)) };
+          this.instantiate(name, scheme, Array(arity).fill(0));
+          this.schemes.set(name, scheme);
+        }
+        this.parameters = undefined;
         break;
       }
       default:
@@ -1240,7 +1385,7 @@ function checkIntegerRanges(checker, modules, range) {
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
     "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10",
-    "formelm-core-v11"].indexOf(certificate.format);
+    "formelm-core-v11", "formelm-core-v12"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;
@@ -1260,7 +1405,7 @@ function audit(certificate) {
   }
   const prefix = declarations.slice(0, offset);
 
-  const checker = new Checker(instances ? prefix : [], version >= 9);
+  const checker = new Checker(instances ? prefix : [], version >= 9, version >= 12);
   const boundaries = modules.map(m => m.through);
   const seen = new Set();
   for (const module of modules) {

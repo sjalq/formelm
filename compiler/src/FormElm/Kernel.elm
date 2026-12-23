@@ -35,6 +35,7 @@ module FormElm.Kernel exposing
     , lookupDef
     , listTheorems
     , lookupTheorem
+    , levelTemplate
     , listDefs
     , eval
     , whnf
@@ -86,9 +87,10 @@ Soundness invariants enforced here:
 
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
+import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
-import FormElm.Levels as Levels
+import FormElm.Sort as Sorts
 import Set exposing (Set)
 
 
@@ -217,6 +219,7 @@ type VerifiedEnv
         , opaques : Dict String OpaqueDecl
         , ctors : Dict String CtorInfo
         , defs : Dict String DefDecl
+        , bounds : Scheme.Bounds
         , guards : Dict String (List Int)
         , theorems : Dict String Term
         , quotientUsers : Set String
@@ -316,7 +319,7 @@ errorToString err =
             "KernelError: duplicate global '" ++ name ++ "'"
 
         UnknownGlobal name ->
-            case Levels.instance name of
+            case Sorts.instance name of
                 Just requested ->
                     "KernelError: " ++ requested.member ++ " needs a higher universe for its parameters. Each parameter must itself have a sort."
 
@@ -391,23 +394,18 @@ errorToString err =
 -- ====== UNIVERSE ARITHMETIC ======
 
 
-maxUniverseLevel : Int
-maxUniverseLevel =
-    Levels.limit
-
-
 validateLevel : Level -> Result KernelError Level
-validateLevel l =
-    case l of
-        LProp ->
-            Ok LProp
+validateLevel level =
+    if Sorts.valid level then
+        Ok level
 
-        LType n ->
-            if n < 0 || n >= maxUniverseLevel then
+    else
+        case level of
+            LType n ->
                 Err (InvalidUniverseLevel n)
 
-            else
-                Ok l
+            _ ->
+                Err (ExpectedSort "non-canonical or out-of-range symbolic universe")
 
 
 toRuleQty : Quantity -> Rules.Qty
@@ -443,44 +441,14 @@ fromRuleMode m =
             Erased
 
 
-toRuleLevel : Level -> Rules.ULevel Int
-toRuleLevel level =
-    case level of
-        LProp ->
-            Rules.UProp
-
-        LType n ->
-            Rules.UType n
-
-
-fromRuleLevel : Rules.ULevel Int -> Level
-fromRuleLevel level =
-    case level of
-        Rules.UProp ->
-            LProp
-
-        Rules.UType n ->
-            LType n
-
-
 imax : Level -> Level -> Level
-imax u v =
-    Rules.uImaxWith max (toRuleLevel u) (toRuleLevel v) |> fromRuleLevel
+imax =
+    Sorts.product
 
 
 levelSucc : Level -> Level
-levelSucc level =
-    -- sortOfLevel validates the input first. Keep an invalid boundary
-    -- invalid even when called on the largest host integer.
-    let
-        successor n =
-            if n < Levels.limit then
-                n + 1
-
-            else
-                n
-    in
-    Rules.uSuccWith 0 successor (toRuleLevel level) |> fromRuleLevel
+levelSucc =
+    Sorts.successor
 
 
 sortOfLevel : Level -> Result KernelError Level
@@ -489,18 +457,13 @@ sortOfLevel l =
 
 
 levelLeq : Level -> Level -> Bool
-levelLeq a b =
-    Rules.uLeqWith (<=) (toRuleLevel a) (toRuleLevel b)
+levelLeq =
+    Sorts.leq
 
 
 levelToString : Level -> String
-levelToString l =
-    case l of
-        LProp ->
-            "Prop"
-
-        LType n ->
-            "Type " ++ String.fromInt n
+levelToString =
+    Sorts.name []
 
 
 
@@ -512,20 +475,16 @@ specialization through the same formation operation as the prelude.
 The private instance names cannot be introduced by client declarations.
 No additional axiom or rule for equality is introduced here.
 -}
-primitiveInstance : Levels.Instance -> VerifiedEnv -> Maybe VerifiedEnv
+primitiveInstance : Sorts.Instance -> VerifiedEnv -> Maybe VerifiedEnv
 primitiveInstance inst ((VerifiedEnv data) as env) =
     let
         at name =
-            Levels.key name inst.levels
+            Sorts.key name inst.levels
 
         parameter i ( q, name, ty ) =
             case ( ty, listGet i inst.levels ) of
-                ( Sort (LType 0), Just n ) ->
-                    if n == -1 then
-                        ( q, name, Sort LProp )
-
-                    else
-                        ( q, name, Sort (LType n) )
+                ( Sort (LType 0), Just level ) ->
+                    ( q, name, Sort level )
 
                 _ ->
                     ( q, name, ty )
@@ -558,7 +517,7 @@ primitiveInstance inst ((VerifiedEnv data) as env) =
                         LProp
 
                     else
-                        LType (List.foldl max 0 inst.levels)
+                        List.foldl imax (LType 0) inst.levels
 
                 decl =
                     { name = at inst.family
@@ -580,7 +539,7 @@ lookupChecked name ((VerifiedEnv data) as env) =
             Just ind
 
         Nothing ->
-            case Levels.instance name of
+            case Sorts.instance name of
                 Just inst ->
                     if inst.member == inst.family then
                         primitiveInstance inst env |> Maybe.andThen (\(VerifiedEnv local) -> Dict.get name local.inductives)
@@ -625,19 +584,52 @@ lookupCtor name ((VerifiedEnv data) as env) =
             Just ctor
 
         Nothing ->
-            Levels.instance name
+            Sorts.instance name
                 |> Maybe.andThen (\inst -> primitiveInstance inst env)
                 |> Maybe.andThen (\(VerifiedEnv local) -> Dict.get name local.ctors)
 
 
 lookupDef : String -> VerifiedEnv -> Maybe DefDecl
 lookupDef name (VerifiedEnv env) =
-    Dict.get name env.defs
+    case Scheme.resolve env.bounds name of
+        Just ( key, specialize ) ->
+            Dict.get key env.defs
+                |> Maybe.map (\def -> { def | name = name, ty = specialize def.ty, body = specialize def.body })
+
+        Nothing ->
+            Nothing
 
 
 lookupTheorem : String -> VerifiedEnv -> Maybe Term
 lookupTheorem name (VerifiedEnv env) =
-    Dict.get name env.theorems
+    case Scheme.resolve env.bounds name of
+        Just ( key, specialize ) ->
+            Dict.get key env.theorems |> Maybe.map specialize
+
+        Nothing ->
+            Nothing
+
+
+{-| The elaborator needs the abstract signature to infer an instance.
+The checker and evaluator always look up a particular instance.
+-}
+levelTemplate : String -> VerifiedEnv -> Maybe ( Int, Term )
+levelTemplate name (VerifiedEnv env) =
+    case Dict.get name env.bounds of
+        Nothing ->
+            Nothing
+
+        Just costs ->
+            let
+                details ty =
+                    ( List.length costs, ty )
+            in
+            case Dict.get name env.defs of
+                Just def ->
+                    Just (details def.ty)
+
+                Nothing ->
+                    Dict.get name env.theorems |> Maybe.map details
 
 
 listTheorems : VerifiedEnv -> List ( String, Term )
@@ -682,6 +674,7 @@ emptyEnv =
                 , opaques = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
+                , bounds = Dict.empty
                 , guards = Dict.empty
                 , theorems = Dict.empty
                 , quotientUsers = Set.empty
@@ -704,6 +697,7 @@ initEnv =
                     , opaques = Dict.empty
                     , ctors = Dict.empty
                     , defs = Dict.empty
+                    , bounds = Dict.empty
                     , guards = Dict.empty
                     , theorems = Dict.empty
                     , quotientUsers = Set.empty
@@ -2075,7 +2069,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
     else
         case neu of
             NGlobal name ->
-                case Dict.get name envData.defs of
+                case lookupDef name env of
                     Just def ->
                         let
                             unfold budget =
@@ -2159,7 +2153,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                                 VNeutral majorNeu ->
                                     -- Guarded Eq.rec reduction when endpoints x and y are definitionally equal
                                     -- in `ctx`: restores conversion transitivity and subject reduction!
-                                    if Levels.base r.indName == "Eq" then
+                                    if Sorts.base r.indName == "Eq" then
                                         case ( r.params, r.indices, r.minors ) of
                                             ( [ _, xVal ], [ yVal ], [ minorVal ] ) ->
                                                 case convertNoIrrel (f1 - 1) env ctx xVal yVal of
@@ -3433,12 +3427,12 @@ inferSort env ctx term =
 
 inferGlobal : Int -> VerifiedEnv -> String -> Result KernelError ( Value, Int )
 inferGlobal fuel ((VerifiedEnv envData) as env) name =
-    case Dict.get name envData.defs of
+    case lookupDef name env of
         Just def ->
             evalWithFuel fuel env [] def.ty
 
         Nothing ->
-            case Dict.get name envData.theorems of
+            case lookupTheorem name env of
                 Just thmTy ->
                     evalWithFuel fuel env [] thmTy
 
@@ -3833,8 +3827,11 @@ buildMinorType ind ctor =
 
 checkOpaqueType : VerifiedEnv -> OpaqueDecl -> Result KernelError VerifiedEnv
 checkOpaqueType ((VerifiedEnv envData) as env) decl =
-    if Levels.reserved decl.name || hasGlobal decl.name env then
+    if Sorts.reserved decl.name || hasGlobal decl.name env then
         Err (DuplicateGlobal decl.name)
+
+    else if not (Scheme.closed (wrapPis decl.params (Sort decl.resultLevel))) then
+        Err (ExpectedSort "An opaque declaration cannot bind universe variables.")
 
     else
         validateLevel decl.resultLevel
@@ -3879,14 +3876,22 @@ checkInductives : VerifiedEnv -> List IndDecl -> Result KernelError VerifiedEnv
 checkInductives env group =
     let
         reserved decl =
-            Levels.reserved decl.name || List.any (.name >> Levels.reserved) decl.ctors
+            Sorts.reserved decl.name || List.any (.name >> Sorts.reserved) decl.ctors
+
+        closed decl =
+            Scheme.closed (inductiveTypeTerm decl)
+                && List.all (ctorTypeTerm decl >> Scheme.closed) decl.ctors
     in
     case List.filter reserved group of
         decl :: _ ->
             Err (DuplicateGlobal decl.name)
 
         [] ->
-            checkBlock False False env group
+            if List.all closed group then
+                checkBlock False False env group
+
+            else
+                Err (ExpectedSort "A custom inductive declaration cannot bind universe variables.")
 
 
 checkInductiveInternal : Bool -> Bool -> VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
@@ -4308,8 +4313,11 @@ checkRecursiveBlock kind ((VerifiedEnv data) as env) defs =
             result
                 |> Result.andThen
                     (\prior ->
-                        if Levels.reserved def.name || hasGlobal def.name env || Dict.member def.name prior then
+                        if Sorts.reserved def.name || hasGlobal def.name env || Dict.member def.name prior then
                             Err (DuplicateGlobal def.name)
+
+                        else if not (Scheme.closed def.ty && Scheme.closed def.body) then
+                            Err (ExpectedSort "A recursive block cannot bind universe variables.")
 
                         else
                             inferSort env emptyCtx def.ty
@@ -4429,13 +4437,14 @@ terminationView ((VerifiedEnv data) as env) =
 
 checkDef : VerifiedEnv -> DefDecl -> Result KernelError VerifiedEnv
 checkDef ((VerifiedEnv envData) as env) def =
-    if Levels.reserved def.name || hasGlobal def.name env then
+    if Sorts.reserved def.name || hasGlobal def.name env then
         Err (DuplicateGlobal def.name)
 
     else
         checkBody env def.ty def.body
+            |> Result.andThen (\() -> Scheme.declare envData.bounds def.name def.ty def.body |> Result.mapError ExpectedSort)
             |> Result.map
-                (\() ->
+                (\bounds ->
                     let
                         nextQUsers =
                             if termUsesQuotient envData.quotientUsers def.ty || termUsesQuotient envData.quotientUsers def.body then
@@ -4446,7 +4455,8 @@ checkDef ((VerifiedEnv envData) as env) def =
                     in
                     VerifiedEnv
                         { envData
-                            | defs = Dict.insert def.name def envData.defs
+                            | bounds = bounds
+                            , defs = Dict.insert def.name def envData.defs
                             , history = Definition def :: envData.history
                             , quotientUsers = nextQUsers
                         }
@@ -4487,13 +4497,14 @@ checkProposition env ctx name ty proof =
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
-    if Levels.reserved name || hasGlobal name env then
+    if Sorts.reserved name || hasGlobal name env then
         Err (DuplicateGlobal name)
 
     else
         checkProposition env emptyCtx name thmTy proof
+            |> Result.andThen (\() -> Scheme.declare envData.bounds name thmTy proof |> Result.mapError ExpectedSort)
             |> Result.map
-                (\() ->
+                (\bounds ->
                     let
                         nextQUsers =
                             if termUsesQuotient envData.quotientUsers thmTy || termUsesQuotient envData.quotientUsers proof then
@@ -4504,7 +4515,8 @@ checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
                     in
                     VerifiedEnv
                         { envData
-                            | theorems = Dict.insert name thmTy envData.theorems
+                            | bounds = bounds
+                            , theorems = Dict.insert name thmTy envData.theorems
                             , history = Theorem name thmTy proof :: envData.history
                             , quotientUsers = nextQUsers
                         }
@@ -4518,7 +4530,7 @@ termUsesQuotient qUsers term =
             False
 
         Global g ->
-            Set.member g qUsers
+            Set.member (Sorts.base g) qUsers
 
         Sort _ ->
             False

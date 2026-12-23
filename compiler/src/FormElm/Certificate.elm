@@ -15,6 +15,7 @@ import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term
 import FormElm.Names as Names
 import FormElm.Portable as Portable
+import FormElm.Sort as Sorts
 import FormElm.Verify exposing (VerifyReport)
 
 
@@ -52,7 +53,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v11" )
+    [ ( "format", E.string "formelm-core-v12" )
     , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]
@@ -205,6 +206,9 @@ level l =
 
         Term.LType n ->
             E.int n
+
+        Term.LSymbolic _ ->
+            E.string (Sorts.encode l)
 
 
 node : String -> List E.Value -> E.Value

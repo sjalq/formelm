@@ -32,7 +32,7 @@ import FormElm.Characters as Characters
 import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term
-import FormElm.Levels as Levels
+import FormElm.Sort as Sorts
 import FormElm.Machine as Machine
 import FormElm.Surface as S
 import Set exposing (Set)
@@ -50,17 +50,17 @@ valueKey home name =
 
 local : String -> String
 local name =
-    case String.split ":" name of
+    case String.split ":" (Sorts.base name) of
         [ _, _, _, short ] ->
             short
 
         _ ->
-            Levels.base name
+            Sorts.base name
 
 
 display : String -> String
 display name =
-    case String.split ":" name of
+    case String.split ":" (Sorts.base name) of
         [ "formelm/standard", "FormElm.Integer", "type", "Whole" ] ->
             "Int"
 
@@ -77,7 +77,7 @@ display name =
             modName ++ "." ++ short
 
         _ ->
-            Levels.base name
+            Sorts.base name
 
 
 {-| Only an exact, local Peano declaration can implement the primitive.

@@ -18,6 +18,7 @@ equations. Ordinary Elm files bypass this grammar entirely.
 import Dict exposing (Dict)
 import FormElm.Equation as Equation
 import FormElm.Kernel.Term as Term
+import FormElm.LevelSyntax as LevelSyntax
 import FormElm.Levels as Levels
 import FormElm.Literal as Literal
 import FormElm.Portable as Portable
@@ -1811,12 +1812,20 @@ parseApp lineNum toks =
 
 parseAppArgs : Int -> STerm -> List Tok -> Result ParseError ( STerm, List Tok )
 parseAppArgs lineNum fn toks =
-    if canStartAtom toks then
-        parsePostfix lineNum toks
-            |> Result.andThen (\( arg, rest ) -> parseAppArgs lineNum (SApp fn arg) rest)
+    case toks of
+        -- As in Elm, put a compound argument in parentheses. Keep
+        -- Refl Type a as two arguments. Write Refl (Type u) a for
+        -- an explicit level variable.
+        TIdent "Type" :: ((TIdent _ :: _) as rest) ->
+            parseAppArgs lineNum (SApp fn (SSort (Term.LType 0))) rest
 
-    else
-        Ok ( fn, toks )
+        _ ->
+            if canStartAtom toks then
+                parsePostfix lineNum toks
+                    |> Result.andThen (\( arg, rest ) -> parseAppArgs lineNum (SApp fn arg) rest)
+
+            else
+                Ok ( fn, toks )
 
 
 canStartAtom : List Tok -> Bool
@@ -1887,6 +1896,28 @@ parseAtom lineNum toks =
 
         TAddition "-" :: rest ->
             parsePostfix lineNum rest |> Result.map (Tuple.mapFirst SNegate)
+
+        TIdent "Type" :: ((TIdent name :: more) as rest) ->
+            case LevelSyntax.expression (SVar name) of
+                Just expr ->
+                    Ok ( SLevel expr, more )
+
+                Nothing ->
+                    Ok ( SSort (Term.LType 0), rest )
+
+        TIdent "Type" :: ((TLParen :: _) as rest) ->
+            -- A parenthesized argument after bare Type may be an ordinary
+            -- term in the enclosing application. Only consume level syntax.
+            parseAtom lineNum rest
+                |> Result.map
+                    (\( arg, more ) ->
+                        case LevelSyntax.expression arg of
+                            Just expr ->
+                                ( SLevel expr, more )
+
+                            Nothing ->
+                                ( SSort (Term.LType 0), rest )
+                    )
 
         TIdent "Type" :: rest ->
             Ok ( SSort (Term.LType 0), rest )

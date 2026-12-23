@@ -10,6 +10,7 @@ import Compiler.Lexer.Primitives as P
 import Compiler.Parse.Error as E
 import Compiler.Parse.Expression as Expression
 import FormElm.Kernel.Term as Term
+import FormElm.LevelSyntax as LevelSyntax
 import FormElm.Levels as Levels
 import FormElm.Literal as Literal
 import FormElm.Surface as S exposing (STerm(..))
@@ -241,7 +242,16 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                         invalid "Expected a universe level in decimal."
 
                 _ ->
-                    invalid "Expected a universe level in decimal."
+                    go (Src.c1Value first)
+                        |> Result.andThen
+                            (\term ->
+                                case LevelSyntax.expression term of
+                                    Just expr ->
+                                        Ok (SLevel expr)
+
+                                    Nothing ->
+                                        invalid "Expected a universe level such as Type u, Type (u + 1) or Type (max u v)."
+                            )
 
         Src.Call fn first rest ->
             Result.map2 (List.foldl (\arg f -> SApp f arg))

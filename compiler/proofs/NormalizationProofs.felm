@@ -1,0 +1,834 @@
+module NormalizationProofs exposing (..)
+
+import FormElm.CoreRules exposing (Nat(..), ULevel(..), natAdd, natLeq, natMax)
+import FormElm.Integer exposing (Digits(..), Whole(..), increment, noGreater, sum, twiceLessOne)
+import FormElm.Universe exposing (..)
+import IntegerProofs
+    exposing
+        ( before
+        , leadingOne
+        , magnitude
+        , magnitudeBorrow
+        , magnitudeIncrement
+        , magnitudeSum
+        , orderMeaning
+        , rightSucc
+        , rightSum
+        , rightZero
+        )
+import UniverseProofs exposing (natMaxComm, natMaxZeroRight)
+
+
+predecessor : Nat -> Nat
+predecessor n =
+    case n of
+        Zero ->
+            Zero
+
+        Succ k ->
+            k
+
+
+theorem decode : (d : Digits) -> before d == predecessor (magnitude d)
+decode d =
+    by
+        rewrite leadingOne d
+        refl
+
+
+theorem raised : (d : Digits) -> before (increment d) == Succ (before d)
+raised d =
+    by
+        rewrite decode (increment d)
+        rewrite magnitudeIncrement d
+        exact (leadingOne d)
+
+
+theorem comparison :
+    (a : Digits)
+    -> (b : Digits)
+    -> noGreater (Positive a) (Positive b) == natLeq (before a) (before b)
+comparison a b =
+    by
+        rewrite orderMeaning (Positive a) (Positive b)
+        rewrite rightZero (magnitude a)
+        rewrite leadingOne a
+        rewrite leadingOne b
+        refl
+
+
+choose : Bool -> a -> a -> a
+choose test yes no =
+    if test then
+        yes
+
+    else
+        no
+
+
+theorem mapChoice :
+    (f : a -> b)
+    -> (test : Bool)
+    -> (x : a)
+    -> (y : a)
+    -> f (choose test x y) == choose test (f x) (f y)
+mapChoice f test x y =
+    by
+        cases test
+        case True -> refl
+        case False -> refl
+
+
+theorem chooseMax :
+    (a : Nat)
+    -> (b : Nat)
+    -> choose (natLeq a b) b a == natMax a b
+chooseMax a =
+    by
+        induction a
+        case Zero ->
+            intro b
+            refl
+
+        case Succ x ih ->
+            intro b
+            cases b
+            case Zero -> refl
+            case Succ y ->
+                rewrite <- mapChoice Succ (natLeq x y) y x
+                rewrite ih y
+                refl
+
+
+theorem greaterMeaning :
+    (a : Digits)
+    -> (b : Digits)
+    -> before (greater a b) == natMax (before a) (before b)
+greaterMeaning a b =
+    by
+        rewrite comparison a b
+        rewrite mapChoice before (natLeq (before a) (before b)) b a
+        exact (chooseMax (before a) (before b))
+
+
+theorem associate :
+    (a : Nat)
+    -> (b : Nat)
+    -> (c : Nat)
+    -> natMax (natMax a b) c == natMax a (natMax b c)
+associate a =
+    by
+        induction a
+        case Zero ->
+            intro b c
+            refl
+
+        case Succ x ih ->
+            intro b
+            cases b
+            case Zero ->
+                intro c
+                refl
+
+            case Succ y ->
+                intro c
+                cases c
+                case Zero ->
+                    rewrite natMaxZeroRight (Succ (natMax x y))
+                    refl
+
+                case Succ z ->
+                    cong Succ
+                    exact (ih y z)
+
+
+theorem swap :
+    (a : Nat)
+    -> (b : Nat)
+    -> (c : Nat)
+    -> natMax a (natMax b c) == natMax b (natMax a c)
+swap a b c =
+    by
+        rewrite <- associate a b c
+        rewrite natMaxComm a b
+        exact (associate b a c)
+
+
+theorem transpose :
+    (a : Nat)
+    -> (b : Nat)
+    -> (c : Nat)
+    -> (d : Nat)
+    -> natMax (natMax a b) (natMax c d) == natMax (natMax a c) (natMax b d)
+transpose a b c d =
+    by
+        rewrite associate a b (natMax c d)
+        rewrite swap b c d
+        rewrite associate a c (natMax b d)
+        refl
+
+
+theorem distribute :
+    (x : Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> natAdd x (natMax a b) == natMax (natAdd x a) (natAdd x b)
+distribute x a b =
+    by
+        induction x
+        case Zero -> refl
+        case Succ n ih ->
+            cong Succ
+            exact ih
+
+
+theorem offsetMax :
+    (a : Nat)
+    -> (b : Nat)
+    -> (x : Nat)
+    -> natAdd (natMax a b) x == natMax (natAdd a x) (natAdd b x)
+offsetMax a b x =
+    by
+        rewrite rightSum (natMax a b) x
+        rewrite rightSum a x
+        rewrite rightSum b x
+        exact (distribute x a b)
+
+
+-- The expression interpreter is structural. The normal form reader
+-- instead walks the variable slots, starting at variable zero.
+
+
+meaning : (Nat -> Nat) -> Expr Nat -> Nat
+meaning env expr =
+    case expr of
+        Constant n ->
+            before n
+
+        Parameter i ->
+            env i
+
+        Successor e ->
+            Succ (meaning env e)
+
+        Maximum l r ->
+            natMax (meaning env l) (meaning env r)
+
+
+tail : (Nat -> Nat) -> Nat -> Nat
+tail env index =
+    env (Succ index)
+
+
+include : Maybe Digits -> Nat -> Nat -> Nat
+include slot x other =
+    case slot of
+        Nothing ->
+            other
+
+        Just d ->
+            natMax (natAdd (before d) x) other
+
+
+collect : List (Maybe Digits) -> (Nat -> Nat) -> Nat -> Nat
+collect slots env base =
+    case slots of
+        [] ->
+            base
+
+        slot :: rest ->
+            include slot (env Zero) (collect rest (tail env) base)
+
+
+read : (Nat -> Nat) -> Normal -> Nat
+read env level =
+    case level of
+        Form base slots ->
+            collect slots env (before base)
+
+
+theorem readParameter :
+    (i : Nat)
+    -> (env : Nat -> Nat)
+    -> collect (parameter i) env Zero == env i
+readParameter i =
+    by
+        induction i
+        case Zero ->
+            intro env
+            exact (natMaxZeroRight (env Zero))
+
+        case Succ k ih ->
+            intro env
+            exact (ih (tail env))
+
+
+theorem readRaiseSlots :
+    (slots : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (n : Nat)
+    -> collect (raiseSlots slots) env (Succ n) == Succ (collect slots env n)
+readRaiseSlots slots =
+    by
+        induction slots
+        case Nil ->
+            intro env n
+            refl
+
+        case Cons slot rest ih ->
+            intro env n
+            cases slot
+            case Nothing -> exact (ih (tail env) n)
+            case Just d ->
+                rewrite raised d
+                rewrite ih (tail env) n
+                refl
+
+
+theorem readRaise :
+    (env : Nat -> Nat)
+    -> (level : Normal)
+    -> read env (raise level) == Succ (read env level)
+readRaise env level =
+    by
+        cases level
+        case Form base slots ->
+            rewrite raised base
+            exact (readRaiseSlots slots env (before base))
+
+
+theorem joinConstant :
+    (slots : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> collect slots env (natMax a b) == natMax a (collect slots env b)
+joinConstant slots =
+    by
+        induction slots
+        case Nil ->
+            intro env a b
+            refl
+
+        case Cons slot rest ih ->
+            intro env a b
+            cases slot
+            case Nothing -> exact (ih (tail env) a b)
+            case Just d ->
+                rewrite ih (tail env) a b
+                exact (swap (natAdd (before d) (env Zero)) a (collect rest (tail env) b))
+
+
+theorem constantRight :
+    (slots : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> collect slots env (natMax a b) == natMax (collect slots env a) b
+constantRight slots env a b =
+    by
+        rewrite natMaxComm a b
+        rewrite natMaxComm (collect slots env a) b
+        exact (joinConstant slots env b a)
+
+
+theorem readCombine :
+    (i : Maybe Digits)
+    -> (j : Maybe Digits)
+    -> (x : Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> include (combine i j) x (natMax a b) == natMax (include i x a) (include j x b)
+readCombine i j x a b =
+    by
+        cases i
+        case Nothing ->
+            cases j
+            case Nothing -> refl
+            case Just n -> exact (swap (natAdd (before n) x) a b)
+
+        case Just m ->
+            cases j
+            case Nothing ->
+                rewrite associate (natAdd (before m) x) a b
+                refl
+
+            case Just n ->
+                rewrite greaterMeaning m n
+                rewrite offsetMax (before m) (before n) x
+                exact (transpose (natAdd (before m) x) (natAdd (before n) x) a b)
+
+
+theorem readMerge :
+    (xs : List (Maybe Digits))
+    -> (ys : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> collect (merge xs ys) env (natMax a b) == natMax (collect xs env a) (collect ys env b)
+readMerge xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys env a b
+            exact (joinConstant ys env a b)
+
+        case Cons x left ih ->
+            intro ys env a b
+            cases ys
+            case Nil ->
+                exact (constantRight (x :: left) env a b)
+
+            case Cons y right ->
+                rewrite ih right (tail env) a b
+                exact (readCombine x y (env Zero) (collect left (tail env) a) (collect right (tail env) b))
+
+
+theorem readJoin :
+    (env : Nat -> Nat)
+    -> (left : Normal)
+    -> (right : Normal)
+    -> read env (join left right) == natMax (read env left) (read env right)
+readJoin env left right =
+    by
+        cases left
+        case Form a xs ->
+            cases right
+            case Form b ys ->
+                rewrite greaterMeaning a b
+                exact (readMerge xs ys env (before a) (before b))
+
+
+theorem normalization :
+    (env : Nat -> Nat)
+    -> (expr : Expr Nat)
+    -> read env (normalize expr) == meaning env expr
+normalization env expr =
+    by
+        induction expr
+        case Constant n -> refl
+        case Parameter i -> exact (readParameter i env)
+        case Successor inner ih ->
+            rewrite readRaise env (normalize inner)
+            cong Succ
+            exact ih
+
+        case Maximum l r left right ->
+            rewrite readJoin env (normalize l) (normalize r)
+            rewrite left
+            rewrite right
+            refl
+
+
+-- A function returning a proposition stays in Prop, even when it
+-- quantifies over arbitrary types.
+
+
+readSort : (Nat -> Nat) -> ULevel Normal -> ULevel Nat
+readSort env sort =
+    case sort of
+        UProp ->
+            UProp
+
+        UType n ->
+            UType (read env n)
+
+
+nextSort : ULevel Nat -> ULevel Nat
+nextSort sort =
+    case sort of
+        UProp ->
+            UType Zero
+
+        UType n ->
+            UType (Succ n)
+
+
+theorem readSuccessor :
+    (env : Nat -> Nat)
+    -> (sort : ULevel Normal)
+    -> readSort env (successor sort) == nextSort (readSort env sort)
+readSuccessor env sort =
+    by
+        cases sort
+        case UProp -> refl
+        case UType level ->
+            cong UType
+            exact (readRaise env level)
+
+
+productMeaning : ULevel Nat -> ULevel Nat -> ULevel Nat
+productMeaning domain result =
+    case domain of
+        UProp ->
+            result
+
+        UType a ->
+            case result of
+                UProp ->
+                    UProp
+
+                UType b ->
+                    UType (natMax a b)
+
+
+theorem readProduct :
+    (env : Nat -> Nat)
+    -> (domain : ULevel Normal)
+    -> (result : ULevel Normal)
+    -> readSort env (product domain result) == productMeaning (readSort env domain) (readSort env result)
+readProduct env domain result =
+    by
+        cases result
+        case UProp ->
+            cases domain
+            case UProp -> refl
+            case UType a -> refl
+
+        case UType b ->
+            cases domain
+            case UProp -> refl
+            case UType a ->
+                cong UType
+                exact (readJoin env a b)
+
+
+-- Binary arithmetic on offsets, interpreted in ordinary naturals.
+
+
+theorem decreased : (d : Digits) -> before (decrease d) == predecessor (before d)
+decreased d =
+    by
+        cases d
+        case One -> refl
+        case Even n ->
+            rewrite decode (twiceLessOne n)
+            rewrite decode (Even n)
+            rewrite <- magnitudeBorrow n
+            refl
+
+        case Odd n ->
+            exact (decode (Even n))
+
+
+theorem addMeaning :
+    (a : Digits)
+    -> (b : Digits)
+    -> before (add a b) == natAdd (before a) (before b)
+addMeaning a b =
+    by
+        rewrite decreased (sum a b)
+        rewrite decode (sum a b)
+        rewrite magnitudeSum a b
+        rewrite leadingOne a
+        rewrite leadingOne b
+        rewrite rightSucc (before a) (before b)
+        refl
+
+
+theorem addAssociate :
+    (a : Nat)
+    -> (b : Nat)
+    -> (c : Nat)
+    -> natAdd (natAdd a b) c == natAdd a (natAdd b c)
+addAssociate a b c =
+    by
+        induction a
+        case Zero -> refl
+        case Succ n ih ->
+            cong Succ
+            exact ih
+
+
+theorem readOffsets :
+    (slots : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (k : Digits)
+    -> (n : Nat)
+    -> collect (offsetSlots k slots) env (natAdd (before k) n) == natAdd (before k) (collect slots env n)
+readOffsets slots =
+    by
+        induction slots
+        case Nil ->
+            intro env k n
+            refl
+
+        case Cons slot rest ih ->
+            intro env k n
+            cases slot
+            case Nothing -> exact (ih (tail env) k n)
+            case Just d ->
+                rewrite ih (tail env) k n
+                rewrite addMeaning k d
+                rewrite addAssociate (before k) (before d) (env Zero)
+                rewrite distribute (before k) (natAdd (before d) (env Zero)) (collect rest (tail env) n)
+                refl
+
+
+theorem readOffset :
+    (env : Nat -> Nat)
+    -> (k : Digits)
+    -> (level : Normal)
+    -> read env (offset k level) == natAdd (before k) (read env level)
+readOffset env k level =
+    by
+        cases level
+        case Form base slots ->
+            rewrite addMeaning k base
+            exact (readOffsets slots env k (before base))
+
+
+assignment : (Nat -> Nat) -> List Normal -> Nat -> Nat
+assignment env values index =
+    case values of
+        [] ->
+            Zero
+
+        value :: rest ->
+            case index of
+                Zero ->
+                    read env value
+
+                Succ i ->
+                    assignment env rest i
+
+
+theorem readApply :
+    (slots : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (values : List Normal)
+    -> (base : Digits)
+    -> read env (applySlots slots values base) == collect slots (assignment env values) (before base)
+readApply slots =
+    by
+        induction slots
+        case Nil ->
+            intro env values base
+            refl
+
+        case Cons slot rest ih ->
+            intro env values base
+            cases values
+            case Nil ->
+                cases slot
+                case Nothing -> exact (ih env [] base)
+                case Just k ->
+                    rewrite readJoin env (offset k (Form One [])) (applySlots rest [] base)
+                    rewrite readOffset env k (Form One [])
+                    rewrite ih env [] base
+                    refl
+
+            case Cons value more ->
+                cases slot
+                case Nothing -> exact (ih env more base)
+                case Just k ->
+                    rewrite readJoin env (offset k value) (applySlots rest more base)
+                    rewrite readOffset env k value
+                    rewrite ih env more base
+                    refl
+
+
+theorem substitution :
+    (env : Nat -> Nat)
+    -> (values : List Normal)
+    -> (level : Normal)
+    -> read env (substitute values level) == read (assignment env values) level
+substitution env values level =
+    by
+        cases level
+        case Form base slots -> exact (readApply slots env values base)
+
+
+theorem instantiate :
+    (env : Nat -> Nat)
+    -> (values : List Normal)
+    -> (expr : Expr Nat)
+    -> read env (substitute values (normalize expr)) == meaning (assignment env values) expr
+instantiate env values expr =
+    by
+        rewrite substitution env values (normalize expr)
+        exact (normalization (assignment env values) expr)
+
+
+-- The order is sound for all assignments, including those much larger
+-- than every literal in the expression.
+
+
+theorem first :
+    (x : Bool)
+    -> (y : Bool)
+    -> andBool x y == True
+    -> x == True
+first x y =
+    by
+        cases x
+        case False ->
+            intro impossible
+            discriminate impossible
+
+        case True ->
+            intro both
+            refl
+
+
+theorem second :
+    (x : Bool)
+    -> (y : Bool)
+    -> andBool x y == True
+    -> y == True
+second x y =
+    by
+        cases x
+        case False ->
+            intro impossible
+            discriminate impossible
+
+        case True ->
+            intro both
+            exact both
+
+
+theorem absorbed :
+    (a : Digits)
+    -> (b : Digits)
+    -> noGreater (Positive a) (Positive b) == True
+    -> natMax (before a) (before b) == before b
+absorbed a b h =
+    by
+        rewrite <- chooseMax (before a) (before b)
+        rewrite <- comparison a b
+        rewrite h
+        refl
+
+
+theorem includeBound :
+    (i : Maybe Digits)
+    -> (j : Maybe Digits)
+    -> (x : Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> fits i j == True
+    -> natMax a b == b
+    -> natMax (include i x a) (include j x b) == include j x b
+includeBound i j x a b =
+    by
+        cases i
+        case Nothing ->
+            cases j
+            case Nothing ->
+                intro fit same
+                exact same
+
+            case Just n ->
+                intro fit same
+                rewrite swap a (natAdd (before n) x) b
+                rewrite same
+                refl
+
+        case Just m ->
+            cases j
+            case Nothing ->
+                intro impossible same
+                discriminate impossible
+
+            case Just n ->
+                intro fit same
+                rewrite transpose (natAdd (before m) x) a (natAdd (before n) x) b
+                rewrite <- offsetMax (before m) (before n) x
+                rewrite absorbed m n fit
+                rewrite same
+                refl
+
+
+theorem collectBound :
+    (xs : List (Maybe Digits))
+    -> (ys : List (Maybe Digits))
+    -> (env : Nat -> Nat)
+    -> (a : Nat)
+    -> (b : Nat)
+    -> covered xs ys == True
+    -> natMax a b == b
+    -> natMax (collect xs env a) (collect ys env b) == collect ys env b
+collectBound xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys env a b fit same
+            rewrite <- joinConstant ys env a b
+            rewrite same
+            refl
+
+        case Cons i left ih ->
+            intro ys env a b
+            cases ys
+            case Nil ->
+                intro impossible same
+                discriminate impossible
+
+            case Cons j right ->
+                intro fit same
+                let
+                    headFit =
+                        first (fits i j) (covered left right) fit
+
+                    tailFit =
+                        second (fits i j) (covered left right) fit
+
+                    inductive =
+                        ih right (tail env) a b tailFit same
+                in
+                exact (includeBound i j (env Zero) (collect left (tail env) a) (collect right (tail env) b) headFit inductive)
+
+
+theorem order :
+    (env : Nat -> Nat)
+    -> (lower : Normal)
+    -> (upper : Normal)
+    -> leq lower upper == True
+    -> natMax (read env lower) (read env upper) == read env upper
+order env lower upper =
+    by
+        cases lower
+        case Form a xs ->
+            cases upper
+            case Form b ys ->
+                intro h
+                let
+                    base =
+                        first (noGreater (Positive a) (Positive b)) (covered xs ys) h
+
+                    slots =
+                        second (noGreater (Positive a) (Positive b)) (covered xs ys) h
+                in
+                exact (collectBound xs ys env (before a) (before b) slots (absorbed a b base))
+
+
+-- If a compiler interpretation assigns a type to each natural level,
+-- normalization preserves the interpreted type in any universe.
+
+
+interpreted : (at : Nat -> Type u) -> (env : Nat -> Nat) -> Expr Nat -> Type u
+interpreted at env expr =
+    at (read env (normalize expr))
+
+
+theorem interpretedType :
+    (at : Nat -> Type u)
+    -> (env : Nat -> Nat)
+    -> (expr : Expr Nat)
+    -> interpreted at env expr == at (meaning env expr)
+interpretedType at env expr =
+    by
+        cong at
+        exact (normalization env expr)
+
+
+theorem interpretedList :
+    (at : Nat -> Type u)
+    -> (env : Nat -> Nat)
+    -> (expr : Expr Nat)
+    -> List (interpreted at env expr) == List (at (meaning env expr))
+interpretedList at env expr =
+    by
+        cong List
+        exact (interpretedType at env expr)

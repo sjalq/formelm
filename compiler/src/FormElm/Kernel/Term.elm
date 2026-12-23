@@ -20,6 +20,7 @@ with the innermost binder at zero.
 -}
 
 import FormElm.CoreRules as Rules
+import FormElm.Universe as Universe
 
 
 type Quantity
@@ -31,6 +32,7 @@ type Quantity
 type Level
     = LProp
     | LType Int
+    | LSymbolic Universe.Normal
 
 
 type Term

@@ -282,7 +282,10 @@ signature ctx precedence ty =
             let
                 binding =
                     case domain of
-                        Sort (LType _) ->
+                        Sort LProp ->
+                            Erased
+
+                        Sort _ ->
                             Parameter (prefer ctx name (fresh "t" ctx))
 
                         _ ->

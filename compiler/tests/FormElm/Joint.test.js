@@ -165,8 +165,9 @@ nested d x =
 
 test("the actual binding theorem covers every constructor, and its range premise is inhabited", t => {
   const files = { "src/Applied.felm": application };
-  for (const file of ["src/FormElm/CoreRules.elm", "src/FormElm/Kernel/Term.elm",
-    "proofs/IndexProofs.felm", "proofs/BindingProofs.felm"]) {
+  const { sources, suites } = require("../../proofs/obligations.json");
+  for (const name of [...suites["BindingProofs.felm"].sources, "BindingProofs"]) {
+    const file = sources[name]?.file || "proofs/" + name + ".felm";
     files[file.replace(/^proofs\//, "src/")] = fs.readFileSync(path.resolve(__dirname, "../..", file), "utf8");
   }
   const app = project(t, files);

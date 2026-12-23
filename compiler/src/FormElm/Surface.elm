@@ -16,6 +16,7 @@ indexed GADT `type`, dependent definitions, and `by` tactic scripts).
 
 import FormElm.Kernel.Term as Term
 import FormElm.Literal as Literal
+import FormElm.Universe as Universe
 
 
 type alias Module =
@@ -75,6 +76,7 @@ type STerm
     | SNegate STerm
     | SInfix String STerm STerm
     | SSort Term.Level
+    | SLevel (Universe.Expr String)
     | SPi Term.Quantity String STerm STerm
     | SLam Term.Quantity String STerm STerm
     | SFunction (List String) STerm

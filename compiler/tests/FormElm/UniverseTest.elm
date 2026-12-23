@@ -3,8 +3,10 @@ module FormElm.UniverseTest exposing (suite)
 import Expect
 import FormElm.CoreRules as Rules exposing (Nat(..), ULevel(..))
 import FormElm.Kernel as K exposing (KernelError(..), Value(..))
-import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Levels as Levels
+import FormElm.Sort as Sorts
+import FormElm.Universe as Universe exposing (Expr(..), Normal(..))
 import Fuzz
 import Test exposing (Test, describe, fuzz2, test)
 
@@ -72,7 +74,108 @@ suite =
                         , Err (InvalidUniverseLevel 1000000)
                         , Err (InvalidUniverseLevel -1)
                         )
+        , fuzz2 level level "normalizing and instantiating a maximum agrees with direct arithmetic" <|
+            \i j ->
+                let
+                    open =
+                        Universe.normalize
+                            (Maximum (Successor (Parameter Zero)) (Parameter (Succ Zero)))
+
+                    actual =
+                        Maybe.map2 (\a b -> Universe.substitute [ Form a [], Form b [] ] open)
+                            (Sorts.digits i)
+                            (Sorts.digits j)
+                in
+                Expect.equal (Just (LType (max (i + 1) j))) (Maybe.map Sorts.fromNormal actual)
+        , test "a larger constant alone cannot dominate a variable" <|
+            \_ ->
+                let
+                    upper =
+                        K.imax u v
+                in
+                ( K.levelLeq u (LType 999999), K.levelLeq u upper, K.levelLeq upper v )
+                    |> Expect.equal ( False, True, False )
+        , test "both variable positions and the floor have canonical encodings" <|
+            \_ ->
+                ( List.map Sorts.encode [ u, v, K.levelSucc (K.imax u v) ]
+                , List.filterMap Sorts.decode [ "0._", "0.1", "1..1", "00.0", "0.-1", "0.0._", "1000000.1" ]
+                )
+                    |> Expect.equal ( [ "0.0", "0._.0", "1.1.1" ], [] )
+        , test "an abstract sort is strictly below its successor" <|
+            \_ ->
+                K.checkBody K.emptyEnv (Sort u) (Sort u)
+                    |> Expect.err
+        , test "a fresh variable cannot appear only in the body or proof" <|
+            \_ ->
+                let
+                    hidden =
+                        Let "hidden" (Sort (K.levelSucc u)) (Sort u)
+
+                    rejected result =
+                        case result of
+                            Err (ExpectedSort message) ->
+                                String.contains "escapes" message
+
+                            _ ->
+                                False
+                in
+                ( K.checkDef K.emptyEnv
+                    { name = "x", ty = Global "Bool", body = hidden (Global "True"), transparent = True }
+                    |> rejected
+                , K.checkTheorem K.emptyEnv "t" (Global "TrueProp") (hidden (Global "Triv")) |> rejected
+                )
+                    |> Expect.equal ( True, True )
+        , test "an abstract signature cannot skip a level binder" <|
+            \_ ->
+                K.checkDef K.emptyEnv (keepAt v) |> Result.map (always ()) |> Expect.err
+        , test "substitute the same declaration at concrete and abstract levels" <|
+            \_ ->
+                let
+                    apply key ty x =
+                        App (App (Global key) ty) x
+
+                    identity key ty x =
+                        K.checkDef K.emptyEnv (keepAt u)
+                            |> Result.andThen
+                                (\env ->
+                                    K.infer env (apply key ty x)
+                                        |> Result.andThen (\_ -> K.normalizeInCtx 500 env [] (apply key ty x))
+                                )
+                in
+                ( identity "keep" (Global "Bool") (Global "True")
+                , identity "$p:2:keep" (Sort (LType 1)) (Sort (LType 0))
+                , identity "$p:2.2:keep" (Sort (K.levelSucc u)) (Sort u)
+                )
+                    |> Expect.equal ( Ok (Global "True"), Ok (Sort (LType 0)), Ok (Sort u) )
+        , test "reject forged, redundant, wrong-arity and overflowing instances" <|
+            \_ ->
+                let
+                    candidates =
+                        [ "$p:0:keep", "$p:-1:keep", "$p:2:Bool", "$p:1,2:keep", "$p:999999:keep", "$p:1.2:keep" ]
+                in
+                K.checkDef K.emptyEnv (keepAt u)
+                    |> Result.map (\env -> List.filterMap (\key -> K.infer env (Global key) |> Result.toMaybe) candidates)
+                    |> Expect.equal (Ok [])
         ]
+
+
+u : Level
+u =
+    Sorts.fromNormal (Universe.normalize (Parameter Zero))
+
+
+v : Level
+v =
+    Sorts.fromNormal (Universe.normalize (Parameter (Succ Zero)))
+
+
+keepAt : Level -> K.DefDecl
+keepAt l =
+    { name = "keep"
+    , ty = Pi QZero "a" (Sort l) (Pi QOne "x" (Var 0) (Var 1))
+    , body = Lam QZero "a" (Sort l) (Lam QOne "x" (Var 0) (Var 0))
+    , transparent = True
+    }
 
 
 level : Fuzz.Fuzzer Int

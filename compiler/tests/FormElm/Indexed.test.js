@@ -318,7 +318,7 @@ mapIdentity xs =
 test("the shortest Elm signature has the same quantities, branches and derivation", t => {
   assert.deepEqual(checked(t, compact), checked(t, map));
   assert.deepEqual(checked(t, "keep : (1 x : a) -> a\nkeep x = x\n"),
-    checked(t, "keep : (0 a : Type) -> (1 x : a) -> a\nkeep a x = x\n"));
+    checked(t, "keep : (0 a : Type u) -> (1 x : a) -> a\nkeep a x = x\n"));
 });
 
 test("an import gives a qualified family its checked arity", t => {

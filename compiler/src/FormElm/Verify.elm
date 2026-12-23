@@ -843,6 +843,9 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
 
                         S.TheoremDecl { name, ty, proof } ->
                             let
+                                theoremCtx =
+                                    Elab.withLevels ty proofCtx
+
                                 checkStatement ( hidden, t ) =
                                     K.sortInCtx st.env [] t
                                         |> Result.andThen
@@ -855,7 +858,7 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                                             )
                                         |> Result.mapError K.errorToString
                             in
-                            case Elab.elabSignature st.env proofCtx Signature.Theorem ty |> Result.andThen checkStatement of
+                            case Elab.elabSignature st.env theoremCtx Signature.Theorem ty |> Result.andThen checkStatement of
                                 Err e ->
                                     { st | errs = ("theorem " ++ name ++ " type error: " ++ e) :: st.errs }
 
@@ -864,10 +867,10 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                                         proofTermResult =
                                             case proof of
                                                 S.TermProof sProof ->
-                                                    Elab.elabTermWithExpected st.env proofCtx (Just coreTy) (S.SFunction hidden sProof)
+                                                    Elab.elabTermWithExpected st.env theoremCtx (Just coreTy) (S.SFunction hidden sProof)
 
                                                 S.TacticProof tactics ->
-                                                    Tactic.runInCtx st.env proofCtx coreTy (S.TIntro hidden :: tactics)
+                                                    Tactic.runInCtx st.env theoremCtx coreTy (S.TIntro hidden :: tactics)
                                     in
                                     case proofTermResult of
                                         Err e ->
@@ -882,22 +885,12 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                                                     { st | errs = ("theorem " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
 
                         S.DepDefDecl { name, ty, body } ->
-                            case Elab.elabSignature st.env ctx Signature.Function ty of
-                                Err e ->
-                                    { st | errs = ("def " ++ name ++ " type error: " ++ e) :: st.errs }
+                            case Elab.checkDefinition st.env ctx (value name) name ty body of
+                                Ok nextEnv ->
+                                    register name nextEnv st
 
-                                Ok ( hidden, coreTy ) ->
-                                    case Elab.elabDefinition st.env ctx name coreTy (S.SFunction hidden body) of
-                                        Err e ->
-                                            { st | errs = ("def " ++ name ++ " body error: " ++ e) :: st.errs }
-
-                                        Ok coreBody ->
-                                            case K.checkDef st.env { name = value name, ty = coreTy, body = coreBody, transparent = True } of
-                                                Ok nextEnv ->
-                                                    register name nextEnv st
-
-                                                Err kErr ->
-                                                    { st | errs = ("def " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
+                                Err message ->
+                                    { st | errs = ("def " ++ name ++ " " ++ message) :: st.errs }
 
                         _ ->
                             st

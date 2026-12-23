@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Proof foundations, whole-term binding, kernel proofs, erasure and compilation semantics."
+remaining: "Typed binding, kernel soundness, proof foundations, erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -11,8 +11,9 @@ from a companion `.felm` file, and prove properties of the implementation that
 ships. Use this same path to verify the compiler. Keep indexed families, linear
 and erased arguments, dependent definitions, tactics, and ordinary Elm tooling.
 [Prove the prover first](formelm-proof-priorities.md) sets the order of work.
-Start by proving that introducing a binder and substituting it away
-preserves every well-scoped term. The acceptance goal for `checkTheorem`
+The [binding](../compiler/proofs/BindingProofs.felm) and
+[universe](../compiler/proofs/NormalizationProofs.felm) laws now check
+against production code. The acceptance goal for `checkTheorem`
 is a derivation in the original environment and preservation of that
 environment's validity. Record which premises each result establishes.
 
@@ -862,6 +863,58 @@ and machine bounds still need their own soundness proofs.
 All 128 Elm and 312 CLI tests passed. The build checked and independently
 replayed 320 theorems in eleven suites with zero assumptions. Queue and
 Multiverse checked and the last two bootstrap stages matched byte for byte.
+
+### Symbolic universes
+
+[NormalizationProofs](../compiler/proofs/NormalizationProofs.felm) imports
+the [production normalizer](../compiler/src/FormElm/Universe.elm). Its
+structural interpreter assigns a natural number to each variable. An
+independent reader takes the maximum of the constant and the offset of
+each present variable added to its assignment. For every expression and
+assignment, `normalization` proves that the two agree. The binary digits
+encode one plus an offset. The proof uses the arithmetic laws in
+IntegerProofs, including carry, borrow and comparison.
+
+`readSuccessor` and `readProduct` cover the sort operations, including
+impredicative Prop. `instantiate` relates simultaneous substitution to
+changing the assignment, including variables in the arguments themselves.
+`order` proves a successful comparison is valid under every assignment.
+`interpretedType` and `interpretedList` use the result for a family
+`Nat -> Type u`. They exercise a compiler declaration at an arbitrary
+universe, including congruence through the list type constructor.
+
+Signatures bind their own level variables. Checked type parameters may
+be inferred when omitted, subject to constraints from imported Elm code
+and fixed indexed families. For a theorem the proposition determines
+the levels before any proof runs. Concrete levels, constants and
+intermediate successors must fit below 1000000. A declaration records
+the extra room needed by each variable, including earlier declarations
+it uses. This arithmetic, the kernel's scope check, the elaborator's
+inference and the conversion from host integers remain trusted. The
+arithmetic theorems themselves quantify over unbounded naturals.
+
+Version 12 of the [certificate](../compiler/scripts/formelm-replay.js)
+keeps closed levels numeric. A dotted level gives the constant followed
+by variable offsets, with `_` denoting absence. The plain global name
+denotes its all-zero instance. The checker rebuilds the abstract proof
+and separately checks the instances in use by instantiating the raw
+syntax and decoding it with fresh local variables. It rejects missing
+binders, noncanonical levels and ill-typed instances. The indexed and
+mutual declaration checkers still require closed levels for user-defined
+families and recursive blocks. The checked primitive families and their
+constructors and recursors can use abstract levels.
+
+The earlier 320 statements are unchanged. BindingProofs now imports the
+kernel term type with the new symbolic sort case. Tests compare inferred
+and explicit declarations, their certificates and erasures, and execute
+mixed programs. Independent changes to shifting offsets, taking the
+maximum, choosing a parameter, computing a successor or product,
+substitution and a comparison break the corresponding proofs.
+
+The build checked 358 theorems across twelve suites and replayed every
+certificate with zero assumptions. All 136 Elm and 334 CLI tests passed.
+Queue and Multiverse verified, and the final two JavaScript bootstrap
+stages produced identical output.
 
 ## Review decisions
 

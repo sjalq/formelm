@@ -76,3 +76,13 @@ mutation("BindingProofs", "minors = List.map same r.minors", "minors = r.minors"
 
 mutation("BindingProofs", "index <= 9007199254740991 - delta",
   "index < 9007199254740991 - delta", "stepIndex", term);
+
+const universe = "src/FormElm/Universe.elm";
+mutation("NormalizationProofs", "raise (normalize inner)", "normalize inner", "normalization", universe);
+mutation("NormalizationProofs", "join (normalize left) (normalize right)", "normalize left", "normalization", universe);
+mutation("NormalizationProofs", "Nothing :: parameter j", "Just One :: parameter j", "readParameter", universe);
+mutation("NormalizationProofs", "Rules.uSuccWith (Form One []) raise",
+  "Rules.uSuccWith (Form One []) identity", "readSuccessor", universe);
+mutation("NormalizationProofs", "Rules.uImaxWith join", "Rules.uImaxWith (\\a _ -> a)", "readProduct", universe);
+mutation("NormalizationProofs", "            applySlots slots arguments base", "            Form base slots", "substitution", universe);
+mutation("NormalizationProofs", "fits x y && covered xs ys", "covered xs ys", "collectBound", universe);

@@ -454,6 +454,71 @@ A tuple such as `( Bool, True )` can mix levels. Its type is
 `( Type, Bool )`. No level annotations are needed on constructors,
 `==`, `refl`, `rewrite` or `cong`.
 
+## Leave universe levels implicit
+
+A type can itself be a value. Write the same function for an element,
+a type, or a type of types.
+
+```elm
+keep : (1 x : a) -> a
+keep x =
+    x
+
+
+theorem keepValue : (x : a) -> keep x == x
+keepValue x =
+    by refl
+
+
+theorem keepsAType : keep Bool == Bool
+keepsAType =
+    by refl
+
+
+theorem keepsTypes : keep [ Type, Type ] == [ Type, Type ]
+keepsTypes =
+    by refl
+```
+
+The first signature means `keep : (0 a : Type u) -> (1 x : a) -> a`.
+The compiler infers `a` and its level at each use. Neither survives in
+the generated `keep : a -> a`. An imported Elm function can constrain
+a parameter to level zero. FormElm settles the levels in a theorem
+statement before it checks the proof.
+
+Write a level when you need to relate two types. Here `u` and `v` are
+local to the signature. Their names introduce no ordinary arguments.
+
+```elm
+theorem paired :
+    (a : Type u)
+    -> (b : Type v)
+    -> (x : a)
+    -> (y : b)
+    -> keep ( x, y ) == ( x, y )
+paired a b x y =
+    by exact (keepValue ( x, y ))
+
+
+theorem successor :
+    Type ((max u v) + 1) == Type (max (u + 1) (v + 1))
+successor =
+    by refl
+```
+
+The pair lives in `Type (max u v)`. A type in `Type u` can be passed
+to `keep` because `Type u` itself lives in `Type (u + 1)`. A function
+whose result is a proposition stays in `Prop`, regardless of its domain.
+A name that appears only in a body cannot introduce a new level.
+As with any compound argument, use parentheses in an application.
+`Refl Type a` passes two arguments and `Refl (Type u) a` does too.
+
+The [normalization proof](../compiler/proofs/NormalizationProofs.felm)
+covers arbitrary natural assignments. Source literals and concrete
+specializations must fit below 1000000, including the levels needed
+to check them. User-defined indexed families and mutually recursive
+blocks still use fixed levels.
+
 ## Name a step in a proof
 
 A local equation can name a proof you already have. Give it a signature
