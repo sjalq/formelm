@@ -1,12 +1,12 @@
-; FormElm (.felm) Tree-sitter highlights extending Elm
+; FormElm (.felm) highlights: full Elm grammar + FormElm keyword/tactic/proof overrides
 
 [
   (line_comment)
   (block_comment)
 ] @comment
 
-; Elm & FormElm Keywords
-;-----------------------
+; Elm Keywords
+;-------------
 [
   (module)
   (import)
@@ -24,21 +24,6 @@
   "let"
   "in"
 ] @keyword
-
-; FormElm declaration & proof keywords
-((lower_case_identifier) @keyword
-  (#match? @keyword "^(theorem|refine|total|def|by)$"))
-
-; FormElm proof tactics
-((lower_case_identifier) @function.builtin
-  (#match? @function.builtin "^(intro|refl|simp|exact|apply|rewrite|induction|cases|split|left|right|destruct|contradiction|omega|decide|generalize|discriminate|injection|cong)$"))
-
-; FormElm universes, logic & proof builtins
-((upper_case_identifier) @type.builtin
-  (#match? @type.builtin "^(Prop|Type|Empty|TrueProp|Eq|And|Or|Not|LeNat|LtNat|Quot|QuotMk|QuotLift|QuotSound|Nat|Vec|Fin|ScopedTerm|Cmd|Sub|Program|Html)$"))
-
-((upper_case_identifier) @constant.builtin
-  (#match? @constant.builtin "^(Refl|Triv|MkAnd|OrLeft|OrRight|LeRefl|LeSucc|Zero|Succ|VNil|VCons|Left|Right)$"))
 
 ; Punctuation
 ;------------
@@ -59,16 +44,75 @@
   "]"
 ] @punctuation.bracket
 
-; Types & Constructors
-;---------------------
-(upper_case_identifier) @type
-(upper_case_qid (upper_case_identifier) @type)
+; Variables
+;----------
+(lower_case_identifier) @variable
 
-; Literals
-;---------
-(number_constant_expr) @number
-(string_constant_expr) @string
-(char_constant_expr) @string.special
+(value_qid
+  (lower_case_identifier) @variable)
+
+(value_declaration
+  (function_declaration_left
+    (lower_case_identifier) @variable))
+
+(type_annotation
+  (lower_case_identifier) @variable)
+
+(port_annotation
+  (lower_case_identifier) @variable)
+
+(record_base_identifier
+  (lower_case_identifier) @variable)
+
+(lower_pattern
+  (lower_case_identifier) @variable)
+
+(exposed_value
+  (lower_case_identifier) @variable)
+
+(value_qid
+  ((dot)
+    (lower_case_identifier) @variable))
+
+(field_access_expr
+  ((dot)
+    (lower_case_identifier) @variable))
+
+(function_declaration_left
+  (lower_pattern
+    (lower_case_identifier) @variable))
+
+; Functions
+;----------
+(value_declaration
+  functionDeclarationLeft: (function_declaration_left
+    (lower_case_identifier) @function
+    (pattern)))
+
+(value_declaration
+  functionDeclarationLeft: (function_declaration_left
+    (lower_case_identifier) @function
+    pattern: (_)))
+
+(value_declaration
+  functionDeclarationLeft: (function_declaration_left
+    (lower_case_identifier) @function)
+  body: (anonymous_function_expr))
+
+(type_annotation
+  name: (lower_case_identifier) @function
+  typeExpression: (type_expression
+    (arrow)))
+
+(port_annotation
+  name: (lower_case_identifier) @function
+  typeExpression: (type_expression
+    (arrow)))
+
+(function_call_expr
+  target: (value_expr
+    (value_qid
+      (lower_case_identifier) @function)))
 
 ; Operators
 ;----------
@@ -78,20 +122,113 @@
   (colon)
   (arrow)
   (backslash)
+  "::"
 ] @operator
 
-; Variables & Functions
-;----------------------
-(value_declaration
-  functionDeclarationLeft: (function_declaration_left
-    (lower_case_identifier) @function))
+; Modules
+;--------
+(module_declaration
+  (upper_case_qid
+    (upper_case_identifier) @title))
 
-(type_annotation
-  name: (lower_case_identifier) @function)
+(import_clause
+  (upper_case_qid
+    (upper_case_identifier) @title))
 
-(function_call_expr
-  target: (value_expr
-    (value_qid
-      (lower_case_identifier) @function)))
+(as_clause
+  (upper_case_identifier) @title)
 
-(lower_case_identifier) @variable
+(value_expr
+  (value_qid
+    (upper_case_identifier) @title))
+
+; Types
+;------
+(type_declaration
+  (upper_case_identifier) @type)
+
+(type_ref
+  (upper_case_qid
+    (upper_case_identifier) @type))
+
+(type_variable
+  (lower_case_identifier) @type)
+
+(lower_type_name
+  (lower_case_identifier) @type)
+
+(exposed_type
+  (upper_case_identifier) @type)
+
+(type_alias_declaration
+  (upper_case_identifier) @type)
+
+(field_type
+  name: (lower_case_identifier) @property)
+
+(field
+  name: (lower_case_identifier) @property)
+
+(type_declaration
+  (union_variant
+    (upper_case_identifier) @constructor))
+
+(nullary_constructor_argument_pattern
+  (upper_case_qid
+    (upper_case_identifier) @constructor))
+
+(union_pattern
+  (upper_case_qid
+    (upper_case_identifier) @constructor))
+
+(value_expr
+  (upper_case_qid
+    (upper_case_identifier)) @constructor)
+
+; Literals
+;---------
+(number_constant_expr
+  (number_literal) @number)
+
+(upper_case_qid
+  ((upper_case_identifier) @boolean
+    (#any-of? @boolean "True" "False")))
+
+[
+  (open_quote)
+  (close_quote)
+  (open_char)
+  (close_char)
+] @string
+
+(string_constant_expr
+  (string_escape) @string)
+
+(string_constant_expr
+  (regular_string_part) @string)
+
+; =============================================================================
+; FormElm (.felm) Overrides (placed LAST so they win over @variable/@function)
+; =============================================================================
+
+((lower_case_identifier) @keyword
+  (#any-of? @keyword "theorem" "refine" "total" "def" "by"))
+
+((lower_case_identifier) @function.builtin
+  (#any-of? @function.builtin
+    "intro" "refl" "simp" "exact" "apply" "rewrite"
+    "induction" "cases" "split" "left" "right" "destruct"
+    "contradiction" "omega" "decide" "generalize"
+    "discriminate" "injection" "cong"))
+
+((upper_case_identifier) @type.builtin
+  (#any-of? @type.builtin
+    "Prop" "Type" "Empty" "TrueProp" "Eq" "And" "Or" "Not"
+    "LeNat" "LtNat" "Quot" "QuotMk" "QuotLift" "QuotSound"
+    "Nat" "Vec" "Fin" "ScopedTerm" "Cmd" "Sub" "Program" "Html"))
+
+((upper_case_identifier) @constant.builtin
+  (#any-of? @constant.builtin
+    "Refl" "Triv" "MkAnd" "OrLeft" "OrRight" "LeRefl" "LeSucc"
+    "Zero" "Succ" "VNil" "VCons" "FZ" "FS" "STVar" "STLam" "STApp"
+    "Left" "Right"))
