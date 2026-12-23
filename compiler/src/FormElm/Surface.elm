@@ -102,7 +102,7 @@ type Tactic
     | TGeneralize STerm String
     | TDiscriminate String
     | TInjection String (List String)
-    | TSimp
+    | TSimp (List STerm)
     | TCong STerm
     | TSplit (List CaseArm)
     | TLeft

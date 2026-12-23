@@ -12,6 +12,8 @@ module FormElm.Kernel exposing
     , VerifiedEnv
     , KernelError(..)
     , emptyEnv
+    , initEnv
+    , usesQuotient
     , checkInductive
     , checkDef
     , checkTheorem
@@ -23,6 +25,7 @@ module FormElm.Kernel exposing
     , eval
     , whnf
     , convert
+    , convertInCtx
     , infer
     , errorToString
     , imax
@@ -68,6 +71,7 @@ import Set exposing (Set)
 
 type Quantity
     = QZero
+    | QOne
     | QMany
 
 
@@ -85,6 +89,10 @@ type Term
     | App Term Term
     | Let String Term Term Term
     | Rec RecApp
+    | QuotType Term Term
+    | QuotMk Term Term Term
+    | QuotLift Term Term Term Term Term Term
+    | QuotSound Term Term Term Term Term
 
 
 type alias RecApp =
@@ -108,6 +116,8 @@ type Value
     | VLam Quantity String Value Closure
     | VCtor String (List Value)
     | VInd String (List Value)
+    | VQuotType Value Value
+    | VQuotMk Value Value Value
     | VNeutral Neutral
 
 
@@ -127,6 +137,21 @@ type Neutral
         , minors : List Value
         , indices : List Value
         , major : Neutral
+        }
+    | NQuotLift
+        { a : Value
+        , r : Value
+        , b : Value
+        , f : Value
+        , h : Value
+        , q : Neutral
+        }
+    | NQuotSound
+        { a : Value
+        , r : Value
+        , x : Value
+        , y : Value
+        , rxy : Value
         }
 
 
@@ -162,6 +187,7 @@ type alias CheckedInd =
     { decl : IndDecl
     , allowLargeElim : Bool
     , erasedMajor : Bool
+    , isRecursive : Bool
     , paramStrictlyPositive : List Bool
     }
 
@@ -179,7 +205,13 @@ type VerifiedEnv
         , ctors : Dict String CtorInfo
         , defs : Dict String DefDecl
         , theorems : Dict String Term
+        , quotientUsers : Set String
         }
+
+
+usesQuotient : VerifiedEnv -> Bool
+usesQuotient (VerifiedEnv envData) =
+    not (Set.isEmpty envData.quotientUsers)
 
 
 type Mode
@@ -241,6 +273,12 @@ type KernelError
     | TypeMismatch String
     | QuantityMismatch String
     | ErasedVarUsedInComputational String
+    | LinearVarNotUsed String
+    | LinearVarUsedMultipleTimes String
+    | LinearVarPassedToUnrestricted String
+    | LinearUsageMismatchAcrossBranches
+    | LinearCapturedInRecursiveMinor
+    | LinearRecursiveField String String
     | NonPositiveOccurrence String String
     | NonUniformRecursiveParam String String
     | ConstructorUniverseTooLarge String String
@@ -279,6 +317,24 @@ errorToString err =
 
         ErasedVarUsedInComputational name ->
             "KernelError: erased (0-quantity) variable '" ++ name ++ "' used in computational position"
+
+        LinearVarNotUsed name ->
+            "KernelError: linear (1-quantity) variable '" ++ name ++ "' was not consumed"
+
+        LinearVarUsedMultipleTimes name ->
+            "KernelError: linear (1-quantity) variable '" ++ name ++ "' used more than once"
+
+        LinearVarPassedToUnrestricted name ->
+            "KernelError: linear (1-quantity) variable '" ++ name ++ "' passed to unrestricted parameter"
+
+        LinearUsageMismatchAcrossBranches ->
+            "KernelError: linear (1-quantity) variables must be consumed identically across all case branches"
+
+        LinearCapturedInRecursiveMinor ->
+            "KernelError: linear (1-quantity) variables cannot be captured inside a recursive eliminator branch"
+
+        LinearRecursiveField indName ctorName ->
+            "KernelError: recursive field in constructor '" ++ ctorName ++ "' of '" ++ indName ++ "' cannot have linear (1) quantity"
 
         NonPositiveOccurrence indName ctorName ->
             "KernelError: non-strictly-positive occurrence of '" ++ indName ++ "' in constructor '" ++ ctorName ++ "'"
@@ -403,38 +459,46 @@ ONLY `Empty` and `Eq` permit large elimination from `Prop` into `Type`.
 -}
 emptyEnv : VerifiedEnv
 emptyEnv =
-    let
-        base =
+    case initEnv of
+        Ok env ->
+            env
+
+        Err _ ->
             VerifiedEnv
                 { inductives = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
                 , theorems = Dict.empty
+                , quotientUsers = Set.empty
                 }
 
-        addBuiltin allowLarge erasedMajor ind env =
-            case checkInductiveInternal allowLarge erasedMajor env ind of
-                Ok nextEnv ->
-                    nextEnv
 
-                Err _ ->
-                    env
+{-| Strict Result-returning initializer for the builtin verified environment
+(0 axioms). Every builtin inductive, definition, and stdlib theorem is checked
+by the kernel; any failure returns `Err`.
+-}
+initEnv : Result KernelError VerifiedEnv
+initEnv =
+    let
+        base =
+            Ok
+                (VerifiedEnv
+                    { inductives = Dict.empty
+                    , ctors = Dict.empty
+                    , defs = Dict.empty
+                    , theorems = Dict.empty
+                    , quotientUsers = Set.empty
+                    }
+                )
 
-        addBuiltinDef def env =
-            case checkDef env def of
-                Ok nextEnv ->
-                    nextEnv
+        addBuiltin allowLarge erasedMajor ind resEnv =
+            resEnv |> Result.andThen (\env -> checkInductiveInternal allowLarge erasedMajor env ind)
 
-                Err _ ->
-                    env
+        addBuiltinDef def resEnv =
+            resEnv |> Result.andThen (\env -> checkDef env def)
 
-        addBuiltinThm name ty pf env =
-            case checkTheorem env name ty pf of
-                Ok nextEnv ->
-                    nextEnv
-
-                Err _ ->
-                    env
+        addBuiltinThm name ty pf resEnv =
+            resEnv |> Result.andThen (\env -> checkTheorem env name ty pf)
     in
     base
         |> addBuiltin True True
@@ -780,6 +844,332 @@ emptyEnv =
                     )
                 )
             )
+        -- ====== PHASE 3 CHECKED CORE PROOF STDLIB (0 AXIOMS) ======
+        |> addBuiltinThm "notBoolInvolutive"
+            (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (Global "notBool") (App (Global "notBool") (Var 0)))) (Var 0)))
+            (Lam QMany "b" (Global "Bool")
+                (Rec
+                    { indName = "Bool"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (Global "notBool") (App (Global "notBool") (Var 0)))) (Var 0))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                        , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "andBoolTrueRight"
+            (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 0)) (Global "True"))) (Var 0)))
+            (Lam QMany "b" (Global "Bool")
+                (Rec
+                    { indName = "Bool"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 0)) (Global "True"))) (Var 0))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                        , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "andBoolFalseRight"
+            (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 0)) (Global "False"))) (Global "False")))
+            (Lam QMany "b" (Global "Bool")
+                (Rec
+                    { indName = "Bool"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 0)) (Global "False"))) (Global "False"))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                        , App (App (Global "Refl") (Global "Bool")) (Global "False")
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "orBoolFalseRight"
+            (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 0)) (Global "False"))) (Var 0)))
+            (Lam QMany "b" (Global "Bool")
+                (Rec
+                    { indName = "Bool"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 0)) (Global "False"))) (Var 0))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                        , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "orBoolTrueRight"
+            (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 0)) (Global "True"))) (Global "True")))
+            (Lam QMany "b" (Global "Bool")
+                (Rec
+                    { indName = "Bool"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 0)) (Global "True"))) (Global "True"))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Bool")) (Global "True")
+                        , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "andBoolComm"
+            (Pi QMany "a" (Global "Bool") (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 1)) (Var 0))) (App (App (Global "andBool") (Var 0)) (Var 1)))))
+            (Lam QMany "a" (Global "Bool")
+                (Lam QMany "b" (Global "Bool")
+                    (Rec
+                        { indName = "Bool"
+                        , motiveLevel = LProp
+                        , params = []
+                        , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "andBool") (Var 0)) (Var 1))) (App (App (Global "andBool") (Var 1)) (Var 0)))
+                        , minors =
+                            [ Rec
+                                { indName = "Bool"
+                                , motiveLevel = LProp
+                                , params = []
+                                , motive = Lam QMany "y" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (Global "False")) (App (App (Global "andBool") (Var 0)) (Global "False")))
+                                , minors =
+                                    [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                                    , App (App (Global "Refl") (Global "Bool")) (Global "False")
+                                    ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            , Rec
+                                { indName = "Bool"
+                                , motiveLevel = LProp
+                                , params = []
+                                , motive = Lam QMany "y" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (Var 0)) (App (App (Global "andBool") (Var 0)) (Global "True")))
+                                , minors =
+                                    [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                                    , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                                    ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            ]
+                        , indices = []
+                        , major = Var 1
+                        }
+                    )
+                )
+            )
+        |> addBuiltinThm "orBoolComm"
+            (Pi QMany "a" (Global "Bool") (Pi QMany "b" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 1)) (Var 0))) (App (App (Global "orBool") (Var 0)) (Var 1)))))
+            (Lam QMany "a" (Global "Bool")
+                (Lam QMany "b" (Global "Bool")
+                    (Rec
+                        { indName = "Bool"
+                        , motiveLevel = LProp
+                        , params = []
+                        , motive = Lam QMany "x" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (App (App (Global "orBool") (Var 0)) (Var 1))) (App (App (Global "orBool") (Var 1)) (Var 0)))
+                        , minors =
+                            [ Rec
+                                { indName = "Bool"
+                                , motiveLevel = LProp
+                                , params = []
+                                , motive = Lam QMany "y" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (Var 0)) (App (App (Global "orBool") (Var 0)) (Global "False")))
+                                , minors =
+                                    [ App (App (Global "Refl") (Global "Bool")) (Global "False")
+                                    , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                                    ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            , Rec
+                                { indName = "Bool"
+                                , motiveLevel = LProp
+                                , params = []
+                                , motive = Lam QMany "y" (Global "Bool") (App (App (App (Global "Eq") (Global "Bool")) (Global "True")) (App (App (Global "orBool") (Var 0)) (Global "True")))
+                                , minors =
+                                    [ App (App (Global "Refl") (Global "Bool")) (Global "True")
+                                    , App (App (Global "Refl") (Global "Bool")) (Global "True")
+                                    ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            ]
+                        , indices = []
+                        , major = Var 1
+                        }
+                    )
+                )
+            )
+        |> addBuiltinThm "addNatZeroRight"
+            (Pi QMany "n" (Global "Nat") (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 0)) (Global "Zero"))) (Var 0)))
+            (Lam QMany "n" (Global "Nat")
+                (Rec
+                    { indName = "Nat"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "k" (Global "Nat") (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 0)) (Global "Zero"))) (Var 0))
+                    , minors =
+                        [ App (App (Global "Refl") (Global "Nat")) (Global "Zero")
+                        , Lam QMany "k" (Global "Nat")
+                            (Lam QMany "ih" (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 0)) (Global "Zero"))) (Var 0))
+                                (Rec
+                                    { indName = "Eq"
+                                    , motiveLevel = LProp
+                                    , params = [ Global "Nat", App (App (Global "addNat") (Var 1)) (Global "Zero") ]
+                                    , motive =
+                                        Lam QZero "y" (Global "Nat")
+                                            (Lam QZero "_" (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 2)) (Global "Zero"))) (Var 0))
+                                                (App (App (App (Global "Eq") (Global "Nat")) (App (Global "Succ") (App (App (Global "addNat") (Var 3)) (Global "Zero")))) (App (Global "Succ") (Var 1)))
+                                            )
+                                    , minors = [ App (App (Global "Refl") (Global "Nat")) (App (Global "Succ") (App (App (Global "addNat") (Var 1)) (Global "Zero"))) ]
+                                    , indices = [ Var 1 ]
+                                    , major = Var 0
+                                    }
+                                )
+                            )
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "leNatTrans"
+            (Pi QMany "a" (Global "Nat")
+                (Pi QMany "b" (Global "Nat")
+                    (Pi QMany "c" (Global "Nat")
+                        (Pi QMany "hab" (App (App (Global "LeNat") (Var 2)) (Var 1))
+                            (Pi QMany "hbc" (App (App (Global "LeNat") (Var 2)) (Var 1))
+                                (App (App (Global "LeNat") (Var 4)) (Var 2))
+                            )
+                        )
+                    )
+                )
+            )
+            (Lam QMany "a" (Global "Nat")
+                (Lam QMany "b" (Global "Nat")
+                    (Lam QMany "c" (Global "Nat")
+                        (Lam QMany "hab" (App (App (Global "LeNat") (Var 2)) (Var 1))
+                            (Lam QMany "hbc" (App (App (Global "LeNat") (Var 2)) (Var 1))
+                                (Rec
+                                    { indName = "LeNat"
+                                    , motiveLevel = LProp
+                                    , params = [ Var 3 ]
+                                    , motive =
+                                        Lam QMany "k" (Global "Nat")
+                                            (Lam QMany "_" (App (App (Global "LeNat") (Var 4)) (Var 0))
+                                                (App (App (Global "LeNat") (Var 6)) (Var 1))
+                                            )
+                                    , minors =
+                                        [ Var 1
+                                        , Lam QMany "k" (Global "Nat")
+                                            (Lam QMany "hk" (App (App (Global "LeNat") (Var 4)) (Var 0))
+                                                (Lam QMany "ih" (App (App (Global "LeNat") (Var 6)) (Var 1))
+                                                    (App (App (App (Global "LeSucc") (Var 7)) (Var 2)) (Var 0))
+                                                )
+                                            )
+                                        ]
+                                    , indices = [ Var 2 ]
+                                    , major = Var 0
+                                    }
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        |> addBuiltinThm "leNatSuccSucc"
+            (Pi QMany "a" (Global "Nat")
+                (Pi QMany "b" (Global "Nat")
+                    (Pi QMany "h" (App (App (Global "LeNat") (Var 1)) (Var 0))
+                        (App (App (Global "LeNat") (App (Global "Succ") (Var 2))) (App (Global "Succ") (Var 1)))
+                    )
+                )
+            )
+            (Lam QMany "a" (Global "Nat")
+                (Lam QMany "b" (Global "Nat")
+                    (Lam QMany "h" (App (App (Global "LeNat") (Var 1)) (Var 0))
+                        (Rec
+                            { indName = "LeNat"
+                            , motiveLevel = LProp
+                            , params = [ Var 2 ]
+                            , motive =
+                                Lam QMany "k" (Global "Nat")
+                                    (Lam QMany "_" (App (App (Global "LeNat") (Var 3)) (Var 0))
+                                        (App (App (Global "LeNat") (App (Global "Succ") (Var 4))) (App (Global "Succ") (Var 1)))
+                                    )
+                            , minors =
+                                [ App (Global "LeRefl") (App (Global "Succ") (Var 2))
+                                , Lam QMany "k" (Global "Nat")
+                                    (Lam QMany "hk" (App (App (Global "LeNat") (Var 3)) (Var 0))
+                                        (Lam QMany "ih" (App (App (Global "LeNat") (App (Global "Succ") (Var 4))) (App (Global "Succ") (Var 1)))
+                                            (App (App (App (Global "LeSucc") (App (Global "Succ") (Var 5))) (App (Global "Succ") (Var 2))) (Var 0))
+                                        )
+                                    )
+                                ]
+                            , indices = [ Var 1 ]
+                            , major = Var 0
+                            }
+                        )
+                    )
+                )
+            )
+        -- Executable well-founded strong recursion on Nat (0 axioms, pure Nat.rec!)
+        |> addBuiltinDef
+            { name = "eqNatBool"
+            , ty = Pi QMany "a" (Global "Nat") (Pi QMany "b" (Global "Nat") (Global "Bool"))
+            , body =
+                Lam QMany "a" (Global "Nat")
+                    (Rec
+                        { indName = "Nat"
+                        , motiveLevel = LType 0
+                        , params = []
+                        , motive = Lam QMany "_" (Global "Nat") (Pi QMany "b" (Global "Nat") (Global "Bool"))
+                        , minors =
+                            [ Lam QMany "b" (Global "Nat")
+                                (Rec
+                                    { indName = "Nat"
+                                    , motiveLevel = LType 0
+                                    , params = []
+                                    , motive = Lam QMany "_" (Global "Nat") (Global "Bool")
+                                    , minors = [ Global "True", Lam QMany "_" (Global "Nat") (Lam QMany "_" (Global "Bool") (Global "False")) ]
+                                    , indices = []
+                                    , major = Var 0
+                                    }
+                                )
+                            , Lam QMany "_" (Global "Nat")
+                                (Lam QMany "ih" (Pi QMany "b" (Global "Nat") (Global "Bool"))
+                                    (Lam QMany "b" (Global "Nat")
+                                        (Rec
+                                            { indName = "Nat"
+                                            , motiveLevel = LType 0
+                                            , params = []
+                                            , motive = Lam QMany "_" (Global "Nat") (Global "Bool")
+                                            , minors = [ Global "False", Lam QMany "b'" (Global "Nat") (Lam QMany "_" (Global "Bool") (App (Var 3) (Var 1))) ]
+                                            , indices = []
+                                            , major = Var 0
+                                            }
+                                        )
+                                    )
+                                )
+                            ]
+                        , indices = []
+                        , major = Var 0
+                        }
+                    )
+            , transparent = True
+            }
 
 
 
@@ -872,6 +1262,106 @@ evalWithFuel fuel env envVals term =
                                     )
                         )
 
+            QuotType a r ->
+                evalWithFuel (fuel - 1) env envVals a
+                    |> Result.andThen
+                        (\( aVal, f1 ) ->
+                            evalWithFuel f1 env envVals r
+                                |> Result.map (\( rVal, f2 ) -> ( VQuotType aVal rVal, f2 ))
+                        )
+
+            QuotMk a r x ->
+                evalWithFuel (fuel - 1) env envVals a
+                    |> Result.andThen
+                        (\( aVal, f1 ) ->
+                            evalWithFuel f1 env envVals r
+                                |> Result.andThen
+                                    (\( rVal, f2 ) ->
+                                        evalWithFuel f2 env envVals x
+                                            |> Result.map (\( xVal, f3 ) -> ( VQuotMk aVal rVal xVal, f3 ))
+                                    )
+                        )
+
+            QuotLift a r b f h q ->
+                evalWithFuel (fuel - 1) env envVals a
+                    |> Result.andThen
+                        (\( aVal, f1 ) ->
+                            evalWithFuel f1 env envVals r
+                                |> Result.andThen
+                                    (\( rVal, f2 ) ->
+                                        evalWithFuel f2 env envVals b
+                                            |> Result.andThen
+                                                (\( bVal, f3 ) ->
+                                                    evalWithFuel f3 env envVals f
+                                                        |> Result.andThen
+                                                            (\( fVal, f4 ) ->
+                                                                evalWithFuel f4 env envVals h
+                                                                    |> Result.andThen
+                                                                        (\( hVal, f5 ) ->
+                                                                            evalWithFuel f5 env envVals q
+                                                                                |> Result.andThen
+                                                                                    (\( qVal, f6 ) ->
+                                                                                        case qVal of
+                                                                                            VQuotMk _ _ xVal ->
+                                                                                                vApp f6 env fVal xVal
+
+                                                                                            VNeutral qNeu ->
+                                                                                                Ok
+                                                                                                    ( VNeutral
+                                                                                                        (NQuotLift
+                                                                                                            { a = aVal
+                                                                                                            , r = rVal
+                                                                                                            , b = bVal
+                                                                                                            , f = fVal
+                                                                                                            , h = hVal
+                                                                                                            , q = qNeu
+                                                                                                            }
+                                                                                                        )
+                                                                                                    , f6
+                                                                                                    )
+
+                                                                                            _ ->
+                                                                                                Err (TypeMismatch "Quot.lift target is not a Quot value")
+                                                                                    )
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+
+            QuotSound a r x y rxy ->
+                evalWithFuel (fuel - 1) env envVals a
+                    |> Result.andThen
+                        (\( aVal, f1 ) ->
+                            evalWithFuel f1 env envVals r
+                                |> Result.andThen
+                                    (\( rVal, f2 ) ->
+                                        evalWithFuel f2 env envVals x
+                                            |> Result.andThen
+                                                (\( xVal, f3 ) ->
+                                                    evalWithFuel f3 env envVals y
+                                                        |> Result.andThen
+                                                            (\( yVal, f4 ) ->
+                                                                evalWithFuel f4 env envVals rxy
+                                                                    |> Result.map
+                                                                        (\( rxyVal, f5 ) ->
+                                                                            ( VNeutral
+                                                                                (NQuotSound
+                                                                                    { a = aVal
+                                                                                    , r = rVal
+                                                                                    , x = xVal
+                                                                                    , y = yVal
+                                                                                    , rxy = rxyVal
+                                                                                    }
+                                                                                )
+                                                                            , f5
+                                                                            )
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+
 
 evalListWithFuel : Int -> VerifiedEnv -> List Value -> List Term -> Result KernelError ( List Value, Int )
 evalListWithFuel fuel env envVals terms =
@@ -945,20 +1435,25 @@ constructor.
 -}
 whnf : Int -> VerifiedEnv -> Value -> Result KernelError ( Value, Int )
 whnf fuel env val =
+    whnfIn fuel env emptyCtx val
+
+
+whnfIn : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError ( Value, Int )
+whnfIn fuel env ctx val =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
         case val of
             VNeutral neu ->
-                whnfNeutral fuel env neu
+                whnfNeutralIn fuel env ctx neu
 
             _ ->
                 Ok ( val, fuel )
 
 
-whnfNeutral : Int -> VerifiedEnv -> Neutral -> Result KernelError ( Value, Int )
-whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
+whnfNeutralIn : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
+whnfNeutralIn fuel ((VerifiedEnv envData) as env) ctx neu =
     if fuel <= 0 then
         Err OutOfFuel
 
@@ -969,7 +1464,7 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                     Just def ->
                         if def.transparent then
                             evalWithFuel (fuel - 1) env [] def.body
-                                |> Result.andThen (\( v, f1 ) -> whnf f1 env v)
+                                |> Result.andThen (\( v, f1 ) -> whnfIn f1 env ctx v)
 
                         else
                             Ok ( VNeutral neu, fuel )
@@ -978,13 +1473,13 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                         Ok ( VNeutral neu, fuel )
 
             NApp fn arg ->
-                whnfNeutral (fuel - 1) env fn
+                whnfNeutralIn (fuel - 1) env ctx fn
                     |> Result.andThen
                         (\( fnVal, f1 ) ->
                             case fnVal of
                                 VLam _ _ _ cl ->
                                     evalClosure f1 env cl arg
-                                        |> Result.andThen (\( res, f2 ) -> whnf f2 env res)
+                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
 
                                 VInd name args ->
                                     Ok ( VInd name (args ++ [ arg ]), f1 )
@@ -1000,7 +1495,7 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                         )
 
             NRec r ->
-                whnfNeutral (fuel - 1) env r.major
+                whnfNeutralIn (fuel - 1) env ctx r.major
                     |> Result.andThen
                         (\( majorVal, f1 ) ->
                             case majorVal of
@@ -1014,27 +1509,52 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                                         , indices = r.indices
                                         , major = majorVal
                                         }
-                                        |> Result.andThen (\( res, f2 ) -> whnf f2 env res)
+                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
 
                                 VNeutral majorNeu ->
-                                    Ok
-                                        ( VNeutral
-                                            (NRec
-                                                { indName = r.indName
-                                                , motiveLevel = r.motiveLevel
-                                                , params = r.params
-                                                , motive = r.motive
-                                                , minors = r.minors
-                                                , indices = r.indices
-                                                , major = majorNeu
-                                                }
-                                            )
-                                        , f1
-                                        )
+                                    -- Guarded Eq.rec reduction when endpoints x and y are definitionally equal
+                                    -- in `ctx`: restores conversion transitivity and subject reduction!
+                                    if r.indName == "Eq" then
+                                        case ( r.params, r.indices, r.minors ) of
+                                            ( [ _, xVal ], [ yVal ], [ minorVal ] ) ->
+                                                case convertNoIrrel (f1 - 1) env ctx xVal yVal of
+                                                    Ok () ->
+                                                        whnfIn (f1 - 1) env ctx minorVal
+
+                                                    Err OutOfFuel ->
+                                                        Err OutOfFuel
+
+                                                    Err _ ->
+                                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
+
+                                            _ ->
+                                                Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
+
+                                    else
+                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
 
                                 _ ->
                                     Err (InvalidRecursorArity ("major premise of '" ++ r.indName ++ ".rec' is not a constructor or neutral"))
                         )
+
+            NQuotLift ql ->
+                whnfNeutralIn (fuel - 1) env ctx ql.q
+                    |> Result.andThen
+                        (\( qVal, f1 ) ->
+                            case qVal of
+                                VQuotMk _ _ xVal ->
+                                    vApp f1 env ql.f xVal
+                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+
+                                VNeutral qNeu ->
+                                    Ok ( VNeutral (NQuotLift { ql | q = qNeu }), f1 )
+
+                                _ ->
+                                    Err (TypeMismatch "Quot.lift target is not a Quot value")
+                        )
+
+            NQuotSound _ ->
+                Ok ( VNeutral neu, fuel )
 
             NVar _ ->
                 Ok ( VNeutral neu, fuel )
@@ -1199,7 +1719,7 @@ isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
         Err OutOfFuel
 
     else
-        whnf fuel env ty
+        whnfIn fuel env ctx ty
             |> Result.andThen
                 (\( v, f1 ) ->
                     case v of
@@ -1255,6 +1775,30 @@ convert fuel env ctx expectedTy v1 v2 =
                 )
 
 
+convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
+convertInCtx env elabCtx t1 t2 =
+    let
+        buildCtx revEntries ctx =
+            case revEntries of
+                [] ->
+                    Ok ctx
+
+                ( name, q, tyTerm ) :: rest ->
+                    eval env ctx.envVals tyTerm
+                        |> Result.andThen (\tyVal -> buildCtx rest (extendCtx name q tyVal Nothing ctx))
+    in
+    buildCtx (List.reverse elabCtx) emptyCtx
+        |> Result.andThen
+            (\ctx ->
+                eval env ctx.envVals t1
+                    |> Result.andThen
+                        (\v1 ->
+                            eval env ctx.envVals t2
+                                |> Result.andThen (\v2 -> convertNoIrrel defaultFuel env ctx v1 v2)
+                        )
+            )
+
+
 convertNoIrrel : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Result KernelError ()
 convertNoIrrel fuel env ctx v1 v2 =
     if fuel <= 0 then
@@ -1271,18 +1815,18 @@ convertNoIrrel fuel env ctx v1 v2 =
                         Err OutOfFuel
 
                     Err _ ->
-                        whnf (fuel - 1) env v1
+                        whnfIn (fuel - 1) env ctx v1
                             |> Result.andThen
                                 (\( w1, f1 ) ->
-                                    whnf f1 env v2
+                                    whnfIn f1 env ctx v2
                                         |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
                                 )
 
             _ ->
-                whnf (fuel - 1) env v1
+                whnfIn (fuel - 1) env ctx v1
                     |> Result.andThen
                         (\( w1, f1 ) ->
-                            whnf f1 env v2
+                            whnfIn f1 env ctx v2
                                 |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
                         )
 
@@ -1357,6 +1901,15 @@ convertWhnf fuel env ctx w1 w2 =
                 else
                     convertValueListTypedForCtor (fuel - 1) env ctx c1 args1 args2
 
+            ( VQuotType a1 r1, VQuotType a2 r2 ) ->
+                convertNoIrrel (fuel - 1) env ctx a1 a2
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1 r2)
+
+            ( VQuotMk a1 r1 x1, VQuotMk a2 r2 x2 ) ->
+                convertNoIrrel (fuel - 1) env ctx a1 a2
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1 r2)
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx x1 x2)
+
             ( VNeutral n1, VNeutral n2 ) ->
                 convertNeutralFast (fuel - 1) env ctx n1 n2
 
@@ -1365,7 +1918,7 @@ convertWhnf fuel env ctx w1 w2 =
 
 
 convertNeutralFast : Int -> VerifiedEnv -> Ctx -> Neutral -> Neutral -> Result KernelError ()
-convertNeutralFast fuel env ctx n1 n2 =
+convertNeutralFast fuel ((VerifiedEnv envData) as env) ctx n1 n2 =
     if fuel <= 0 then
         Err OutOfFuel
 
@@ -1394,7 +1947,7 @@ convertNeutralFast fuel env ctx n1 n2 =
                                     Err OutOfFuel
 
                                 Ok fnTy ->
-                                    case whnf (fuel - 1) env fnTy of
+                                    case whnfIn (fuel - 1) env ctx fnTy of
                                         Err OutOfFuel ->
                                             Err OutOfFuel
 
@@ -1413,11 +1966,41 @@ convertNeutralFast fuel env ctx n1 n2 =
                     Err (TypeMismatch "recursor head mismatch")
 
                 else
-                    convertNeutralFast (fuel - 1) env ctx r1.major r2.major
+                    let
+                        majorIsProp =
+                            case Dict.get r1.indName envData.inductives of
+                                Just ci ->
+                                    ci.decl.resultLevel == LProp
+
+                                Nothing ->
+                                    False
+
+                        checkMajor =
+                            if majorIsProp then
+                                Ok ()
+
+                            else
+                                convertNeutralFast (fuel - 1) env ctx r1.major r2.major
+                    in
+                    checkMajor
                         |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.params r2.params)
                         |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1.motive r2.motive)
                         |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.minors r2.minors)
                         |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx r1.indices r2.indices)
+
+            ( NQuotLift q1, NQuotLift q2 ) ->
+                -- Compare a, r, b, f, q; skip h (proof-irrelevant respectfulness proof)
+                convertNoIrrel (fuel - 1) env ctx q1.a q2.a
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.r q2.r)
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.b q2.b)
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.f q2.f)
+                    |> Result.andThen (\() -> convertNeutralFast (fuel - 1) env ctx q1.q q2.q)
+
+            ( NQuotSound s1, NQuotSound s2 ) ->
+                convertNoIrrel (fuel - 1) env ctx s1.a s2.a
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.r s2.r)
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.x s2.x)
+                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.y s2.y)
 
             _ ->
                 Err (TypeMismatch "neutral mismatch")
@@ -1473,15 +2056,165 @@ convertValueListTypedForCtor fuel ((VerifiedEnv envData) as env) ctx ctorName ar
 
 
 
--- ====== BIDIRECTIONAL TYPE INFERENCE & QTT RELEVANCE ======
+-- ====== QTT LINEAR USAGE ALGEBRA ======
+
+
+type LinearUsage
+    = ExactUsage (Set Int)
+    | WildUsage (Set Int)
+
+
+emptyUsage : LinearUsage
+emptyUsage =
+    ExactUsage Set.empty
+
+
+usageSet : LinearUsage -> Set Int
+usageSet u =
+    case u of
+        ExactUsage s ->
+            s
+
+        WildUsage s ->
+            s
+
+
+toWild : LinearUsage -> LinearUsage
+toWild u =
+    WildUsage (usageSet u)
+
+
+mustBeEmpty : Ctx -> LinearUsage -> Result KernelError ()
+mustBeEmpty ctx u =
+    let
+        s =
+            usageSet u
+    in
+    if Set.isEmpty s then
+        Ok ()
+
+    else
+        let
+            firstLvl =
+                Set.toList s |> List.head |> Maybe.withDefault 0
+
+            vName =
+                lookupLevelName ctx firstLvl
+        in
+        Err (LinearVarPassedToUnrestricted vName)
+
+
+mergeDisjoint : Ctx -> LinearUsage -> LinearUsage -> Result KernelError LinearUsage
+mergeDisjoint ctx u1 u2 =
+    let
+        s1 =
+            usageSet u1
+
+        s2 =
+            usageSet u2
+
+        inter =
+            Set.intersect s1 s2
+    in
+    if not (Set.isEmpty inter) then
+        let
+            dupLvl =
+                Set.toList inter |> List.head |> Maybe.withDefault 0
+        in
+        Err (LinearVarUsedMultipleTimes (lookupLevelName ctx dupLvl))
+
+    else
+        let
+            unioned =
+                Set.union s1 s2
+        in
+        case ( u1, u2 ) of
+            ( ExactUsage _, ExactUsage _ ) ->
+                Ok (ExactUsage unioned)
+
+            _ ->
+                Ok (WildUsage unioned)
+
+
+dischargeLinearVar : String -> Int -> LinearUsage -> Result KernelError LinearUsage
+dischargeLinearVar name lvl u =
+    case u of
+        ExactUsage s ->
+            if Set.member lvl s then
+                Ok (ExactUsage (Set.remove lvl s))
+
+            else
+                Err (LinearVarNotUsed name)
+
+        WildUsage s ->
+            Ok (WildUsage (Set.remove lvl s))
+
+
+mergeTwoBranches : LinearUsage -> LinearUsage -> Result KernelError LinearUsage
+mergeTwoBranches u1 u2 =
+    case ( u1, u2 ) of
+        ( ExactUsage s1, ExactUsage s2 ) ->
+            if s1 == s2 then
+                Ok (ExactUsage s1)
+
+            else
+                Err LinearUsageMismatchAcrossBranches
+
+        ( WildUsage sW, ExactUsage sE ) ->
+            if Set.isEmpty (Set.diff sW sE) then
+                Ok (ExactUsage sE)
+
+            else
+                Err LinearUsageMismatchAcrossBranches
+
+        ( ExactUsage sE, WildUsage sW ) ->
+            if Set.isEmpty (Set.diff sW sE) then
+                Ok (ExactUsage sE)
+
+            else
+                Err LinearUsageMismatchAcrossBranches
+
+        ( WildUsage s1, WildUsage s2 ) ->
+            Ok (WildUsage (Set.union s1 s2))
+
+
+mergeAllBranches : List LinearUsage -> Result KernelError LinearUsage
+mergeAllBranches usages =
+    case usages of
+        [] ->
+            Ok (WildUsage Set.empty)
+
+        first :: rest ->
+            List.foldl
+                (\u acc -> acc |> Result.andThen (\a -> mergeTwoBranches a u))
+                (Ok first)
+                rest
+
+
+lookupLevelName : Ctx -> Int -> String
+lookupLevelName ctx lvl =
+    let
+        idx =
+            ctx.depth - lvl - 1
+    in
+    case listGet idx ctx.entries of
+        Just entry ->
+            entry.name
+
+        Nothing ->
+            "#" ++ String.fromInt lvl
+
+
+
+-- ====== BIDIRECTIONAL TYPE INFERENCE & QTT RELEVANCE / LINEARITY ======
 
 
 infer : VerifiedEnv -> Term -> Result KernelError Value
 infer env term =
-    inferIn env emptyCtx Computational term
+    inferIn env emptyCtx Computational term |> Result.map Tuple.first
 
 
-inferIn : VerifiedEnv -> Ctx -> Mode -> Term -> Result KernelError Value
+inferIn : VerifiedEnv -> Ctx -> Mode -> Term -> Result KernelError ( Value, LinearUsage )
 inferIn env ctx mode term =
     case term of
         Var idx ->
@@ -1490,26 +2223,38 @@ inferIn env ctx mode term =
                     Err (UnboundVar idx)
 
                 Just entry ->
-                    if mode == Computational && entry.qty == QZero then
-                        Err (ErasedVarUsedInComputational entry.name)
+                    if mode == Erased then
+                        Ok ( entry.ty, emptyUsage )
 
                     else
-                        Ok entry.ty
+                        case entry.qty of
+                            QZero ->
+                                Err (ErasedVarUsedInComputational entry.name)
+
+                            QOne ->
+                                let
+                                    lvl =
+                                        ctx.depth - idx - 1
+                                in
+                                Ok ( entry.ty, ExactUsage (Set.singleton lvl) )
+
+                            QMany ->
+                                Ok ( entry.ty, emptyUsage )
 
         Global name ->
-            inferGlobal env name
+            inferGlobal env name |> Result.map (\ty -> ( ty, emptyUsage ))
 
         Sort l ->
             case l of
                 LProp ->
-                    Ok (VSort (LType 0))
+                    Ok ( VSort (LType 0), emptyUsage )
 
                 LType n ->
                     if n < 0 then
                         Err (InvalidUniverseLevel n)
 
                     else
-                        Ok (VSort (LType (n + 1)))
+                        Ok ( VSort (LType (n + 1)), emptyUsage )
 
         Pi q name dom cod ->
             inferSort env ctx dom
@@ -1523,7 +2268,7 @@ inferIn env ctx mode term =
                                             extendCtx name q domVal Nothing ctx
                                     in
                                     inferSort env nextCtx cod
-                                        |> Result.map (\v -> VSort (imax u v))
+                                        |> Result.map (\v -> ( VSort (imax u v), emptyUsage ))
                                 )
                     )
 
@@ -1535,14 +2280,29 @@ inferIn env ctx mode term =
                             |> Result.andThen
                                 (\tyVal ->
                                     let
+                                        binderLvl =
+                                            ctx.depth
+
                                         nextCtx =
                                             extendCtx name q tyVal Nothing ctx
                                     in
                                     inferIn env nextCtx mode body
                                         |> Result.andThen
-                                            (\bodyTy ->
-                                                quote defaultFuel env nextCtx.depth bodyTy
-                                                    |> Result.map (\quoted -> VPi q name tyVal (Closure ctx.envVals quoted))
+                                            (\( bodyTy, uBody ) ->
+                                                let
+                                                    checkedUsage =
+                                                        if mode == Computational && q == QOne then
+                                                            dischargeLinearVar name binderLvl uBody
+
+                                                        else
+                                                            Ok uBody
+                                                in
+                                                checkedUsage
+                                                    |> Result.andThen
+                                                        (\finalUsage ->
+                                                            quote defaultFuel env nextCtx.depth bodyTy
+                                                                |> Result.map (\quoted -> ( VPi q name tyVal (Closure ctx.envVals quoted), finalUsage ))
+                                                        )
                                             )
                                 )
                     )
@@ -1550,8 +2310,8 @@ inferIn env ctx mode term =
         App fn arg ->
             inferIn env ctx mode fn
                 |> Result.andThen
-                    (\fnTy ->
-                        whnf defaultFuel env fnTy
+                    (\( fnTy, uFn ) ->
+                        whnfIn defaultFuel env ctx fnTy
                             |> Result.andThen
                                 (\( fnTyW, f1 ) ->
                                     case fnTyW of
@@ -1569,12 +2329,32 @@ inferIn env ctx mode term =
                                                         in
                                                         checkIn env ctx argMode arg dom
                                                             |> Result.andThen
-                                                                (\() ->
-                                                                    eval env ctx.envVals arg
+                                                                (\uArg ->
+                                                                    let
+                                                                        mergedUsageRes =
+                                                                            if mode == Erased || argMode == Erased then
+                                                                                Ok uFn
+
+                                                                            else
+                                                                                case q of
+                                                                                    QZero ->
+                                                                                        Ok uFn
+
+                                                                                    QOne ->
+                                                                                        mergeDisjoint ctx uFn uArg
+
+                                                                                    QMany ->
+                                                                                        mustBeEmpty ctx uArg |> Result.map (\() -> uFn)
+                                                                    in
+                                                                    mergedUsageRes
                                                                         |> Result.andThen
-                                                                            (\argVal ->
-                                                                                evalClosure f1 env cod argVal
-                                                                                    |> Result.map Tuple.first
+                                                                            (\totalUsage ->
+                                                                                eval env ctx.envVals arg
+                                                                                    |> Result.andThen
+                                                                                        (\argVal ->
+                                                                                            evalClosure f1 env cod argVal
+                                                                                                |> Result.map (\( resTy, _ ) -> ( resTy, totalUsage ))
+                                                                                        )
                                                                             )
                                                                 )
                                                     )
@@ -1604,15 +2384,38 @@ inferIn env ctx mode term =
                                                 in
                                                 checkIn env ctx valMode val tyVal
                                                     |> Result.andThen
-                                                        (\() ->
+                                                        (\uVal ->
                                                             eval env ctx.envVals val
                                                                 |> Result.andThen
                                                                     (\v ->
                                                                         let
+                                                                            valUsesLinear =
+                                                                                mode == Computational && valMode == Computational && not (Set.isEmpty (usageSet uVal))
+
+                                                                            letQty =
+                                                                                if valUsesLinear then
+                                                                                    QOne
+
+                                                                                else
+                                                                                    QMany
+
+                                                                            binderLvl =
+                                                                                ctx.depth
+
                                                                             nextCtx =
-                                                                                extendCtx name QMany tyVal (Just v) ctx
+                                                                                extendCtx name letQty tyVal (Just v) ctx
                                                                         in
                                                                         inferIn env nextCtx mode body
+                                                                            |> Result.andThen
+                                                                                (\( bodyTy, uBody ) ->
+                                                                                    if valUsesLinear then
+                                                                                        dischargeLinearVar name binderLvl uBody
+                                                                                            |> Result.andThen (\uBodyClean -> mergeDisjoint ctx uVal uBodyClean)
+                                                                                            |> Result.map (\uTot -> ( bodyTy, uTot ))
+
+                                                                                    else
+                                                                                        Ok ( bodyTy, uBody )
+                                                                                )
                                                                     )
                                                         )
                                             )
@@ -1622,8 +2425,199 @@ inferIn env ctx mode term =
         Rec r ->
             inferRec env ctx mode r
 
+        QuotType a r ->
+            checkIn env ctx Erased a (VSort (LType 0))
+                |> Result.andThen
+                    (\_ ->
+                        eval env ctx.envVals a
+                            |> Result.andThen
+                                (\aVal ->
+                                    let
+                                        relExpectedTy =
+                                            VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
+                                    in
+                                    checkIn env ctx Erased r relExpectedTy
+                                        |> Result.map (\_ -> ( VSort (LType 0), emptyUsage ))
+                                )
+                    )
 
-checkIn : VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError ()
+        QuotMk a r x ->
+            checkIn env ctx Erased a (VSort (LType 0))
+                |> Result.andThen
+                    (\_ ->
+                        eval env ctx.envVals a
+                            |> Result.andThen
+                                (\aVal ->
+                                    let
+                                        relExpectedTy =
+                                            VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
+                                    in
+                                    checkIn env ctx Erased r relExpectedTy
+                                        |> Result.andThen
+                                            (\_ ->
+                                                eval env ctx.envVals r
+                                                    |> Result.andThen
+                                                        (\rVal ->
+                                                            checkIn env ctx mode x aVal
+                                                                |> Result.andThen
+                                                                    (\uX ->
+                                                                        let
+                                                                            linCheck =
+                                                                                if mode == Computational then
+                                                                                    mustBeEmpty ctx uX
+
+                                                                                else
+                                                                                    Ok ()
+                                                                        in
+                                                                        linCheck |> Result.map (\() -> ( VQuotType aVal rVal, emptyUsage ))
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+        QuotLift a r b f h q ->
+            checkIn env ctx Erased a (VSort (LType 0))
+                |> Result.andThen
+                    (\_ ->
+                        eval env ctx.envVals a
+                            |> Result.andThen
+                                (\aVal ->
+                                    let
+                                        relExpectedTy =
+                                            VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
+                                    in
+                                    checkIn env ctx Erased r relExpectedTy
+                                        |> Result.andThen
+                                            (\_ ->
+                                                eval env ctx.envVals r
+                                                    |> Result.andThen
+                                                        (\rVal ->
+                                                            checkIn env ctx Erased b (VSort (LType 0))
+                                                                |> Result.andThen
+                                                                    (\_ ->
+                                                                        eval env ctx.envVals b
+                                                                            |> Result.andThen
+                                                                                (\bVal ->
+                                                                                    let
+                                                                                        fExpectedTy =
+                                                                                            VPi QMany "_" aVal (Closure [ bVal ] (Var 1))
+                                                                                    in
+                                                                                    checkIn env ctx mode f fExpectedTy
+                                                                                        |> Result.andThen
+                                                                                            (\uF ->
+                                                                                                let
+                                                                                                    linF =
+                                                                                                        if mode == Computational then
+                                                                                                            mustBeEmpty ctx uF
+
+                                                                                                        else
+                                                                                                            Ok ()
+                                                                                                in
+                                                                                                linF
+                                                                                                    |> Result.andThen
+                                                                                                        (\() ->
+                                                                                                            eval env ctx.envVals f
+                                                                                                                |> Result.andThen
+                                                                                                                    (\fVal ->
+                                                                                                                        -- h : (x : a) -> (y : a) -> r x y -> Eq b (f x) (f y)
+                                                                                                                        -- clEnv = [ fVal, bVal, rVal, aVal ]
+                                                                                                                        -- under x (Var 0): a is Var 4, r is Var 3, b is Var 2, f is Var 1
+                                                                                                                        -- under y (Var 0): x is Var 1, f is Var 2, b is Var 3, r is Var 4, a is Var 5
+                                                                                                                        -- under rxy (Var 0): y is Var 1, x is Var 2, f is Var 3, b is Var 4
+                                                                                                                        let
+                                                                                                                            hExpectedTy =
+                                                                                                                                VPi QMany "x" aVal
+                                                                                                                                    (Closure [ fVal, bVal, rVal, aVal ]
+                                                                                                                                        (Pi QMany "y" (Var 4)
+                                                                                                                                            (Pi QMany "_rxy"
+                                                                                                                                                (App (App (Var 4) (Var 1)) (Var 0))
+                                                                                                                                                (App
+                                                                                                                                                    (App (App (Global "Eq") (Var 4)) (App (Var 3) (Var 2)))
+                                                                                                                                                    (App (Var 3) (Var 1))
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                        in
+                                                                                                                        checkIn env ctx Erased h hExpectedTy
+                                                                                                                            |> Result.andThen
+                                                                                                                                (\_ ->
+                                                                                                                                    checkIn env ctx mode q (VQuotType aVal rVal)
+                                                                                                                                        |> Result.andThen
+                                                                                                                                            (\uQ ->
+                                                                                                                                                let
+                                                                                                                                                    linQ =
+                                                                                                                                                        if mode == Computational then
+                                                                                                                                                            mustBeEmpty ctx uQ
+
+                                                                                                                                                        else
+                                                                                                                                                            Ok ()
+                                                                                                                                                in
+                                                                                                                                                linQ |> Result.map (\() -> ( bVal, emptyUsage ))
+                                                                                                                                            )
+                                                                                                                                )
+                                                                                                                    )
+                                                                                                        )
+                                                                                            )
+                                                                                )
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+        QuotSound a r x y rxy ->
+            checkIn env ctx Erased a (VSort (LType 0))
+                |> Result.andThen
+                    (\_ ->
+                        eval env ctx.envVals a
+                            |> Result.andThen
+                                (\aVal ->
+                                    let
+                                        relExpectedTy =
+                                            VPi QMany "_" aVal (Closure [ aVal ] (Pi QMany "_" (Var 1) (Sort LProp)))
+                                    in
+                                    checkIn env ctx Erased r relExpectedTy
+                                        |> Result.andThen
+                                            (\_ ->
+                                                eval env ctx.envVals r
+                                                    |> Result.andThen
+                                                        (\rVal ->
+                                                            checkIn env ctx Erased x aVal
+                                                                |> Result.andThen
+                                                                    (\_ ->
+                                                                        checkIn env ctx Erased y aVal
+                                                                            |> Result.andThen
+                                                                                (\_ ->
+                                                                                    eval env ctx.envVals x
+                                                                                        |> Result.andThen
+                                                                                            (\xVal ->
+                                                                                                eval env ctx.envVals y
+                                                                                                    |> Result.andThen
+                                                                                                        (\yVal ->
+                                                                                                            vAppMany defaultFuel env rVal [ xVal, yVal ]
+                                                                                                                |> Result.andThen
+                                                                                                                    (\( rxyExpected, _ ) ->
+                                                                                                                        checkIn env ctx Erased rxy rxyExpected
+                                                                                                                            |> Result.map
+                                                                                                                                (\_ ->
+                                                                                                                                    ( VInd "Eq" [ VQuotType aVal rVal, VQuotMk aVal rVal xVal, VQuotMk aVal rVal yVal ]
+                                                                                                                                    , emptyUsage
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                    )
+                                                                                                        )
+                                                                                            )
+                                                                                )
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+
+checkIn : VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
 checkIn env ctx mode term expectedTy =
     isPropType defaultFuel env ctx expectedTy
         |> Result.andThen
@@ -1638,7 +2632,7 @@ checkIn env ctx mode term expectedTy =
                 in
                 case term of
                     Lam q name ty body ->
-                        whnf defaultFuel env expectedTy
+                        whnfIn defaultFuel env ctx expectedTy
                             |> Result.andThen
                                 (\( expW, f1 ) ->
                                     case expW of
@@ -1657,11 +2651,25 @@ checkIn env ctx mode term expectedTy =
                                                                             |> Result.andThen
                                                                                 (\() ->
                                                                                     let
+                                                                                        binderLvl =
+                                                                                            ctx.depth
+
                                                                                         nextCtx =
                                                                                             extendCtx name q dom Nothing ctx
                                                                                     in
                                                                                     evalClosure f1 env cod (VNeutral (NVar ctx.depth))
-                                                                                        |> Result.andThen (\( codVal, _ ) -> checkIn env nextCtx effectiveMode body codVal)
+                                                                                        |> Result.andThen
+                                                                                            (\( codVal, _ ) ->
+                                                                                                checkIn env nextCtx effectiveMode body codVal
+                                                                                                    |> Result.andThen
+                                                                                                        (\uBody ->
+                                                                                                            if effectiveMode == Computational && q == QOne then
+                                                                                                                dischargeLinearVar name binderLvl uBody
+
+                                                                                                            else
+                                                                                                                Ok uBody
+                                                                                                        )
+                                                                                            )
                                                                                 )
                                                                     )
                                                         )
@@ -1672,7 +2680,11 @@ checkIn env ctx mode term expectedTy =
 
                     _ ->
                         inferIn env ctx effectiveMode term
-                            |> Result.andThen (\actualTy -> convertNoIrrel defaultFuel env ctx actualTy expectedTy)
+                            |> Result.andThen
+                                (\( actualTy, uTerm ) ->
+                                    convertNoIrrel defaultFuel env ctx actualTy expectedTy
+                                        |> Result.map (\() -> uTerm)
+                                )
             )
 
 
@@ -1680,8 +2692,8 @@ inferSort : VerifiedEnv -> Ctx -> Term -> Result KernelError Level
 inferSort env ctx term =
     inferIn env ctx Erased term
         |> Result.andThen
-            (\ty ->
-                whnf defaultFuel env ty
+            (\( ty, _ ) ->
+                whnfIn defaultFuel env ctx ty
                     |> Result.andThen
                         (\( tyW, _ ) ->
                             case tyW of
@@ -1761,8 +2773,14 @@ inferNeutral env ctx neu =
         NRec r ->
             vAppMany defaultFuel env r.motive (r.indices ++ [ VNeutral r.major ]) |> Result.map Tuple.first
 
+        NQuotLift ql ->
+            Ok ql.b
 
-inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError Value
+        NQuotSound qs ->
+            Ok (VInd "Eq" [ VQuotType qs.a qs.r, VQuotMk qs.a qs.r qs.x, VQuotMk qs.a qs.r qs.y ])
+
+
+inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError ( Value, LinearUsage )
 inferRec ((VerifiedEnv envData) as env) ctx mode r =
     case Dict.get r.indName envData.inductives of
         Nothing ->
@@ -1801,7 +2819,7 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                                     (\motiveTyVal ->
                                         checkIn env ctx Erased r.motive motiveTyVal
                                             |> Result.andThen
-                                                (\() ->
+                                                (\_ ->
                                                     eval env ctx.envVals r.motive
                                                         |> Result.andThen
                                                             (\motiveVal ->
@@ -1813,9 +2831,9 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                                                                         else
                                                                             mode
                                                                 in
-                                                                checkMinors env ctx minorMode ind paramValsRev motiveVal ind.ctors r.minors
+                                                                checkMinors env ctx minorMode ind paramValsRev motiveVal ind.ctors r.minors []
                                                                     |> Result.andThen
-                                                                        (\() ->
+                                                                        (\minorUsages ->
                                                                             checkTelescope env ctx Erased ind.indices r.indices paramValsRev
                                                                                 |> Result.andThen
                                                                                     (\idxAndParamValsRev ->
@@ -1835,12 +2853,38 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                                                                                         in
                                                                                         checkIn env ctx majorMode r.major majorExpectedTy
                                                                                             |> Result.andThen
-                                                                                                (\() ->
-                                                                                                    eval env ctx.envVals r.major
+                                                                                                (\uMajor ->
+                                                                                                    let
+                                                                                                        totalUsageRes =
+                                                                                                            if mode == Erased || r.motiveLevel == LProp then
+                                                                                                                Ok emptyUsage
+
+                                                                                                            else if List.isEmpty ind.ctors then
+                                                                                                                -- 0-ctor Empty.rec: impossible branch absorbs remaining outer QOne obligations
+                                                                                                                Ok (toWild uMajor)
+
+                                                                                                            else if checkedInd.isRecursive then
+                                                                                                                -- Recursive eliminator: minors may run 0..N times, so they MUST NOT capture outer QOne vars
+                                                                                                                if List.all (\u -> Set.isEmpty (usageSet u)) minorUsages then
+                                                                                                                    Ok uMajor
+
+                                                                                                                else
+                                                                                                                    Err LinearCapturedInRecursiveMinor
+
+                                                                                                            else
+                                                                                                                -- Non-recursive case split: additive branch equality, disjoint from major
+                                                                                                                mergeAllBranches minorUsages
+                                                                                                                    |> Result.andThen (\uBranches -> mergeDisjoint ctx uMajor uBranches)
+                                                                                                    in
+                                                                                                    totalUsageRes
                                                                                                         |> Result.andThen
-                                                                                                            (\majorVal ->
-                                                                                                                vAppMany defaultFuel env motiveVal (indexVals ++ [ majorVal ])
-                                                                                                                    |> Result.map Tuple.first
+                                                                                                            (\totalUsage ->
+                                                                                                                eval env ctx.envVals r.major
+                                                                                                                    |> Result.andThen
+                                                                                                                        (\majorVal ->
+                                                                                                                            vAppMany defaultFuel env motiveVal (indexVals ++ [ majorVal ])
+                                                                                                                                |> Result.map (\( resTy, _ ) -> ( resTy, totalUsage ))
+                                                                                                                        )
                                                                                                             )
                                                                                                 )
                                                                                     )
@@ -1878,7 +2922,7 @@ checkTelescope env ctx mode binders terms envSoFar =
                         in
                         checkIn env ctx tMode t expectedTy
                             |> Result.andThen
-                                (\() ->
+                                (\_ ->
                                     eval env ctx.envVals t
                                         |> Result.andThen (\v -> checkTelescope env ctx mode restB restT (v :: envSoFar))
                                 )
@@ -1930,11 +2974,12 @@ checkMinors :
     -> Value
     -> List CtorDecl
     -> List Term
-    -> Result KernelError ()
-checkMinors env ctx mode ind paramValsRev motiveVal ctors minors =
+    -> List LinearUsage
+    -> Result KernelError (List LinearUsage)
+checkMinors env ctx mode ind paramValsRev motiveVal ctors minors acc =
     case ( ctors, minors ) of
         ( [], [] ) ->
-            Ok ()
+            Ok (List.reverse acc)
 
         ( ctor :: restC, minor :: restM ) ->
             let
@@ -1945,7 +2990,7 @@ checkMinors env ctx mode ind paramValsRev motiveVal ctors minors =
                 |> Result.andThen
                     (\minorTyVal ->
                         checkIn env ctx mode minor minorTyVal
-                            |> Result.andThen (\() -> checkMinors env ctx mode ind paramValsRev motiveVal restC restM)
+                            |> Result.andThen (\uMinor -> checkMinors env ctx mode ind paramValsRev motiveVal restC restM (uMinor :: acc))
                     )
 
         _ ->
@@ -2052,10 +3097,16 @@ checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) dec
             |> Result.andThen
                 (\( ctxAfterParams, _ ) ->
                     let
+                        isRecInd =
+                            List.any
+                                (\c -> List.any (\( _, _, argTy ) -> occursFreeGlobal decl.name argTy) c.args)
+                                decl.ctors
+
                         provisionalInd =
                             { decl = decl
                             , allowLargeElim = allowLarge
                             , erasedMajor = erasedMajor
+                            , isRecursive = isRecInd
                             , paramStrictlyPositive = List.map (\_ -> True) decl.params
                             }
 
@@ -2154,6 +3205,9 @@ checkOneCtor env ctxParams decl ctor =
                             (\argLevel ->
                                 if decl.resultLevel /= LProp && not (levelLeq argLevel decl.resultLevel) then
                                     Err (ConstructorUniverseTooLarge decl.name ctor.name)
+
+                                else if q == QOne && occursFreeGlobal decl.name argTy then
+                                    Err (LinearRecursiveField decl.name ctor.name)
 
                                 else
                                     case checkStrictPositivityAndUniformity env decl.name numParams numIndices argIdx argTy of
@@ -2392,8 +3446,20 @@ checkDef ((VerifiedEnv envData) as env) def =
                             (\tyVal ->
                                 checkIn env emptyCtx Computational def.body tyVal
                                     |> Result.map
-                                        (\() ->
-                                            VerifiedEnv { envData | defs = Dict.insert def.name def envData.defs }
+                                        (\_ ->
+                                            let
+                                                nextQUsers =
+                                                    if termUsesQuotient envData.quotientUsers def.ty || termUsesQuotient envData.quotientUsers def.body then
+                                                        Set.insert def.name envData.quotientUsers
+
+                                                    else
+                                                        envData.quotientUsers
+                                            in
+                                            VerifiedEnv
+                                                { envData
+                                                    | defs = Dict.insert def.name def envData.defs
+                                                    , quotientUsers = nextQUsers
+                                                }
                                         )
                             )
                 )
@@ -2417,11 +3483,72 @@ checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
                                 (\tyVal ->
                                     checkIn env emptyCtx Erased proof tyVal
                                         |> Result.map
-                                            (\() ->
-                                                VerifiedEnv { envData | theorems = Dict.insert name thmTy envData.theorems }
+                                            (\_ ->
+                                                let
+                                                    nextQUsers =
+                                                        if termUsesQuotient envData.quotientUsers thmTy || termUsesQuotient envData.quotientUsers proof then
+                                                            Set.insert name envData.quotientUsers
+
+                                                        else
+                                                            envData.quotientUsers
+                                                in
+                                                VerifiedEnv
+                                                    { envData
+                                                        | theorems = Dict.insert name thmTy envData.theorems
+                                                        , quotientUsers = nextQUsers
+                                                    }
                                             )
                                 )
                 )
+
+
+termUsesQuotient : Set String -> Term -> Bool
+termUsesQuotient qUsers term =
+    case term of
+        Var _ ->
+            False
+
+        Global g ->
+            Set.member g qUsers
+
+        Sort _ ->
+            False
+
+        Pi _ _ dom cod ->
+            termUsesQuotient qUsers dom || termUsesQuotient qUsers cod
+
+        Lam _ _ ty body ->
+            termUsesQuotient qUsers ty || termUsesQuotient qUsers body
+
+        App f a ->
+            termUsesQuotient qUsers f || termUsesQuotient qUsers a
+
+        Let _ ty val body ->
+            termUsesQuotient qUsers ty || termUsesQuotient qUsers val || termUsesQuotient qUsers body
+
+        Rec r ->
+            List.any (termUsesQuotient qUsers) r.params
+                || termUsesQuotient qUsers r.motive
+                || List.any (termUsesQuotient qUsers) r.minors
+                || List.any (termUsesQuotient qUsers) r.indices
+                || termUsesQuotient qUsers r.major
+
+        QuotType a r ->
+            termUsesQuotient qUsers a || termUsesQuotient qUsers r
+
+        QuotMk a r x ->
+            termUsesQuotient qUsers a || termUsesQuotient qUsers r || termUsesQuotient qUsers x
+
+        QuotLift a r b f h q ->
+            termUsesQuotient qUsers a
+                || termUsesQuotient qUsers r
+                || termUsesQuotient qUsers b
+                || termUsesQuotient qUsers f
+                || termUsesQuotient qUsers h
+                || termUsesQuotient qUsers q
+
+        QuotSound _ _ _ _ _ ->
+            True
 
 
 
@@ -2469,6 +3596,17 @@ quote fuel env depth val =
             VCtor name args ->
                 quoteList (fuel - 1) env depth args
                     |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+
+            VQuotType a r ->
+                Result.map2 QuotType
+                    (quote (fuel - 1) env depth a)
+                    (quote (fuel - 1) env depth r)
+
+            VQuotMk a r x ->
+                Result.map3 QuotMk
+                    (quote (fuel - 1) env depth a)
+                    (quote (fuel - 1) env depth r)
+                    (quote (fuel - 1) env depth x)
 
             VNeutral neu ->
                 quoteNeutral (fuel - 1) env depth neu
@@ -2533,6 +3671,50 @@ quoteNeutral fuel env depth neu =
                                                                                 , major = qMajor
                                                                                 }
                                                                         )
+                                                            )
+                                                )
+                                    )
+                        )
+
+            NQuotLift ql ->
+                quote (fuel - 1) env depth ql.a
+                    |> Result.andThen
+                        (\qa ->
+                            quote (fuel - 1) env depth ql.r
+                                |> Result.andThen
+                                    (\qr ->
+                                        quote (fuel - 1) env depth ql.b
+                                            |> Result.andThen
+                                                (\qb ->
+                                                    quote (fuel - 1) env depth ql.f
+                                                        |> Result.andThen
+                                                            (\qf ->
+                                                                quote (fuel - 1) env depth ql.h
+                                                                    |> Result.andThen
+                                                                        (\qh ->
+                                                                            quoteNeutral (fuel - 1) env depth ql.q
+                                                                                |> Result.map (\qq -> QuotLift qa qr qb qf qh qq)
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+
+            NQuotSound qs ->
+                quote (fuel - 1) env depth qs.a
+                    |> Result.andThen
+                        (\qa ->
+                            quote (fuel - 1) env depth qs.r
+                                |> Result.andThen
+                                    (\qr ->
+                                        quote (fuel - 1) env depth qs.x
+                                            |> Result.andThen
+                                                (\qx ->
+                                                    quote (fuel - 1) env depth qs.y
+                                                        |> Result.andThen
+                                                            (\qy ->
+                                                                quote (fuel - 1) env depth qs.rxy
+                                                                    |> Result.map (\qrxy -> QuotSound qa qr qx qy qrxy)
                                                             )
                                                 )
                                     )
@@ -2611,6 +3793,29 @@ shiftAbove cutoff delta term =
                     , major = shiftAbove cutoff delta r.major
                     }
 
+            QuotType a r ->
+                QuotType (shiftAbove cutoff delta a) (shiftAbove cutoff delta r)
+
+            QuotMk a r x ->
+                QuotMk (shiftAbove cutoff delta a) (shiftAbove cutoff delta r) (shiftAbove cutoff delta x)
+
+            QuotLift a r b f h q ->
+                QuotLift
+                    (shiftAbove cutoff delta a)
+                    (shiftAbove cutoff delta r)
+                    (shiftAbove cutoff delta b)
+                    (shiftAbove cutoff delta f)
+                    (shiftAbove cutoff delta h)
+                    (shiftAbove cutoff delta q)
+
+            QuotSound a r x y rxy ->
+                QuotSound
+                    (shiftAbove cutoff delta a)
+                    (shiftAbove cutoff delta r)
+                    (shiftAbove cutoff delta x)
+                    (shiftAbove cutoff delta y)
+                    (shiftAbove cutoff delta rxy)
+
 
 occursFreeGlobal : String -> Term -> Bool
 occursFreeGlobal name term =
@@ -2644,6 +3849,27 @@ occursFreeGlobal name term =
                 || List.any (occursFreeGlobal name) r.indices
                 || occursFreeGlobal name r.major
 
+        QuotType a r ->
+            occursFreeGlobal name a || occursFreeGlobal name r
+
+        QuotMk a r x ->
+            occursFreeGlobal name a || occursFreeGlobal name r || occursFreeGlobal name x
+
+        QuotLift a r b f h q ->
+            occursFreeGlobal name a
+                || occursFreeGlobal name r
+                || occursFreeGlobal name b
+                || occursFreeGlobal name f
+                || occursFreeGlobal name h
+                || occursFreeGlobal name q
+
+        QuotSound a r x y rxy ->
+            occursFreeGlobal name a
+                || occursFreeGlobal name r
+                || occursFreeGlobal name x
+                || occursFreeGlobal name y
+                || occursFreeGlobal name rxy
+
 
 occursVar : Int -> Term -> Bool
 occursVar target term =
@@ -2675,6 +3901,27 @@ occursVar target term =
                 || List.any (occursVar target) r.minors
                 || List.any (occursVar target) r.indices
                 || occursVar target r.major
+
+        QuotType a r ->
+            occursVar target a || occursVar target r
+
+        QuotMk a r x ->
+            occursVar target a || occursVar target r || occursVar target x
+
+        QuotLift a r b f h q ->
+            occursVar target a
+                || occursVar target r
+                || occursVar target b
+                || occursVar target f
+                || occursVar target h
+                || occursVar target q
+
+        QuotSound a r x y rxy ->
+            occursVar target a
+                || occursVar target r
+                || occursVar target x
+                || occursVar target y
+                || occursVar target rxy
 
 
 listGet : Int -> List a -> Maybe a

@@ -59,17 +59,8 @@ runInCtx env ctx goalTy tactics =
                 TRefl ->
                     runRefl env ctx goalTy
 
-                TSimp ->
-                    let
-                        normGoal =
-                            normalizeTerm env ctx goalTy
-                    in
-                    case rest of
-                        [] ->
-                            runRefl env ctx normGoal
-
-                        _ ->
-                            runInCtx env ctx normGoal rest
+                TSimp lemmas ->
+                    runSimp 16 env ctx goalTy lemmas rest
 
                 TExact sTerm ->
                     Elab.elabTermWithExpected env ctx (Just goalTy) sTerm
@@ -206,8 +197,13 @@ runRefl env ctx goalTy =
             normalizeTerm env ctx goalTy
     in
     case extractEq normGoal of
-        Just ( eqTy, lhs, _ ) ->
-            Ok (App (App (Global "Refl") eqTy) lhs)
+        Just ( eqTy, lhs, rhs ) ->
+            case K.convertInCtx env ctx lhs rhs of
+                Ok () ->
+                    Ok (App (App (Global "Refl") eqTy) lhs)
+
+                Err err ->
+                    Err ("refl: sides are not definitionally equal (" ++ K.errorToString err ++ ")")
 
         Nothing ->
             if normGoal == Global "TrueProp" then
@@ -215,6 +211,354 @@ runRefl env ctx goalTy =
 
             else
                 Err "refl: goal is not an Eq proposition"
+
+
+{-| `simp [lem1, lem2, ...]`:
+Normalizes the goal, iteratively applies rewrite lemmas (including instantiating
+quantified `Eq` lemmas against subterms of the goal) with cycle prevention,
+and closes with `refl` when no further tactics follow.
+-}
+type alias SimpStep =
+    { targetTerm : Term
+    , replacementTerm : Term
+    , eqA : Term
+    , usedProof : Term
+    , newGoal : Term
+    }
+
+
+runSimp : Int -> K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
+runSimp fuel env ctx goalTy lemmas rest =
+    if fuel <= 0 || List.isEmpty lemmas then
+        let
+            normGoal =
+                normalizeTerm env ctx goalTy
+        in
+        case rest of
+            [] ->
+                runRefl env ctx normGoal
+
+            _ ->
+                runInCtx env ctx normGoal rest
+
+    else
+        let
+            stepAttempt =
+                case tryOneSimpStep env ctx goalTy lemmas of
+                    Just step ->
+                        Just ( goalTy, step )
+
+                    Nothing ->
+                        let
+                            normGoal =
+                                normalizeTerm env ctx goalTy
+                        in
+                        tryOneSimpStep env ctx normGoal lemmas
+                            |> Maybe.map (\step -> ( normGoal, step ))
+        in
+        case stepAttempt of
+            Just ( baseGoal, step ) ->
+                if step.newGoal == baseGoal then
+                    let
+                        normGoal =
+                            normalizeTerm env ctx goalTy
+                    in
+                    case rest of
+                        [] ->
+                            runRefl env ctx normGoal
+
+                        _ ->
+                            runInCtx env ctx normGoal rest
+
+                else
+                    let
+                        motiveBodyClean =
+                            abstractTerm (Elab.shiftCore 0 2 step.targetTerm) 1 (Elab.shiftCore 0 2 baseGoal)
+
+                        motive =
+                            Lam QZero "_y" step.eqA
+                                (Lam QZero "_h"
+                                    (App (App (App (Global "Eq") (Elab.shiftCore 0 1 step.eqA)) (Elab.shiftCore 0 1 step.replacementTerm)) (Var 0))
+                                    motiveBodyClean
+                                )
+                    in
+                    runSimp (fuel - 1) env ctx step.newGoal lemmas rest
+                        |> Result.map
+                            (\subProof ->
+                                Rec
+                                    { indName = "Eq"
+                                    , motiveLevel = LProp
+                                    , params = [ step.eqA, step.replacementTerm ]
+                                    , motive = motive
+                                    , minors = [ subProof ]
+                                    , indices = [ step.targetTerm ]
+                                    , major = step.usedProof
+                                    }
+                            )
+
+            Nothing ->
+                let
+                    normGoal =
+                        normalizeTerm env ctx goalTy
+                in
+                case rest of
+                    [] ->
+                        runRefl env ctx normGoal
+
+                    _ ->
+                        runInCtx env ctx normGoal rest
+
+
+tryOneSimpStep : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> Maybe SimpStep
+tryOneSimpStep env ctx normGoal lemmas =
+    case lemmas of
+        [] ->
+            Nothing
+
+        sLem :: more ->
+            case Elab.elabTerm env ctx sLem |> Result.andThen (\cLem -> Elab.inferCoreInElabCtx env ctx cLem |> Result.map (\t -> ( cLem, t ))) of
+                Ok ( cLem, lemTy ) ->
+                    case instantiateEqLemmaForGoal env ctx normGoal cLem lemTy of
+                        Just step ->
+                            Just step
+
+                        Nothing ->
+                            tryOneSimpStep env ctx normGoal more
+
+                Err _ ->
+                    tryOneSimpStep env ctx normGoal more
+
+
+instantiateEqLemmaForGoal : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> Maybe SimpStep
+instantiateEqLemmaForGoal env ctx normGoal cLem lemTy =
+    let
+        ( binders, body ) =
+            peelCorePis lemTy
+
+        numBinders =
+            List.length binders
+    in
+    case extractEq body of
+        Nothing ->
+            Nothing
+
+        Just ( eqA, lhsTemplate, rhsTemplate ) ->
+            if numBinders == 0 then
+                let
+                    normLhs =
+                        normalizeTerm env ctx lhsTemplate
+
+                    normRhs =
+                        normalizeTerm env ctx rhsTemplate
+
+                    motiveBodyAt0 =
+                        abstractTerm (Elab.shiftCore 0 1 normLhs) 0 (Elab.shiftCore 0 1 normGoal)
+
+                    newGoal =
+                        normalizeTerm env ctx (Elab.substCore0 normRhs motiveBodyAt0)
+                in
+                if newGoal /= normGoal then
+                    Just
+                        { targetTerm = normLhs
+                        , replacementTerm = normRhs
+                        , eqA = eqA
+                        , usedProof = buildSymProof eqA normLhs normRhs cLem
+                        , newGoal = newGoal
+                        }
+
+                else
+                    Nothing
+
+            else
+                let
+                    subterms =
+                        collectSubterms normGoal
+
+                    trySubterms subs =
+                        case subs of
+                            [] ->
+                                Nothing
+
+                            sub :: restSubs ->
+                                case matchPatternVars numBinders lhsTemplate sub [] of
+                                    Just subst ->
+                                        let
+                                            args =
+                                                List.range 0 (numBinders - 1)
+                                                    |> List.map (\k -> lookupAssoc k subst)
+                                        in
+                                        case sequenceMaybes args of
+                                            Just instArgs ->
+                                                let
+                                                    appliedProof =
+                                                        List.foldl (\a f -> App f a) cLem instArgs
+
+                                                    instLhs =
+                                                        substBinders instArgs lhsTemplate
+
+                                                    instRhs =
+                                                        substBinders instArgs rhsTemplate
+
+                                                    instEqA =
+                                                        substBinders instArgs eqA
+
+                                                    motiveBodyAt0 =
+                                                        abstractTerm (Elab.shiftCore 0 1 instLhs) 0 (Elab.shiftCore 0 1 normGoal)
+
+                                                    newGoal =
+                                                        Elab.substCore0 instRhs motiveBodyAt0
+                                                in
+                                                if newGoal /= normGoal then
+                                                    Just
+                                                        { targetTerm = instLhs
+                                                        , replacementTerm = instRhs
+                                                        , eqA = instEqA
+                                                        , usedProof = buildSymProof instEqA instLhs instRhs appliedProof
+                                                        , newGoal = newGoal
+                                                        }
+
+                                                else
+                                                    trySubterms restSubs
+
+                                            Nothing ->
+                                                trySubterms restSubs
+
+                                    Nothing ->
+                                        trySubterms restSubs
+                in
+                trySubterms subterms
+
+
+peelCorePis : Term -> ( List ( Quantity, String, Term ), Term )
+peelCorePis ty =
+    let
+        go t acc =
+            case t of
+                Pi q n dom cod ->
+                    go cod (( q, n, dom ) :: acc)
+
+                _ ->
+                    ( List.reverse acc, t )
+    in
+    go ty []
+
+
+collectSubterms : Term -> List Term
+collectSubterms term =
+    case term of
+        App f a ->
+            term :: collectSubterms f ++ collectSubterms a
+
+        _ ->
+            [ term ]
+
+
+matchPatternVars : Int -> Term -> Term -> List ( Int, Term ) -> Maybe (List ( Int, Term ))
+matchPatternVars numBinders pat target acc =
+    case pat of
+        Var i ->
+            if i >= 0 && i < numBinders then
+                let
+                    k =
+                        (numBinders - 1) - i
+                in
+                case lookupAssoc k acc of
+                    Just existing ->
+                        if existing == target then
+                            Just acc
+
+                        else
+                            Nothing
+
+                    Nothing ->
+                        Just (( k, target ) :: acc)
+
+            else if pat == target then
+                Just acc
+
+            else
+                Nothing
+
+        Global g1 ->
+            case target of
+                Global g2 ->
+                    if g1 == g2 then
+                        Just acc
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        App f1 a1 ->
+            case target of
+                App f2 a2 ->
+                    matchPatternVars numBinders f1 f2 acc
+                        |> Maybe.andThen (matchPatternVars numBinders a1 a2)
+
+                _ ->
+                    Nothing
+
+        _ ->
+            if pat == target then
+                Just acc
+
+            else
+                Nothing
+
+
+substBinders : List Term -> Term -> Term
+substBinders instArgs body =
+    let
+        n =
+            List.length instArgs
+
+        go depth t =
+            case t of
+                Var i ->
+                    if i >= depth && i < depth + n then
+                        let
+                            k =
+                                (n - 1) - (i - depth)
+                        in
+                        listGet k instArgs
+                            |> Maybe.map (Elab.shiftCore 0 depth)
+                            |> Maybe.withDefault (Var i)
+
+                    else if i >= depth + n then
+                        Var (i - n)
+
+                    else
+                        Var i
+
+                App f a ->
+                    App (go depth f) (go depth a)
+
+                Pi q nm d c ->
+                    Pi q nm (go depth d) (go (depth + 1) c)
+
+                Lam q nm ty b ->
+                    Lam q nm (go depth ty) (go (depth + 1) b)
+
+                _ ->
+                    t
+    in
+    go 0 body
+
+
+lookupAssoc : k -> List ( k, v ) -> Maybe v
+lookupAssoc k xs =
+    case xs of
+        [] ->
+            Nothing
+
+        ( key, val ) :: rest ->
+            if key == k then
+                Just val
+
+            else
+                lookupAssoc k rest
 
 
 runSplit : K.VerifiedEnv -> ElabCtx -> Term -> List CaseArm -> Result String Term
@@ -1296,6 +1640,17 @@ quoteNormalized fuel env depth val =
                 sequenceMaybes (List.map (quoteNormalized (fuel - 1) env depth) args)
                     |> Maybe.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
 
+            K.VQuotType a r ->
+                Maybe.map2 QuotType
+                    (quoteNormalized (fuel - 1) env depth a)
+                    (quoteNormalized (fuel - 1) env depth r)
+
+            K.VQuotMk a r x ->
+                Maybe.map3 QuotMk
+                    (quoteNormalized (fuel - 1) env depth a)
+                    (quoteNormalized (fuel - 1) env depth r)
+                    (quoteNormalized (fuel - 1) env depth x)
+
             K.VNeutral neu ->
                 quoteNeutralNorm (fuel - 1) env depth neu
 
@@ -1332,6 +1687,50 @@ quoteNeutralNorm fuel env depth neu =
                 (sequenceMaybes (List.map (quoteNormalized fuel env depth) r.minors))
                 (sequenceMaybes (List.map (quoteNormalized fuel env depth) r.indices))
                 (quoteNeutralNorm fuel env depth r.major)
+
+        K.NQuotLift ql ->
+            quoteNormalized fuel env depth ql.a
+                |> Maybe.andThen
+                    (\qa ->
+                        quoteNormalized fuel env depth ql.r
+                            |> Maybe.andThen
+                                (\qr ->
+                                    quoteNormalized fuel env depth ql.b
+                                        |> Maybe.andThen
+                                            (\qb ->
+                                                quoteNormalized fuel env depth ql.f
+                                                    |> Maybe.andThen
+                                                        (\qf ->
+                                                            quoteNormalized fuel env depth ql.h
+                                                                |> Maybe.andThen
+                                                                    (\qh ->
+                                                                        quoteNeutralNorm fuel env depth ql.q
+                                                                            |> Maybe.map (\qq -> QuotLift qa qr qb qf qh qq)
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+        K.NQuotSound qs ->
+            quoteNormalized fuel env depth qs.a
+                |> Maybe.andThen
+                    (\qa ->
+                        quoteNormalized fuel env depth qs.r
+                            |> Maybe.andThen
+                                (\qr ->
+                                    quoteNormalized fuel env depth qs.x
+                                        |> Maybe.andThen
+                                            (\qx ->
+                                                quoteNormalized fuel env depth qs.y
+                                                    |> Maybe.andThen
+                                                        (\qy ->
+                                                            quoteNormalized fuel env depth qs.rxy
+                                                                |> Maybe.map (\qrxy -> QuotSound qa qr qx qy qrxy)
+                                                        )
+                                            )
+                                )
+                    )
 
 
 abstractTerm : Term -> Int -> Term -> Term
@@ -1379,6 +1778,29 @@ abstractTerm needle targetIdx haystack =
                     , indices = List.map (abstractTerm needle targetIdx) r.indices
                     , major = abstractTerm needle targetIdx r.major
                     }
+
+            QuotType a r ->
+                QuotType (abstractTerm needle targetIdx a) (abstractTerm needle targetIdx r)
+
+            QuotMk a r x ->
+                QuotMk (abstractTerm needle targetIdx a) (abstractTerm needle targetIdx r) (abstractTerm needle targetIdx x)
+
+            QuotLift a r b f h q ->
+                QuotLift
+                    (abstractTerm needle targetIdx a)
+                    (abstractTerm needle targetIdx r)
+                    (abstractTerm needle targetIdx b)
+                    (abstractTerm needle targetIdx f)
+                    (abstractTerm needle targetIdx h)
+                    (abstractTerm needle targetIdx q)
+
+            QuotSound a r x y rxy ->
+                QuotSound
+                    (abstractTerm needle targetIdx a)
+                    (abstractTerm needle targetIdx r)
+                    (abstractTerm needle targetIdx x)
+                    (abstractTerm needle targetIdx y)
+                    (abstractTerm needle targetIdx rxy)
 
 
 
@@ -1503,6 +1925,18 @@ substIndParams fieldDepth paramTerms term =
                         , indices = List.map (go depth) r.indices
                         , major = go depth r.major
                         }
+
+                QuotType a r ->
+                    QuotType (go depth a) (go depth r)
+
+                QuotMk a r x ->
+                    QuotMk (go depth a) (go depth r) (go depth x)
+
+                QuotLift a r b f h q ->
+                    QuotLift (go depth a) (go depth r) (go depth b) (go depth f) (go depth h) (go depth q)
+
+                QuotSound a r x y rxy ->
+                    QuotSound (go depth a) (go depth r) (go depth x) (go depth y) (go depth rxy)
     in
     go fieldDepth term
 

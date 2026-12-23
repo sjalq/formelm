@@ -2431,6 +2431,18 @@ substParams fieldDepth paramTerms term =
                         , indices = List.map (go depth) r.indices
                         , major = go depth r.major
                         }
+
+                QuotType a r ->
+                    QuotType (go depth a) (go depth r)
+
+                QuotMk a r x ->
+                    QuotMk (go depth a) (go depth r) (go depth x)
+
+                QuotLift a r b f h q ->
+                    QuotLift (go depth a) (go depth r) (go depth b) (go depth f) (go depth h) (go depth q)
+
+                QuotSound a r x y rxy ->
+                    QuotSound (go depth a) (go depth r) (go depth x) (go depth y) (go depth rxy)
     in
     go fieldDepth term
 
@@ -2477,6 +2489,29 @@ shiftTerm cutoff delta term =
                     , indices = List.map (shiftTerm cutoff delta) r.indices
                     , major = shiftTerm cutoff delta r.major
                     }
+
+            QuotType a r ->
+                QuotType (shiftTerm cutoff delta a) (shiftTerm cutoff delta r)
+
+            QuotMk a r x ->
+                QuotMk (shiftTerm cutoff delta a) (shiftTerm cutoff delta r) (shiftTerm cutoff delta x)
+
+            QuotLift a r b f h q ->
+                QuotLift
+                    (shiftTerm cutoff delta a)
+                    (shiftTerm cutoff delta r)
+                    (shiftTerm cutoff delta b)
+                    (shiftTerm cutoff delta f)
+                    (shiftTerm cutoff delta h)
+                    (shiftTerm cutoff delta q)
+
+            QuotSound a r x y rxy ->
+                QuotSound
+                    (shiftTerm cutoff delta a)
+                    (shiftTerm cutoff delta r)
+                    (shiftTerm cutoff delta x)
+                    (shiftTerm cutoff delta y)
+                    (shiftTerm cutoff delta rxy)
 
 
 wrapLams : List ( Quantity, String, Term ) -> Term -> Term

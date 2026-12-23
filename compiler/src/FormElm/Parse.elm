@@ -445,7 +445,7 @@ parseIndexedTypeBlock block =
 
                                                                 runtimeArgs =
                                                                     c.args
-                                                                        |> List.filter (\( q, _, _ ) -> q == K.QMany)
+                                                                        |> List.filter (\( q, _, _ ) -> q /= K.QZero)
                                                                         |> List.map (\( _, _, t ) -> eraseTypeToElm typeName paramNames t)
                                                             in
                                                             prefix ++ String.join " " (c.name :: runtimeArgs)
@@ -614,6 +614,7 @@ type Tok
     | TConsOp
     | TBackslash
     | TZero
+    | TOne
     | TSemi
     | TAndProp
     | TOrProp
@@ -730,6 +731,9 @@ tokenize lineNum input =
 
                     else if c == '0' && not (nextIsIdentChar rest) then
                         go rest (TZero :: acc)
+
+                    else if c == '1' && not (nextIsIdentChar rest) then
+                        go rest (TOne :: acc)
 
                     else if isIdentStart c then
                         let
@@ -902,6 +906,9 @@ tryParsePiBinder lineNum toks =
         TLParen :: TZero :: TIdent _ :: TColon :: _ ->
             Just (parsePiBindersThenArrow lineNum toks)
 
+        TLParen :: TOne :: TIdent _ :: TColon :: _ ->
+            Just (parsePiBindersThenArrow lineNum toks)
+
         TLParen :: TIdent _ :: TColon :: _ ->
             Just (parsePiBindersThenArrow lineNum toks)
 
@@ -935,6 +942,9 @@ parseOneParenBinder lineNum toks =
             case toks of
                 TZero :: r ->
                     ( K.QZero, r )
+
+                TOne :: r ->
+                    ( K.QOne, r )
 
                 _ ->
                     ( K.QMany, toks )
@@ -1411,7 +1421,23 @@ parseSingleTactic lineNum line =
         Ok TRefl
 
     else if line == "simp" then
-        Ok TSimp
+        Ok (TSimp [])
+
+    else if String.startsWith "simp [" line && String.endsWith "]" line then
+        let
+            inner =
+                String.dropLeft 6 line |> String.dropRight 1 |> String.trim
+        in
+        if String.isEmpty inner then
+            Ok (TSimp [])
+
+        else
+            String.split "," inner
+                |> List.map String.trim
+                |> List.foldr
+                    (\s acc -> Result.map2 (::) (parseTermString lineNum s) acc)
+                    (Ok [])
+                |> Result.map TSimp
 
     else if line == "left" then
         Ok TLeft

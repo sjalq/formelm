@@ -66,8 +66,15 @@ type alias VerifyReport =
 formatReport : VerifyReport -> String
 formatReport rep =
     let
+        axiomBadge =
+            if K.usesQuotient rep.env then
+                "quotient axiom"
+
+            else
+                "0 axioms"
+
         header =
-            "FormElm verified module '" ++ rep.moduleName ++ "' (0 axioms):"
+            "FormElm verified module '" ++ rep.moduleName ++ "' (" ++ axiomBadge ++ "):"
 
         indLines =
             if List.isEmpty rep.verifiedInductives then
@@ -411,6 +418,9 @@ countValuePis : K.Term -> Int
 countValuePis term =
     case term of
         K.Pi K.QMany _ _ cod ->
+            1 + countValuePis cod
+
+        K.Pi K.QOne _ _ cod ->
             1 + countValuePis cod
 
         K.Pi K.QZero _ _ cod ->

@@ -423,6 +423,63 @@ elabListRest env ctx elemTy elems =
 
 elabGlobalApp : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List STerm -> Result String Term
 elabGlobalApp env ctx maybeExpected gName sArgs =
+    case ( gName, sArgs ) of
+        ( "Quot", [ sA, sR ] ) ->
+            Result.map2 QuotType (elabTerm env ctx sA) (elabTerm env ctx sR)
+
+        ( "QuotMk", [ sA, sR, sX ] ) ->
+            Result.map3 QuotMk (elabTerm env ctx sA) (elabTerm env ctx sR) (elabTerm env ctx sX)
+
+        ( "QuotLift", [ sA, sR, sB, sF, sH, sQ ] ) ->
+            elabTerm env ctx sA
+                |> Result.andThen
+                    (\cA ->
+                        elabTerm env ctx sR
+                            |> Result.andThen
+                                (\cR ->
+                                    elabTerm env ctx sB
+                                        |> Result.andThen
+                                            (\cB ->
+                                                elabTerm env ctx sF
+                                                    |> Result.andThen
+                                                        (\cF ->
+                                                            elabTerm env ctx sH
+                                                                |> Result.andThen
+                                                                    (\cH ->
+                                                                        elabTerm env ctx sQ
+                                                                            |> Result.map (\cQ -> QuotLift cA cR cB cF cH cQ)
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+        ( "QuotSound", [ sA, sR, sX, sY, sRxy ] ) ->
+            elabTerm env ctx sA
+                |> Result.andThen
+                    (\cA ->
+                        elabTerm env ctx sR
+                            |> Result.andThen
+                                (\cR ->
+                                    elabTerm env ctx sX
+                                        |> Result.andThen
+                                            (\cX ->
+                                                elabTerm env ctx sY
+                                                    |> Result.andThen
+                                                        (\cY ->
+                                                            elabTerm env ctx sRxy
+                                                                |> Result.map (\cRxy -> QuotSound cA cR cX cY cRxy)
+                                                        )
+                                            )
+                                )
+                    )
+
+        _ ->
+            elabNormalGlobalApp env ctx maybeExpected gName sArgs
+
+
+elabNormalGlobalApp : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List STerm -> Result String Term
+elabNormalGlobalApp env ctx maybeExpected gName sArgs =
     case lookupGlobalCoreType env gName of
         Nothing ->
             traverseResult (elabTerm env ctx) sArgs
@@ -657,6 +714,18 @@ inferCoreInElabCtx env ctx term =
             in
             Ok (betaReduceHead applied)
 
+        QuotType _ _ ->
+            Ok (Sort (LType 0))
+
+        QuotMk a r _ ->
+            Ok (QuotType a r)
+
+        QuotLift _ _ b _ _ _ ->
+            Ok b
+
+        QuotSound a r x y _ ->
+            Ok (App (App (App (Global "Eq") (QuotType a r)) (QuotMk a r x)) (QuotMk a r y))
+
 
 betaReduceHead : Term -> Term
 betaReduceHead term =
@@ -803,6 +872,9 @@ formatCoreTerm ctx term =
             else if q == QZero then
                 "(0 " ++ n ++ " : " ++ domStr ++ ") -> " ++ codStr
 
+            else if q == QOne then
+                "(1 " ++ n ++ " : " ++ domStr ++ ") -> " ++ codStr
+
             else
                 "(" ++ n ++ " : " ++ domStr ++ ") -> " ++ codStr
 
@@ -833,6 +905,18 @@ formatCoreTerm ctx term =
 
         Rec r ->
             r.indName ++ ".rec(" ++ formatCoreTerm ctx r.major ++ ")"
+
+        QuotType a r ->
+            "(Quot " ++ formatCoreTerm ctx a ++ " " ++ formatCoreTerm ctx r ++ ")"
+
+        QuotMk _ _ x ->
+            "(QuotMk " ++ formatCoreTerm ctx x ++ ")"
+
+        QuotLift _ _ _ f _ q ->
+            "(QuotLift " ++ formatCoreTerm ctx f ++ " " ++ formatCoreTerm ctx q ++ ")"
+
+        QuotSound _ _ x y _ ->
+            "(QuotSound " ++ formatCoreTerm ctx x ++ " " ++ formatCoreTerm ctx y ++ ")"
 
 
 
@@ -1125,6 +1209,29 @@ shiftCore cutoff delta term =
                     , major = shiftCore cutoff delta r.major
                     }
 
+            QuotType a r ->
+                QuotType (shiftCore cutoff delta a) (shiftCore cutoff delta r)
+
+            QuotMk a r x ->
+                QuotMk (shiftCore cutoff delta a) (shiftCore cutoff delta r) (shiftCore cutoff delta x)
+
+            QuotLift a r b f h q ->
+                QuotLift
+                    (shiftCore cutoff delta a)
+                    (shiftCore cutoff delta r)
+                    (shiftCore cutoff delta b)
+                    (shiftCore cutoff delta f)
+                    (shiftCore cutoff delta h)
+                    (shiftCore cutoff delta q)
+
+            QuotSound a r x y rxy ->
+                QuotSound
+                    (shiftCore cutoff delta a)
+                    (shiftCore cutoff delta r)
+                    (shiftCore cutoff delta x)
+                    (shiftCore cutoff delta y)
+                    (shiftCore cutoff delta rxy)
+
 
 substCore0 : Term -> Term -> Term
 substCore0 replacement body =
@@ -1169,6 +1276,18 @@ substCore0 replacement body =
                         , indices = List.map (go depth) r.indices
                         , major = go depth r.major
                         }
+
+                QuotType a r ->
+                    QuotType (go depth a) (go depth r)
+
+                QuotMk a r x ->
+                    QuotMk (go depth a) (go depth r) (go depth x)
+
+                QuotLift a r b f h q ->
+                    QuotLift (go depth a) (go depth r) (go depth b) (go depth f) (go depth h) (go depth q)
+
+                QuotSound a r x y rxy ->
+                    QuotSound (go depth a) (go depth r) (go depth x) (go depth y) (go depth rxy)
     in
     go 0 body
 
