@@ -170,16 +170,21 @@ add_custom_command(
     COMMENT "Generating the stock-Elm eco/system and eco/kernel modules"
 )
 
-# Step 1: Build the compiler with stock Elm, then post-process it into what eco's JS backend would emit: the
-# Eco kernels it reaches, then the kernel overrides (post-process-stock-elm.js).
+file(GLOB FORMELM_PROOF_SOURCES "${COMPILER_DIR}/proofs/*.felm")
+
+# Step 1: Build the compiler with stock Elm, post-process it, then run FormElm's
+# own self-verification gate (59 theorems + 3 GADTs + 2 linear defs) so a broken
+# proof fails the compiler build itself.
 add_custom_command(
     OUTPUT ${COMPILER_OUTPUT}
     COMMAND ${ELM_EXECUTABLE} make --output=${COMPILER_OUTPUT} ${ELM_ENTRY}
     COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/post-process-stock-elm.js ${COMPILER_OUTPUT} ${STAGE1_KERNELS_DIR}
-    DEPENDS ${NPM_STAMP} ${ELM_SOURCES} ${COMPILER_CONFIG_FILES}
+    COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/verify-formelm-self.js ${COMPILER_OUTPUT}
+    DEPENDS ${NPM_STAMP} ${ELM_SOURCES} ${FORMELM_PROOF_SOURCES} ${COMPILER_CONFIG_FILES}
+        ${COMPILER_DIR}/scripts/verify-formelm-self.js
         ${STAGE1_KERNELS_DIR}/GENERATED ${_stage1_kernel_js}
     WORKING_DIRECTORY ${BUILD_XHR_DIR}
-    COMMENT "Building guida compiler (step 1: stock Elm)"
+    COMMENT "Building & self-verifying FormElm compiler (step 1: stock Elm + 59 self-proofs)"
 )
 
 # Create target for the compiler

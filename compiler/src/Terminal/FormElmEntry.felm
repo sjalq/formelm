@@ -1,0 +1,53 @@
+module Terminal.FormElmEntry exposing (main)
+
+{-| Formal `.felm` entry point for the FormElm compiler.
+
+Verifies FormElm's core soundness contract (`FormElm.CoreRules`) directly on
+the compiler entry point before delegating execution to `Terminal.Main.main`.
+All proofs erase to 0 bytes in compiled output.
+-}
+
+import FormElm.CoreRules
+    exposing
+        ( CheckMode(..)
+        , Qty(..)
+        , ULevel(..)
+        , UseStatus(..)
+        , allowLargeElimRule
+        , canUseVar
+        , dischargeLin
+        , uImax
+        )
+import System.IO as IO
+import Terminal.Main
+
+
+theorem compilerErasedVarCannotLeak : canUseVar CompMode Q0 == False =
+    by
+        refl
+
+
+theorem compilerLinearMustBeConsumedOnce : (dischargeLin Unused == False) /\ ((dischargeLin UsedOnce == True) /\ (dischargeLin UsedMany == False)) =
+    by
+        split
+        case Left -> refl
+        case Right ->
+            split
+            case Left -> refl
+            case Right -> refl
+
+
+theorem compilerPropLargeElimBlocked : allowLargeElimRule True False False == False =
+    by
+        refl
+
+
+theorem compilerPropImpredicative : (u : ULevel) -> uImax u UProp == UProp =
+    by
+        intro u
+        refl
+
+
+main : IO.Program
+main =
+    Terminal.Main.main
