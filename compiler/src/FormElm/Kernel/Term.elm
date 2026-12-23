@@ -3,6 +3,9 @@ module FormElm.Kernel.Term exposing
     , Quantity(..)
     , RecApp
     , Term(..)
+    , addIndex
+    , depthUnder
+    , instantiate
     , listGet
     , mapChildren
     , mapVariables
@@ -107,6 +110,18 @@ mapChildren same under term =
             QuotSound (same a) (same r) (same x) (same y) (same proof)
 
 
+{-| No variable in a well-scoped term can have an index as large as
+its context. Keep the cutoff representable even on an invalid input.
+-}
+depthUnder : Int -> Int
+depthUnder depth =
+    if depth < 9007199254740991 then
+        depth + 1
+
+    else
+        depth
+
+
 mapVariables : (Int -> Int -> Term) -> Int -> Term -> Term
 mapVariables replace depth term =
     case term of
@@ -114,7 +129,26 @@ mapVariables replace depth term =
             replace depth index
 
         _ ->
-            mapChildren (mapVariables replace depth) (mapVariables replace (depth + 1)) term
+            mapChildren (mapVariables replace depth) (mapVariables replace (depthUnder depth)) term
+
+
+{-| Keep invalid shifts out of the context. In particular, overflowing
+a large positive index must never wrap around to a valid binder.
+-}
+addIndex : Int -> Int -> Int
+addIndex index delta =
+    if delta >= 0 then
+        if index <= 9007199254740991 - delta then
+            index + delta
+
+        else
+            -1
+
+    else if index >= -9007199254740991 - delta then
+        index + delta
+
+    else
+        -1
 
 
 shiftAbove : Int -> Int -> Term -> Term
@@ -123,7 +157,22 @@ shiftAbove cutoff delta term =
         term
 
     else
-        mapVariables (\depth index -> Var (Rules.shiftWith (<=) (+) depth delta index)) cutoff term
+        mapVariables (\depth index -> Var (Rules.shiftWith (<=) addIndex depth delta index)) cutoff term
+
+
+{-| Beta reduction removes one binder. Compare directly with its depth
+so no relative index or reversed argument list needs to be allocated.
+-}
+instantiate : Term -> Int -> Int -> Term
+instantiate replacement depth index =
+    if index < depth then
+        Var index
+
+    else if index > depth then
+        Var (index - 1)
+
+    else
+        shiftAbove 0 depth replacement
 
 
 {-| Simultaneously instantiate telescope parameters given in declaration
@@ -132,26 +181,33 @@ binders. Shift a replacement once, at the point of insertion.
 -}
 substitute : Int -> List Term -> Term -> Term
 substitute locals arguments term =
-    let
-        replacements =
-            List.reverse arguments
+    case arguments of
+        [] ->
+            term
 
-        replace depth index =
-            if index < depth then
-                Var index
+        [ replacement ] ->
+            mapVariables (instantiate replacement) locals term
 
-            else
-                Rules.resolveIndex previousIndex
-                    (\outer -> Var (depth + outer))
-                    (shiftAbove 0 depth)
-                    (index - depth)
-                    replacements
-    in
-    if List.isEmpty arguments then
-        term
+        _ ->
+            let
+                replacements =
+                    List.reverse arguments
 
-    else
-        mapVariables replace locals term
+                replace depth index =
+                    if depth < 0 then
+                        Var -1
+
+                    else if index < depth then
+                        Var index
+
+                    else
+                        Rules.resolveIndex previousIndex
+                            (\outer -> Var (addIndex depth outer))
+                            (shiftAbove 0 depth)
+                            (index - depth)
+                            replacements
+            in
+            mapVariables replace locals term
 
 
 previousIndex : Int -> Maybe Int

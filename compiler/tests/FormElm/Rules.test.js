@@ -60,3 +60,9 @@ mutation("IntegerProofs", "previous (double (difference a b))", "next (double (d
   "differenceBalance", integer);
 mutation("IntegerProofs", "add x (negate y)", "add x y", "subtractMeaning", integer);
 mutation("IntegerProofs", "negative (subtract x y)", "positive (subtract x y)", "belowMeaning", integer);
+
+const term = "src/FormElm/Kernel/Term.elm";
+mutation("BindingProofs", "(depthUnder depth)", "depth", "weakenLambda", term);
+mutation("BindingProofs", "depth + 1", "depth", "weakenLambda", term);
+mutation("BindingProofs", "Var (index - 1)", "Var index", "outer", term);
+mutation("BindingProofs", "minors = List.map same r.minors", "minors = r.minors", "shiftRec", term);

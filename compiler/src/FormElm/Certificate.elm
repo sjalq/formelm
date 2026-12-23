@@ -52,7 +52,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v9" )
+    [ ( "format", E.string "formelm-core-v10" )
     , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]
@@ -157,6 +157,15 @@ declaration decl =
 
         K.Definition d ->
             node "def" [ E.string d.name, term d.ty, term d.body, E.bool d.transparent ]
+
+        K.RecursiveDefinition block d ->
+            node "def"
+                [ E.string d.name
+                , term d.ty
+                , term d.body
+                , E.bool d.transparent
+                , E.list (\( name, positions ) -> E.array [ E.string name, E.list E.int positions ]) block
+                ]
 
         K.Theorem name ty proof ->
             node "theorem" [ E.string name, term ty, term proof ]

@@ -97,8 +97,10 @@ can run code and import each other. An ordinary Elm module can use the
 [exported code](docs/formelm-syntax-todo.md#leave-out-an-impossible-case),
 where `head` takes a pair, and never needs to import a companion.
 
-Types may [refer to one another](docs/formelm-syntax-todo.md#mutually-recursive-types),
-even through a list. No grouping syntax is needed.
+[Types](docs/formelm-syntax-todo.md#mutually-recursive-types) and
+[functions](docs/formelm-syntax-todo.md#mutually-recursive-functions)
+can refer to one another, even through a list. FormElm checks that every
+recursive cycle gets smaller.
 
 Explore the [verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm)
 for preconditions and induction, or [Multiverse](examples/formelm/multiverse-verified/src/VerifiedMultiverse.felm)
@@ -109,9 +111,10 @@ for access policies and state transitions.
 The [first goal](plans/formelm-proof-priorities.md) is to prove that every
 theorem the kernel accepts follows from independent typing rules.
 
-The build checks **272 theorems in 9 suites** and independently replays
-their proofs with no declared assumptions. These cover binding rules,
-linear use, recursive type checks, universe levels and supporting libraries.
+The build checks **287 theorems in 10 suites** and independently replays
+their proofs with no declared assumptions. The [binding proofs](compiler/proofs/BindingProofs.felm)
+import the kernel's own functions. They check which variables move when
+you cross a binder, including inside a recursor.
 Full kernel correctness and preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and
 [trust boundary](plans/formelm-self-verification.md).

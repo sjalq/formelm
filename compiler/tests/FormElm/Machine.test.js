@@ -253,3 +253,54 @@ theorem increases : step 2 == 3 = by refl
 ` });
   assert.deepEqual(checked(app, file).modules[0].logical, ["step"]);
 });
+
+const sums = `module Sums exposing (..)
+
+
+safe : Int -> Int -> Int -> Int
+safe x y z =
+    if y >= 0 then
+        if x <= 9007199254740991 - y then
+            y + x
+
+        else
+            z
+
+    else if -9007199254740991 - y <= x then
+        x + y
+
+    else
+        z
+`;
+
+test("a bound on the sum of two variables holds in either order, for both signs", async t => {
+  const file = "src/Sums.elm";
+  const app = project(t, {
+    [file]: sums,
+    "src/Main.elm": worker("import Sums exposing (safe)", [
+      "safe 9007199254740989 2 0", "safe 9007199254740989 3 0",
+      "safe (-9007199254740989) (-2) 0", "safe (-9007199254740989) (-3) 0",
+    ]),
+  });
+  const cert = checked(app, file);
+  assert.deepEqual(await app.output(), [Number.MAX_SAFE_INTEGER, 0, Number.MIN_SAFE_INTEGER, 0]);
+  const body = cert.declarations.find(d => d[1].endsWith(":Sums:value:safe"))[3][3][3][3];
+  const branch = body[5].find(term => term[0] === "rec" && JSON.stringify(term[7]).includes(":noGreater"));
+  assert.equal(branch[7][0], "app");
+  branch[7] = "True";
+  assert.throws(() => audit(cert), /outside the exact Elm range/);
+});
+
+for (const [description, before, after] of [
+  ["a different operand", "y + x", "y + z"],
+  ["a different enclosing binder", "x + y", "x + z"],
+  ["a reversed comparison", "if x <=", "if x >"],
+  ["an unchecked bound", "if y >= 0", "if z >= 0"],
+  ["the wrong branch", "y + x\n\n        else\n            z", "z\n\n        else\n            y + x"],
+]) {
+  test("a sum guard cannot justify " + description, t => {
+    const file = "src/Sums.elm";
+    const app = project(t, { [file]: sums.replace(before, after) });
+    assert.match(JSON.stringify(app.verify(file)), /exact Elm range/);
+  });
+}

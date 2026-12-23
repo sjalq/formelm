@@ -174,6 +174,38 @@ onlyEvenEmpty xs =
         case EmptyEven -> refl
 ```
 
+## Mutually recursive functions
+
+Use ordinary top-level Elm functions. Each trip around a cycle has to
+make progress. Here each call consumes one element.
+
+```elm
+evenLength : List a -> Bool
+evenLength items =
+    case items of
+        [] ->
+            True
+
+        _ :: rest ->
+            oddLength rest
+
+
+oddLength : List a -> Bool
+oddLength items =
+    case items of
+        [] ->
+            False
+
+        _ :: rest ->
+            evenLength rest
+```
+
+One function can pass its input unchanged if the other always makes it
+smaller. FormElm follows constructor fields, including lists traversed
+by `List.map`. A call on the original list in both branches would fail.
+The kernel and the independent checker each reconstruct these calls.
+Neither needs a new declaration or a termination annotation.
+
 ## Work with indices
 
 ```elm

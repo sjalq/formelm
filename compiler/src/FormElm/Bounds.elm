@@ -32,24 +32,28 @@ type alias Slot =
 
 
 type alias Context =
-    { depth : Int, known : Dict Slot Range }
+    { depth : Int
+    , known : Dict Slot Range
+    , sums : Dict ( Int, Int ) ( Maybe Int, Maybe Int )
+    }
 
 
 check : K.DefDecl -> Result String K.DefDecl
 check def =
-    infer { depth = 0, known = Dict.empty } def.body
+    infer { depth = 0, known = Dict.empty, sums = Dict.empty } def.body
         |> Result.map (always def)
 
 
 enter : Range -> Context -> Context
 enter range ctx =
-    { depth = ctx.depth + 1
-    , known =
-        if range == full then
-            ctx.known
+    { ctx
+        | depth = ctx.depth + 1
+        , known =
+            if range == full then
+                ctx.known
 
-        else
-            Dict.insert ( ctx.depth, "" ) range ctx.known
+            else
+                Dict.insert ( ctx.depth, "" ) range ctx.known
     }
 
 
@@ -196,9 +200,68 @@ narrow ctx truth test =
 
             else
                 compare key a b
+                    |> rememberSum key truth a b
+                    |> rememberSum key (not truth) b a
 
         _ ->
             ctx
+
+
+{-| The comparison x <= ceiling - y bounds x + y even though each
+operand varies. Use binder levels, so a new local cannot reuse the fact.
+The comparison itself has already passed its own range check.
+-}
+rememberSum : String -> Bool -> Term -> Term -> Context -> Context
+rememberSum key upper left right ctx =
+    case ( left, right ) of
+        ( Var i, App (App (Global minus) bound) (Var j) ) ->
+            if (key == Machine.value "below" || key == Machine.value "noGreater") && minus == Machine.value "subtract" then
+                case infer ctx bound of
+                    Ok r ->
+                        let
+                            add previous =
+                                let
+                                    ( lo, hi ) =
+                                        Maybe.withDefault ( Nothing, Nothing ) previous
+                                in
+                                if upper then
+                                    Just ( lo, Just r.high )
+
+                                else
+                                    Just ( Just r.low, hi )
+                        in
+                        { ctx | sums = Dict.update (sumKey ctx i j) add ctx.sums }
+
+                    Err _ ->
+                        ctx
+
+            else
+                ctx
+
+        _ ->
+            ctx
+
+
+sumKey : Context -> Int -> Int -> ( Int, Int )
+sumKey ctx i j =
+    ( ctx.depth - 1 - max i j, ctx.depth - 1 - min i j )
+
+
+sumRange : Context -> Term -> Term -> Range -> Range
+sumRange ctx left right total =
+    case ( left, right ) of
+        ( Var i, Var j ) ->
+            case Dict.get (sumKey ctx i j) ctx.sums of
+                Just ( lo, hi ) ->
+                    Range
+                        (Maybe.map (max total.low) lo |> Maybe.withDefault total.low)
+                        (Maybe.map (min total.high) hi |> Maybe.withDefault total.high)
+
+                Nothing ->
+                    total
+
+        _ ->
+            total
 
 
 infer : Context -> Term -> Result String Range
@@ -207,7 +270,7 @@ infer ctx term =
         visit =
             infer ctx
 
-        binary key x y =
+        binary key left right x y =
             if key == Machine.count "multiply" then
                 let
                     a =
@@ -228,7 +291,7 @@ infer ctx term =
                 Ok (Range 0 limit)
 
             else if key == Machine.value "add" then
-                exact "+" (Range (x.low + y.low) (x.high + y.high))
+                exact "+" (sumRange ctx left right (Range (x.low + y.low) (x.high + y.high)))
 
             else if key == Machine.value "subtract" then
                 exact "-" (Range (x.low - y.high) (x.high - y.low))
@@ -270,7 +333,7 @@ infer ctx term =
             Result.map2 Tuple.pair
                 (visit x)
                 (visit y)
-                |> Result.andThen (\( a, b ) -> binary key a b)
+                |> Result.andThen (\( a, b ) -> binary key x y a b)
 
         App (Global key) arg ->
             if key == Characters.value "length" then

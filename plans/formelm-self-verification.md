@@ -777,6 +777,37 @@ the traversal over entire terms still requires the termination argument
 for `mapVariables` and bounds for each intermediate index. All 121 Elm
 and 281 command-line tests passed against the extracted implementation.
 
+### Production binding operations and recursive calls
+
+Strict verification now covers all thirteen declarations in
+[Kernel.Term](../compiler/src/FormElm/Kernel/Term.elm). The single
+replacement branch compares the index with the retained depth directly.
+A shift outside the exact integer range returns an invalid index, which
+lookup rejects. The range checker and replay both track bounds on a sum
+from guards such as `i <= 9007199254740991 - delta`.
+
+When the direct recursor is insufficient, the kernel checks top-level
+function signatures in the original environment, checks all bodies
+against opaque signatures and follows constructor fields around every
+call cycle. It also follows checked higher-order traversals, including
+the partial applications passed to `mapChildren` and `List.map`.
+Only a successful group becomes transparent. Version 10 replay derives
+the calls, checks every idempotent cycle for a strict decrease and
+recomputes which arguments must expose constructors before unfolding.
+The termination checker itself and source translation remain trusted.
+
+[BindingProofs](../compiler/proofs/BindingProofs.felm) adds fifteen
+claims including shift equations for all three binder forms and every
+recursor field. Removing the depth increment, skipping recursor branches
+or leaving an outer variable unchanged fails the corresponding proof
+without consulting fingerprints. The whole-term inverse still needs
+integer cancellation and induction through the nested lists.
+
+The build checks 287 theorems in ten suites with zero assumptions. The
+128 Elm and 302 command-line tests passed. Queue and Multiverse still
+check 11 and 19 theorems respectively. The JavaScript bootstrap reached
+a byte-for-byte fixed point.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

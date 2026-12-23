@@ -887,7 +887,7 @@ liftDecls bounds home decls annotations nodeTypes env certs =
                     defName def
 
                 checked =
-                    liftOneDef recursive env annotations nodeTypes def
+                    liftOneDef recursive Dict.empty env annotations nodeTypes def
                         |> Result.andThen (bounds >> Result.mapError UnsupportedConstruct)
                         |> Result.andThen (\d -> K.checkDef env { d | name = Names.valueKey home name } |> Result.mapError KernelRejected)
             in
@@ -895,8 +895,47 @@ liftDecls bounds home decls annotations nodeTypes env certs =
                 Ok next ->
                     liftDecls bounds home rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
 
+                Err NonStructuralRecursion ->
+                    if recursive then
+                        recursiveGroup [ def ] rest
+
+                    else
+                        liftDecls bounds home rest annotations nodeTypes env (Dict.insert name (Uncertified NonStructuralRecursion) certs)
+
                 Err reason ->
                     liftDecls bounds home rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
+
+        recursiveGroup defs rest =
+            let
+                onEach status =
+                    List.foldl (\def -> Dict.insert (defName def) status) certs defs
+
+                signature def =
+                    let
+                        name =
+                            defName def
+                    in
+                    Dict.get name annotations
+                        |> Result.fromMaybe (UsesUncertified name)
+                        |> Result.andThen (liftAnnotation env)
+                        |> Result.map (Tuple.pair (Names.valueKey home name))
+
+                body signatures def =
+                    liftOneDef False signatures env annotations nodeTypes def
+                        |> Result.map (\d -> { d | name = Names.valueKey home d.name })
+                        |> Result.andThen (bounds >> Result.mapError UnsupportedConstruct)
+
+                checked =
+                    traverseResult signature defs
+                        |> Result.andThen (\pairs -> traverseResult (body (Dict.fromList pairs)) defs)
+                        |> Result.andThen (K.checkRecursive env >> Result.mapError KernelRejected)
+            in
+            case checked of
+                Ok next ->
+                    liftDecls bounds home rest annotations nodeTypes next (onEach CertifiedTotal)
+
+                Err reason ->
+                    liftDecls bounds home rest annotations nodeTypes env (onEach (Uncertified reason))
     in
     case decls of
         Can.SaveTheEnvironment ->
@@ -909,11 +948,7 @@ liftDecls bounds home decls annotations nodeTypes env certs =
             declare True def rest
 
         Can.DeclareRec first others rest ->
-            let
-                nextCerts =
-                    List.foldl (\def -> Dict.insert (defName def) (Uncertified MutualRecursion)) certs (first :: others)
-            in
-            liftDecls bounds home rest annotations nodeTypes env nextCerts
+            recursiveGroup (first :: others) rest
 
 
 defName : Can.Def -> Name
@@ -926,14 +961,25 @@ defName def =
             n
 
 
+liftAnnotation : K.VerifiedEnv -> Can.Annotation Name -> Result UncertifiedReason Term
+liftAnnotation env (Can.Forall freeVars fullCanTy) =
+    let
+        names =
+            Dict.keys freeVars |> List.sort
+    in
+    liftCanType env (List.map ((++) "$tv_") (List.reverse names)) fullCanTy
+        |> Result.map (\inner -> List.foldr (\tv acc -> Pi QZero tv (Sort (LType 0)) acc) inner names)
+
+
 liftOneDef :
     Bool
+    -> Dict String Term
     -> K.VerifiedEnv
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> Can.Def
     -> Result UncertifiedReason K.DefDecl
-liftOneDef isSelfRec env annotations nodeTypes def =
+liftOneDef isSelfRec group env annotations nodeTypes def =
     let
         name =
             defName def
@@ -965,11 +1011,7 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                     List.map (\v -> "$tv_" ++ v) (List.reverse tvars)
 
                 coreTyResult =
-                    liftCanType env tvarEnv fullCanTy
-                        |> Result.map
-                            (\inner ->
-                                List.foldr (\tv acc -> Pi QZero tv (Sort (LType 0)) acc) inner tvars
-                            )
+                    liftAnnotation env (Can.Forall freeVars fullCanTy)
 
                 ( argNames, desugaredBody, extraNodeTypes ) =
                     desugarArgPatterns rawArgPats argCanTys retCanTy bodyExpr
@@ -994,6 +1036,7 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                                             , nodeTypes = Dict.union extraNodeTypes nodeTypes
                                             , varEnv = tvarEnv
                                             , schemes = Dict.empty
+                                            , group = group
                                             , recInfo = Nothing
                                             }
                                     in
@@ -1157,6 +1200,7 @@ type alias LiftCtx =
     , nodeTypes : Dict Int (Can.Type Name)
     , varEnv : List String
     , schemes : Dict Int Term
+    , group : Dict String Term
     , recInfo : Maybe RecInfo
     }
 
@@ -1449,7 +1493,7 @@ implicit arguments and global identities as its implementation.
 -}
 liftExpression : K.VerifiedEnv -> Dict Int (Can.Type Name) -> List String -> Can.Expr -> Result String Term
 liftExpression env nodeTypes varEnv expr =
-    liftExpr { env = env, nodeTypes = nodeTypes, varEnv = varEnv, schemes = Dict.empty, recInfo = Nothing } expr
+    liftExpr { env = env, nodeTypes = nodeTypes, varEnv = varEnv, schemes = Dict.empty, group = Dict.empty, recInfo = Nothing } expr
         |> Result.mapError reasonToString
 
 
@@ -2340,7 +2384,16 @@ liftReference ctx nodeId name args =
                 Err (UnsupportedConstruct "List.member needs a known element type.")
 
     else
-        case Elab.lookupValueType ctx.env name of
+        let
+            found =
+                case Dict.get name ctx.group of
+                    Just signature ->
+                        Just signature
+
+                    Nothing ->
+                        Elab.lookupValueType ctx.env name
+        in
+        case found of
             Nothing ->
                 Err (UsesUncertified name)
 

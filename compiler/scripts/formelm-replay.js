@@ -249,7 +249,7 @@ class Checker {
     for (;;) {
       if (typeof t === "string") {
         const declaration = this.globals.get(t);
-        if (!declaration.transparent) return t;
+        if (!declaration.transparent || declaration.guards?.length) return t;
         t = declaration.body;
       } else if (typeof t === "symbol") {
         const binding = ctx.get(t);
@@ -259,7 +259,17 @@ class Checker {
         t = substitute(t[4], t[3], t[2]);
       } else if (is(t, "app")) {
         const head = this.reduce(ctx, t[1]);
-        if (!is(head, "lam")) return head === t[1] ? t : application(head, t[2]);
+        if (!is(head, "lam")) {
+          const neutral = head === t[1] ? t : application(head, t[2]);
+          const [key, args] = spine(neutral);
+          const def = this.globals.get(key);
+          if (!def?.transparent || !def.guards?.length ||
+              !def.guards.every(i => i < args.length && this.globals.get(spine(this.reduce(ctx, args[i]))[0])?.fields)) {
+            return neutral;
+          }
+          t = apply(def.body, args);
+          continue;
+        }
         t = instantiate(head, t[2]);
       } else if (is(t, "rec")) {
         const [, name, u, params, motive, minors, indices, target] = t;
@@ -567,6 +577,37 @@ class Checker {
     return [...groups.values()].map(family => family.references);
   }
 
+  // Opaque signatures are the only part of the group visible during
+  // typing. Check termination before making a single equation available.
+  functions(block) {
+    const members = new Map();
+    for (const decl of block) {
+      const [, name, signature, , transparent] = decl;
+      this.fresh(name);
+      requireThat(!members.has(name) && typeof transparent === "boolean", "Invalid recursive signature");
+      this.references = new Set();
+      const type = this.term(signature, []);
+      this.sortOf(EMPTY, type);
+      members.set(name, { type, references: this.references });
+    }
+    for (const [name, member] of members) this.globals.set(name, { type: member.type });
+    for (const [, name, , raw, transparent] of block) {
+      const member = members.get(name);
+      this.references = member.references;
+      member.body = this.term(raw, []);
+      unrestricted(this.check(EMPTY, member.body, member.type, false));
+      member.transparent = transparent;
+    }
+    verifyDescent(this, members);
+    for (const [name, positions] of block[0][5]) {
+      const member = members.get(name);
+      assert.deepEqual(positions, [...member.guards].sort((a, b) => a - b), "Incorrect structural arguments");
+      this.globals.set(name, { type: member.type, body: member.body, transparent: member.transparent, guards: positions });
+    }
+    this.heads = new WeakMap();
+    return [...members.values()].map(m => m.references);
+  }
+
   declare(decl) {
     const [tag, name] = list(decl);
     this.references = new Set();
@@ -599,6 +640,149 @@ class Checker {
       }
       default:
         throw new Error("Unsupported declaration " + tag);
+    }
+  }
+}
+
+// Each actual argument carries an origin in the caller. Positive entries
+// are unchanged parameters, negative entries are proper subterms, zero
+// means unknown. Binder symbols, never names or offsets, identify locals.
+function verifyDescent(checker, members) {
+  const recursive = t => [...members.keys()].some(key => mentions(t, key));
+  const annotation = t => requireThat(!recursive(t), "Recursive reference in a type or motive");
+  const edges = [];
+
+  for (const member of members.values()) {
+    member.guards = new Set();
+    member.inputs = new Map();
+    member.arity = 0;
+    let t = member.body;
+    while (is(t, "lam")) {
+      annotation(t[2]);
+      member.arity++;
+      if (checker.families.has(spine(t[2])[0])) member.inputs.set(t[3], member.arity);
+      t = t[4];
+    }
+    member.expression = t;
+  }
+
+  function callback(t) {
+    const [fn, args] = spine(t);
+    return (members.has(fn) && args.length < members.get(fn).arity) ||
+      (is(fn, "lam") && !args.length && recursive(fn));
+  }
+
+  for (const [caller, member] of members) {
+    function inspect(t, locals, forwarding) {
+      const [head, args] = spine(t);
+      const visit = value => inspect(value, locals, forwarding);
+      const strict = arg => {
+        if (!callback(arg)) return visit(arg);
+        const [fn, captures] = spine(arg);
+        if (is(fn, "lam")) annotation(fn[2]);
+        captures.forEach(visit);
+      };
+      const applied = (fn, supplied, scope, expected) => {
+        let i = 0;
+        while (i < supplied.length && is(fn, "lam")) {
+          annotation(fn[2]);
+          fn = instantiate(fn, supplied[i++]);
+        }
+        return inspect(apply(fn, supplied.slice(i)), scope, expected);
+      };
+      if (typeof head === "symbol") {
+        const actual = forwarding.get(head);
+        if (actual) {
+          assert.deepEqual(args.slice(0, actual.length), actual, "Changed callback in recursive traversal");
+          args.slice(actual.length).forEach(visit);
+          return 0;
+        }
+        args.forEach(visit);
+        return args.length ? 0 : locals.get(head) || 0;
+      }
+      if (members.has(head)) {
+        const n = members.get(head).arity;
+        const origins = args.map(visit);
+        edges.push({ caller, callee: head, via: Array.from({ length: n }, (_, i) => origins[i] || 0) });
+        return 0;
+      }
+      if (typeof head === "string") {
+        const prior = checker.globals.get(head);
+        if (args.some(callback) && prior.transparent && !prior.guards && is(prior.body, "lam")) {
+          args.forEach(strict);
+          return applied(prior.body, args, locals, forwarding);
+        }
+        args.forEach(visit);
+        return 0;
+      }
+      if (is(head, "lam") && args.length) {
+        args.forEach(strict);
+        return applied(head, args, locals, forwarding);
+      }
+      if (is(head, "rec")) {
+        const [, family, , params, motive, minors, indices, target] = head;
+        [motive, ...params, ...indices].forEach(annotation);
+        const origin = -Math.abs(visit(target));
+        const thread = args.some(callback);
+        args.forEach(thread ? strict : visit);
+        const branches = checker.families.get(family).ctors.map((ctor, i) => {
+          let body = minors[i];
+          const env = new Map(locals), ihs = new Map(forwarding);
+          for (let k = 0; k < ctor.fields.length + ctor.recursive.length; k++) {
+            if (!is(body, "lam")) {
+              requireThat(!thread, "Unverified higher-order branch");
+              inspect(body, env, ihs);
+              return 0;
+            }
+            annotation(body[2]);
+            if (k < ctor.fields.length) env.set(body[3], origin);
+            else if (thread) ihs.set(body[3], args);
+            body = body[4];
+          }
+          return applied(body, thread ? args : [], env, ihs);
+        });
+        if (args.length && !thread) return 0;
+        return branches.length ? branches.reduce((x, y) =>
+          x === y ? x : Math.abs(x) === Math.abs(y) ? Math.abs(x) : 0) : 0;
+      }
+      if (args.length) {
+        [head, ...args].forEach(visit);
+        return 0;
+      }
+      if (is(head, "let")) {
+        annotation(head[1]);
+        return inspect(head[4], new Map(locals).set(head[3], visit(head[2])), forwarding);
+      }
+      if (is(head, "lam")) {
+        annotation(head[2]);
+        inspect(head[4], new Map(locals).set(head[3], 0), forwarding);
+      } else {
+        annotation(head);
+      }
+      return 0;
+    }
+    inspect(member.expression, member.inputs, new Map());
+  }
+
+  // Close call graphs by composition. Every idempotent self-path must
+  // strictly reduce at least one argument in its original position.
+  const follow = (a, b) => b.map(x => {
+    const old = a[Math.abs(x) - 1] || 0;
+    return x < 0 ? -Math.abs(old) : old;
+  });
+  const seen = new Set(), work = edges.slice();
+  for (const path of work) {
+    const { caller, callee, via } = path;
+    const key = JSON.stringify([caller, callee, via]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (caller === callee && follow(via, via).every((x, j) => x === via[j])) {
+      const strict = via.flatMap((x, i) => x === -(i + 1) ? [i] : []);
+      requireThat(strict.length, "Recursive cycle without descent in " + caller);
+      strict.forEach(i => members.get(caller).guards.add(i));
+    }
+    for (const edge of edges) {
+      if (edge.callee === caller) work.push({ caller: edge.caller, callee, via: follow(edge.via, via) });
     }
   }
 }
@@ -869,6 +1053,7 @@ function checkIntegerRanges(checker, modules, range) {
   const count = "formelm/standard:FormElm.Count:value:";
   const text = "formelm/standard:FormElm.Text:value:";
   const lengthSlots = new Map();
+  const sumFacts = Symbol("bounds on sums");
   function lengthSlot(variable) {
     if (!lengthSlots.has(variable)) lengthSlots.set(variable, Symbol("length"));
     return lengthSlots.get(variable);
@@ -939,6 +1124,17 @@ function checkIntegerRanges(checker, modules, range) {
     }
     refine(left, right, true);
     refine(right, left, false);
+    if (compare !== "equal") {
+      const [variable, rest] = typeof left === "symbol" ? [left, right] : [right, left];
+      const [fn, difference] = spine(rest);
+      if (typeof variable === "symbol" && name(fn) === "subtract" && difference.length === 2 &&
+          typeof difference[1] === "symbol") {
+        const upper = yes === (left === variable);
+        const interval = visit(scope, difference[0]);
+        const fact = { x: variable, y: difference[1], upper, bound: interval[upper ? 1 : 0] };
+        next.set(sumFacts, [...(scope.get(sumFacts) || []), fact]);
+      }
+    }
     return next;
   }
 
@@ -999,7 +1195,16 @@ function checkIntegerRanges(checker, modules, range) {
         if (args.length === 2 && ["add", "subtract", "minimum", "maximum"].includes(op)) {
           const [a, b] = visit(scope, args[0]);
           const [c, d] = visit(scope, args[1]);
-          if (op === "add") return checked(a + c, b + d);
+          if (op === "add") {
+            let lower = a + c, upper = b + d;
+            for (const fact of scope.get(sumFacts) || []) {
+              if ((args[0] === fact.x && args[1] === fact.y) || (args[0] === fact.y && args[1] === fact.x)) {
+                if (fact.upper) upper = min(upper, fact.bound);
+                else lower = max(lower, fact.bound);
+              }
+            }
+            return checked(lower, upper);
+          }
           if (op === "subtract") return checked(a - d, b - c);
           const combine = op === "minimum" ? min : max;
           return [combine(a, c), combine(b, d)];
@@ -1024,7 +1229,7 @@ function checkIntegerRanges(checker, modules, range) {
 
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
-    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9"].indexOf(certificate.format);
+    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9", "formelm-core-v10"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;
@@ -1081,6 +1286,24 @@ function audit(certificate) {
         block.forEach((d, i) => {
           deps[i].delete(d[1]);
           checked.push({ kind, name: d[1], signature: d.slice(2), dependencies: [...deps[i]].sort(), assumptions: [] });
+        });
+        offset += block.length;
+      } else if (kind === "def" && decl.length === 6) {
+        const keys = list(decl[5]);
+        requireThat(version >= 10 && keys.length, "Invalid recursive group");
+        const block = declarations.slice(offset, offset + keys.length);
+        requireThat(block.length === keys.length && !boundaries.some(end => offset < end && end < offset + keys.length),
+          "Recursive group crosses a declaration boundary");
+        block.forEach((d, i) => {
+          tuple(d, 6);
+          const [key, guards] = tuple(keys[i], 2);
+          requireThat(d[0] === "def" && d[1] === key && Array.isArray(guards), "Wrong recursive member");
+          assert.deepEqual(d[5], keys, "Inconsistent recursive group");
+        });
+        const deps = checker.functions(block);
+        block.forEach((d, i) => {
+          deps[i].delete(d[1]);
+          checked.push({ kind, name: d[1], signature: d[2], dependencies: [...deps[i]].sort(), assumptions: [] });
         });
         offset += block.length;
       } else {

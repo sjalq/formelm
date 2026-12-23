@@ -19,6 +19,7 @@ module FormElm.Kernel exposing
     , mentionsFamily
     , checkOpaqueType
     , checkDef
+    , checkRecursive
     , checkBody
     , checkFactInCtx
     , checkTheorem
@@ -85,6 +86,7 @@ Soundness invariants enforced here:
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
+import FormElm.Kernel.Termination as Termination
 import FormElm.Levels as Levels
 import Set exposing (Set)
 
@@ -202,6 +204,7 @@ type Declaration
     | Mutual (List String) IndDecl
     | Opaque OpaqueDecl
     | Definition DefDecl
+    | RecursiveDefinition (List ( String, List Int )) DefDecl
     | Theorem String Term Term
 
 
@@ -212,6 +215,7 @@ type VerifiedEnv
         , opaques : Dict String OpaqueDecl
         , ctors : Dict String CtorInfo
         , defs : Dict String DefDecl
+        , guards : Dict String (List Int)
         , theorems : Dict String Term
         , quotientUsers : Set String
         , history : List Declaration
@@ -298,6 +302,7 @@ type KernelError
     | ConstructorUniverseTooLarge String String
     | LargeEliminationForbidden String
     | InvalidRecursorArity String
+    | InvalidDescent String
     | TheoremMustBeProp String
     | OutOfFuel
 
@@ -366,6 +371,9 @@ errorToString err =
 
         LargeEliminationForbidden indName ->
             "KernelError: large elimination from Prop inductive '" ++ indName ++ "' into Type is forbidden"
+
+        InvalidDescent msg ->
+            "KernelError: non-structural recursion. " ++ msg
 
         InvalidRecursorArity msg ->
             "KernelError: invalid recursor application: " ++ msg
@@ -672,6 +680,7 @@ emptyEnv =
                 , opaques = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
+                , guards = Dict.empty
                 , theorems = Dict.empty
                 , quotientUsers = Set.empty
                 , history = []
@@ -693,6 +702,7 @@ initEnv =
                     , opaques = Dict.empty
                     , ctors = Dict.empty
                     , defs = Dict.empty
+                    , guards = Dict.empty
                     , theorems = Dict.empty
                     , quotientUsers = Set.empty
                     , history = []
@@ -2027,6 +2037,34 @@ whnfNeutralIn =
     whnfNeutralWith []
 
 
+{-| Keep recursive calls neutral until the structural arguments expose
+constructors. In particular, quoting a partially applied function or an
+open term cannot unfold the same recursive equations indefinitely.
+-}
+readyToUnfold : VerifiedEnv -> Ctx -> List Value -> List Int -> Int -> Result KernelError ( Bool, Int )
+readyToUnfold env ctx args positions fuel =
+    case positions of
+        [] ->
+            Ok ( True, fuel )
+
+        i :: rest ->
+            case listGet i args of
+                Nothing ->
+                    Ok ( False, fuel )
+
+                Just arg ->
+                    whnfIn fuel env ctx arg
+                        |> Result.andThen
+                            (\( value, remaining ) ->
+                                case value of
+                                    VCtor _ _ ->
+                                        readyToUnfold env ctx args rest remaining
+
+                                    _ ->
+                                        Ok ( False, remaining )
+                            )
+
+
 whnfNeutralWith : List Value -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
 whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
     if fuel <= 0 then
@@ -2037,12 +2075,29 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
             NGlobal name ->
                 case Dict.get name envData.defs of
                     Just def ->
-                        if def.transparent then
-                            evalWithFuel (fuel - 1) env [] def.body
-                                |> Result.andThen (\( v, f1 ) -> whnfIn f1 env ctx v)
+                        let
+                            unfold budget =
+                                evalWithFuel (budget - 1) env [] def.body
+                                    |> Result.andThen (\( v, f1 ) -> whnfIn f1 env ctx v)
+                        in
+                        if not def.transparent then
+                            Ok ( VNeutral neu, fuel )
 
                         else
-                            Ok ( VNeutral neu, fuel )
+                            case Dict.get name envData.guards of
+                                Nothing ->
+                                    unfold fuel
+
+                                Just positions ->
+                                    readyToUnfold env ctx pending positions fuel
+                                        |> Result.andThen
+                                            (\( ready, budget ) ->
+                                                if ready then
+                                                    unfold budget
+
+                                                else
+                                                    Ok ( VNeutral neu, budget )
+                                            )
 
                     Nothing ->
                         Ok ( VNeutral neu, fuel )
@@ -4219,6 +4274,98 @@ computeParamPositivity env decl =
 isVarStrictlyPositive : VerifiedEnv -> Int -> Term -> Bool
 isVarStrictlyPositive env index ty =
     checkOccurrences env Parameter index Rules.StrictPos ty == Nothing
+
+
+{-| Check the signatures without the new names. The bodies see only
+opaque declarations, so conversion cannot assume an unfolding equation
+during checking. Only a successful descent check exposes the definitions.
+-}
+checkRecursive : VerifiedEnv -> List DefDecl -> Result KernelError VerifiedEnv
+checkRecursive ((VerifiedEnv data) as env) defs =
+    let
+        header def result =
+            result
+                |> Result.andThen
+                    (\prior ->
+                        if Levels.reserved def.name || hasGlobal def.name env || Dict.member def.name prior then
+                            Err (DuplicateGlobal def.name)
+
+                        else
+                            inferSort env emptyCtx def.ty
+                                |> Result.map (\_ -> Dict.insert def.name { def | transparent = False } prior)
+                    )
+
+        bodies signatures =
+            let
+                opaque =
+                    VerifiedEnv { data | defs = Dict.union signatures data.defs }
+
+                check def result =
+                    result |> Result.andThen (\_ -> checkBody opaque def.ty def.body)
+            in
+            List.foldl check (Ok ()) defs
+
+        checkDescent () =
+            Termination.check (terminationView env) (List.map (\def -> ( def.name, def.body )) defs)
+                |> Result.mapError InvalidDescent
+
+        publish guards =
+            let
+                block =
+                    List.map (\def -> ( def.name, Dict.get def.name guards |> Maybe.withDefault [] )) defs
+
+                uses =
+                    termUsesQuotient data.quotientUsers
+
+                depends def =
+                    uses def.ty || uses def.body
+            in
+            VerifiedEnv
+                { data
+                    | defs = List.foldl (\def -> Dict.insert def.name def) data.defs defs
+                    , guards = List.foldl (\( key, positions ) -> Dict.insert key positions) data.guards block
+                    , history = List.foldl (\def earlier -> RecursiveDefinition block def :: earlier) data.history defs
+                    , quotientUsers =
+                        if List.any depends defs then
+                            List.foldl (\def -> Set.insert def.name) data.quotientUsers defs
+
+                        else
+                            data.quotientUsers
+                }
+    in
+    List.foldl header (Ok Dict.empty) defs
+        |> Result.andThen bodies
+        |> Result.andThen checkDescent
+        |> Result.map publish
+
+
+terminationView : VerifiedEnv -> Termination.View
+terminationView ((VerifiedEnv data) as env) =
+    let
+        shape ind ctor =
+            let
+                hypotheses =
+                    List.filterMap (\( _, _, ty ) -> isDirectRecArgWithParams ind ty) ctor.args
+            in
+            ( List.length ctor.args, List.length hypotheses )
+
+        inline name =
+            case lookupDef name env of
+                Just def ->
+                    if def.transparent && not (Dict.member name data.guards) then
+                        Just def.body
+
+                    else
+                        Nothing
+
+                Nothing ->
+                    Nothing
+    in
+    { application = unrollApp
+    , occurs = occursFreeGlobal
+    , branches = \name -> lookupInd name env |> Maybe.map (\ind -> List.map (shape ind) ind.ctors)
+    , inline = inline
+    }
 
 
 checkDef : VerifiedEnv -> DefDecl -> Result KernelError VerifiedEnv

@@ -1,0 +1,128 @@
+module BindingProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+
+
+theorem zeroShift : (term : Term) -> shiftAbove 0 0 term == term
+zeroShift term =
+    by refl
+
+
+theorem emptySubstitution : (k : Int) -> (t : Term) -> substitute k [] t == t
+emptySubstitution k t =
+    by refl
+
+
+theorem newest : (replacement : Term) -> substitute 0 [ replacement ] (Var 0) == replacement
+newest replacement =
+    by refl
+
+
+theorem outer : (replacement : Term) -> substitute 0 [ replacement ] (Var 1) == Var 0
+outer replacement =
+    by refl
+
+
+theorem order :
+    (x : Term)
+    -> (y : Term)
+    -> substitute 0 [ x, y ] (App (Var 1) (Var 0)) == App x y
+order x y =
+    by refl
+
+
+theorem weakenLambda :
+    (q : Quantity)
+    -> (name : String)
+    -> shiftAbove 0 1 (Lam q name (Var 0) (App (Var 0) (Var 1)))
+        == Lam q name (Var 1) (App (Var 0) (Var 2))
+weakenLambda q name =
+    by refl
+
+
+theorem weakenPi :
+    (q : Quantity)
+    -> (name : String)
+    -> shiftAbove 0 1 (Pi q name (Var 0) (Var 0)) == Pi q name (Var 1) (Var 0)
+weakenPi q name =
+    by refl
+
+
+theorem weakenLet :
+    (name : String)
+    -> shiftAbove 0 1 (Let name (Var 0) (Var 0) (Var 0)) == Let name (Var 1) (Var 1) (Var 0)
+weakenLet name =
+    by refl
+
+
+theorem noCapture :
+    (q : Quantity)
+    -> (name : String)
+    -> (x : Term)
+    -> substitute 0 [ x ] (Lam q name (Var 0) (App (Var 0) (Var 1)))
+        == Lam q name x (App (Var 0) (shiftAbove 0 1 x))
+noCapture q name x =
+    by refl
+
+
+theorem lastShift :
+    shiftAbove 9007199254740990 1 (Var 9007199254740990) == Var 9007199254740991
+lastShift =
+    by refl
+
+
+theorem overflowRemainsUnbound :
+    shiftAbove 0 1 (Var 9007199254740991) == Var (-1)
+overflowRemainsUnbound =
+    by refl
+
+
+theorem shiftLam :
+    (d : Int)
+    -> (q : Quantity)
+    -> (name : String)
+    -> (domain : Term)
+    -> (body : Term)
+    -> shiftAbove d 1 (Lam q name domain body)
+        == Lam q name (shiftAbove d 1 domain) (shiftAbove (depthUnder d) 1 body)
+shiftLam d q name domain body =
+    by refl
+
+
+theorem shiftPi :
+    (d : Int)
+    -> (q : Quantity)
+    -> (name : String)
+    -> (domain : Term)
+    -> (body : Term)
+    -> shiftAbove d 1 (Pi q name domain body)
+        == Pi q name (shiftAbove d 1 domain) (shiftAbove (depthUnder d) 1 body)
+shiftPi d q name domain body =
+    by refl
+
+
+theorem shiftLet :
+    (d : Int)
+    -> (name : String)
+    -> (domain : Term)
+    -> (value : Term)
+    -> (body : Term)
+    -> shiftAbove d 1 (Let name domain value body)
+        == Let name (shiftAbove d 1 domain) (shiftAbove d 1 value) (shiftAbove (depthUnder d) 1 body)
+shiftLet d name domain value body =
+    by refl
+
+
+theorem shiftRec :
+    (d : Int)
+    -> (name : String)
+    -> (level : Level)
+    -> (params : List Term)
+    -> (motive : Term)
+    -> (minors : List Term)
+    -> (indices : List Term)
+    -> (major : Term)
+    -> shiftAbove d 1 (Rec (RecApp name level params motive minors indices major))
+        == Rec (RecApp name level (List.map (shiftAbove d 1) params) (shiftAbove d 1 motive) (List.map (shiftAbove d 1) minors) (List.map (shiftAbove d 1) indices) (shiftAbove d 1 major))
+shiftRec d name level params motive minors indices major =
+    by refl
