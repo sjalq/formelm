@@ -1,0 +1,513 @@
+module FormElm.KernelTest exposing (suite)
+
+{-| Adversarial soundness and positive tests for `FormElm.Kernel`.
+
+Verifies:
+  - Built-in inductives (`Empty`, `Nat`, `List`, `Eq`) and user-defined `Vec` GADT
+  - `safeHead : (0 a : Type 0) -> (0 n : Nat) -> Vec a (Succ n) -> a` with ZERO axioms
+  - `appendAssoc` raw Core proof verified by the kernel
+  - Rejection of negative datatype `Knot` (`Roll (Knot a -> a)`)
+  - Rejection of disguised negative datatype `Contra` / `Negative`
+  - Rejection of Hurkens-style universe collapse (`U : Type 0 = Pack (Type 0)`)
+  - Rejection of `Prop` large elimination (`Secret : Prop = Pack Bool` -> `Bool`)
+  - Rejection of `QZero` variable escaping into computational position
+  - Rejection of `Vec a Zero` == `Vec a (Succ Zero)` (QTT `0` indices stay distinct!)
+  - Rejection of `Empty == TrueProp` (`Prop` irrelevance NEVER conflates propositions!)
+-}
+
+import Expect
+import FormElm.Kernel as K exposing (KernelError(..), Level(..), Quantity(..), Term(..))
+import Test exposing (Test, describe, test)
+
+
+suite : Test
+suite =
+    describe "FormElm.Kernel"
+        [ positiveTests
+        , adversarialSoundnessTests
+        ]
+
+
+positiveTests : Test
+positiveTests =
+    describe "Positive kernel checks"
+        [ test "emptyEnv contains built-in inductives" <|
+            \_ ->
+                [ K.lookupInd "Empty" K.emptyEnv
+                , K.lookupInd "Nat" K.emptyEnv
+                , K.lookupInd "List" K.emptyEnv
+                , K.lookupInd "Eq" K.emptyEnv
+                ]
+                    |> List.all ((/=) Nothing)
+                    |> Expect.equal True
+        , test "Vec GADT passes checkInductive" <|
+            \_ ->
+                K.checkInductive K.emptyEnv vecDecl
+                    |> Result.map (\env -> K.lookupInd "Vec" env /= Nothing)
+                    |> Expect.equal (Ok True)
+        , test "safeHead on Vec (Succ n) typechecks with zero axioms" <|
+            \_ ->
+                K.checkInductive K.emptyEnv vecDecl
+                    |> Result.andThen (\env -> K.checkDef env noConfusionNatDef)
+                    |> Result.andThen (\env -> K.checkDef env safeHeadDef)
+                    |> Result.map (\env -> K.lookupDef "safeHead" env /= Nothing)
+                    |> Expect.equal (Ok True)
+        , test "append and appendAssoc theorem pass independent kernel verification" <|
+            \_ ->
+                K.checkDef K.emptyEnv appendDef
+                    |> Result.andThen (\env -> K.checkTheorem env "appendAssoc" appendAssocTy appendAssocProof)
+                    |> Result.map (\env -> List.length (K.listTheorems env))
+                    |> Expect.equal (Ok 1)
+        ]
+
+
+adversarialSoundnessTests : Test
+adversarialSoundnessTests =
+    describe "Adversarial soundness rejections"
+        [ test "REJECTS negative datatype Knot (Roll (Knot a -> a))" <|
+            \_ ->
+                let
+                    knotDecl : K.IndDecl
+                    knotDecl =
+                        { name = "Knot"
+                        , params = [ ( QZero, "a", Sort (LType 0) ) ]
+                        , indices = []
+                        , resultLevel = LType 0
+                        , ctors =
+                            [ { name = "Roll"
+                              , args = [ ( QMany, "f", Pi QMany "_" (App (Global "Knot") (Var 0)) (Var 1) ) ]
+                              , indexArgs = []
+                              }
+                            ]
+                        }
+                in
+                K.checkInductive K.emptyEnv knotDecl
+                    |> Expect.equal (Err (NonPositiveOccurrence "Knot" "Roll"))
+        , test "REJECTS disguised negative datatype Negative via Contra" <|
+            \_ ->
+                let
+                    contraDecl : K.IndDecl
+                    contraDecl =
+                        { name = "Contra"
+                        , params = [ ( QZero, "a", Sort (LType 0) ) ]
+                        , indices = []
+                        , resultLevel = LType 0
+                        , ctors =
+                            [ { name = "MkContra"
+                              , args = [ ( QMany, "f", Pi QMany "_" (Var 0) (Global "Empty") ) ]
+                              , indexArgs = []
+                              }
+                            ]
+                        }
+
+                    negDecl : K.IndDecl
+                    negDecl =
+                        { name = "Negative"
+                        , params = []
+                        , indices = []
+                        , resultLevel = LType 0
+                        , ctors =
+                            [ { name = "Wrap"
+                              , args = [ ( QMany, "c", App (Global "Contra") (Global "Negative") ) ]
+                              , indexArgs = []
+                              }
+                            ]
+                        }
+                in
+                K.checkInductive K.emptyEnv contraDecl
+                    |> Result.andThen (\env -> K.checkInductive env negDecl)
+                    |> Expect.equal (Err (NonPositiveOccurrence "Negative" "Wrap"))
+        , test "REJECTS Hurkens universe collapse (U : Type 0 with Pack : Type 0 -> U)" <|
+            \_ ->
+                let
+                    uDecl : K.IndDecl
+                    uDecl =
+                        { name = "U"
+                        , params = []
+                        , indices = []
+                        , resultLevel = LType 0
+                        , ctors =
+                            [ { name = "Pack"
+                              , args = [ ( QMany, "t", Sort (LType 0) ) ]
+                              , indexArgs = []
+                              }
+                            ]
+                        }
+                in
+                K.checkInductive K.emptyEnv uDecl
+                    |> Expect.equal (Err (ConstructorUniverseTooLarge "U" "Pack"))
+        , test "REJECTS large elimination from Prop inductive Secret into Bool" <|
+            \_ ->
+                let
+                    secretDecl : K.IndDecl
+                    secretDecl =
+                        { name = "Secret"
+                        , params = []
+                        , indices = []
+                        , resultLevel = LProp
+                        , ctors =
+                            [ { name = "PackSecret"
+                              , args = [ ( QMany, "b", Global "Bool" ) ]
+                              , indexArgs = []
+                              }
+                            ]
+                        }
+
+                    readDef : K.DefDecl
+                    readDef =
+                        { name = "readSecret"
+                        , ty = Pi QMany "s" (Global "Secret") (Global "Bool")
+                        , body =
+                            Lam QMany "s" (Global "Secret")
+                                (Rec
+                                    { indName = "Secret"
+                                    , motiveLevel = LType 0
+                                    , params = []
+                                    , motive = Lam QMany "_" (Global "Secret") (Global "Bool")
+                                    , minors = [ Lam QMany "b" (Global "Bool") (Var 0) ]
+                                    , indices = []
+                                    , major = Var 0
+                                    }
+                                )
+                        , transparent = True
+                        }
+                in
+                K.checkInductive K.emptyEnv secretDecl
+                    |> Result.andThen (\env -> K.checkDef env readDef)
+                    |> Expect.equal (Err (LargeEliminationForbidden "Secret"))
+        , test "REJECTS QZero variable escaping into computational position" <|
+            \_ ->
+                let
+                    badDef : K.DefDecl
+                    badDef =
+                        { name = "leakErased"
+                        , ty = Pi QZero "n" (Global "Nat") (Global "Nat")
+                        , body = Lam QZero "n" (Global "Nat") (Var 0)
+                        , transparent = True
+                        }
+                in
+                K.checkDef K.emptyEnv badDef
+                    |> Expect.equal (Err (ErasedVarUsedInComputational "n"))
+        , test "REJECTS equating Vec a Zero with Vec a (Succ Zero) despite QZero index" <|
+            \_ ->
+                let
+                    badDef : K.DefDecl
+                    badDef =
+                        { name = "badVec"
+                        , ty = Pi QZero "a" (Sort (LType 0)) (App (App (Global "Vec") (Var 0)) (App (Global "Succ") (Global "Zero")))
+                        , body = Lam QZero "a" (Sort (LType 0)) (App (Global "VNil") (Var 0))
+                        , transparent = True
+                        }
+                in
+                K.checkInductive K.emptyEnv vecDecl
+                    |> Result.andThen (\env -> K.checkDef env badDef)
+                    |> Result.toMaybe
+                    |> Expect.equal Nothing
+        , test "REJECTS equating distinct propositions Empty and TrueProp" <|
+            \_ ->
+                let
+                    -- Attempt to prove Empty using Triv : TrueProp
+                    badThm =
+                        K.checkTheorem K.emptyEnv "forgedFalse" (Global "Empty") (Global "Triv")
+                in
+                badThm
+                    |> Result.toMaybe
+                    |> Expect.equal Nothing
+        ]
+
+
+
+-- ====== FIXTURES ======
+
+
+vecDecl : K.IndDecl
+vecDecl =
+    { name = "Vec"
+    , params = [ ( QZero, "a", Sort (LType 0) ) ]
+    , indices = [ ( QZero, "n", Global "Nat" ) ]
+    , resultLevel = LType 0
+    , ctors =
+        [ { name = "VNil"
+          , args = []
+          , indexArgs = [ Global "Zero" ]
+          }
+        , { name = "VCons"
+          , args =
+                [ ( QZero, "n", Global "Nat" )
+                , ( QMany, "h", Var 1 )
+                , ( QMany, "t", App (App (Global "Vec") (Var 2)) (Var 1) )
+                ]
+          , indexArgs = [ App (Global "Succ") (Var 2) ]
+          }
+        ]
+    }
+
+
+{-| `noConfusionNat : (0 n : Nat) -> (0 h : Eq Nat Zero (Succ n)) -> Empty`
+Constructed purely via `Nat.rec` + `Eq.rec` with zero axioms.
+-}
+noConfusionNatDef : K.DefDecl
+noConfusionNatDef =
+    let
+        isZero : Term -> Term
+        isZero m =
+            Rec
+                { indName = "Nat"
+                , motiveLevel = LType 0
+                , params = []
+                , motive = Lam QMany "_" (Global "Nat") (Sort LProp)
+                , minors =
+                    [ Global "TrueProp"
+                    , Lam QMany "_" (Global "Nat") (Lam QMany "_" (Sort LProp) (Global "Empty"))
+                    ]
+                , indices = []
+                , major = m
+                }
+    in
+    { name = "noConfusionNat"
+    , ty =
+        Pi QZero "n" (Global "Nat")
+            (Pi QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (Global "Zero")) (App (Global "Succ") (Var 0)))
+                (Global "Empty")
+            )
+    , body =
+        Lam QZero "n" (Global "Nat")
+            (Lam QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (Global "Zero")) (App (Global "Succ") (Var 0)))
+                (Rec
+                    { indName = "Eq"
+                    , motiveLevel = LProp
+                    , params = [ Global "Nat", Global "Zero" ]
+                    , motive =
+                        Lam QZero "y" (Global "Nat")
+                            (Lam QZero "_" (App (App (App (Global "Eq") (Global "Nat")) (Global "Zero")) (Var 0))
+                                (isZero (Var 1))
+                            )
+                    , minors = [ Global "Triv" ]
+                    , indices = [ App (Global "Succ") (Var 1) ]
+                    , major = Var 0
+                    }
+                )
+            )
+    , transparent = True
+    }
+
+
+{-| `safeHead : (0 a : Type 0) -> (0 n : Nat) -> Vec a (Succ n) -> a`
+Uses convoy motive + `noConfusionNat` + `Empty.rec` (ZERO axioms!).
+-}
+safeHeadDef : K.DefDecl
+safeHeadDef =
+    { name = "safeHead"
+    , ty =
+        Pi QZero "a" (Sort (LType 0))
+            (Pi QZero "n" (Global "Nat")
+                (Pi QMany "v" (App (App (Global "Vec") (Var 1)) (App (Global "Succ") (Var 0)))
+                    (Var 2)
+                )
+            )
+    , body =
+        Lam QZero "a" (Sort (LType 0))
+            (Lam QZero "n" (Global "Nat")
+                (Lam QMany "v" (App (App (Global "Vec") (Var 1)) (App (Global "Succ") (Var 0)))
+                    -- Apply convoy recursor to (n, Refl Nat (Succ n))
+                    (App
+                        (App
+                            (Rec
+                                { indName = "Vec"
+                                , motiveLevel = LType 0
+                                , params = [ Var 2 ]
+                                , motive =
+                                    Lam QZero "m" (Global "Nat")
+                                        (Lam QMany "_" (App (App (Global "Vec") (Var 3)) (Var 0))
+                                            (Pi QZero "k" (Global "Nat")
+                                                (Pi QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (Var 2)) (App (Global "Succ") (Var 0)))
+                                                    (Var 6)
+                                                )
+                                            )
+                                        )
+                                , minors =
+                                    [ -- VNil branch: m = Zero, h : Eq Nat Zero (Succ k) -> Empty.rec
+                                      Lam QZero "k" (Global "Nat")
+                                        (Lam QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (Global "Zero")) (App (Global "Succ") (Var 0)))
+                                            (Rec
+                                                { indName = "Empty"
+                                                , motiveLevel = LType 0
+                                                , params = []
+                                                , motive = Lam QZero "_" (Global "Empty") (Var 5)
+                                                , minors = []
+                                                , indices = []
+                                                , major = App (App (Global "noConfusionNat") (Var 1)) (Var 0)
+                                                }
+                                            )
+                                        )
+                                    , -- VCons branch: (0 m : Nat) (head : a) (tail : Vec a m) (ih) (0 k : Nat) (0 h) -> head
+                                      Lam QZero "m" (Global "Nat")
+                                        (Lam QMany "head" (Var 3)
+                                            (Lam QMany "tail" (App (App (Global "Vec") (Var 4)) (Var 1))
+                                                (Lam QMany "ih"
+                                                    (Pi QZero "k" (Global "Nat")
+                                                        (Pi QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (Var 3)) (App (Global "Succ") (Var 0)))
+                                                            (Var 7)
+                                                        )
+                                                    )
+                                                    (Lam QZero "k" (Global "Nat")
+                                                        (Lam QZero "h" (App (App (App (Global "Eq") (Global "Nat")) (App (Global "Succ") (Var 4))) (App (Global "Succ") (Var 0)))
+                                                            (Var 4)
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    ]
+                                , indices = [ App (Global "Succ") (Var 1) ]
+                                , major = Var 0
+                                }
+                            )
+                            (Var 1)
+                        )
+                        (App (App (Global "Refl") (Global "Nat")) (App (Global "Succ") (Var 1)))
+                    )
+                )
+            )
+    , transparent = True
+    }
+
+
+appendDef : K.DefDecl
+appendDef =
+    { name = "append"
+    , ty =
+        Pi QZero "a" (Sort (LType 0))
+            (Pi QMany "xs" (App (Global "List") (Var 0))
+                (Pi QMany "ys" (App (Global "List") (Var 1))
+                    (App (Global "List") (Var 2))
+                )
+            )
+    , body =
+        Lam QZero "a" (Sort (LType 0))
+            (Lam QMany "xs" (App (Global "List") (Var 0))
+                (Lam QMany "ys" (App (Global "List") (Var 1))
+                    (Rec
+                        { indName = "List"
+                        , motiveLevel = LType 0
+                        , params = [ Var 2 ]
+                        , motive = Lam QMany "_" (App (Global "List") (Var 2)) (App (Global "List") (Var 3))
+                        , minors =
+                            [ Var 0
+                            , Lam QMany "h" (Var 2)
+                                (Lam QMany "t" (App (Global "List") (Var 3))
+                                    (Lam QMany "ih" (App (Global "List") (Var 4))
+                                        (App (App (App (Global "Cons") (Var 5)) (Var 2)) (Var 0))
+                                    )
+                                )
+                            ]
+                        , indices = []
+                        , major = Var 1
+                        }
+                    )
+                )
+            )
+    , transparent = True
+    }
+
+
+appendApp : Term -> Term -> Term -> Term
+appendApp a xs ys =
+    App (App (App (Global "append") a) xs) ys
+
+
+appendAssocTy : Term
+appendAssocTy =
+    Pi QZero "a" (Sort (LType 0))
+        (Pi QMany "xs" (App (Global "List") (Var 0))
+            (Pi QMany "ys" (App (Global "List") (Var 1))
+                (Pi QMany "zs" (App (Global "List") (Var 2))
+                    (App
+                        (App
+                            (App (Global "Eq") (App (Global "List") (Var 3)))
+                            (appendApp (Var 3) (appendApp (Var 3) (Var 2) (Var 1)) (Var 0))
+                        )
+                        (appendApp (Var 3) (Var 2) (appendApp (Var 3) (Var 1) (Var 0)))
+                    )
+                )
+            )
+        )
+
+
+appendAssocProof : Term
+appendAssocProof =
+    Lam QZero "a" (Sort (LType 0))
+        (Lam QMany "xs" (App (Global "List") (Var 0))
+            (Lam QMany "ys" (App (Global "List") (Var 1))
+                (Lam QMany "zs" (App (Global "List") (Var 2))
+                    (Rec
+                        { indName = "List"
+                        , motiveLevel = LProp
+                        , params = [ Var 3 ]
+                        , motive =
+                            Lam QMany "l" (App (Global "List") (Var 3))
+                                (App
+                                    (App
+                                        (App (Global "Eq") (App (Global "List") (Var 4)))
+                                        (appendApp (Var 4) (appendApp (Var 4) (Var 0) (Var 2)) (Var 1))
+                                    )
+                                    (appendApp (Var 4) (Var 0) (appendApp (Var 4) (Var 2) (Var 1)))
+                                )
+                        , minors =
+                            [ -- Nil case: Refl (List a) (append a ys zs)
+                              App (App (Global "Refl") (App (Global "List") (Var 3))) (appendApp (Var 3) (Var 1) (Var 0))
+                            , -- Cons h t ih case: Eq.rec on ih with motive (\y _ -> Eq (Cons h (append (append t ys) zs)) (Cons h y))
+                              Lam QMany "h" (Var 3)
+                                (Lam QMany "t" (App (Global "List") (Var 4))
+                                    (Lam QMany "ih"
+                                        (App
+                                            (App
+                                                (App (Global "Eq") (App (Global "List") (Var 5)))
+                                                (appendApp (Var 5) (appendApp (Var 5) (Var 0) (Var 3)) (Var 2))
+                                            )
+                                            (appendApp (Var 5) (Var 0) (appendApp (Var 5) (Var 3) (Var 2)))
+                                        )
+                                        (Rec
+                                            { indName = "Eq"
+                                            , motiveLevel = LProp
+                                            , params =
+                                                [ App (Global "List") (Var 6)
+                                                , appendApp (Var 6) (appendApp (Var 6) (Var 1) (Var 4)) (Var 3)
+                                                ]
+                                            , motive =
+                                                Lam QZero "y" (App (Global "List") (Var 6))
+                                                    (Lam QZero "_"
+                                                        (App
+                                                            (App
+                                                                (App (Global "Eq") (App (Global "List") (Var 7)))
+                                                                (appendApp (Var 7) (appendApp (Var 7) (Var 2) (Var 5)) (Var 4))
+                                                            )
+                                                            (Var 0)
+                                                        )
+                                                        (App
+                                                            (App
+                                                                (App (Global "Eq") (App (Global "List") (Var 8)))
+                                                                (App (App (App (Global "Cons") (Var 8)) (Var 4)) (appendApp (Var 8) (appendApp (Var 8) (Var 3) (Var 6)) (Var 5)))
+                                                            )
+                                                            (App (App (App (Global "Cons") (Var 8)) (Var 4)) (Var 1))
+                                                        )
+                                                    )
+                                            , minors =
+                                                [ App
+                                                    (App (Global "Refl") (App (Global "List") (Var 6)))
+                                                    (App (App (App (Global "Cons") (Var 6)) (Var 2)) (appendApp (Var 6) (appendApp (Var 6) (Var 1) (Var 4)) (Var 3)))
+                                                ]
+                                            , indices = [ appendApp (Var 6) (Var 1) (appendApp (Var 6) (Var 4) (Var 3)) ]
+                                            , major = Var 0
+                                            }
+                                        )
+                                    )
+                                )
+                            ]
+                        , indices = []
+                        , major = Var 2
+                        }
+                    )
+                )
+            )
+        )

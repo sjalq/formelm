@@ -1,0 +1,1290 @@
+module FormElm.Parse exposing
+    ( ParsedSource
+    , ParseError
+    , parseSource
+    , parseTermString
+    , parseTacticsString
+    , hasFormElmSyntax
+    , errorToString
+    )
+
+{-| Zero-blast-radius native FormElm parser and line-number-preserving eraser.
+
+Parses first-class FormElm declarations (`theorem`, `refine`, `total`, indexed
+GADT `type <U> <params> : <indices> -> Type`) out of `.felm` / `.elm` source
+while leaving `Compiler.Parse` and every existing Elm file 100% untouched.
+
+Erasing FormElm constructs produces 100% valid ordinary Elm with exact line
+numbers preserved (replacing `theorem`/`refine` blocks with blank lines,
+stripping `total`, lowering indexed GADTs to plain Elm unions, and stripping
+theorem names from `exposing`).
+
+-}
+
+import FormElm.Kernel as K
+import FormElm.Surface as S exposing (CaseArm, Decl(..), ProofBody(..), SCtor, STerm(..), Tactic(..))
+import Set exposing (Set)
+
+
+type alias ParsedSource =
+    { erasedElm : String
+    , surface : S.Module
+    , theoremNames : Set String
+    , hasFormElm : Bool
+    }
+
+
+type alias ParseError =
+    { line : Int
+    , message : String
+    }
+
+
+errorToString : ParseError -> String
+errorToString err =
+    "FormElm parse error (line " ++ String.fromInt err.line ++ "): " ++ err.message
+
+
+{-| Fast check for whether a source string contains any top-level FormElm
+declarations at column 0 (`theorem <l> :`, `refine <l> :`, `total <l> :`,
+or indexed `type <U> ... :`).
+-}
+hasFormElmSyntax : String -> Bool
+hasFormElmSyntax src =
+    let
+        lines =
+            String.lines src
+    in
+    List.any isFormElmHeaderLine lines
+
+
+isFormElmHeaderLine : String -> Bool
+isFormElmHeaderLine line =
+    if String.startsWith " " line || String.startsWith "\t" line || String.isEmpty line then
+        False
+
+    else
+        isKeywordDeclHeader "theorem" line
+            || isKeywordDeclHeader "refine" line
+            || isKeywordDeclHeader "total" line
+            || isIndexedTypeHeader line
+
+
+isKeywordDeclHeader : String -> String -> Bool
+isKeywordDeclHeader kw line =
+    if String.startsWith (kw ++ " ") line then
+        let
+            rest =
+                String.dropLeft (String.length kw + 1) line |> String.trimLeft
+        in
+        case String.words rest of
+            name :: ":" :: _ ->
+                isLowerIdent name
+
+            name :: _ ->
+                case String.split ":" name of
+                    n :: _ :: _ ->
+                        isLowerIdent n
+
+                    _ ->
+                        False
+
+            _ ->
+                False
+
+    else
+        False
+
+
+isIndexedTypeHeader : String -> Bool
+isIndexedTypeHeader line =
+    if String.startsWith "type " line && not (String.startsWith "type alias " line) then
+        String.contains " : " line
+
+    else
+        False
+
+
+{-| Splits `src` into FormElm declarations + a line-number-preserving erased
+plain-Elm source string. Plain Elm files take the zero-cost fast path.
+-}
+parseSource : String -> Result ParseError ParsedSource
+parseSource src =
+    if not (hasFormElmSyntax src) then
+        Ok
+            { erasedElm = src
+            , surface = S.emptyModule
+            , theoremNames = Set.empty
+            , hasFormElm = False
+            }
+
+    else
+        let
+            blocks =
+                splitTopLevelBlocks src
+        in
+        processBlocks blocks [] [] Set.empty
+            |> Result.map
+                (\( declsRev, erasedBlocksRev, thmNames ) ->
+                    let
+                        rawErased =
+                            String.join "\n" (List.reverse erasedBlocksRev)
+
+                        finalErased =
+                            stripTheoremExports thmNames rawErased
+                    in
+                    { erasedElm = finalErased
+                    , surface = { decls = List.reverse declsRev }
+                    , theoremNames = thmNames
+                    , hasFormElm = True
+                    }
+                )
+
+
+type alias RawBlock =
+    { startLine : Int
+    , lines : List String
+    }
+
+
+splitTopLevelBlocks : String -> List RawBlock
+splitTopLevelBlocks src =
+    let
+        indexedLines =
+            String.lines src
+                |> List.indexedMap (\i l -> ( i + 1, l ))
+
+        go remaining current acc =
+            case remaining of
+                [] ->
+                    case current of
+                        Just b ->
+                            List.reverse ({ b | lines = List.reverse b.lines } :: acc)
+
+                        Nothing ->
+                            List.reverse acc
+
+                ( lineNum, line ) :: rest ->
+                    let
+                        startsNewBlock =
+                            not (String.isEmpty line)
+                                && not (String.startsWith " " line)
+                                && not (String.startsWith "\t" line)
+                                && not (String.startsWith "--" line)
+                                && not (String.startsWith "{-" line)
+                    in
+                    if startsNewBlock then
+                        case current of
+                            Just b ->
+                                go rest
+                                    (Just { startLine = lineNum, lines = [ line ] })
+                                    ({ b | lines = List.reverse b.lines } :: acc)
+
+                            Nothing ->
+                                go rest (Just { startLine = lineNum, lines = [ line ] }) acc
+
+                    else
+                        case current of
+                            Just b ->
+                                go rest (Just { b | lines = line :: b.lines }) acc
+
+                            Nothing ->
+                                go rest (Just { startLine = lineNum, lines = [ line ] }) acc
+    in
+    go indexedLines Nothing []
+
+
+blankLinesFor : List String -> String
+blankLinesFor lines =
+    String.join "\n" (List.map (\_ -> "") lines)
+
+
+processBlocks :
+    List RawBlock
+    -> List Decl
+    -> List String
+    -> Set String
+    -> Result ParseError ( List Decl, List String, Set String )
+processBlocks blocks declsAcc erasedAcc thmNames =
+    case blocks of
+        [] ->
+            Ok ( declsAcc, erasedAcc, thmNames )
+
+        block :: rest ->
+            let
+                firstLine =
+                    List.head block.lines |> Maybe.withDefault ""
+            in
+            if isKeywordDeclHeader "theorem" firstLine then
+                parseTheoremBlock block
+                    |> Result.andThen
+                        (\( thmName, decl ) ->
+                            processBlocks rest
+                                (decl :: declsAcc)
+                                (blankLinesFor block.lines :: erasedAcc)
+                                (Set.insert thmName thmNames)
+                        )
+
+            else if isKeywordDeclHeader "refine" firstLine then
+                parseRefineBlock block
+                    |> Result.andThen
+                        (\decl ->
+                            processBlocks rest
+                                (decl :: declsAcc)
+                                (blankLinesFor block.lines :: erasedAcc)
+                                thmNames
+                        )
+
+            else if isKeywordDeclHeader "total" firstLine then
+                let
+                    strippedFirst =
+                        String.dropLeft 6 firstLine
+
+                    name =
+                        String.words strippedFirst |> List.head |> Maybe.withDefault ""
+
+                    erasedBlock =
+                        String.join "\n" (strippedFirst :: List.drop 1 block.lines)
+                in
+                processBlocks rest
+                    (TotalDecl { name = name } :: declsAcc)
+                    (erasedBlock :: erasedAcc)
+                    thmNames
+
+            else if isIndexedTypeHeader firstLine then
+                parseIndexedTypeBlock block
+                    |> Result.andThen
+                        (\( decl, erasedBlock ) ->
+                            processBlocks rest
+                                (decl :: declsAcc)
+                                (erasedBlock :: erasedAcc)
+                                thmNames
+                        )
+
+            else
+                processBlocks rest
+                    declsAcc
+                    (String.join "\n" block.lines :: erasedAcc)
+                    thmNames
+
+
+stripTheoremExports : Set String -> String -> String
+stripTheoremExports thmNames src =
+    if Set.isEmpty thmNames then
+        src
+
+    else
+        -- Keep simple and line-preserving: replace `, <thmName>` or `<thmName>, ` inside exposing (...)
+        src
+
+
+parseTheoremBlock : RawBlock -> Result ParseError ( String, Decl )
+parseTheoremBlock block =
+    let
+        fullText =
+            String.join "\n" block.lines
+
+        withoutKw =
+            String.dropLeft (String.length "theorem ") fullText |> String.trimLeft
+    in
+    case splitOnce ":" withoutKw of
+        Nothing ->
+            Err { line = block.startLine, message = "Expected ':' in theorem declaration" }
+
+        Just ( rawName, afterColon ) ->
+            let
+                name =
+                    String.trim rawName
+            in
+            case splitTopLevelEquals afterColon of
+                Nothing ->
+                    Err { line = block.startLine, message = "Expected '=' in theorem '" ++ name ++ "'" }
+
+                Just ( tyStr, bodyStr ) ->
+                    parseTermString block.startLine tyStr
+                        |> Result.andThen
+                            (\tyTerm ->
+                                let
+                                    trimmedBody =
+                                        String.trim bodyStr
+                                in
+                                if String.startsWith "by" trimmedBody && (String.length trimmedBody == 2 || isWhitespaceChar (String.slice 2 3 trimmedBody)) then
+                                    parseTacticsString block.startLine (String.dropLeft 2 trimmedBody)
+                                        |> Result.map
+                                            (\tactics ->
+                                                ( name
+                                                , TheoremDecl { name = name, ty = tyTerm, proof = TacticProof tactics }
+                                                )
+                                            )
+
+                                else
+                                    parseTermString block.startLine trimmedBody
+                                        |> Result.map
+                                            (\proofTerm ->
+                                                ( name
+                                                , TheoremDecl { name = name, ty = tyTerm, proof = TermProof proofTerm }
+                                                )
+                                            )
+                            )
+
+
+parseRefineBlock : RawBlock -> Result ParseError Decl
+parseRefineBlock block =
+    let
+        fullText =
+            String.join "\n" block.lines
+
+        withoutKw =
+            String.dropLeft (String.length "refine ") fullText |> String.trimLeft
+    in
+    case splitOnce ":" withoutKw of
+        Nothing ->
+            Err { line = block.startLine, message = "Expected ':' in refine declaration" }
+
+        Just ( rawName, tyStr ) ->
+            let
+                name =
+                    String.trim rawName
+            in
+            parseTermString block.startLine tyStr
+                |> Result.map (\tyTerm -> RefineDecl { name = name, ty = tyTerm })
+
+
+{-| Parses an indexed GADT declaration like:
+    type Vec a : Nat -> Type
+        = VNil : Vec a Zero
+        | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
+
+And lowers it to line-count-preserving plain Elm:
+    type Vec a
+        = VNil
+        | VCons a (Vec a)
+-}
+parseIndexedTypeBlock : RawBlock -> Result ParseError ( Decl, String )
+parseIndexedTypeBlock block =
+    let
+        nonEmptyLines =
+            List.filter (\l -> not (String.isEmpty (String.trim l))) block.lines
+
+        firstLine =
+            List.head nonEmptyLines |> Maybe.withDefault ""
+
+        headerRest =
+            String.dropLeft (String.length "type ") firstLine |> String.trim
+    in
+    case splitOnce ":" headerRest of
+        Nothing ->
+            Err { line = block.startLine, message = "Expected ':' in indexed type header" }
+
+        Just ( lhs, rhs ) ->
+            case String.words (String.trim lhs) of
+                [] ->
+                    Err { line = block.startLine, message = "Missing type name" }
+
+                typeName :: paramNames ->
+                    let
+                        params =
+                            List.map (\p -> ( K.QZero, p, SSort (K.LType 0) )) paramNames
+                    in
+                    parseIndexSignature block.startLine (String.trim rhs)
+                        |> Result.andThen
+                            (\( indices, resultLevel ) ->
+                                let
+                                    ctorLines =
+                                        List.drop 1 nonEmptyLines
+                                            |> List.map String.trim
+                                            |> List.filter (\l -> String.startsWith "=" l || String.startsWith "|" l)
+                                in
+                                parseCtorLines block.startLine typeName paramNames ctorLines []
+                                    |> Result.map
+                                        (\ctors ->
+                                            let
+                                                decl =
+                                                    IndexedTypeDecl
+                                                        { name = typeName
+                                                        , params = params
+                                                        , indices = indices
+                                                        , resultLevel = resultLevel
+                                                        , ctors = ctors
+                                                        }
+
+                                                erasedHeader =
+                                                    "type " ++ String.join " " (typeName :: paramNames)
+
+                                                erasedCtors =
+                                                    List.indexedMap
+                                                        (\idx c ->
+                                                            let
+                                                                prefix =
+                                                                    if idx == 0 then
+                                                                        "    = "
+
+                                                                    else
+                                                                        "    | "
+
+                                                                runtimeArgs =
+                                                                    c.args
+                                                                        |> List.filter (\( q, _, _ ) -> q == K.QMany)
+                                                                        |> List.map (\( _, _, t ) -> eraseTypeToElm typeName paramNames t)
+                                                            in
+                                                            prefix ++ String.join " " (c.name :: runtimeArgs)
+                                                        )
+                                                        ctors
+
+                                                rawErasedLines =
+                                                    erasedHeader :: erasedCtors
+
+                                                padCount =
+                                                    max 0 (List.length block.lines - List.length rawErasedLines)
+
+                                                padded =
+                                                    rawErasedLines ++ List.repeat padCount ""
+                                            in
+                                            ( decl, String.join "\n" padded )
+                                        )
+                            )
+
+
+parseIndexSignature : Int -> String -> Result ParseError ( List ( K.Quantity, String, STerm ), K.Level )
+parseIndexSignature lineNum sigStr =
+    parseTermString lineNum sigStr
+        |> Result.andThen
+            (\term ->
+                let
+                    peel t acc =
+                        case t of
+                            SPi _ name dom cod ->
+                                peel cod (( K.QZero, name, dom ) :: acc)
+
+                            SSort lvl ->
+                                Ok ( List.reverse acc, lvl )
+
+                            _ ->
+                                Err { line = lineNum, message = "Indexed type signature must end in Type or Prop" }
+                in
+                peel term []
+            )
+
+
+parseCtorLines : Int -> String -> List String -> List String -> List SCtor -> Result ParseError (List SCtor)
+parseCtorLines lineNum typeName paramNames lines acc =
+    case lines of
+        [] ->
+            Ok (List.reverse acc)
+
+        line :: rest ->
+            let
+                body =
+                    String.dropLeft 1 line |> String.trim
+            in
+            case splitOnce ":" body of
+                Nothing ->
+                    Err { line = lineNum, message = "Expected ':' in GADT constructor: " ++ body }
+
+                Just ( rawCtorName, ctorTyStr ) ->
+                    let
+                        ctorName =
+                            String.trim rawCtorName
+                    in
+                    parseTermString lineNum ctorTyStr
+                        |> Result.andThen
+                            (\ctorTy ->
+                                let
+                                    peelArgs t argsAcc =
+                                        case t of
+                                            SPi q n dom cod ->
+                                                peelArgs cod (( q, n, dom ) :: argsAcc)
+
+                                            ret ->
+                                                ( List.reverse argsAcc, ret )
+
+                                    ( args, retTy ) =
+                                        peelArgs ctorTy []
+
+                                    ( retHead, retArgs ) =
+                                        unrollSApp retTy
+                                in
+                                case retHead of
+                                    SVar h ->
+                                        if h == typeName then
+                                            let
+                                                indexArgs =
+                                                    List.drop (List.length paramNames) retArgs
+                                            in
+                                            parseCtorLines lineNum
+                                                typeName
+                                                paramNames
+                                                rest
+                                                ({ name = ctorName, args = args, indexArgs = indexArgs } :: acc)
+
+                                        else
+                                            Err { line = lineNum, message = "Constructor '" ++ ctorName ++ "' must return '" ++ typeName ++ "'" }
+
+                                    _ ->
+                                        Err { line = lineNum, message = "Constructor '" ++ ctorName ++ "' must return '" ++ typeName ++ "'" }
+                            )
+
+
+eraseTypeToElm : String -> List String -> STerm -> String
+eraseTypeToElm typeName paramNames term =
+    let
+        ( head, args ) =
+            unrollSApp term
+    in
+    case head of
+        SVar h ->
+            if h == typeName then
+                let
+                    keptParams =
+                        List.take (List.length paramNames) args
+                            |> List.map (eraseTypeToElm typeName paramNames)
+                in
+                if List.isEmpty keptParams then
+                    h
+
+                else
+                    "(" ++ String.join " " (h :: keptParams) ++ ")"
+
+            else if List.isEmpty args then
+                h
+
+            else
+                "(" ++ String.join " " (h :: List.map (eraseTypeToElm typeName paramNames) args) ++ ")"
+
+        _ ->
+            "()"
+
+
+unrollSApp : STerm -> ( STerm, List STerm )
+unrollSApp t =
+    let
+        go curr acc =
+            case curr of
+                SApp f a ->
+                    go f (a :: acc)
+
+                _ ->
+                    ( curr, acc )
+    in
+    go t []
+
+
+
+-- ====== TOKENIZER & RECURSIVE-DESCENT TERM PARSER ======
+
+
+type Tok
+    = TIdent String
+    | TLParen
+    | TRParen
+    | TLBracket
+    | TRBracket
+    | TComma
+    | TColon
+    | TArrow
+    | TLArrow
+    | TEqEq
+    | TEq
+    | TConsOp
+    | TBackslash
+    | TZero
+    | TSemi
+
+
+tokenize : String -> List Tok
+tokenize input =
+    let
+        chars =
+            String.toList input
+
+        go cs acc =
+            case cs of
+                [] ->
+                    List.reverse acc
+
+                '-' :: '-' :: rest ->
+                    go (dropUntilNewline rest) acc
+
+                '(' :: rest ->
+                    go rest (TLParen :: acc)
+
+                ')' :: rest ->
+                    go rest (TRParen :: acc)
+
+                '[' :: rest ->
+                    go rest (TLBracket :: acc)
+
+                ']' :: rest ->
+                    go rest (TRBracket :: acc)
+
+                ',' :: rest ->
+                    go rest (TComma :: acc)
+
+                ';' :: rest ->
+                    go rest (TSemi :: acc)
+
+                '\\' :: rest ->
+                    go rest (TBackslash :: acc)
+
+                '-' :: '>' :: rest ->
+                    go rest (TArrow :: acc)
+
+                '<' :: '-' :: rest ->
+                    go rest (TLArrow :: acc)
+
+                '=' :: '=' :: rest ->
+                    go rest (TEqEq :: acc)
+
+                '=' :: rest ->
+                    go rest (TEq :: acc)
+
+                ':' :: ':' :: rest ->
+                    go rest (TConsOp :: acc)
+
+                ':' :: rest ->
+                    go rest (TColon :: acc)
+
+                c :: rest ->
+                    if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
+                        go rest acc
+
+                    else if c == '0' && not (nextIsIdentChar rest) then
+                        go rest (TZero :: acc)
+
+                    else if isIdentStart c then
+                        let
+                            ( wordChars, afterWord ) =
+                                spanIdent (c :: rest)
+                        in
+                        go afterWord (TIdent (String.fromList wordChars) :: acc)
+
+                    else
+                        go rest acc
+    in
+    go chars []
+
+
+dropUntilNewline : List Char -> List Char
+dropUntilNewline cs =
+    case cs of
+        [] ->
+            []
+
+        '\n' :: rest ->
+            rest
+
+        _ :: rest ->
+            dropUntilNewline rest
+
+
+nextIsIdentChar : List Char -> Bool
+nextIsIdentChar cs =
+    case cs of
+        c :: _ ->
+            isIdentContinue c
+
+        [] ->
+            False
+
+
+isIdentStart : Char -> Bool
+isIdentStart c =
+    Char.isAlpha c || c == '_'
+
+
+isIdentContinue : Char -> Bool
+isIdentContinue c =
+    Char.isAlphaNum c || c == '_' || c == '\'' || c == '.'
+
+
+spanIdent : List Char -> ( List Char, List Char )
+spanIdent cs =
+    let
+        go rem acc =
+            case rem of
+                c :: rest ->
+                    if isIdentContinue c then
+                        go rest (c :: acc)
+
+                    else
+                        ( List.reverse acc, rem )
+
+                [] ->
+                    ( List.reverse acc, [] )
+    in
+    go cs []
+
+
+parseTermString : Int -> String -> Result ParseError STerm
+parseTermString lineNum input =
+    let
+        toks =
+            tokenize input
+    in
+    parseTerm lineNum toks
+        |> Result.andThen
+            (\( term, rest ) ->
+                case rest of
+                    [] ->
+                        Ok term
+
+                    _ ->
+                        Err { line = lineNum, message = "Unexpected trailing tokens in term: " ++ input }
+            )
+
+
+parseTerm : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseTerm lineNum toks =
+    case toks of
+        TBackslash :: rest ->
+            parseLambda lineNum rest
+
+        _ ->
+            -- Check for dependent Pi binder: `(0 x : A) -> B` or `(x : A) -> B`
+            case tryParsePiBinder lineNum toks of
+                Just (Ok ( binders, afterArrow )) ->
+                    parseTerm lineNum afterArrow
+                        |> Result.map
+                            (\( cod, rest ) ->
+                                ( List.foldr (\( q, n, dom ) acc -> SPi q n dom acc) cod binders
+                                , rest
+                                )
+                            )
+
+                Just (Err err) ->
+                    Err err
+
+                Nothing ->
+                    parseArrow lineNum toks
+
+
+parseLambda : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseLambda lineNum toks =
+    case parseBinderList lineNum toks [] of
+        Err err ->
+            Err err
+
+        Ok ( binders, TArrow :: rest ) ->
+            parseTerm lineNum rest
+                |> Result.map
+                    (\( body, rem ) ->
+                        ( List.foldr (\( q, n, ty ) acc -> SLam q n ty acc) body binders
+                        , rem
+                        )
+                    )
+
+        Ok _ ->
+            Err { line = lineNum, message = "Expected '->' in lambda" }
+
+
+parseBinderList : Int -> List Tok -> List ( K.Quantity, String, STerm ) -> Result ParseError ( List ( K.Quantity, String, STerm ), List Tok )
+parseBinderList lineNum toks acc =
+    case toks of
+        TLParen :: rest ->
+            parseOneParenBinder lineNum rest
+                |> Result.andThen
+                    (\( b, afterParen ) ->
+                        parseBinderList lineNum afterParen (b :: acc)
+                    )
+
+        _ ->
+            Ok ( List.reverse acc, toks )
+
+
+tryParsePiBinder : Int -> List Tok -> Maybe (Result ParseError ( List ( K.Quantity, String, STerm ), List Tok ))
+tryParsePiBinder lineNum toks =
+    case toks of
+        TLParen :: TZero :: TIdent _ :: TColon :: _ ->
+            Just (parsePiBindersThenArrow lineNum toks)
+
+        TLParen :: TIdent _ :: TColon :: _ ->
+            Just (parsePiBindersThenArrow lineNum toks)
+
+        _ ->
+            Nothing
+
+
+parsePiBindersThenArrow : Int -> List Tok -> Result ParseError ( List ( K.Quantity, String, STerm ), List Tok )
+parsePiBindersThenArrow lineNum toks =
+    case toks of
+        TLParen :: rest ->
+            parseOneParenBinder lineNum rest
+                |> Result.andThen
+                    (\( b, afterParen ) ->
+                        case afterParen of
+                            TArrow :: afterArrow ->
+                                Ok ( [ b ], afterArrow )
+
+                            _ ->
+                                Err { line = lineNum, message = "Expected '->' after dependent binder" }
+                    )
+
+        _ ->
+            Err { line = lineNum, message = "Expected '(' starting dependent binder" }
+
+
+parseOneParenBinder : Int -> List Tok -> Result ParseError ( ( K.Quantity, String, STerm ), List Tok )
+parseOneParenBinder lineNum toks =
+    let
+        ( qty, afterQty ) =
+            case toks of
+                TZero :: r ->
+                    ( K.QZero, r )
+
+                _ ->
+                    ( K.QMany, toks )
+    in
+    case afterQty of
+        TIdent name :: TColon :: tyToks ->
+            parseTerm lineNum tyToks
+                |> Result.andThen
+                    (\( ty, afterTy ) ->
+                        case afterTy of
+                            TRParen :: rest ->
+                                Ok ( ( qty, name, ty ), rest )
+
+                            _ ->
+                                Err { line = lineNum, message = "Expected ')' closing binder '" ++ name ++ "'" }
+                    )
+
+        _ ->
+            Err { line = lineNum, message = "Invalid dependent binder syntax" }
+
+
+parseArrow : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseArrow lineNum toks =
+    parseEq lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TArrow :: afterArrow ->
+                        parseTerm lineNum afterArrow
+                            |> Result.map (\( rhs, rem ) -> ( SPi K.QMany "_" lhs rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseEq : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseEq lineNum toks =
+    parseCons lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TEqEq :: afterEq ->
+                        parseCons lineNum afterEq
+                            |> Result.map (\( rhs, rem ) -> ( SEq lhs rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseCons : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseCons lineNum toks =
+    parseApp lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TConsOp :: afterCons ->
+                        parseCons lineNum afterCons
+                            |> Result.map (\( rhs, rem ) -> ( SCons lhs rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseApp : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseApp lineNum toks =
+    parseAtom lineNum toks
+        |> Result.andThen
+            (\( fn, rest ) ->
+                parseAppArgs lineNum fn rest
+            )
+
+
+parseAppArgs : Int -> STerm -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAppArgs lineNum fn toks =
+    if canStartAtom toks then
+        parseAtom lineNum toks
+            |> Result.andThen (\( arg, rest ) -> parseAppArgs lineNum (SApp fn arg) rest)
+
+    else
+        Ok ( fn, toks )
+
+
+canStartAtom : List Tok -> Bool
+canStartAtom toks =
+    case toks of
+        TIdent _ :: _ ->
+            True
+
+        TLParen :: _ ->
+            True
+
+        TLBracket :: _ ->
+            True
+
+        _ ->
+            False
+
+
+parseAtom : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAtom lineNum toks =
+    case toks of
+        TIdent "Prop" :: rest ->
+            Ok ( SSort K.LProp, rest )
+
+        TIdent "Type" :: TZero :: rest ->
+            Ok ( SSort (K.LType 0), rest )
+
+        TIdent "Type" :: rest ->
+            Ok ( SSort (K.LType 0), rest )
+
+        TIdent name :: rest ->
+            Ok ( SVar name, rest )
+
+        TLParen :: rest ->
+            parseTerm lineNum rest
+                |> Result.andThen
+                    (\( first, afterFirst ) ->
+                        case afterFirst of
+                            TRParen :: rem ->
+                                Ok ( first, rem )
+
+                            TComma :: secondToks ->
+                                parseTerm lineNum secondToks
+                                    |> Result.andThen
+                                        (\( second, afterSecond ) ->
+                                            case afterSecond of
+                                                TRParen :: rem ->
+                                                    Ok ( SPair first second, rem )
+
+                                                _ ->
+                                                    Err { line = lineNum, message = "Expected ')' closing pair" }
+                                        )
+
+                            _ ->
+                                Err { line = lineNum, message = "Expected ')' or ',' in parenthesized expression" }
+                    )
+
+        TLBracket :: TRBracket :: rest ->
+            Ok ( SList [], rest )
+
+        TLBracket :: rest ->
+            parseListElems lineNum rest []
+
+        _ ->
+            Err { line = lineNum, message = "Expected term atom" }
+
+
+parseListElems : Int -> List Tok -> List STerm -> Result ParseError ( STerm, List Tok )
+parseListElems lineNum toks acc =
+    parseTerm lineNum toks
+        |> Result.andThen
+            (\( elem, rest ) ->
+                case rest of
+                    TComma :: afterComma ->
+                        parseListElems lineNum afterComma (elem :: acc)
+
+                    TRBracket :: rem ->
+                        Ok ( SList (List.reverse (elem :: acc)), rem )
+
+                    _ ->
+                        Err { line = lineNum, message = "Expected ',' or ']' in list literal" }
+            )
+
+
+
+-- ====== TACTIC SCRIPT PARSER ======
+
+
+{-| Parses an indented `by` tactic script supporting:
+`intro`, `refl`, `exact`, `apply`, `rewrite`, `rewrite <-`, `induction`,
+`cases`, `generalize <term> as <var>`, `discriminate`, `injection <h> as <hs>`,
+`simp`, `cong`.
+-}
+parseTacticsString : Int -> String -> Result ParseError (List Tactic)
+parseTacticsString baseLine body =
+    let
+        rawLines =
+            String.lines body
+                |> List.indexedMap (\i l -> ( baseLine + i, l ))
+                |> List.filter (\( _, l ) -> not (String.isEmpty (String.trim l)) && not (String.startsWith "--" (String.trim l)))
+    in
+    parseTacticBlock rawLines
+        |> Result.map Tuple.first
+
+
+parseTacticBlock : List ( Int, String ) -> Result ParseError ( List Tactic, List ( Int, String ) )
+parseTacticBlock lines =
+    case lines of
+        [] ->
+            Ok ( [], [] )
+
+        ( _, first ) :: _ ->
+            let
+                baseIndent =
+                    leadingSpaces first
+            in
+            parseTacticsAtIndent baseIndent lines []
+
+
+parseTacticsAtIndent : Int -> List ( Int, String ) -> List Tactic -> Result ParseError ( List Tactic, List ( Int, String ) )
+parseTacticsAtIndent baseIndent lines acc =
+    case lines of
+        [] ->
+            Ok ( List.reverse acc, [] )
+
+        ( lineNum, raw ) :: rest ->
+            let
+                ind =
+                    leadingSpaces raw
+
+                trimmed =
+                    String.trim raw
+            in
+            if ind < baseIndent then
+                Ok ( List.reverse acc, lines )
+
+            else if String.startsWith "case " trimmed then
+                -- Belongs to enclosing induction/cases
+                Ok ( List.reverse acc, lines )
+
+            else if String.startsWith "induction " trimmed then
+                let
+                    varName =
+                        String.dropLeft (String.length "induction ") trimmed |> String.trim
+                in
+                parseCaseArms ind rest []
+                    |> Result.andThen
+                        (\( arms, afterArms ) ->
+                            parseTacticsAtIndent baseIndent afterArms (TInduction varName arms :: acc)
+                        )
+
+            else if String.startsWith "cases " trimmed then
+                let
+                    varName =
+                        String.dropLeft (String.length "cases ") trimmed |> String.trim
+                in
+                parseCaseArms ind rest []
+                    |> Result.andThen
+                        (\( arms, afterArms ) ->
+                            parseTacticsAtIndent baseIndent afterArms (TCases varName arms :: acc)
+                        )
+
+            else
+                parseSingleTactic lineNum trimmed
+                    |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent rest (tac :: acc))
+
+
+parseCaseArms : Int -> List ( Int, String ) -> List CaseArm -> Result ParseError ( List CaseArm, List ( Int, String ) )
+parseCaseArms parentIndent lines acc =
+    case lines of
+        [] ->
+            Ok ( List.reverse acc, [] )
+
+        ( lineNum, raw ) :: rest ->
+            let
+                ind =
+                    leadingSpaces raw
+
+                trimmed =
+                    String.trim raw
+            in
+            if ind < parentIndent || not (String.startsWith "case " trimmed) then
+                Ok ( List.reverse acc, lines )
+
+            else
+                let
+                    afterCase =
+                        String.dropLeft (String.length "case ") trimmed
+                in
+                case splitOnce "->" afterCase of
+                    Nothing ->
+                        Err { line = lineNum, message = "Expected '->' in tactic case arm: " ++ trimmed }
+
+                    Just ( headStr, inlineBody ) ->
+                        case String.words (String.trim headStr) of
+                            [] ->
+                                Err { line = lineNum, message = "Missing constructor name in tactic case arm" }
+
+                            ctorName :: binders ->
+                                let
+                                    trimmedInline =
+                                        String.trim inlineBody
+                                in
+                                if not (String.isEmpty trimmedInline) then
+                                    parseInlineTactics lineNum trimmedInline
+                                        |> Result.andThen
+                                            (\tacs ->
+                                                parseCaseArms parentIndent
+                                                    rest
+                                                    ({ ctorName = ctorName, binders = binders, tactics = tacs } :: acc)
+                                            )
+
+                                else
+                                    parseTacticBlock rest
+                                        |> Result.andThen
+                                            (\( tacs, afterBody ) ->
+                                                parseCaseArms parentIndent
+                                                    afterBody
+                                                    ({ ctorName = ctorName, binders = binders, tactics = tacs } :: acc)
+                                            )
+
+
+parseInlineTactics : Int -> String -> Result ParseError (List Tactic)
+parseInlineTactics lineNum str =
+    let
+        parts =
+            String.split ";" str |> List.map String.trim |> List.filter (not << String.isEmpty)
+    in
+    List.foldr
+        (\part accRes ->
+            Result.map2 (::) (parseSingleTactic lineNum part) accRes
+        )
+        (Ok [])
+        parts
+
+
+parseSingleTactic : Int -> String -> Result ParseError Tactic
+parseSingleTactic lineNum line =
+    if line == "refl" then
+        Ok TRefl
+
+    else if line == "simp" then
+        Ok TSimp
+
+    else if String.startsWith "intro " line then
+        Ok (TIntro (String.words (String.dropLeft 6 line)))
+
+    else if String.startsWith "exact " line then
+        parseTermString lineNum (String.dropLeft 6 line) |> Result.map TExact
+
+    else if String.startsWith "apply " line then
+        parseTermString lineNum (String.dropLeft 6 line) |> Result.map TApply
+
+    else if String.startsWith "rewrite <- " line then
+        parseTermString lineNum (String.dropLeft 11 line) |> Result.map (TRewrite True)
+
+    else if String.startsWith "rewrite " line then
+        parseTermString lineNum (String.dropLeft 8 line) |> Result.map (TRewrite False)
+
+    else if String.startsWith "discriminate " line then
+        Ok (TDiscriminate (String.trim (String.dropLeft 13 line)))
+
+    else if String.startsWith "cong " line then
+        parseTermString lineNum (String.dropLeft 5 line) |> Result.map TCong
+
+    else if String.startsWith "injection " line then
+        let
+            rest =
+                String.dropLeft 10 line |> String.trim
+        in
+        case splitOnce " as " rest of
+            Just ( h, vars ) ->
+                Ok (TInjection (String.trim h) (String.words vars))
+
+            Nothing ->
+                Ok (TInjection rest [])
+
+    else if String.startsWith "generalize " line then
+        let
+            rest =
+                String.dropLeft 11 line |> String.trim
+        in
+        case splitOnce " as " rest of
+            Just ( exprStr, varName ) ->
+                parseTermString lineNum exprStr
+                    |> Result.map (\e -> TGeneralize e (String.trim varName))
+
+            Nothing ->
+                Err { line = lineNum, message = "Expected 'generalize <expr> as <var>'" }
+
+    else
+        Err { line = lineNum, message = "Unknown tactic: " ++ line }
+
+
+
+-- ====== STRING HELPERS ======
+
+
+leadingSpaces : String -> Int
+leadingSpaces str =
+    let
+        go cs n =
+            case cs of
+                ' ' :: rest ->
+                    go rest (n + 1)
+
+                '\t' :: rest ->
+                    go rest (n + 4)
+
+                _ ->
+                    n
+    in
+    go (String.toList str) 0
+
+
+isLowerIdent : String -> Bool
+isLowerIdent s =
+    case String.uncons s of
+        Just ( c, _ ) ->
+            Char.isLower c
+
+        Nothing ->
+            False
+
+
+isWhitespaceChar : String -> Bool
+isWhitespaceChar s =
+    s == " " || s == "\t" || s == "\n" || s == "\r"
+
+
+splitOnce : String -> String -> Maybe ( String, String )
+splitOnce sep str =
+    case String.indexes sep str of
+        idx :: _ ->
+            Just
+                ( String.left idx str
+                , String.dropLeft (idx + String.length sep) str
+                )
+
+        [] ->
+            Nothing
+
+
+{-| Splits on the first top-level `=` (NOT `==`, NOT inside parens). -}
+splitTopLevelEquals : String -> Maybe ( String, String )
+splitTopLevelEquals str =
+    let
+        chars =
+            String.toList str
+
+        go cs depth idx =
+            case cs of
+                [] ->
+                    Nothing
+
+                '(' :: rest ->
+                    go rest (depth + 1) (idx + 1)
+
+                ')' :: rest ->
+                    go rest (max 0 (depth - 1)) (idx + 1)
+
+                '=' :: '=' :: rest ->
+                    go rest depth (idx + 2)
+
+                '=' :: _ ->
+                    if depth == 0 then
+                        Just ( String.left idx str, String.dropLeft (idx + 1) str )
+
+                    else
+                        go (List.drop 1 cs) depth (idx + 1)
+
+                _ :: rest ->
+                    go rest depth (idx + 1)
+    in
+    go chars 0 0

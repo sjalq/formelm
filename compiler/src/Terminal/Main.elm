@@ -54,6 +54,7 @@ import Terminal.Terminal.Helpers as Terminal
 import Terminal.Terminal.Internal as Terminal
 import Terminal.Test as Test
 import Terminal.Uninstall as Uninstall
+import Terminal.Verify as Verify
 
 
 {-| The program: hands `eco test …` over to `eco-test` (`Terminal.Test.forward`),
@@ -87,6 +88,7 @@ app =
         , Terminal.enabled uninstall
         , Terminal.enabled bump
         , Terminal.enabled diff
+        , Terminal.enabled verify
         , Terminal.disabled
         ]
 
@@ -128,6 +130,71 @@ outro =
                 "Be sure to ask on the Elm slack if you run into trouble! Folks are friendly and happy to help out. They hang out there because it is fun, so be kind to get the best results!"
         )
 
+
+
+-- ====== VERIFY ======
+
+
+verify : Terminal.Command
+verify =
+    let
+        summary : String
+        summary =
+            "Verify FormElm (.felm) proofs, totality, GADTs, and refinements."
+
+        details : String
+        details =
+            "The `verify` command runs the FormElm dependent-type kernel and refinement checker on .felm files."
+
+        example : D.Doc
+        example =
+            D.indent 4 (D.green (D.fromChars "eco verify examples/formelm/VerifiedQueue.felm"))
+
+        eraseParser : Terminal.Parser
+        eraseParser =
+            Terminal.Parser
+                { singular = "elm file"
+                , plural = "elm files"
+                , suggest = \_ -> Task.succeed []
+                , examples = \_ -> Task.succeed [ "Erased.elm" ]
+                }
+
+        verifyFlags : Terminal.Flags
+        verifyFlags =
+            Terminal.flags
+                |> Terminal.more (Terminal.flag "erase" eraseParser "Write the proof-erased plain .elm file to this path.")
+    in
+    Terminal.Command
+        { name = "verify"
+        , summary = Terminal.Common summary
+        , details = details
+        , example = example
+        , args = Terminal.zeroOrMore Terminal.elmFile
+        , flags = verifyFlags
+        , run =
+            \chunks ->
+                let
+                    parseFileArg s =
+                        if String.endsWith ".felm" s || String.endsWith ".elm" s then
+                            Just s
+
+                        else
+                            Nothing
+                in
+                Chomp.chomp Nothing
+                    chunks
+                    [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile parseFileArg ]
+                    (Chomp.pure (\eraseOut -> Verify.Flags { eraseOutput = eraseOut })
+                        |> Chomp.apply (Chomp.chompNormalFlag "erase" eraseParser Just)
+                        |> Chomp.andThen
+                            (\value ->
+                                Chomp.checkForUnknownFlags verifyFlags
+                                    |> Chomp.map (\_ -> value)
+                            )
+                    )
+                    |> Tuple.second
+                    |> Result.map (\( args, flags ) -> Verify.run args flags)
+        }
 
 
 -- ====== INIT ======
