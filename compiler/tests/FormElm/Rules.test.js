@@ -6,6 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const project = require("./Project");
 
+const { sources, suites } = require("../../proofs/obligations.json");
 const compiler = path.resolve(__dirname, "../..");
 const source = "src/FormElm/CoreRules.elm";
 
@@ -17,11 +18,15 @@ function mutation(suite, before, after, claim, target = source) {
     const changed = real.replace(before, after);
     assert.notEqual(changed, real);
     const proof = "proofs/" + suite + ".felm";
-    const app = project(t, {
-      [source]: fs.readFileSync(path.join(compiler, source), "utf8"),
-      [target]: changed,
-      [proof]: fs.readFileSync(path.join(compiler, proof), "utf8"),
-    });
+    const files = {};
+    for (const name of suites[suite + ".felm"].sources) {
+      const file = sources[name]?.file || "proofs/" + name + ".felm";
+      files[sources[name] ? file : "src/" + name + ".felm"] = fs.readFileSync(path.join(compiler, file), "utf8");
+    }
+    assert.ok(target in files, target);
+    files[target] = changed;
+    files[proof] = fs.readFileSync(path.join(compiler, proof), "utf8");
+    const app = project(t, files);
     const errors = app.verify(proof);
     assert.ok(errors.some(e => e.message.includes(claim)), JSON.stringify(errors));
   });
@@ -66,3 +71,6 @@ mutation("BindingProofs", "(depthUnder depth)", "depth", "weakenLambda", term);
 mutation("BindingProofs", "depth + 1", "depth", "weakenLambda", term);
 mutation("BindingProofs", "Var (index - 1)", "Var index", "outer", term);
 mutation("BindingProofs", "minors = List.map same r.minors", "minors = r.minors", "shiftRec", term);
+
+mutation("BindingProofs", "index <= 9007199254740991 - delta",
+  "index < 9007199254740991 - delta", "stepIndex", term);

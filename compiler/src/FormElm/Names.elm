@@ -64,6 +64,9 @@ display name =
         [ "formelm/standard", "FormElm.Integer", "type", "Whole" ] ->
             "Int"
 
+        [ "formelm/standard", "FormElm.Integer", _, short ] ->
+            "Int." ++ short
+
         [ "formelm/standard", "FormElm.Text", "type", "Letter" ] ->
             "Char"
 
@@ -334,13 +337,14 @@ exposes exposure entry =
 type alias Scope =
     { types : Dict String (Result String String)
     , values : Dict String (Result String String)
+    , integerModel : Bool
     }
 
 
 empty : Scope
 empty =
     -- Elm makes List available directly in the initial type environment.
-    Scope (Dict.singleton "List" (Ok "List")) Dict.empty
+    Scope (Dict.singleton "List" (Ok "List")) Dict.empty False
 
 
 importedFamilies : K.VerifiedEnv -> Canonical -> Dict String Interface -> List Src.Import -> Dict String Int
@@ -412,8 +416,16 @@ scope inProof dependencies imports self =
                     names
                         |> (\s -> List.foldl (insert False (prefix ++ ".")) s qualified)
                         |> (\s -> List.foldl (insert False "") s (List.filter (exposes exposed) other.public))
+
+        -- The checked binary model is available to proofs as Int.*.
+        -- An explicit module or alias owns its entire qualifier.
+        usesInt (Src.Import ( _, A.At _ raw ) alias _) =
+            (Maybe.map Src.c2Value alias |> Maybe.withDefault raw) == "Int"
+
+        initial =
+            { empty | integerModel = inProof && not (List.any usesInt imports) }
     in
-    List.foldl (insert True "") (List.foldl addImport empty imports) self.all
+    List.foldl (insert True "") (List.foldl addImport initial imports) self.all
 
 
 resolve : Scope -> Bool -> String -> Result String String
@@ -432,6 +444,18 @@ resolve names asType spelling =
 
             else
                 names.types
+
+        builtin =
+            if names.integerModel && String.startsWith "Int." spelling then
+                case String.dropLeft 4 spelling of
+                    "Digits" ->
+                        "formelm/standard:FormElm.Integer:type:Digits"
+
+                    name ->
+                        Machine.value name
+
+            else
+                spelling
     in
     if String.contains ":" spelling then
         Err ("Invalid source name '" ++ spelling ++ "'")
@@ -442,4 +466,4 @@ resolve names asType spelling =
                 found
 
             Nothing ->
-                Dict.get spelling fallback |> Maybe.withDefault (Ok spelling)
+                Dict.get spelling fallback |> Maybe.withDefault (Ok builtin)

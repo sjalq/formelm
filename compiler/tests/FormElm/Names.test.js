@@ -143,3 +143,44 @@ main =
   }
   assert.deepEqual(await app.output(), [false, true]);
 });
+
+test("qualified integer constructors in a proof resolve to the checked model", t => {
+  const file = "src/Sign.felm";
+  const app = project(t, { [file]: `module Sign exposing (..)
+
+theorem doubleNegative : (n : Int) -> -(-n) == n
+doubleNegative n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive _ -> refl
+        case Int.Negative _ -> refl
+
+
+theorem two : Int.Positive (Int.Even Int.One) == 2 = by refl
+` });
+  const { proof, checked } = app.certificate(file);
+  assert.ok(checked.at(-1).dependencies.includes("formelm/standard:FormElm.Integer:type:Whole"));
+  const result = proof.declarations.at(-1);
+  result[2][2] = "formelm/standard:FormElm.Integer:value:ZeroInt";
+  proof.modules.at(-1).theorems.at(-1).type = result[2];
+  assert.throws(() => audit(proof), /type mismatch/i);
+});
+
+test("an explicit import owns all of Int, including names its module omits", t => {
+  const file = "src/Use.felm";
+  const code = `module Use exposing (..)
+
+import Custom as Int
+
+theorem zero : Int.ZeroInt == False = by refl
+`;
+  const app = project(t, {
+    "src/Custom.elm": "module Custom exposing (ZeroInt(..))\n\ntype ZeroInt = ZeroInt\n",
+    [file]: code.replace("Int.ZeroInt == False", "Int.ZeroInt == Int.ZeroInt"),
+  });
+  const { checked } = app.certificate(file);
+  assert.ok(checked.at(-1).dependencies.includes("author/project:Custom:type:ZeroInt"));
+  app.write(file, code.replace("Int.ZeroInt == False", "Int.Positive Int.One == 1"));
+  assert.match(JSON.stringify(app.verify(file)), /Int\.(Positive|One)/);
+});

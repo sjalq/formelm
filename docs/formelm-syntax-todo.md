@@ -564,6 +564,12 @@ can still be used in mathematics and appears under `proofOnly` in
 `--report=evidence`. The range check is conservative. It can reject a
 safe program when the bounds do not follow from the comparisons it sees.
 
+When a proof needs the representation, `cases n` splits an `Int` into
+`Int.ZeroInt`, `Int.Positive bits` and `Int.Negative bits`. Induction on
+`bits` uses `Int.One`, `Int.Even` and `Int.Odd`. The [index proofs](../compiler/proofs/IndexProofs.felm)
+use this to show that `(i + 1) - 1 == i`. Only proofs see these names.
+An explicit import named or aliased `Int` takes precedence.
+
 ## Check a project
 
 ```sh

@@ -1,6 +1,8 @@
 module BindingProofs exposing (..)
 
+import FormElm.CoreRules exposing (shiftWith)
 import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (asymmetric, beforeStep, complement, stepBack)
 
 
 theorem zeroShift : (term : Term) -> shiftAbove 0 0 term == term
@@ -126,3 +128,93 @@ theorem shiftRec :
         == Rec (RecApp name level (List.map (shiftAbove d 1) params) (shiftAbove d 1 motive) (List.map (shiftAbove d 1) minors) (List.map (shiftAbove d 1) indices) (shiftAbove d 1 major))
 shiftRec d name level params motive minors indices major =
     by refl
+
+
+theorem shiftVar :
+    (d : Int)
+    -> (i : Int)
+    -> shiftAbove d 1 (Var i) == Var (shiftWith Int.noGreater addIndex d 1 i)
+shiftVar d i =
+    by refl
+
+
+theorem substVar :
+    (d : Int)
+    -> (i : Int)
+    -> (x : Term)
+    -> substitute d [ x ] (Var i) == instantiate x d i
+substVar d i x =
+    by refl
+
+
+theorem stepIndex :
+    (i : Int)
+    -> (i <= 9007199254740991 - 1) == True
+    -> addIndex i 1 == i + 1
+stepIndex i room =
+    by
+        simp [addIndex]
+        rewrite room
+        refl
+
+
+theorem retained :
+    (d : Int)
+    -> (i : Int)
+    -> (x : Term)
+    -> (i < d) == True
+    -> substitute d [ x ] (shiftAbove d 1 (Var i)) == Var i
+retained d i x inside =
+    by
+        simp [shiftVar, shiftWith, complement, inside, not]
+        simp [substVar, instantiate, inside]
+
+
+theorem shifted :
+    (d : Int)
+    -> (i : Int)
+    -> (x : Term)
+    -> (0 <= i) == True
+    -> (i <= 9007199254740991 - 1) == True
+    -> (i < d) == False
+    -> substitute d [ x ] (shiftAbove d 1 (Var i)) == Var i
+shifted d i x valid room outside =
+    by
+        let
+            above =
+                beforeStep i d valid outside
+        in
+        simp [shiftVar, shiftWith, complement, outside, not]
+        rewrite stepIndex i room
+        simp [substVar, instantiate, asymmetric d (i + 1) above, above, stepBack]
+
+
+theorem onEitherSide :
+    (0 claim : Prop)
+    -> (flag : Bool)
+    -> (flag == True -> claim)
+    -> (flag == False -> claim)
+    -> claim
+onEitherSide claim flag =
+    by
+        cases flag
+        case True ->
+            intro yes no
+            apply yes
+            refl
+
+        case False ->
+            intro yes no
+            apply no
+            refl
+
+
+theorem cancelVar :
+    (d : Int)
+    -> (i : Int)
+    -> (x : Term)
+    -> (0 <= i) == True
+    -> (i <= 9007199254740991 - 1) == True
+    -> substitute d [ x ] (shiftAbove d 1 (Var i)) == Var i
+cancelVar d i x valid room =
+    onEitherSide (i < d) (retained d i x) (shifted d i x valid room)

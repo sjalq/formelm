@@ -86,6 +86,15 @@ function substitution(params, values) {
   return new Map(params.map((p, i) => [p.id, values[i]]));
 }
 
+// Compare the syntax before unfolding any globals. Decoded local variables
+// carry their actual binder symbols. Matching open expressions therefore
+// need no reduction or context-independent cache.
+function identical(a, b) {
+  if (a === b) return true;
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+    a.every((x, i) => identical(x, b[i]));
+}
+
 function mentions(t, name) {
   return t === name || (Array.isArray(t) && t.some(x => mentions(x, name)));
 }
@@ -297,7 +306,7 @@ class Checker {
   }
 
   equal(ctx, left, right) {
-    if (left === right) return true;
+    if (identical(left, right)) return true;
     const a = this.reduce(ctx, left);
     const b = this.reduce(ctx, right);
     if (a === b) return true;

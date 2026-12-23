@@ -1,0 +1,402 @@
+module IndexProofs exposing (..)
+
+
+-- Work directly with the checked representation of Elm Int. One is the
+-- leading bit, Even and Odd attach the next bit on the right.
+
+
+theorem carryBorrow : (d : Int.Digits) -> Int.increment (Int.twiceLessOne d) == Int.Even d
+carryBorrow d =
+    by
+        induction d
+        case Int.One -> refl
+        case Int.Even n ih ->
+            rewrite ih
+            refl
+
+        case Int.Odd n ih -> refl
+
+
+theorem borrowCarry : (d : Int.Digits) -> Int.twiceLessOne (Int.increment d) == Int.Odd d
+borrowCarry d =
+    by
+        induction d
+        case Int.One -> refl
+        case Int.Even n ih -> refl
+        case Int.Odd n ih ->
+            rewrite ih
+            refl
+
+
+theorem sumOne : (d : Int.Digits) -> Int.sum d Int.One == Int.increment d
+sumOne d =
+    by
+        cases d
+        case Int.One -> refl
+        case Int.Even n -> refl
+        case Int.Odd n -> refl
+
+
+theorem dropCarry : (d : Int.Digits) -> Int.decrement (Int.increment d) == Int.Positive d
+dropCarry d =
+    by
+        cases d
+        case Int.One -> refl
+        case Int.Even n -> refl
+        case Int.Odd n ->
+            rewrite borrowCarry n
+            refl
+
+
+theorem subtractOne : (d : Int.Digits) -> Int.difference d Int.One == Int.decrement d
+subtractOne d =
+    by
+        cases d
+        case Int.One -> refl
+        case Int.Even n -> refl
+        case Int.Odd n -> refl
+
+
+theorem negateTwice : (x : Int) -> Int.negate (Int.negate x) == x
+negateTwice x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n -> refl
+        case Int.Negative n -> refl
+
+
+theorem negateDouble : (x : Int) -> Int.negate (Int.double x) == Int.double (Int.negate x)
+negateDouble x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n -> refl
+        case Int.Negative n -> refl
+
+
+theorem restoreDigit : (d : Int.Digits) -> Int.next (Int.decrement d) == Int.Positive d
+restoreDigit d =
+    by
+        cases d
+        case Int.One -> refl
+        case Int.Even n ->
+            rewrite carryBorrow n
+            refl
+
+        case Int.Odd n -> refl
+
+
+theorem downUp : (x : Int) -> Int.previous (Int.next x) == x
+downUp x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n ->
+            rewrite dropCarry n
+            refl
+
+        case Int.Negative n ->
+            rewrite negateTwice (Int.decrement n)
+            rewrite restoreDigit n
+            refl
+
+
+theorem upDown : (x : Int) -> Int.next (Int.previous x) == x
+upDown x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n ->
+            rewrite negateTwice (Int.decrement n)
+            rewrite restoreDigit n
+            refl
+
+        case Int.Negative n ->
+            rewrite dropCarry n
+            refl
+
+
+theorem doubleNext : (x : Int) -> Int.double (Int.next x) == Int.next (Int.next (Int.double x))
+doubleNext x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n -> refl
+        case Int.Negative n ->
+            cases n
+            case Int.One -> refl
+            case Int.Even a -> refl
+            case Int.Odd a -> refl
+
+
+theorem beforeDouble : (x : Int) -> Int.previous (Int.double x) == Int.negate (Int.next (Int.double (Int.negate x)))
+beforeDouble x =
+    by
+        rewrite negateDouble x
+        refl
+
+
+-- Swapping the operands reverses the sign. Increasing the first
+-- operand steps the difference across zero in either direction.
+
+
+theorem differenceSwap :
+    (a : Int.Digits)
+    -> (b : Int.Digits)
+    -> Int.difference a b == Int.negate (Int.difference b a)
+differenceSwap a =
+    by
+        induction a
+        case Int.One ->
+            intro b
+            cases b
+            case Int.One -> refl
+            case Int.Even y -> refl
+            case Int.Odd y -> refl
+
+        case Int.Even x ih ->
+            intro b
+            cases b
+            case Int.One -> refl
+            case Int.Even y ->
+                rewrite negateDouble (Int.difference y x)
+                rewrite ih y
+                refl
+
+            case Int.Odd y ->
+                rewrite beforeDouble (Int.difference x y)
+                rewrite ih y
+                rewrite negateTwice (Int.difference y x)
+                refl
+
+        case Int.Odd x ih ->
+            intro b
+            cases b
+            case Int.One -> refl
+            case Int.Even y ->
+                rewrite beforeDouble (Int.difference y x)
+                rewrite negateTwice (Int.next (Int.double (Int.negate (Int.difference y x))))
+                rewrite ih y
+                refl
+
+            case Int.Odd y ->
+                rewrite negateDouble (Int.difference y x)
+                rewrite ih y
+                refl
+
+
+theorem differenceStep :
+    (a : Int.Digits)
+    -> (b : Int.Digits)
+    -> Int.difference (Int.increment a) b == Int.next (Int.difference a b)
+differenceStep a =
+    by
+        induction a
+        case Int.One ->
+            intro b
+            cases b
+            case Int.One -> refl
+            case Int.Even y ->
+                cases y
+                case Int.One -> refl
+                case Int.Even n -> refl
+                case Int.Odd n -> refl
+
+            case Int.Odd y ->
+                cases y
+                case Int.One -> refl
+                case Int.Even n -> refl
+                case Int.Odd n -> refl
+
+        case Int.Even x ih ->
+            intro b
+            cases b
+            case Int.One ->
+                rewrite carryBorrow x
+                refl
+
+            case Int.Even y -> refl
+            case Int.Odd y ->
+                rewrite upDown (Int.double (Int.difference x y))
+                refl
+
+        case Int.Odd x ih ->
+            intro b
+            cases b
+            case Int.One ->
+                rewrite borrowCarry x
+                refl
+
+            case Int.Even y ->
+                rewrite ih y
+                rewrite doubleNext (Int.difference x y)
+                refl
+
+            case Int.Odd y ->
+                rewrite ih y
+                rewrite doubleNext (Int.difference x y)
+                rewrite downUp (Int.next (Int.double (Int.difference x y)))
+                refl
+
+
+theorem reverseSign : (x : Int) -> Int.negative (Int.negate x) == Int.positive x
+reverseSign x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive n -> refl
+        case Int.Negative n -> refl
+
+
+theorem reverseDifference :
+    (a : Int.Digits)
+    -> (b : Int.Digits)
+    -> Int.negative (Int.difference a b) == Int.positive (Int.difference b a)
+reverseDifference a b =
+    by
+        rewrite differenceSwap a b
+        exact (reverseSign (Int.difference b a))
+
+
+theorem reverseOrder : (x : Int) -> (y : Int) -> (x < y) == Int.positive (y - x)
+reverseOrder x y =
+    by
+        cases x
+        case Int.ZeroInt ->
+            cases y
+            case Int.ZeroInt -> refl
+            case Int.Positive m -> refl
+            case Int.Negative m -> refl
+
+        case Int.Positive n ->
+            cases y
+            case Int.ZeroInt -> refl
+            case Int.Positive m -> exact (reverseDifference n m)
+            case Int.Negative m -> refl
+
+        case Int.Negative n ->
+            cases y
+            case Int.ZeroInt -> refl
+            case Int.Positive m -> refl
+            case Int.Negative m -> exact (reverseDifference m n)
+
+
+-- Facts about the operators used by shiftAbove and instantiate.
+
+
+theorem complement : (x : Int) -> (y : Int) -> (x <= y) == not (y < x)
+complement x y =
+    by
+        rewrite reverseOrder y x
+        refl
+
+
+theorem positiveStep : (x : Int) -> Int.positive (Int.next x) == not (Int.negative x)
+positiveStep x =
+    by
+        cases x
+        case Int.ZeroInt -> refl
+        case Int.Positive _ -> refl
+        case Int.Negative d ->
+            cases d
+            case Int.One -> refl
+            case Int.Even _ -> refl
+            case Int.Odd _ -> refl
+
+
+theorem stepAbove :
+    (i : Int)
+    -> (d : Int)
+    -> (0 <= i) == True
+    -> (d < i + 1) == (d <= i)
+stepAbove i d =
+    by
+        rewrite reverseOrder d (i + 1)
+        rewrite complement d i
+        cases i
+        case Int.ZeroInt ->
+            intro safe
+            cases d
+            case Int.ZeroInt -> refl
+            case Int.Positive b ->
+                cases b
+                case Int.One -> refl
+                case Int.Even _ -> refl
+                case Int.Odd _ -> refl
+
+            case Int.Negative b -> refl
+
+        case Int.Positive a ->
+            intro safe
+            rewrite sumOne a
+            cases d
+            case Int.ZeroInt -> refl
+            case Int.Positive b ->
+                rewrite differenceStep a b
+                exact (positiveStep (Int.difference a b))
+
+            case Int.Negative b -> refl
+
+        case Int.Negative a ->
+            intro impossible
+            discriminate impossible
+
+
+theorem stepBack : (i : Int) -> (i + 1) - 1 == i
+stepBack i =
+    by
+        cases i
+        case Int.ZeroInt -> refl
+        case Int.Positive a ->
+            rewrite sumOne a
+            rewrite subtractOne (Int.increment a)
+            exact (dropCarry a)
+
+        case Int.Negative a ->
+            cases a
+            case Int.One -> refl
+            case Int.Even x ->
+                rewrite sumOne (Int.twiceLessOne x)
+                rewrite carryBorrow x
+                refl
+
+            case Int.Odd x -> refl
+
+
+theorem otherSign : (x : Int) -> Int.negative x == True -> Int.positive x == False
+otherSign x =
+    by
+        cases x
+        case Int.ZeroInt ->
+            intro impossible
+            discriminate impossible
+
+        case Int.Positive _ ->
+            intro impossible
+            discriminate impossible
+
+        case Int.Negative _ ->
+            intro sign
+            refl
+
+
+theorem asymmetric : (x : Int) -> (y : Int) -> (x < y) == True -> (y < x) == False
+asymmetric x y less =
+    by
+        rewrite reverseOrder y x
+        exact (otherSign (x - y) less)
+
+
+theorem beforeStep :
+    (i : Int)
+    -> (d : Int)
+    -> (0 <= i) == True
+    -> (i < d) == False
+    -> (d < i + 1) == True
+beforeStep i d valid outside =
+    by
+        rewrite stepAbove i d valid
+        rewrite complement d i
+        rewrite outside
+        refl

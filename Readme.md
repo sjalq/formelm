@@ -111,10 +111,11 @@ for access policies and state transitions.
 The [first goal](plans/formelm-proof-priorities.md) is to prove that every
 theorem the kernel accepts follows from independent typing rules.
 
-The build checks **287 theorems in 10 suites** and independently replays
+The build checks **318 theorems in 11 suites** and independently replays
 their proofs with no declared assumptions. The [binding proofs](compiler/proofs/BindingProofs.felm)
-import the kernel's own functions. They check which variables move when
-you cross a binder, including inside a recursor.
+import the kernel's own functions. They prove that weakening followed
+by substitution restores every variable whose index has room to grow.
+Extending this to whole terms is the next step.
 Full kernel correctness and preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and
 [trust boundary](plans/formelm-self-verification.md).

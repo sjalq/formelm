@@ -808,6 +808,29 @@ The build checks 287 theorems in ten suites with zero assumptions. The
 check 11 and 19 theorems respectively. The JavaScript bootstrap reached
 a byte-for-byte fixed point.
 
+### Cancellation at a variable
+
+[IndexProofs](../compiler/proofs/IndexProofs.felm) proves 24 laws about
+the very binary integers used by `Int` in lifted code. Qualifying a
+constructor with `Int.` reaches the checked representation in a proof
+unless an explicit import already owns that qualifier. The proofs cover
+binary carries and borrows, reversing a difference, stepping across a
+comparison and undoing a unit increment. Executable code still has to
+satisfy the separate intermediate range check.
+
+Seven more [binding claims](../compiler/proofs/BindingProofs.felm) use
+those results. For all cutoffs and replacements, `cancelVar` proves the
+requested equation on `Var i` when `0 <= i <= 9007199254740991 - 1`.
+In the retained case, `i < d` keeps the variable under the binder. In
+the shifted case the proof establishes `d < i + 1` before undoing the
+shift. Replacing the inclusive overflow check with a strict inequality
+breaks `stepIndex`. Replay compares identical syntax with its actual
+local binder identities before trying expensive reductions.
+
+The build checks 318 theorems in eleven suites with no assumptions.
+All 128 Elm and 305 CLI tests passed. The final two JavaScript bootstrap
+stages produced identical files.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
