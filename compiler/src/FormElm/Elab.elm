@@ -48,16 +48,24 @@ extendElabCtx name qty ty ctx =
     ( name, qty, ty ) :: ctx
 
 
-{-| Canonical inductive name for a closed record shape with sorted field names. -}
+{-| Injective canonical inductive name for a closed record shape with sorted field names.
+Uses length-prefixed segments so `{ a, b_c }` and `{ a_b, c }` can NEVER collide.
+-}
 recordIndName : List String -> String
 recordIndName sortedFields =
-    "$Rec_" ++ String.fromInt (List.length sortedFields) ++ "_" ++ String.join "_" sortedFields
+    "$Rec:"
+        ++ String.fromInt (List.length sortedFields)
+        ++ ":"
+        ++ String.concat (List.map (\f -> String.fromInt (String.length f) ++ "#" ++ f) sortedFields)
 
 
-{-| Canonical constructor name for a closed record shape with sorted field names. -}
+{-| Injective canonical constructor name for a closed record shape with sorted field names. -}
 recordCtorName : List String -> String
 recordCtorName sortedFields =
-    "$MkRec_" ++ String.fromInt (List.length sortedFields) ++ "_" ++ String.join "_" sortedFields
+    "$MkRec:"
+        ++ String.fromInt (List.length sortedFields)
+        ++ ":"
+        ++ String.concat (List.map (\f -> String.fromInt (String.length f) ++ "#" ++ f) sortedFields)
 
 
 elabTerm : K.VerifiedEnv -> ElabCtx -> STerm -> Result String Term
@@ -215,20 +223,24 @@ elabTermWithExpected env ctx maybeExpected sterm =
                 ctorName =
                     recordCtorName fieldNames
             in
-            case K.lookupInd indName env of
-                Nothing ->
-                    Err ("Unknown record shape '{" ++ String.join ", " fieldNames ++ "}' (not interned in module)")
+            if hasDuplicateStrings fieldNames then
+                Err ("Duplicate field name in record literal '{" ++ String.join ", " fieldNames ++ "}'")
 
-                Just _ ->
-                    traverseResult (\( _, v ) -> elabTerm env ctx v) sorted
-                        |> Result.andThen
-                            (\cVals ->
-                                traverseResult (inferCoreInElabCtx env ctx) cVals
-                                    |> Result.map
-                                        (\cTys ->
-                                            List.foldl (\a f -> App f a) (Global ctorName) (cTys ++ cVals)
-                                        )
-                            )
+            else
+                case K.lookupInd indName env of
+                    Nothing ->
+                        Err ("Unknown record shape '{" ++ String.join ", " fieldNames ++ "}' (not interned in module)")
+
+                    Just _ ->
+                        traverseResult (\( _, v ) -> elabTerm env ctx v) sorted
+                            |> Result.andThen
+                                (\cVals ->
+                                    traverseResult (inferCoreInElabCtx env ctx) cVals
+                                        |> Result.map
+                                            (\cTys ->
+                                                List.foldl (\a f -> App f a) (Global ctorName) (cTys ++ cVals)
+                                            )
+                                )
 
         SFieldAccess recExpr fieldName ->
             elabTerm env ctx recExpr
@@ -321,55 +333,75 @@ elabTermWithExpected env ctx maybeExpected sterm =
                                                 Just indDecl ->
                                                     case indDecl.ctors of
                                                         [ ctor ] ->
-                                                            traverseResult (\( fn, sv ) -> elabTerm env ctx sv |> Result.map (\cv -> ( fn, cv ))) updates
-                                                                |> Result.map
-                                                                    (\cUpdates ->
-                                                                        let
-                                                                            numF =
-                                                                                List.length ctor.args
+                                                            let
+                                                                updateNames =
+                                                                    List.map Tuple.first updates
 
-                                                                            rebuiltArgs =
-                                                                                List.indexedMap
-                                                                                    (\i ( _, fn, _ ) ->
-                                                                                        case lookupAssoc fn cUpdates of
-                                                                                            Just newVal ->
-                                                                                                shiftCore 0 numF newVal
+                                                                validFieldNames =
+                                                                    List.map (\( _, fn, _ ) -> fn) ctor.args
 
-                                                                                            Nothing ->
-                                                                                                Var (numF - 1 - i)
-                                                                                    )
-                                                                                    ctor.args
+                                                                unknownField =
+                                                                    List.filter (\u -> not (List.member u validFieldNames)) updateNames
+                                                                        |> List.head
+                                                            in
+                                                            if hasDuplicateStrings updateNames then
+                                                                Err "Duplicate field name in record update"
 
-                                                                            shiftedParams =
-                                                                                List.map (shiftCore 0 numF) paramTys
+                                                            else
+                                                                case unknownField of
+                                                                    Just badField ->
+                                                                        Err ("Record '" ++ indName ++ "' has no field '" ++ badField ++ "'")
 
-                                                                            rebuilt =
-                                                                                List.foldl (\a f -> App f a) (Global ctor.name) (shiftedParams ++ rebuiltArgs)
+                                                                    Nothing ->
+                                                                        traverseResult (\( fn, sv ) -> elabTerm env ctx sv |> Result.map (\cv -> ( fn, cv ))) updates
+                                                                            |> Result.map
+                                                                                (\cUpdates ->
+                                                                                    let
+                                                                                        numF =
+                                                                                            List.length ctor.args
 
-                                                                            minor =
-                                                                                List.indexedMap
-                                                                                    (\i ( _, fn, _ ) ->
-                                                                                        let
-                                                                                            ft =
-                                                                                                listGet i paramTys |> Maybe.withDefault (Sort (LType 0))
-                                                                                        in
-                                                                                        ( QMany, fn, shiftCore 0 i ft )
-                                                                                    )
-                                                                                    ctor.args
-                                                                                    |> List.foldr
-                                                                                        (\( q, n, t ) acc -> Lam q n t acc)
-                                                                                        rebuilt
-                                                                        in
-                                                                        Rec
-                                                                            { indName = indName
-                                                                            , motiveLevel = LType 0
-                                                                            , params = paramTys
-                                                                            , motive = Lam QMany "_r" recTy (shiftCore 0 1 recTy)
-                                                                            , minors = [ minor ]
-                                                                            , indices = []
-                                                                            , major = cRec
-                                                                            }
-                                                                    )
+                                                                                        rebuiltArgs =
+                                                                                            List.indexedMap
+                                                                                                (\i ( _, fn, _ ) ->
+                                                                                                    case lookupAssoc fn cUpdates of
+                                                                                                        Just newVal ->
+                                                                                                            shiftCore 0 numF newVal
+
+                                                                                                        Nothing ->
+                                                                                                            Var (numF - 1 - i)
+                                                                                                )
+                                                                                                ctor.args
+
+                                                                                        shiftedParams =
+                                                                                            List.map (shiftCore 0 numF) paramTys
+
+                                                                                        rebuilt =
+                                                                                            List.foldl (\a f -> App f a) (Global ctor.name) (shiftedParams ++ rebuiltArgs)
+
+                                                                                        minor =
+                                                                                            List.indexedMap
+                                                                                                (\i ( _, fn, _ ) ->
+                                                                                                    let
+                                                                                                        ft =
+                                                                                                            listGet i paramTys |> Maybe.withDefault (Sort (LType 0))
+                                                                                                    in
+                                                                                                    ( QMany, fn, shiftCore 0 i ft )
+                                                                                                )
+                                                                                                ctor.args
+                                                                                                |> List.foldr
+                                                                                                    (\( q, n, t ) acc -> Lam q n t acc)
+                                                                                                    rebuilt
+                                                                                    in
+                                                                                    Rec
+                                                                                        { indName = indName
+                                                                                        , motiveLevel = LType 0
+                                                                                        , params = paramTys
+                                                                                        , motive = Lam QMany "_r" recTy (shiftCore 0 1 recTy)
+                                                                                        , minors = [ minor ]
+                                                                                        , indices = []
+                                                                                        , major = cRec
+                                                                                        }
+                                                                                )
 
                                                         _ ->
                                                             Err ("Type '" ++ indName ++ "' is not a record")
@@ -1331,3 +1363,21 @@ traverseResult f xs =
 sequenceMaybes : List (Maybe a) -> Maybe (List a)
 sequenceMaybes xs =
     List.foldr (\m acc -> Maybe.map2 (::) m acc) (Just []) xs
+
+
+hasDuplicateStrings : List String -> Bool
+hasDuplicateStrings xs =
+    let
+        go rem seen =
+            case rem of
+                [] ->
+                    False
+
+                s :: rest ->
+                    if List.member s seen then
+                        True
+
+                    else
+                        go rest (s :: seen)
+    in
+    go xs []

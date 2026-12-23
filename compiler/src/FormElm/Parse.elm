@@ -51,11 +51,16 @@ or indexed `type <U> ... :`).
 -}
 hasFormElmSyntax : String -> Bool
 hasFormElmSyntax src =
-    let
-        lines =
-            String.lines src
-    in
-    List.any isFormElmHeaderLine lines
+    splitTopLevelBlocks src
+        |> List.any
+            (\b ->
+                case b.lines of
+                    first :: _ ->
+                        isFormElmHeaderLine first
+
+                    [] ->
+                        False
+            )
 
 
 isFormElmHeaderLine : String -> Bool
@@ -67,6 +72,7 @@ isFormElmHeaderLine line =
         isKeywordDeclHeader "theorem" line
             || isKeywordDeclHeader "refine" line
             || isKeywordDeclHeader "total" line
+            || isKeywordDeclHeader "def" line
             || isIndexedTypeHeader line
 
 
@@ -147,6 +153,84 @@ type alias RawBlock =
     }
 
 
+type LexState
+    = LexNormal
+    | LexBlockComment Int
+    | LexTripleString
+
+
+{-| Advances lexical state across one Elm line so that `theorem`/`refine`/`total`
+appearing inside `"""..."""` multiline strings or nested `{- ... -}` block
+comments are NEVER treated as top-level FormElm declarations.
+-}
+advanceLexLine : LexState -> String -> LexState
+advanceLexLine state line =
+    let
+        go st chars =
+            case ( st, chars ) of
+                ( _, [] ) ->
+                    st
+
+                ( LexNormal, '-' :: '-' :: _ ) ->
+                    LexNormal
+
+                ( LexNormal, '{' :: '-' :: rest ) ->
+                    go (LexBlockComment 1) rest
+
+                ( LexNormal, '"' :: '"' :: '"' :: rest ) ->
+                    go LexTripleString rest
+
+                ( LexNormal, '"' :: rest ) ->
+                    go LexNormal (skipSingleLineString rest)
+
+                ( LexNormal, '\'' :: '\\' :: _ :: '\'' :: rest ) ->
+                    go LexNormal rest
+
+                ( LexNormal, '\'' :: _ :: '\'' :: rest ) ->
+                    go LexNormal rest
+
+                ( LexNormal, _ :: rest ) ->
+                    go LexNormal rest
+
+                ( LexBlockComment depth, '{' :: '-' :: rest ) ->
+                    go (LexBlockComment (depth + 1)) rest
+
+                ( LexBlockComment depth, '-' :: '}' :: rest ) ->
+                    if depth <= 1 then
+                        go LexNormal rest
+
+                    else
+                        go (LexBlockComment (depth - 1)) rest
+
+                ( LexBlockComment depth, _ :: rest ) ->
+                    go (LexBlockComment depth) rest
+
+                ( LexTripleString, '\\' :: _ :: rest ) ->
+                    go LexTripleString rest
+
+                ( LexTripleString, '"' :: '"' :: '"' :: rest ) ->
+                    go LexNormal rest
+
+                ( LexTripleString, _ :: rest ) ->
+                    go LexTripleString rest
+
+        skipSingleLineString cs =
+            case cs of
+                [] ->
+                    []
+
+                '\\' :: _ :: rest ->
+                    skipSingleLineString rest
+
+                '"' :: rest ->
+                    rest
+
+                _ :: rest ->
+                    skipSingleLineString rest
+    in
+    go state (String.toList line)
+
+
 splitTopLevelBlocks : String -> List RawBlock
 splitTopLevelBlocks src =
     let
@@ -154,7 +238,7 @@ splitTopLevelBlocks src =
             String.lines src
                 |> List.indexedMap (\i l -> ( i + 1, l ))
 
-        go remaining current acc =
+        go lexSt remaining current acc =
             case remaining of
                 [] ->
                     case current of
@@ -166,8 +250,12 @@ splitTopLevelBlocks src =
 
                 ( lineNum, line ) :: rest ->
                     let
+                        nextLexSt =
+                            advanceLexLine lexSt line
+
                         startsNewBlock =
-                            not (String.isEmpty line)
+                            lexSt == LexNormal
+                                && not (String.isEmpty line)
                                 && not (String.startsWith " " line)
                                 && not (String.startsWith "\t" line)
                                 && not (String.startsWith "--" line)
@@ -176,22 +264,23 @@ splitTopLevelBlocks src =
                     if startsNewBlock then
                         case current of
                             Just b ->
-                                go rest
+                                go nextLexSt
+                                    rest
                                     (Just { startLine = lineNum, lines = [ line ] })
                                     ({ b | lines = List.reverse b.lines } :: acc)
 
                             Nothing ->
-                                go rest (Just { startLine = lineNum, lines = [ line ] }) acc
+                                go nextLexSt rest (Just { startLine = lineNum, lines = [ line ] }) acc
 
                     else
                         case current of
                             Just b ->
-                                go rest (Just { b | lines = line :: b.lines }) acc
+                                go nextLexSt rest (Just { b | lines = line :: b.lines }) acc
 
                             Nothing ->
-                                go rest (Just { startLine = lineNum, lines = [ line ] }) acc
+                                go nextLexSt rest (Just { startLine = lineNum, lines = [ line ] }) acc
     in
-    go indexedLines Nothing []
+    go LexNormal indexedLines Nothing []
 
 
 blankLinesFor : List String -> String
@@ -238,7 +327,7 @@ processBlocks blocks declsAcc erasedAcc thmNames =
             else if isKeywordDeclHeader "total" firstLine then
                 let
                     strippedFirst =
-                        String.dropLeft 6 firstLine
+                        String.dropLeft 5 firstLine |> String.trimLeft
 
                     name =
                         String.words strippedFirst |> List.head |> Maybe.withDefault ""
@@ -250,6 +339,16 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     (TotalDecl { name = name } :: declsAcc)
                     (erasedBlock :: erasedAcc)
                     thmNames
+
+            else if isKeywordDeclHeader "def" firstLine then
+                parseDepDefBlock block
+                    |> Result.andThen
+                        (\decl ->
+                            processBlocks rest
+                                (decl :: declsAcc)
+                                (blankLinesFor block.lines :: erasedAcc)
+                                thmNames
+                        )
 
             else if isIndexedTypeHeader firstLine then
                 parseIndexedTypeBlock block
@@ -369,6 +468,35 @@ parseRefineBlock block =
             in
             parseTermString block.startLine tyStr
                 |> Result.map (\tyTerm -> RefineDecl { name = name, ty = tyTerm })
+
+
+parseDepDefBlock : RawBlock -> Result ParseError Decl
+parseDepDefBlock block =
+    let
+        fullText =
+            String.join "\n" block.lines
+
+        withoutKw =
+            String.dropLeft (String.length "def ") fullText |> String.trimLeft
+    in
+    case splitOnce ":" withoutKw of
+        Nothing ->
+            Err { line = block.startLine, message = "Expected ':' in def declaration" }
+
+        Just ( rawName, afterColon ) ->
+            let
+                name =
+                    String.trim rawName
+            in
+            case splitTopLevelEquals afterColon of
+                Nothing ->
+                    Err { line = block.startLine, message = "Expected '=' in def '" ++ name ++ "'" }
+
+                Just ( tyStr, bodyStr ) ->
+                    Result.map2
+                        (\tyTerm bodyTerm -> DepDefDecl { name = name, ty = tyTerm, body = bodyTerm })
+                        (parseTermString block.startLine tyStr)
+                        (parseTermString block.startLine bodyStr)
 
 
 {-| Parses an indexed GADT declaration like:
@@ -1450,6 +1578,9 @@ parseSingleTactic lineNum line =
 
     else if line == "omega" then
         Ok TOmega
+
+    else if line == "decide" then
+        Ok TDecide
 
     else if String.startsWith "?" line then
         let

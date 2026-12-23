@@ -110,4 +110,5 @@ type Tactic
     | TDestruct String (List String)
     | TContradiction
     | TOmega
+    | TDecide
     | THoleTactic String

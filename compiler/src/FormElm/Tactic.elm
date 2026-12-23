@@ -109,6 +109,9 @@ runInCtx env ctx goalTy tactics =
                 TOmega ->
                     runOmega env ctx goalTy
 
+                TDecide ->
+                    runDecide 256 env ctx goalTy
+
                 TGeneralize sExpr newVar ->
                     Elab.elabTerm env ctx sExpr
                         |> Result.andThen
@@ -1107,7 +1110,7 @@ runInduction env ctx goalTy varName withIH arms =
                 varTy =
                     normalizeTerm env ctx rawVarTy
 
-                ( head, paramTerms ) =
+                ( head, allTypeArgs ) =
                     unrollCoreApp varTy
             in
             case head of
@@ -1118,39 +1121,296 @@ runInduction env ctx goalTy varName withIH arms =
 
                         Just indDecl ->
                             let
-                                shiftedGoal =
-                                    Elab.shiftCore 0 1 goalTy
+                                validCtorNames =
+                                    List.map .name indDecl.ctors
 
-                                motiveBody =
-                                    abstractTerm (Var (varIdx + 1)) 0 shiftedGoal
+                                armNames =
+                                    List.map .ctorName arms
 
-                                motive =
-                                    Lam QMany ("_" ++ varName) varTy motiveBody
+                                nonWildNames =
+                                    List.filter (\n -> n /= "_") armNames
 
-                                buildArm ctor =
-                                    case findArm ctor.name arms of
-                                        Nothing ->
-                                            Err ("induction/cases: missing 'case " ++ ctor.name ++ " -> ...' arm")
+                                wildCount =
+                                    List.length (List.filter (\n -> n == "_") armNames)
 
-                                        Just arm ->
-                                            buildInductionMinor env ctx indDecl paramTerms motiveBody ctor arm withIH
+                                unknownArms =
+                                    List.filter (\n -> not (List.member n validCtorNames)) nonWildNames
                             in
-                            traverseResult buildArm indDecl.ctors
-                                |> Result.map
-                                    (\minors ->
-                                        Rec
-                                            { indName = indName
-                                            , motiveLevel = LProp
-                                            , params = paramTerms
-                                            , motive = motive
-                                            , minors = minors
-                                            , indices = []
-                                            , major = Var varIdx
-                                            }
-                                    )
+                            if wildCount > 1 then
+                                Err "induction/cases: at most one wildcard 'case _ -> ...' arm is allowed"
+
+                            else if hasDupStrings nonWildNames then
+                                Err "induction/cases: duplicate constructor case arm"
+
+                            else if not (List.isEmpty unknownArms) then
+                                Err ("induction/cases: unknown constructor '" ++ (List.head unknownArms |> Maybe.withDefault "") ++ "' for type '" ++ indName ++ "'")
+
+                            else
+                                let
+                                    numParams =
+                                        List.length indDecl.params
+
+                                    paramTerms =
+                                        List.take numParams allTypeArgs
+
+                                    indexTerms =
+                                        List.drop numParams allTypeArgs
+
+                                    shiftedGoal =
+                                        Elab.shiftCore 0 1 goalTy
+
+                                    motiveBody =
+                                        abstractTerm (Var (varIdx + 1)) 0 shiftedGoal
+
+                                    motive =
+                                        Lam QMany ("_" ++ varName) varTy motiveBody
+
+                                    wildArm =
+                                        findArm "_" arms
+
+                                    buildArm ctor =
+                                        case findArm ctor.name arms of
+                                            Just arm ->
+                                                buildInductionMinor env ctx indDecl paramTerms motiveBody ctor arm withIH
+
+                                            Nothing ->
+                                                case wildArm of
+                                                    Just wArm ->
+                                                        buildInductionMinor env ctx indDecl paramTerms motiveBody ctor { wArm | ctorName = ctor.name, binders = [] } withIH
+
+                                                    Nothing ->
+                                                        Err ("induction/cases: missing 'case " ++ ctor.name ++ " -> ...' arm")
+                                in
+                                traverseResult buildArm indDecl.ctors
+                                    |> Result.map
+                                        (\minors ->
+                                            Rec
+                                                { indName = indName
+                                                , motiveLevel = LProp
+                                                , params = paramTerms
+                                                , motive = motive
+                                                , minors = minors
+                                                , indices = indexTerms
+                                                , major = Var varIdx
+                                                }
+                                        )
 
                 _ ->
                     Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
+
+
+{-| Bounded finite-domain decision procedure (`decide`):
+Automatically introduces leading finite-domain binders (Bool, finite enums,
+closed records/tuples of finite types), case-splits exhaustively within a
+strict leaf budget (`budget <= 256`), and closes every leaf with kernel-checked
+`refl`, `contradiction`, or `Triv`.
+-}
+runDecide : Int -> K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+runDecide budget env ctx goalTy =
+    if budget <= 0 then
+        Err "decide: finite search budget exceeded (max 256 cases)"
+
+    else
+        let
+            normGoal =
+                normalizeTerm env ctx goalTy
+        in
+        case runRefl env ctx normGoal of
+            Ok pf ->
+                Ok pf
+
+            Err _ ->
+                case runContradiction env ctx normGoal of
+                    Ok pf ->
+                        Ok pf
+
+                    Err _ ->
+                        case normGoal of
+                            Pi q name dom cod ->
+                                let
+                                    freshName =
+                                        if name == "_" then
+                                            "_d" ++ String.fromInt (List.length ctx)
+
+                                        else
+                                            name
+
+                                    nextCtx =
+                                        Elab.extendElabCtx freshName q dom ctx
+                                in
+                                runDecide budget env nextCtx cod
+                                    |> Result.map (\body -> Lam q freshName dom body)
+
+                            _ ->
+                                -- Find a finite non-recursive variable in `ctx` that occurs in `normGoal` to case-split on!
+                                case findSplittableFiniteVar env ctx normGoal of
+                                    Nothing ->
+                                        Err "decide: no finite splittable variable left and goal is not reflexively true"
+
+                                    Just cand ->
+                                        let
+                                            numCtors =
+                                                max 1 (List.length cand.indDecl.ctors)
+
+                                            subBudget =
+                                                budget // numCtors
+                                        in
+                                        if subBudget <= 0 then
+                                            Err "decide: finite search budget exceeded (max 256 cases)"
+
+                                        else
+                                            let
+                                                shiftedGoal =
+                                                    Elab.shiftCore 0 1 normGoal
+
+                                                motiveBody =
+                                                    abstractTerm (Var (cand.varIdx + 1)) 0 shiftedGoal
+
+                                                motive =
+                                                    Lam QMany ("_" ++ cand.varName) cand.varTy motiveBody
+
+                                                buildFiniteMinor ctor =
+                                                    buildInductionMinor env ctx cand.indDecl cand.paramTerms motiveBody ctor { ctorName = ctor.name, binders = [], tactics = [ TDecide ] } False
+                                            in
+                                            traverseResult buildFiniteMinor cand.indDecl.ctors
+                                                |> Result.map
+                                                    (\minors ->
+                                                        Rec
+                                                            { indName = cand.indDecl.name
+                                                            , motiveLevel = LProp
+                                                            , params = cand.paramTerms
+                                                            , motive = motive
+                                                            , minors = minors
+                                                            , indices = []
+                                                            , major = Var cand.varIdx
+                                                            }
+                                                    )
+
+
+type alias FiniteSplitCandidate =
+    { varIdx : Int
+    , varName : String
+    , indDecl : K.IndDecl
+    , paramTerms : List Term
+    , varTy : Term
+    }
+
+
+findSplittableFiniteVar : K.VerifiedEnv -> ElabCtx -> Term -> Maybe FiniteSplitCandidate
+findSplittableFiniteVar env ctx goalTerm =
+    let
+        go rem i =
+            case rem of
+                [] ->
+                    Nothing
+
+                ( name, _, rawTy ) :: rest ->
+                    if not (occursVarCore i goalTerm) then
+                        go rest (i + 1)
+
+                    else
+                        let
+                            ty =
+                                normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) rawTy)
+
+                            ( head, paramTerms ) =
+                                unrollCoreApp ty
+                        in
+                        case head of
+                            Global indName ->
+                                case K.lookupInd indName env of
+                                    Just indDecl ->
+                                        let
+                                            isNonRec =
+                                                not (List.any (\c -> List.any (\( _, _, rt ) -> isDirectRecApp indName rt) c.args) indDecl.ctors)
+
+                                            hasNoIndices =
+                                                List.isEmpty indDecl.indices
+                                        in
+                                        if isNonRec && hasNoIndices && not (List.isEmpty indDecl.ctors) then
+                                            Just { varIdx = i, varName = name, indDecl = indDecl, paramTerms = paramTerms, varTy = ty }
+
+                                        else
+                                            go rest (i + 1)
+
+                                    Nothing ->
+                                        go rest (i + 1)
+
+                            _ ->
+                                go rest (i + 1)
+    in
+    go ctx 0
+
+
+occursVarCore : Int -> Term -> Bool
+occursVarCore target term =
+    case term of
+        Var i ->
+            i == target
+
+        Global _ ->
+            False
+
+        Sort _ ->
+            False
+
+        Pi _ _ dom cod ->
+            occursVarCore target dom || occursVarCore (target + 1) cod
+
+        Lam _ _ ty body ->
+            occursVarCore target ty || occursVarCore (target + 1) body
+
+        App f a ->
+            occursVarCore target f || occursVarCore target a
+
+        Let _ ty val body ->
+            occursVarCore target ty || occursVarCore target val || occursVarCore (target + 1) body
+
+        Rec r ->
+            List.any (occursVarCore target) r.params
+                || occursVarCore target r.motive
+                || List.any (occursVarCore target) r.minors
+                || List.any (occursVarCore target) r.indices
+                || occursVarCore target r.major
+
+        QuotType a r ->
+            occursVarCore target a || occursVarCore target r
+
+        QuotMk a r x ->
+            occursVarCore target a || occursVarCore target r || occursVarCore target x
+
+        QuotLift a r b f h q ->
+            occursVarCore target a
+                || occursVarCore target r
+                || occursVarCore target b
+                || occursVarCore target f
+                || occursVarCore target h
+                || occursVarCore target q
+
+        QuotSound a r x y rxy ->
+            occursVarCore target a
+                || occursVarCore target r
+                || occursVarCore target x
+                || occursVarCore target y
+                || occursVarCore target rxy
+
+
+hasDupStrings : List String -> Bool
+hasDupStrings xs =
+    let
+        go rem seen =
+            case rem of
+                [] ->
+                    False
+
+                s :: rest ->
+                    if List.member s seen then
+                        True
+
+                    else
+                        go rest (s :: seen)
+    in
+    go xs []
 
 
 buildInductionMinor :

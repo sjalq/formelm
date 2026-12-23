@@ -23,6 +23,7 @@ Phase 2 upgrades:
 
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Data.Map
 import Dict exposing (Dict)
@@ -116,21 +117,26 @@ liftModule env0 (Can.Module modData) annotations nodeTypes =
                             ( accEnv, accCerts )
 
                         Just union ->
-                            if K.lookupInd uName accEnv /= Nothing then
-                                ( accEnv, Dict.insert uName CertifiedTotal accCerts )
+                            case K.lookupInd uName accEnv of
+                                Just existingInd ->
+                                    if unionMatchesInd union existingInd then
+                                        ( accEnv, Dict.insert uName CertifiedTotal accCerts )
 
-                            else
-                                case liftUnion accEnv uName union of
-                                    Err reason ->
-                                        ( accEnv, Dict.insert uName (Uncertified reason) accCerts )
+                                    else
+                                        ( accEnv, Dict.insert uName (Uncertified (UnsupportedConstruct ("type '" ++ uName ++ "' collides with FormElm builtin"))) accCerts )
 
-                                    Ok indDecl ->
-                                        case K.checkInductive accEnv indDecl of
-                                            Ok nextEnv ->
-                                                ( nextEnv, Dict.insert uName CertifiedTotal accCerts )
+                                Nothing ->
+                                    case liftUnion accEnv uName union of
+                                        Err reason ->
+                                            ( accEnv, Dict.insert uName (Uncertified reason) accCerts )
 
-                                            Err err ->
-                                                ( accEnv, Dict.insert uName (Uncertified (NonPositiveType (K.errorToString err))) accCerts )
+                                        Ok indDecl ->
+                                            case K.checkInductive accEnv indDecl of
+                                                Ok nextEnv ->
+                                                    ( nextEnv, Dict.insert uName CertifiedTotal accCerts )
+
+                                                Err err ->
+                                                    ( accEnv, Dict.insert uName (Uncertified (NonPositiveType (K.errorToString err))) accCerts )
                 )
                 ( envWithRecords, Dict.empty )
                 unionNames
@@ -466,15 +472,19 @@ liftCanTypeWithSelf env selfInd varEnv ty =
                             |> Result.map (\cb -> App (App (Global "Pair") ca) cb)
                     )
 
-        Can.TTuple _ _ (Just _) ->
-            Err (UnsupportedConstruct "3-tuples not yet lifted")
+        Can.TTuple a b (Just c) ->
+            Result.map3
+                (\ca cb cc -> App (App (App (Global "Triple") ca) cb) cc)
+                (liftCanTypeWithSelf env selfInd varEnv a)
+                (liftCanTypeWithSelf env selfInd varEnv b)
+                (liftCanTypeWithSelf env selfInd varEnv c)
 
-        Can.TType _ name args ->
+        Can.TType home name args ->
             let
                 coreName =
-                    mapCoreTypeName name
+                    mapCoreTypeName home name
             in
-            if coreName == selfInd || K.lookupInd coreName env /= Nothing then
+            if coreName == selfInd || K.lookupInd coreName env /= Nothing || K.lookupOpaque coreName env /= Nothing then
                 traverseResult (liftCanTypeWithSelf env selfInd varEnv) args
                     |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global coreName) cArgs)
 
@@ -510,14 +520,25 @@ liftCanTypeWithSelf env selfInd varEnv ty =
             Err (UnsupportedConstruct "extensible records not yet lifted")
 
 
-mapCoreTypeName : String -> String
-mapCoreTypeName name =
-    case name of
-        "Never" ->
-            "Empty"
+mapCoreTypeName : ModuleName.Canonical -> String -> String
+mapCoreTypeName home name =
+    if home == ModuleName.basics && name == "Never" then
+        "Empty"
 
-        other ->
-            other
+    else
+        name
+
+
+unionMatchesInd : Can.Union -> K.IndDecl -> Bool
+unionMatchesInd (Can.Union u) ind =
+    List.length u.vars == List.length ind.params
+        && List.length u.alts == List.length ind.ctors
+        && List.all identity
+            (List.map2
+                (\(Can.Ctor c) kCtor -> c.name == kCtor.name && List.length c.args == List.length kCtor.args)
+                u.alts
+                ind.ctors
+            )
 
 
 substCanType : Dict Name (Can.Type Name) -> Can.Type Name -> Can.Type Name
@@ -1115,8 +1136,8 @@ liftExpr ctx (A.At _ info) =
             else
                 Err (UsesUncertified name)
 
-        Can.VarForeign _ name _ ->
-            case mapBuiltinGlobal name of
+        Can.VarForeign home name _ ->
+            case mapBuiltinGlobal home name of
                 Just builtinCore ->
                     Ok (Global builtinCore)
 
@@ -1154,6 +1175,59 @@ liftExpr ctx (A.At _ info) =
                                             Err (UnsupportedConstruct "missing nodeType for tuple")
                                 )
                     )
+
+        Can.Tuple a b (Just c) ->
+            Result.map3 (\ca cb cc -> ( ca, cb, cc )) (liftExpr ctx a) (liftExpr ctx b) (liftExpr ctx c)
+                |> Result.andThen
+                    (\( ca, cb, cc ) ->
+                        case Dict.get info.id ctx.nodeTypes of
+                            Just (Can.TTuple ta tb (Just tc)) ->
+                                Result.map3
+                                    (\cta ctb ctc -> App (App (App (App (App (App (Global "MkTriple") cta) ctb) ctc) ca) cb) cc)
+                                    (liftCanType ctx.env ctx.varEnv ta)
+                                    (liftCanType ctx.env ctx.varEnv tb)
+                                    (liftCanType ctx.env ctx.varEnv tc)
+
+                            _ ->
+                                Err (UnsupportedConstruct "missing nodeType for 3-tuple")
+                    )
+
+        Can.Lambda rawPats bodyExpr ->
+            case Dict.get info.id ctx.nodeTypes of
+                Just lamCanTy ->
+                    let
+                        ( argCanTys, retCanTy ) =
+                            peelCanArrows (List.length rawPats) lamCanTy
+
+                        ( argNames, desugaredBody, extraNodeTypes ) =
+                            desugarArgPatterns rawPats argCanTys retCanTy bodyExpr
+                    in
+                    traverseResult (liftCanType ctx.env ctx.varEnv) argCanTys
+                        |> Result.andThen
+                            (\argCoreTys ->
+                                let
+                                    bodyCtx =
+                                        { ctx
+                                            | varEnv = List.foldl (::) ctx.varEnv argNames
+                                            , nodeTypes = Dict.union extraNodeTypes ctx.nodeTypes
+                                            , recInfo = pruneRecInfo argNames ctx.recInfo
+                                        }
+                                in
+                                liftExpr bodyCtx desugaredBody
+                                    |> Result.map
+                                        (\coreBody ->
+                                            let
+                                                argBinders =
+                                                    List.indexedMap
+                                                        (\i ( n, t ) -> ( QMany, n, shiftTerm 0 i t ))
+                                                        (List.map2 Tuple.pair argNames argCoreTys)
+                                            in
+                                            wrapLams argBinders coreBody
+                                        )
+                            )
+
+                Nothing ->
+                    Err (UnsupportedConstruct "missing nodeType for lambda expression")
 
         Can.Record fieldsMap ->
             case Dict.get info.id ctx.nodeTypes of
@@ -1268,6 +1342,43 @@ liftExpr ctx (A.At _ info) =
                 "||" ->
                     Result.map2 (\cl cr -> App (App (Global "orBool") cl) cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
 
+                "|>" ->
+                    Result.map2 (\cl cr -> App cr cl) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+                "<|" ->
+                    Result.map2 (\cl cr -> App cl cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+                "<<" ->
+                    case Dict.get info.id ctx.nodeTypes of
+                        Just (Can.TLambda _ domCanTy _) ->
+                            Result.map3
+                                (\cDom cf cg -> Lam QMany "_cmp" cDom (App (shiftTerm 0 1 cf) (App (shiftTerm 0 1 cg) (Var 0))))
+                                (liftCanType ctx.env ctx.varEnv domCanTy)
+                                (liftExpr ctx lExpr)
+                                (liftExpr ctx rExpr)
+
+                        _ ->
+                            Err (UnsupportedConstruct "missing nodeType for (<<)")
+
+                ">>" ->
+                    case Dict.get info.id ctx.nodeTypes of
+                        Just (Can.TLambda _ domCanTy _) ->
+                            Result.map3
+                                (\cDom cf cg -> Lam QMany "_cmp" cDom (App (shiftTerm 0 1 cg) (App (shiftTerm 0 1 cf) (Var 0))))
+                                (liftCanType ctx.env ctx.varEnv domCanTy)
+                                (liftExpr ctx lExpr)
+                                (liftExpr ctx rExpr)
+
+                        _ ->
+                            Err (UnsupportedConstruct "missing nodeType for (>>)")
+
+                "==" ->
+                    liftStructuralEq ctx lExpr rExpr
+
+                "/=" ->
+                    liftStructuralEq ctx lExpr rExpr
+                        |> Result.map (\eqRes -> App (Global "notBool") eqRes)
+
                 _ ->
                     Err (UnsupportedConstruct ("operator '" ++ op ++ "' not in total fragment"))
 
@@ -1363,13 +1474,46 @@ liftExpr ctx (A.At _ info) =
                                         liftExpr ctx valExpr
                                             |> Result.andThen
                                                 (\cVal ->
-                                                    liftExpr { ctx | varEnv = vName :: ctx.varEnv } body
+                                                    liftExpr { ctx | varEnv = vName :: ctx.varEnv, recInfo = pruneRecInfo [ vName ] ctx.recInfo } body
                                                         |> Result.map (\cBody -> Let vName cValTy cVal cBody)
                                                 )
                                     )
 
                         Nothing ->
                             Err (UnsupportedConstruct "missing nodeType for let binding")
+
+                Can.Def (A.At region vName) pats valExpr ->
+                    case Dict.get (exprId valExpr) ctx.nodeTypes of
+                        Just _ ->
+                            let
+                                lamId =
+                                    -5000 - abs info.id
+
+                                lamExpr =
+                                    A.At region { id = lamId, node = Can.Lambda pats valExpr }
+                            in
+                            case inferLocalFnType ctx pats valExpr of
+                                Just fnCanTy ->
+                                    let
+                                        ctxWithLam =
+                                            { ctx | nodeTypes = Dict.insert lamId fnCanTy ctx.nodeTypes }
+                                    in
+                                    liftCanType ctx.env ctx.varEnv fnCanTy
+                                        |> Result.andThen
+                                            (\cFnTy ->
+                                                liftExpr ctxWithLam lamExpr
+                                                    |> Result.andThen
+                                                        (\cVal ->
+                                                            liftExpr { ctx | varEnv = vName :: ctx.varEnv, recInfo = pruneRecInfo [ vName ] ctx.recInfo } body
+                                                                |> Result.map (\cBody -> Let vName cFnTy cVal cBody)
+                                                        )
+                                            )
+
+                                Nothing ->
+                                    Err (UnsupportedConstruct "missing nodeTypes for local let function")
+
+                        Nothing ->
+                            Err (UnsupportedConstruct "missing nodeType for local let function")
 
                 _ ->
                     Err (UnsupportedConstruct "complex local let not yet lifted")
@@ -1381,20 +1525,164 @@ liftExpr ctx (A.At _ info) =
             Err (UnsupportedConstruct "expression form not in total fragment")
 
 
-mapBuiltinGlobal : String -> Maybe String
-mapBuiltinGlobal name =
-    case name of
-        "not" ->
-            Just "notBool"
+mapBuiltinGlobal : ModuleName.Canonical -> String -> Maybe String
+mapBuiltinGlobal home name =
+    if home == ModuleName.basics then
+        case name of
+            "not" ->
+                Just "notBool"
 
-        "and" ->
-            Just "andBool"
+            "and" ->
+                Just "andBool"
 
-        "or" ->
-            Just "orBool"
+            "or" ->
+                Just "orBool"
+
+            "identity" ->
+                Just "identity"
+
+            "always" ->
+                Just "always"
+
+            _ ->
+                Nothing
+
+    else if home == ModuleName.tuple then
+        case name of
+            "first" ->
+                Just "tupleFirst"
+
+            "second" ->
+                Just "tupleSecond"
+
+            "pair" ->
+                Just "tuplePair"
+
+            _ ->
+                Nothing
+
+    else
+        Nothing
+
+
+pruneRecInfo : List String -> Maybe RecInfo -> Maybe RecInfo
+pruneRecInfo boundNames maybeRec =
+    maybeRec
+        |> Maybe.map
+            (\r ->
+                { r | recFieldIHs = List.foldl Dict.remove r.recFieldIHs boundNames }
+            )
+
+
+inferLocalFnType : LiftCtx -> List Can.Pattern -> Can.Expr -> Maybe (Can.Type Name)
+inferLocalFnType ctx pats body =
+    Dict.get (exprId body) ctx.nodeTypes
+        |> Maybe.andThen
+            (\retTy ->
+                let
+                    patTys =
+                        List.map (\(A.At _ p) -> Dict.get p.id ctx.nodeTypes) pats
+                in
+                sequenceMaybes patTys
+                    |> Maybe.map (\pts -> List.foldr Can.tLambda retTy pts)
+            )
+
+
+liftStructuralEq : LiftCtx -> Can.Expr -> Can.Expr -> Result UncertifiedReason Term
+liftStructuralEq ctx lExpr rExpr =
+    case Dict.get (exprId lExpr) ctx.nodeTypes of
+        Nothing ->
+            Err (UnsupportedConstruct "missing nodeType for (==)")
+
+        Just opCanTy ->
+            Result.map2 Tuple.pair (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+                |> Result.andThen
+                    (\( cl, cr ) ->
+                        buildStructuralEqTerm ctx.env ctx.varEnv opCanTy cl cr
+                    )
+
+
+buildStructuralEqTerm : K.VerifiedEnv -> List String -> Can.Type Name -> Term -> Term -> Result UncertifiedReason Term
+buildStructuralEqTerm env varEnv canTy lhs rhs =
+    case canTy of
+        Can.TUnit ->
+            Ok (Global "True")
+
+        Can.TType home "Bool" [] ->
+            if home == ModuleName.basics then
+                Ok
+                    (Rec
+                        { indName = "Bool"
+                        , motiveLevel = LType 0
+                        , params = []
+                        , motive = Lam QMany "_" (Global "Bool") (Global "Bool")
+                        , minors = [ App (Global "notBool") rhs, rhs ]
+                        , indices = []
+                        , major = lhs
+                        }
+                    )
+
+            else
+                Err (UnsupportedConstruct "structural (==) not supported for custom Bool")
+
+        Can.TType _ "Nat" [] ->
+            Ok (App (App (Global "eqNatBool") lhs) rhs)
+
+        Can.TAlias _ _ _ (Can.Filled inner) ->
+            buildStructuralEqTerm env varEnv inner lhs rhs
+
+        Can.TAlias _ _ args (Can.Holey inner) ->
+            buildStructuralEqTerm env varEnv (substCanType (Dict.fromList args) inner) lhs rhs
+
+        Can.TType home name [] ->
+            let
+                coreName =
+                    mapCoreTypeName home name
+            in
+            case K.lookupInd coreName env of
+                Just indDecl ->
+                    if List.isEmpty indDecl.params && List.isEmpty indDecl.indices && List.all (\c -> List.isEmpty c.args) indDecl.ctors then
+                        let
+                            buildOuterMinor i _ =
+                                Rec
+                                    { indName = coreName
+                                    , motiveLevel = LType 0
+                                    , params = []
+                                    , motive = Lam QMany "_" (Global coreName) (Global "Bool")
+                                    , minors =
+                                        List.indexedMap
+                                            (\j _ ->
+                                                if i == j then
+                                                    Global "True"
+
+                                                else
+                                                    Global "False"
+                                            )
+                                            indDecl.ctors
+                                    , indices = []
+                                    , major = rhs
+                                    }
+                        in
+                        Ok
+                            (Rec
+                                { indName = coreName
+                                , motiveLevel = LType 0
+                                , params = []
+                                , motive = Lam QMany "_" (Global coreName) (Global "Bool")
+                                , minors = List.indexedMap buildOuterMinor indDecl.ctors
+                                , indices = []
+                                , major = lhs
+                                }
+                            )
+
+                    else
+                        Err (UnsupportedConstruct ("structural (==) not yet supported for parameterized/recursive type '" ++ name ++ "'"))
+
+                Nothing ->
+                    Err (UnsupportedConstruct ("structural (==) forbidden on opaque or uncertified type '" ++ name ++ "'"))
 
         _ ->
-            Nothing
+            Err (UnsupportedConstruct "structural (==) not supported for this type (Float/function/opaque/polymorphic)")
 
 
 liftRecordAccess : LiftCtx -> Can.Expr -> Can.Type Name -> String -> Result UncertifiedReason Term
@@ -1708,7 +1996,12 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                             Err (UnsupportedConstruct ("unbound pattern var '" ++ targetVar ++ "'"))
 
                                         Just idx ->
-                                            wrapBindings restBinds { curCtx | varEnv = userVar :: curCtx.varEnv } (bindDepth + 1)
+                                            wrapBindings restBinds
+                                                { curCtx
+                                                    | varEnv = userVar :: curCtx.varEnv
+                                                    , recInfo = pruneRecInfo [ userVar ] curCtx.recInfo
+                                                }
+                                                (bindDepth + 1)
                                                 |> Result.map (\inner -> Let userVar (shiftTerm 0 bindDepth varTy) (Var idx) inner)
                     in
                     wrapBindings (List.reverse firstRow.bindings) ctx 0
@@ -2283,15 +2576,18 @@ patVarName p =
 extractInductiveFromCanType : K.VerifiedEnv -> Can.Type Name -> Maybe ( String, K.IndDecl, List (Can.Type Name) )
 extractInductiveFromCanType env ty =
     case ty of
-        Can.TType _ name args ->
+        Can.TType home name args ->
             let
                 coreName =
-                    mapCoreTypeName name
+                    mapCoreTypeName home name
             in
             K.lookupInd coreName env |> Maybe.map (\ind -> ( coreName, ind, args ))
 
         Can.TTuple a b Nothing ->
             K.lookupInd "Pair" env |> Maybe.map (\ind -> ( "Pair", ind, [ a, b ] ))
+
+        Can.TTuple a b (Just c) ->
+            K.lookupInd "Triple" env |> Maybe.map (\ind -> ( "Triple", ind, [ a, b, c ] ))
 
         Can.TUnit ->
             K.lookupInd "Unit" env |> Maybe.map (\ind -> ( "Unit", ind, [] ))

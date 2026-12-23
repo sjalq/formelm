@@ -329,23 +329,17 @@ getRole { role } =
 
 theorem grantCeilingPreserved : (acc : Account) -> (promote acc).role == Editor =
     by
-        intro acc
-        cases acc
-        case $MkRec_2_active_role a r -> simp
+        decide
 
 
 theorem updateNameKeepsRole : (acc : Account) -> (deactivate acc).role == acc.role =
     by
-        intro acc
-        cases acc
-        case $MkRec_2_active_role a r -> simp
+        decide
 
 
 theorem patternAccessAgrees : (acc : Account) -> getRole acc == acc.role =
     by
-        intro acc
-        cases acc
-        case $MkRec_2_active_role a r -> simp
+        decide
 """
 
 

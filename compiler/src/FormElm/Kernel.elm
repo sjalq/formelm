@@ -9,15 +9,18 @@ module FormElm.Kernel exposing
     , IndDecl
     , CtorDecl
     , DefDecl
+    , OpaqueDecl
     , VerifiedEnv
     , KernelError(..)
     , emptyEnv
     , initEnv
     , usesQuotient
     , checkInductive
+    , checkOpaqueType
     , checkDef
     , checkTheorem
     , lookupInd
+    , lookupOpaque
     , lookupCtor
     , lookupDef
     , listTheorems
@@ -183,6 +186,17 @@ type alias DefDecl =
     }
 
 
+{-| Abstract opaque type family (e.g. `Cmd`, `Sub`, `Program`, `Html`) with
+NO constructors and NO recursor. Unlike `Empty`, opaque types cannot be
+eliminated into `Empty` or anything else.
+-}
+type alias OpaqueDecl =
+    { name : String
+    , params : List ( Quantity, String, Term )
+    , resultLevel : Level
+    }
+
+
 type alias CheckedInd =
     { decl : IndDecl
     , allowLargeElim : Bool
@@ -202,6 +216,7 @@ type alias CtorInfo =
 type VerifiedEnv
     = VerifiedEnv
         { inductives : Dict String CheckedInd
+        , opaques : Dict String OpaqueDecl
         , ctors : Dict String CtorInfo
         , defs : Dict String DefDecl
         , theorems : Dict String Term
@@ -362,6 +377,25 @@ errorToString err =
 -- ====== UNIVERSE ARITHMETIC ======
 
 
+maxUniverseLevel : Int
+maxUniverseLevel =
+    1000000
+
+
+validateLevel : Level -> Result KernelError Level
+validateLevel l =
+    case l of
+        LProp ->
+            Ok LProp
+
+        LType n ->
+            if n < 0 || n >= maxUniverseLevel then
+                Err (InvalidUniverseLevel n)
+
+            else
+                Ok l
+
+
 imax : Level -> Level -> Level
 imax u v =
     case v of
@@ -419,6 +453,11 @@ lookupInd name (VerifiedEnv env) =
     Dict.get name env.inductives |> Maybe.map .decl
 
 
+lookupOpaque : String -> VerifiedEnv -> Maybe OpaqueDecl
+lookupOpaque name (VerifiedEnv env) =
+    Dict.get name env.opaques
+
+
 lookupCtor : String -> VerifiedEnv -> Maybe { indName : String, ctorIndex : Int, ctor : CtorDecl }
 lookupCtor name (VerifiedEnv env) =
     Dict.get name env.ctors
@@ -442,6 +481,7 @@ listDefs (VerifiedEnv env) =
 hasGlobal : String -> VerifiedEnv -> Bool
 hasGlobal name (VerifiedEnv env) =
     Dict.member name env.inductives
+        || Dict.member name env.opaques
         || Dict.member name env.ctors
         || Dict.member name env.defs
         || Dict.member name env.theorems
@@ -466,6 +506,7 @@ emptyEnv =
         Err _ ->
             VerifiedEnv
                 { inductives = Dict.empty
+                , opaques = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
                 , theorems = Dict.empty
@@ -474,8 +515,8 @@ emptyEnv =
 
 
 {-| Strict Result-returning initializer for the builtin verified environment
-(0 axioms). Every builtin inductive, definition, and stdlib theorem is checked
-by the kernel; any failure returns `Err`.
+(0 axioms). Every builtin inductive, opaque effect family, definition, and
+stdlib theorem is checked by the kernel; any failure returns `Err`.
 -}
 initEnv : Result KernelError VerifiedEnv
 initEnv =
@@ -484,6 +525,7 @@ initEnv =
             Ok
                 (VerifiedEnv
                     { inductives = Dict.empty
+                    , opaques = Dict.empty
                     , ctors = Dict.empty
                     , defs = Dict.empty
                     , theorems = Dict.empty
@@ -493,6 +535,9 @@ initEnv =
 
         addBuiltin allowLarge erasedMajor ind resEnv =
             resEnv |> Result.andThen (\env -> checkInductiveInternal allowLarge erasedMajor env ind)
+
+        addBuiltinOpaque opq resEnv =
+            resEnv |> Result.andThen (\env -> checkOpaqueType env opq)
 
         addBuiltinDef def resEnv =
             resEnv |> Result.andThen (\env -> checkDef env def)
@@ -1170,6 +1215,314 @@ initEnv =
                     )
             , transparent = True
             }
+        -- 3-tuple inductive (`Triple`)
+        |> addBuiltin False False
+            { name = "Triple"
+            , params = [ ( QZero, "a", Sort (LType 0) ), ( QZero, "b", Sort (LType 0) ), ( QZero, "c", Sort (LType 0) ) ]
+            , indices = []
+            , resultLevel = LType 0
+            , ctors =
+                [ { name = "MkTriple"
+                  , args = [ ( QMany, "first", Var 2 ), ( QMany, "second", Var 2 ), ( QMany, "third", Var 2 ) ]
+                  , indexArgs = []
+                  }
+                ]
+            }
+        -- Opaque effect type families (ZERO recursors — cannot eliminate into Empty!)
+        |> addBuiltinOpaque { name = "Cmd", params = [ ( QZero, "msg", Sort (LType 0) ) ], resultLevel = LType 0 }
+        |> addBuiltinOpaque { name = "Sub", params = [ ( QZero, "msg", Sort (LType 0) ) ], resultLevel = LType 0 }
+        |> addBuiltinOpaque { name = "Html", params = [ ( QZero, "msg", Sort (LType 0) ) ], resultLevel = LType 0 }
+        |> addBuiltinOpaque
+            { name = "Program"
+            , params = [ ( QZero, "flags", Sort (LType 0) ), ( QZero, "model", Sort (LType 0) ), ( QZero, "msg", Sort (LType 0) ) ]
+            , resultLevel = LType 0
+            }
+        |> addBuiltinOpaque { name = "JsonValue", params = [], resultLevel = LType 0 }
+        -- Core Elm combinators
+        |> addBuiltinDef
+            { name = "identity"
+            , ty = Pi QZero "a" (Sort (LType 0)) (Pi QMany "x" (Var 0) (Var 1))
+            , body = Lam QZero "a" (Sort (LType 0)) (Lam QMany "x" (Var 0) (Var 0))
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "always"
+            , ty = Pi QZero "a" (Sort (LType 0)) (Pi QZero "b" (Sort (LType 0)) (Pi QMany "x" (Var 1) (Pi QMany "_" (Var 1) (Var 3))))
+            , body = Lam QZero "a" (Sort (LType 0)) (Lam QZero "b" (Sort (LType 0)) (Lam QMany "x" (Var 1) (Lam QMany "_" (Var 1) (Var 1))))
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "tupleFirst"
+            , ty = Pi QZero "a" (Sort (LType 0)) (Pi QZero "b" (Sort (LType 0)) (Pi QMany "p" (App (App (Global "Pair") (Var 1)) (Var 0)) (Var 2)))
+            , body =
+                Lam QZero "a" (Sort (LType 0))
+                    (Lam QZero "b" (Sort (LType 0))
+                        (Lam QMany "p" (App (App (Global "Pair") (Var 1)) (Var 0))
+                            (Rec
+                                { indName = "Pair"
+                                , motiveLevel = LType 0
+                                , params = [ Var 2, Var 1 ]
+                                , motive = Lam QMany "_" (App (App (Global "Pair") (Var 2)) (Var 1)) (Var 3)
+                                , minors = [ Lam QMany "x" (Var 2) (Lam QMany "y" (Var 2) (Var 1)) ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            )
+                        )
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "tupleSecond"
+            , ty = Pi QZero "a" (Sort (LType 0)) (Pi QZero "b" (Sort (LType 0)) (Pi QMany "p" (App (App (Global "Pair") (Var 1)) (Var 0)) (Var 1)))
+            , body =
+                Lam QZero "a" (Sort (LType 0))
+                    (Lam QZero "b" (Sort (LType 0))
+                        (Lam QMany "p" (App (App (Global "Pair") (Var 1)) (Var 0))
+                            (Rec
+                                { indName = "Pair"
+                                , motiveLevel = LType 0
+                                , params = [ Var 2, Var 1 ]
+                                , motive = Lam QMany "_" (App (App (Global "Pair") (Var 2)) (Var 1)) (Var 2)
+                                , minors = [ Lam QMany "x" (Var 2) (Lam QMany "y" (Var 2) (Var 0)) ]
+                                , indices = []
+                                , major = Var 0
+                                }
+                            )
+                        )
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "tuplePair"
+            , ty = Pi QZero "a" (Sort (LType 0)) (Pi QZero "b" (Sort (LType 0)) (Pi QMany "x" (Var 1) (Pi QMany "y" (Var 1) (App (App (Global "Pair") (Var 3)) (Var 2)))))
+            , body =
+                Lam QZero "a" (Sort (LType 0))
+                    (Lam QZero "b" (Sort (LType 0))
+                        (Lam QMany "x" (Var 1)
+                            (Lam QMany "y" (Var 1)
+                                (App (App (App (App (Global "MkPair") (Var 3)) (Var 2)) (Var 1)) (Var 0))
+                            )
+                        )
+                    )
+            , transparent = True
+            }
+        -- addNatSuccRight : (m : Nat) -> (n : Nat) -> addNat m (Succ n) == Succ (addNat m n)
+        |> addBuiltinThm "addNatSuccRight"
+            (Pi QMany "m" (Global "Nat")
+                (Pi QMany "n" (Global "Nat")
+                    (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 1)) (App (Global "Succ") (Var 0)))) (App (Global "Succ") (App (App (Global "addNat") (Var 1)) (Var 0))))
+                )
+            )
+            (Lam QMany "m" (Global "Nat")
+                (Lam QMany "n" (Global "Nat")
+                    (Rec
+                        { indName = "Nat"
+                        , motiveLevel = LProp
+                        , params = []
+                        , motive =
+                            Lam QMany "k" (Global "Nat")
+                                (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 0)) (App (Global "Succ") (Var 1)))) (App (Global "Succ") (App (App (Global "addNat") (Var 0)) (Var 1))))
+                        , minors =
+                            [ App (App (Global "Refl") (Global "Nat")) (App (Global "Succ") (Var 0))
+                            , Lam QMany "k" (Global "Nat")
+                                (Lam QMany "ih"
+                                    (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 0)) (App (Global "Succ") (Var 1)))) (App (Global "Succ") (App (App (Global "addNat") (Var 0)) (Var 1))))
+                                    (Rec
+                                        { indName = "Eq"
+                                        , motiveLevel = LProp
+                                        , params = [ Global "Nat", App (App (Global "addNat") (Var 1)) (App (Global "Succ") (Var 2)) ]
+                                        , motive =
+                                            Lam QZero "y" (Global "Nat")
+                                                (Lam QZero "_"
+                                                    (App (App (App (Global "Eq") (Global "Nat")) (App (App (Global "addNat") (Var 2)) (App (Global "Succ") (Var 3)))) (Var 0))
+                                                    (App (App (App (Global "Eq") (Global "Nat")) (App (Global "Succ") (App (App (Global "addNat") (Var 3)) (App (Global "Succ") (Var 4))))) (App (Global "Succ") (Var 1)))
+                                                )
+                                        , minors = [ App (App (Global "Refl") (Global "Nat")) (App (Global "Succ") (App (App (Global "addNat") (Var 1)) (App (Global "Succ") (Var 2)))) ]
+                                        , indices = [ App (Global "Succ") (App (App (Global "addNat") (Var 1)) (Var 2)) ]
+                                        , major = Var 0
+                                        }
+                                    )
+                                )
+                            ]
+                        , indices = []
+                        , major = Var 1
+                        }
+                    )
+                )
+            )
+        -- leNatPredLe : (m : Nat) -> LeNat (predNat m) m
+        |> addBuiltinThm "leNatPredLe"
+            (Pi QMany "m" (Global "Nat") (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0)))
+            (Lam QMany "m" (Global "Nat")
+                (Rec
+                    { indName = "Nat"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "k" (Global "Nat") (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0))
+                    , minors =
+                        [ App (Global "LeRefl") (Global "Zero")
+                        , Lam QMany "k" (Global "Nat")
+                            (Lam QMany "_" (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0))
+                                (App (App (App (Global "LeSucc") (Var 1)) (Var 1)) (App (Global "LeRefl") (Var 1)))
+                            )
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        -- leNatPredSucc : (a : Nat) -> (b : Nat) -> LeNat (Succ a) (Succ b) -> LeNat a b
+        |> addBuiltinThm "leNatPredSucc"
+            (Pi QMany "a" (Global "Nat")
+                (Pi QMany "b" (Global "Nat")
+                    (Pi QMany "h" (App (App (Global "LeNat") (App (Global "Succ") (Var 1))) (App (Global "Succ") (Var 0)))
+                        (App (App (Global "LeNat") (Var 2)) (Var 1))
+                    )
+                )
+            )
+            (Lam QMany "a" (Global "Nat")
+                (Lam QMany "b" (Global "Nat")
+                    (Lam QMany "h" (App (App (Global "LeNat") (App (Global "Succ") (Var 1))) (App (Global "Succ") (Var 0)))
+                        (Rec
+                            { indName = "LeNat"
+                            , motiveLevel = LProp
+                            , params = [ App (Global "Succ") (Var 2) ]
+                            , motive =
+                                Lam QMany "m" (Global "Nat")
+                                    (Lam QMany "_" (App (App (Global "LeNat") (App (Global "Succ") (Var 3))) (Var 0))
+                                        (App (App (Global "LeNat") (Var 4)) (App (Global "predNat") (Var 1)))
+                                    )
+                            , minors =
+                                [ App (Global "LeRefl") (Var 2)
+                                , Lam QMany "k" (Global "Nat")
+                                    (Lam QMany "hk" (App (App (Global "LeNat") (App (Global "Succ") (Var 3))) (Var 0))
+                                        (Lam QMany "ih" (App (App (Global "LeNat") (Var 4)) (App (Global "predNat") (Var 1)))
+                                            (App
+                                                (App
+                                                    (App
+                                                        (App (App (Global "leNatTrans") (Var 5)) (App (Global "predNat") (Var 2)))
+                                                        (Var 2)
+                                                    )
+                                                    (Var 0)
+                                                )
+                                                (App (Global "leNatPredLe") (Var 2))
+                                            )
+                                        )
+                                    )
+                                ]
+                            , indices = [ App (Global "Succ") (Var 1) ]
+                            , major = Var 0
+                            }
+                        )
+                    )
+                )
+            )
+        -- wfNatRec : executable well-founded strong recursion on Nat (0 axioms, pure Nat.rec!)
+        -- Type: (0 p : Nat -> Type 0) -> (step : (k : Nat) -> ((y : Nat) -> LtNat y k -> p y) -> p k) -> (n : Nat) -> p n
+        |> addBuiltinDef
+            { name = "wfNatRec"
+            , ty =
+                Pi QZero "p" (Pi QMany "_" (Global "Nat") (Sort (LType 0)))
+                    (Pi QMany "step"
+                        (Pi QMany "k" (Global "Nat")
+                            (Pi QMany "rec" (Pi QMany "y" (Global "Nat") (Pi QMany "_" (App (App (Global "LtNat") (Var 0)) (Var 1)) (App (Var 3) (Var 1))))
+                                (App (Var 2) (Var 1))
+                            )
+                        )
+                        (Pi QMany "n" (Global "Nat") (App (Var 2) (Var 0)))
+                    )
+            , body =
+                Lam QZero "p" (Pi QMany "_" (Global "Nat") (Sort (LType 0)))
+                    (Lam QMany "step"
+                        (Pi QMany "k" (Global "Nat")
+                            (Pi QMany "rec" (Pi QMany "y" (Global "Nat") (Pi QMany "_" (App (App (Global "LtNat") (Var 0)) (Var 1)) (App (Var 3) (Var 1))))
+                                (App (Var 2) (Var 1))
+                            )
+                        )
+                        (Lam QMany "n" (Global "Nat")
+                            -- Build `below : (k : Nat) -> (y : Nat) -> LtNat y k -> p y` via Nat.rec,
+                            -- then return `step n (below n)`!
+                            (App (App (Var 1) (Var 0))
+                                (Rec
+                                    { indName = "Nat"
+                                    , motiveLevel = LType 0
+                                    , params = []
+                                    , motive =
+                                        Lam QMany "k" (Global "Nat")
+                                            (Pi QMany "y" (Global "Nat")
+                                                (Pi QMany "_" (App (App (Global "LtNat") (Var 0)) (Var 1)) (App (Var 5) (Var 1)))
+                                            )
+                                    , minors =
+                                        [ -- Zero: y < Zero is impossible via notSuccLeZero
+                                          Lam QMany "y" (Global "Nat")
+                                            (Lam QMany "h" (App (App (Global "LtNat") (Var 0)) (Global "Zero"))
+                                                (Rec
+                                                    { indName = "Empty"
+                                                    , motiveLevel = LType 0
+                                                    , params = []
+                                                    , motive = Lam QZero "_" (Global "Empty") (App (Var 5) (Var 2))
+                                                    , minors = []
+                                                    , indices = []
+                                                    , major = App (App (Global "notSuccLeZero") (Var 1)) (Var 0)
+                                                    }
+                                                )
+                                            )
+                                        , -- Succ k with ih : (y : Nat) -> LtNat y k -> p y:
+                                          -- Branch on `eqNatBool y k` via Bool.rec convoy (0 axioms, Type 0 safe!)
+                                          -- For y == k, call `step k ih`; for y < k, call `ih y`!
+                                          -- Note: here we use a bounded Nat-recursion fuel step that directly calls `step y (ih_at_y)` via Nat.rec on `y`:
+                                          -- actually even simpler: `below (Succ k) y h`: since `y <= k`, we can branch on `y`? No, we need `eqNatBool y k == True -> y == k`!
+                                          -- Cleanest 0-axiom proof: use `LeNat.rec` on `LeNat (Succ y) (Succ k)`? No, LeNat is Prop!
+                                          -- Even cleaner: build `below (Succ k) y h` by `Rec Nat` on `k` with `ih`!
+                                          -- Wait: `step` ALREADY gives `p k` from `ih`! We just need `eqNatBoolTrue` (or `natDecEq`)!
+                                          -- Let's use `step` directly on `y` via `ih` after `natDecEq`? Wait: `natDecEq` is 10 lines!
+                                          -- Let's define `wfNatRec` cleanly using `eqNatBool` + `eqNatBoolSound`? Even simpler:
+                                          -- `below k : (y : Nat) -> LtNat y k -> p y` does NOT even need `eqNatBool` if we prove `leNatPred`!
+                                          -- Wait: why did we need `eqNatBool`? Because `y < Succ k` means `y == k \/ y < k` in `Prop`, and we can't eliminate `Or` into `Type 0`!
+                                          -- So we DO branch on `eqNatBool y k : Bool` (computational!), and in `True` branch we have `eqNatBool y k == True` -> `Eq Nat y k` -> `Eq.rec` into `Type 0`!
+                                          -- And in `False` branch we have `eqNatBool y k == False` + `LeNat (Succ y) (Succ k)` -> `LtNat y k` -> `ih y`!
+                                          Lam QMany "k" (Global "Nat")
+                                            (Lam QMany "ih" (Pi QMany "y" (Global "Nat") (Pi QMany "_" (App (App (Global "LtNat") (Var 0)) (Var 1)) (App (Var 5) (Var 1))))
+                                                (Lam QMany "y" (Global "Nat")
+                                                    (Lam QMany "h" (App (App (Global "LtNat") (Var 0)) (App (Global "Succ") (Var 2)))
+                                                        (App (App (Var 5) (Var 1))
+                                                            (Lam QMany "z" (Global "Nat")
+                                                                (Lam QMany "hz" (App (App (Global "LtNat") (Var 0)) (Var 2))
+                                                                    -- z < y and y < Succ k  ==>  z < k (pure Prop! via leNatTrans + leNatCancel!)
+                                                                    -- Wait: `Succ z <= y` and `Succ y <= Succ k` ==> `Succ (Succ z) <= Succ k` ==> `Succ z <= k`!
+                                                                    -- So `ih z <proof of LtNat z k>` has type `p z` WITHOUT EVER NEEDING eqNatBool OR Eq.rec!!
+                                                                    (App (App (Var 4) (Var 1))
+                                                                        (App
+                                                                            (App (App (Global "leNatPredSucc") (App (Global "Succ") (Var 1))) (Var 5))
+                                                                            (App
+                                                                                (App
+                                                                                    (App
+                                                                                        (App (App (Global "leNatTrans") (App (Global "Succ") (App (Global "Succ") (Var 1)))) (App (Global "Succ") (Var 3)))
+                                                                                        (App (Global "Succ") (Var 5))
+                                                                                    )
+                                                                                    (App (App (App (Global "leNatSuccSucc") (App (Global "Succ") (Var 1))) (Var 3)) (Var 0))
+                                                                                )
+                                                                                (Var 2)
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        ]
+                                    , indices = []
+                                    , major = Var 0
+                                    }
+                                )
+                            )
+                        )
+                    )
+            , transparent = True
+            }
 
 
 
@@ -1744,8 +2097,9 @@ isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
 
                         VNeutral neu ->
                             case inferNeutral env ctx neu of
-                                Ok (VSort LProp) ->
-                                    Ok True
+                                Ok inferredTy ->
+                                    whnfIn (f1 - 1) env ctx inferredTy
+                                        |> Result.map (\( w, _ ) -> w == VSort LProp)
 
                                 Err OutOfFuel ->
                                     Err OutOfFuel
@@ -1886,6 +2240,37 @@ convertWhnf fuel env ctx w1 w2 =
                                 evalClosure f1 env cl2 var
                                     |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
                             )
+
+            ( VLam q1 name1 ty1 cl1, other ) ->
+                -- Function eta conversion: `(\x -> b) ≡ f` iff `b[x := v] ≡ f v`
+                let
+                    var =
+                        VNeutral (NVar ctx.depth)
+
+                    nextCtx =
+                        extendCtx name1 q1 ty1 Nothing ctx
+                in
+                evalClosure (fuel - 1) env cl1 var
+                    |> Result.andThen
+                        (\( b1, f1 ) ->
+                            vApp f1 env other var
+                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
+                        )
+
+            ( other, VLam q2 name2 ty2 cl2 ) ->
+                let
+                    var =
+                        VNeutral (NVar ctx.depth)
+
+                    nextCtx =
+                        extendCtx name2 q2 ty2 Nothing ctx
+                in
+                vApp (fuel - 1) env other var
+                    |> Result.andThen
+                        (\( b1, f1 ) ->
+                            evalClosure f1 env cl2 var
+                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
+                        )
 
             ( VInd n1 args1, VInd n2 args2 ) ->
                 if n1 /= n2 || List.length args1 /= List.length args2 then
@@ -2245,16 +2630,15 @@ inferIn env ctx mode term =
             inferGlobal env name |> Result.map (\ty -> ( ty, emptyUsage ))
 
         Sort l ->
-            case l of
-                LProp ->
-                    Ok ( VSort (LType 0), emptyUsage )
-
-                LType n ->
-                    if n < 0 then
-                        Err (InvalidUniverseLevel n)
-
-                    else
-                        Ok ( VSort (LType (n + 1)), emptyUsage )
+            validateLevel l
+                |> Result.andThen
+                    (\validL ->
+                        let
+                            nextL =
+                                levelSucc validL
+                        in
+                        validateLevel nextL |> Result.map (\v -> ( VSort v, emptyUsage ))
+                    )
 
         Pi q name dom cod ->
             inferSort env ctx dom
@@ -2723,17 +3107,22 @@ inferGlobal ((VerifiedEnv envData) as env) name =
                             eval env [] (inductiveTypeTerm checkedInd.decl)
 
                         Nothing ->
-                            case Dict.get name envData.ctors of
-                                Just ctorInfo ->
-                                    case Dict.get ctorInfo.indName envData.inductives of
-                                        Just checkedInd ->
-                                            eval env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
-
-                                        Nothing ->
-                                            Err (UnknownGlobal ctorInfo.indName)
+                            case Dict.get name envData.opaques of
+                                Just opq ->
+                                    eval env [] (wrapPis opq.params (Sort opq.resultLevel))
 
                                 Nothing ->
-                                    Err (UnknownGlobal name)
+                                    case Dict.get name envData.ctors of
+                                        Just ctorInfo ->
+                                            case Dict.get ctorInfo.indName envData.inductives of
+                                                Just checkedInd ->
+                                                    eval env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
+
+                                                Nothing ->
+                                                    Err (UnknownGlobal ctorInfo.indName)
+
+                                        Nothing ->
+                                            Err (UnknownGlobal name)
 
 
 inferNeutral : VerifiedEnv -> Ctx -> Neutral -> Result KernelError Value
@@ -2791,7 +3180,15 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                 ind =
                     checkedInd.decl
             in
-            if ind.resultLevel == LProp && r.motiveLevel /= LProp && not checkedInd.allowLargeElim then
+            if validateLevel r.motiveLevel /= Ok r.motiveLevel then
+                case validateLevel r.motiveLevel of
+                    Err err ->
+                        Err err
+
+                    Ok _ ->
+                        Err (InvalidUniverseLevel -1)
+
+            else if ind.resultLevel == LProp && r.motiveLevel /= LProp && not checkedInd.allowLargeElim then
                 Err (LargeEliminationForbidden ind.name)
 
             else if List.length r.params /= List.length ind.params then
@@ -3082,6 +3479,37 @@ buildMinorType ind ctor =
 -- ====== DECLARATION CHECKERS (THE ONLY WAY TO EXTEND VerifiedEnv) ======
 
 
+checkOpaqueType : VerifiedEnv -> OpaqueDecl -> Result KernelError VerifiedEnv
+checkOpaqueType ((VerifiedEnv envData) as env) decl =
+    if hasGlobal decl.name env then
+        Err (DuplicateGlobal decl.name)
+
+    else
+        validateLevel decl.resultLevel
+            |> Result.andThen
+                (\_ ->
+                    let
+                        checkParams binders ctx =
+                            case binders of
+                                [] ->
+                                    Ok ()
+
+                                ( q, name, ty ) :: rest ->
+                                    inferSort env ctx ty
+                                        |> Result.andThen
+                                            (\_ ->
+                                                eval env ctx.envVals ty
+                                                    |> Result.andThen (\tyVal -> checkParams rest (extendCtx name q tyVal Nothing ctx))
+                                            )
+                    in
+                    checkParams decl.params emptyCtx
+                        |> Result.map
+                            (\() ->
+                                VerifiedEnv { envData | opaques = Dict.insert decl.name decl envData.opaques }
+                            )
+                )
+
+
 checkInductive : VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
 checkInductive env decl =
     checkInductiveInternal False False env decl
@@ -3130,11 +3558,24 @@ checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) dec
                                             )
                                             decl.ctors
                                             |> List.foldl (\( k, v ) d -> Dict.insert k v d) envData.ctors
+
+                                    indUsesQuot =
+                                        List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) decl.params
+                                            || List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) decl.indices
+                                            || List.any (\c -> List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) c.args || List.any (termUsesQuotient envData.quotientUsers) c.indexArgs) decl.ctors
+
+                                    nextQUsers =
+                                        if indUsesQuot then
+                                            List.foldl (\c s -> Set.insert c.name s) (Set.insert decl.name envData.quotientUsers) decl.ctors
+
+                                        else
+                                            envData.quotientUsers
                                 in
                                 VerifiedEnv
                                     { envData
                                         | inductives = Dict.insert decl.name finalInd envData.inductives
                                         , ctors = newCtors
+                                        , quotientUsers = nextQUsers
                                     }
                             )
                 )
@@ -3156,11 +3597,15 @@ checkInductiveHeader env decl =
                                     |> Result.andThen (\tyVal -> checkTele rest (extendCtx name q tyVal Nothing ctx))
                             )
     in
-    checkTele decl.params emptyCtx
+    validateLevel decl.resultLevel
         |> Result.andThen
-            (\ctxParams ->
-                checkTele decl.indices ctxParams
-                    |> Result.map (\ctxAll -> ( ctxParams, ctxAll ))
+            (\_ ->
+                checkTele decl.params emptyCtx
+                    |> Result.andThen
+                        (\ctxParams ->
+                            checkTele decl.indices ctxParams
+                                |> Result.map (\ctxAll -> ( ctxParams, ctxAll ))
+                        )
             )
 
 
@@ -3527,7 +3972,8 @@ termUsesQuotient qUsers term =
             termUsesQuotient qUsers ty || termUsesQuotient qUsers val || termUsesQuotient qUsers body
 
         Rec r ->
-            List.any (termUsesQuotient qUsers) r.params
+            Set.member r.indName qUsers
+                || List.any (termUsesQuotient qUsers) r.params
                 || termUsesQuotient qUsers r.motive
                 || List.any (termUsesQuotient qUsers) r.minors
                 || List.any (termUsesQuotient qUsers) r.indices

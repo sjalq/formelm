@@ -905,14 +905,18 @@ crawlModule ((Env envData) as env) mvar ((DocsNeed needsDocs) as docsNeed) name 
         )
 
 
-parseElmOrFelm : Parse.ProjectType -> String -> Result Syntax.Error Src.Module
-parseElmOrFelm projectType source =
-    case FormElmParse.parseSource source of
-        Ok parsed ->
-            Parse.fromByteString projectType parsed.erasedElm
+parseElmOrFelm : Parse.ProjectType -> FilePath -> String -> Result Syntax.Error Src.Module
+parseElmOrFelm projectType path source =
+    if String.endsWith ".felm" path then
+        case FormElmParse.parseSource source of
+            Ok parsed ->
+                Parse.fromByteString projectType parsed.erasedElm
 
-        Err _ ->
-            Parse.fromByteString projectType source
+            Err _ ->
+                Parse.fromByteString projectType source
+
+    else
+        Parse.fromByteString projectType source
 
 
 {-| Returns the paths of the source directories' files named `elmFileName` that
@@ -1061,7 +1065,7 @@ crawlFile ((Env envData) as env) mvar docsNeed expectedName path time lastChange
     File.readUtf8 (Utils.fpCombine envData.root path)
         |> Task.andThen
             (\source ->
-                case parseElmOrFelm envData.projectType source of
+                case parseElmOrFelm envData.projectType path source of
                     Err err ->
                         SBadSyntax path time source err |> Task.succeed
 
@@ -1283,7 +1287,7 @@ handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name p
             File.readUtf8 (Utils.fpCombine root path)
                 |> Task.map
                     (\source ->
-                        case parseElmOrFelm projectType source of
+                        case parseElmOrFelm projectType path source of
                             Ok (Src.Module srcData) ->
                                 Error.BadImports (toImportErrors env resultDict srcData.imports problems) |> ModuleError.Module name path time source |> RProblem
 
@@ -1363,7 +1367,7 @@ recompileCachedModule :
     -> String
     -> Task Never BResult
 recompileCachedModule env projectType name path time deps ifaces source =
-    case parseElmOrFelm projectType source of
+    case parseElmOrFelm projectType path source of
         Err err ->
             Error.BadSyntax err |> ModuleError.Module name path time source |> RProblem |> Task.succeed
 
@@ -2829,7 +2833,7 @@ crawlRoot ((Env envData) as env) mvar root =
                         File.readUtf8 path
                             |> Task.andThen
                                 (\source ->
-                                    case parseElmOrFelm envData.projectType source of
+                                    case parseElmOrFelm envData.projectType path source of
                                         Ok ((Src.Module srcData) as modul) ->
                                             let
                                                 deps : List Name.Name

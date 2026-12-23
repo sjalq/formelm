@@ -344,6 +344,24 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                                                 Err kErr ->
                                                     { st | errs = ("theorem " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
 
+                        S.DepDefDecl { name, ty, body } ->
+                            case Elab.elabTerm st.env Elab.emptyElabCtx ty of
+                                Err e ->
+                                    { st | errs = ("def " ++ name ++ " type error: " ++ e) :: st.errs }
+
+                                Ok coreTy ->
+                                    case Elab.elabTermWithExpected st.env Elab.emptyElabCtx (Just coreTy) body of
+                                        Err e ->
+                                            { st | errs = ("def " ++ name ++ " body error: " ++ e) :: st.errs }
+
+                                        Ok coreBody ->
+                                            case K.checkDef st.env { name = name, ty = coreTy, body = coreBody, transparent = True } of
+                                                Ok nextEnv ->
+                                                    { st | env = nextEnv }
+
+                                                Err kErr ->
+                                                    { st | errs = ("def " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
+
                         _ ->
                             st
 
