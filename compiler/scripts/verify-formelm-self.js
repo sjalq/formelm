@@ -6,6 +6,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const os = require("node:os");
+const { replay, digest, preludeSize } = require("./formelm-replay");
 const { spawnSync } = require("node:child_process");
 
 function proofFiles(dir, prefix = "") {
@@ -40,14 +42,22 @@ function runCompiler(args, files) {
   const prefix = direct ? args.slice(2) : [path.resolve(__dirname, "../bin/index.js")];
   const env = { ...process.env };
   if (!direct && args[0]) env.GUIDA_JS_PATH = path.resolve(args[0]);
-  const result = spawnSync(command, [...prefix, "verify", ...files, "--strict", "--report=evidence"], {
-    env,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
-  return JSON.parse(result.stdout);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-replay-"));
+  try {
+    const file = path.join(dir, "certificate.json");
+    const result = spawnSync(command, [
+      ...prefix, "verify", ...files, "--strict", "--report=evidence", "--certificate=" + file,
+    ], { env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
+    const report = JSON.parse(result.stdout);
+    const certificate = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(certificate.format, report.format);
+    assert.deepEqual(certificate.modules, report.modules, "Report differs from certificate");
+    return certificate;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function checkProofs(compilerDir, args) {
@@ -69,11 +79,23 @@ function checkProofs(compilerDir, args) {
     const report = runCompiler(args, files);
     assert.equal(report.format, inventory.format);
     assert.equal(report.modules.length, files.length, file + " source closure changed");
-    sources.forEach((source, i) => checkModule(report.modules[i], source, inventory.prelude));
+    let offset = preludeSize;
+    sources.forEach((source, i) => {
+      const module = report.modules[i];
+      checkModule(module, source, inventory.prelude);
+      const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
+      assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
+      const declarations = report.declarations.slice(offset, module.through);
+      assert.equal(digest(JSON.stringify(declarations)), source.coreSha256, source.name + " lifted code changed");
+      offset = module.through;
+    });
     const module = report.modules[report.modules.length - 1];
     checkModule(module, { imports: suite.sources, ...suite }, inventory.prelude);
     assert.ok(module.theorems.length, file + " has no theorems");
 
+    const program = report.declarations.slice(offset).filter(([tag]) => tag !== "theorem");
+    assert.equal(digest(JSON.stringify(program)), suite.coreSha256, suite.name + " program changed");
+    replay(report);
     counts.suites++;
     for (const field of ["theorems", "indexed", "definitions", "assumptions"]) {
       counts[field] += module[field].length;
@@ -86,7 +108,7 @@ function checkProofs(compilerDir, args) {
 if (require.main === module) {
   try {
     const counts = checkProofs(path.resolve(__dirname, ".."), process.argv.slice(2));
-    console.log("FormElm checked compiler proofs (" +
+    console.log("FormElm checked and independently replayed compiler proofs (" +
       Object.entries(counts).map(([key, n]) => n + " " + key).join(", ") + ").");
   } catch (error) {
     console.error("FormElm rejected the compiler candidate. " + error.message);

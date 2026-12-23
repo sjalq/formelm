@@ -177,7 +177,8 @@ set(FORMELM_INPUT_LIST "${CMAKE_CURRENT_BINARY_DIR}/formelm-inputs.txt")
 file(GENERATE OUTPUT "${FORMELM_INPUT_LIST}" CONTENT "${FORMELM_PROOF_SOURCES};${ELM_SOURCES}\n")
 set(FORMELM_GATE "${COMPILER_DIR}/scripts/verify-formelm-self.js")
 set(FORMELM_INPUTS ${FORMELM_PROOF_SOURCES} ${FORMELM_INPUT_LIST} ${FORMELM_GATE}
-    "${COMPILER_DIR}/proofs/obligations.json" "${COMPILER_DIR}/bin/index.js")
+    "${COMPILER_DIR}/proofs/obligations.json" "${COMPILER_DIR}/bin/index.js"
+    "${COMPILER_DIR}/scripts/formelm-replay.js")
 set(FORMELM_VERIFY ${NODE_EXECUTABLE} ${FORMELM_GATE})
 
 # Step 1: publish only a freshly checked candidate. Failure leaves the

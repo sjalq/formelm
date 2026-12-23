@@ -22,6 +22,9 @@ cmake --build build --target guida
 eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/UniverseProofs.felm \
     --strict --report=evidence --certificate=universe.json
 
+# Replay every derivation independently of the compiler
+node compiler/scripts/formelm-replay.js universe.json
+
 # Verify the Multiverse 80/20 security & MITI showcase (19 theorems, 0 axioms)
 cd examples/formelm/multiverse-verified
 eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm
@@ -34,7 +37,10 @@ eco make src/VerifiedQueue.felm --output=dist/app.js
 ```
 
 Use `--strict` to reject uncertified declarations in the supplied modules
-and uses of the quotient assumption. The default allows partial coverage
+and uses of the quotient assumption. Independent replay supports direct
+recursive fields and rejects quotient terms and partial coverage. Add
+`--report=json` to the replay command for checked signatures and dependencies.
+The default `verify` command allows partial coverage
 and lists any uncertified declarations. Use `--report=evidence` to inspect
 the checked statements and coverage or `--report=json` for editor diagnostics.
 

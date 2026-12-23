@@ -22,7 +22,12 @@ function sandbox(t) {
 function suiteCopy(t) {
   const dir = sandbox(t);
   fs.cpSync(path.join(compiler, "proofs"), path.join(dir, "proofs"), { recursive: true });
-  fs.symlinkSync(path.join(compiler, "src"), path.join(dir, "src"), "junction");
+  const files = JSON.parse(fs.readFileSync(path.join(dir, "proofs", "obligations.json"), "utf8"));
+  for (const { file } of Object.values(files.sources)) {
+    const target = path.join(dir, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(compiler, file), target);
+  }
   return dir;
 }
 
@@ -52,6 +57,13 @@ test("even a provable replacement with the same name and proof count fails", t =
   fs.writeFileSync(file, src.replace("flipPolarity StrictPos == Neg", "Neg == Neg"));
   assert.throws(() => checkProofs(dir, [candidate]), /arrowDomainFlipsStrictPosToNeg statement changed/);
   assert.ok(fs.existsSync(candidate));
+});
+
+test("the gate binds the reviewed source to its lifted program", t => {
+  const dir = suiteCopy(t);
+  const source = path.join(dir, "src/FormElm/CoreRules.elm");
+  fs.appendFileSync(source, "\n-- This version has not been reviewed.\n");
+  assert.throws(() => checkProofs(dir, [candidate]), /source changed/);
 });
 
 test("a missing theorem stops the build", t => {

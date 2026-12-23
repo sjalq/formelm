@@ -1,0 +1,142 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+const { replay, audit, preludeSize } = require("../../scripts/formelm-replay");
+
+const compiler = path.resolve(__dirname, "../..");
+const cache = new Map();
+
+function getProof(suite) {
+  if (!cache.has(suite)) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-replay-test-"));
+    try {
+      const file = path.join(dir, "certificate.json");
+      execFileSync(process.execPath, [path.join(compiler, "bin/index.js"), "verify",
+        path.join(compiler, "src/FormElm/CoreRules.elm"), path.join(compiler, "proofs", suite + ".felm"),
+        "--strict", "--certificate=" + file], { stdio: "pipe" });
+      const text = fs.readFileSync(file, "utf8");
+      const original = JSON.parse(text);
+      assert.equal(replay(original), original.declarations.length);
+      cache.set(suite, text);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  return JSON.parse(cache.get(suite));
+}
+
+function reject(title, edit, reason, suite = "QttSoundnessProofs") {
+  test("replay rejects " + title, () => {
+    const certificate = getProof(suite);
+    const named = name => {
+      const decl = certificate.declarations.find(d => d[1] === name);
+      assert.ok(decl, name + " is missing");
+      return decl;
+    };
+    edit(certificate, named);
+    assert.throws(() => replay(certificate), reason);
+  });
+}
+
+test("the checked dependency list includes the actual rule and proof constructors", () => {
+  const checked = audit(getProof("QttSoundnessProofs"));
+  const lemma = checked.find(d => d.name === "erasedVarBlockedInComp");
+  assert.deepEqual(lemma.dependencies, ["Bool", "CheckMode", "Eq", "Qty", "canUseVar"]);
+  assert.deepEqual(lemma.assumptions, []);
+});
+
+reject("a different prelude", (_, named) => {
+  named("Eq")[5].push(["Invalid", [], [0]]);
+}, /prelude/);
+
+reject("an unsupported version", cert => {
+  cert.format = "unknown";
+}, /version/);
+
+reject("assumptions", cert => {
+  cert.modules[0].assumptions.push("quotient");
+}, /assumptions/);
+
+reject("a changed claim without its derivation", cert => {
+  cert.modules.at(-1).theorems[0].type = "TrueProp";
+}, /derivations/);
+
+reject("a proof of a different proposition", (_, named) => {
+  named("erasedVarBlockedInComp")[3] = "Triv";
+}, /Type mismatch/);
+
+reject("a false conclusion even when both copies agree", (cert, named) => {
+  const claim = named("erasedVarBlockedInComp");
+  claim[2][2] = "True";
+  cert.modules.at(-1).theorems.find(t => t.name === claim[1]).type = claim[2];
+}, /Type mismatch/);
+
+reject("a missing declaration", cert => {
+  cert.declarations.splice(preludeSize, 1);
+  cert.modules.forEach(m => m.through--);
+}, /Missing declarations/);
+
+reject("a reordered dependency", (cert, named) => {
+  const a = cert.declarations.indexOf(named("Qty"));
+  const b = cert.declarations.indexOf(named("canUseVar"));
+  const xs = cert.declarations;
+  [xs[a], xs[b]] = [xs[b], xs[a]];
+}, /forward reference/);
+
+reject("a malformed branch count", (_, named) => {
+  const spliceMinor = t => {
+    if (!Array.isArray(t)) return false;
+    if (t[0] === "rec") {
+      t[5].pop();
+      return true;
+    }
+    return t.some(spliceMinor);
+  };
+  assert.ok(spliceMinor(named("canUseVar")[3]));
+}, /branches/);
+
+reject("an unsupported proof node", (_, named) => {
+  named("erasedVarBlockedInComp")[3] = ["axiom", "False"];
+}, /Unsupported proof term/);
+
+reject("a free de Bruijn index", (_, named) => {
+  named("consumeLinearBool")[3][3] = 1;
+}, /Unbound variable/);
+
+reject("a dropped linear value", (_, named) => {
+  named("consumeLinearBool")[3][3] = "False";
+}, /Unused linear/);
+
+reject("an erased variable used at runtime", (_, named) => {
+  const def = named("consumeLinearBool");
+  def[2][1] = def[3][1] = 0;
+}, /Erased argument/);
+
+reject("a lambda with the wrong quantity", (_, named) => {
+  named("consumeLinearBool")[3][1] = "many";
+}, /quantity/);
+
+reject("a non-integral universe", (_, named) => {
+  named("Qty")[4] = 0.5;
+}, /universe/);
+
+reject("storing a universe in a smaller family", (_, named) => {
+  named("Qty")[5][0][1] = [["many", ["sort", 0]]];
+}, /exceeds universe/);
+
+reject("negative recursion", (_, named) => {
+  named("Qty")[5][0][1] = [["many", ["pi", "many", "Qty", "Bool"]]];
+}, /Non-positive/);
+
+reject("a nonuniform recursive parameter", (_, named) => {
+  named("Vec")[5][1][1][2][1][1][2] = "Bool";
+}, /Non-uniform/, "ScopedTermGadtProofs");
+
+reject("a constructor with missing result indices", (_, named) => {
+  named("Fin")[5][0][2] = [];
+}, /argument count/, "ScopedTermGadtProofs");

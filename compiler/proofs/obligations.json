@@ -3,12 +3,15 @@
   "prelude": ["Platform.Sub","Platform.Cmd","Platform","Tuple","Char","String","Result","Maybe","List","Debug","Basics"],
   "sources": {
     "FormElm.CoreRules": {
+      "sourceSha256": "0633b82ac59b9320fba2d26db51a03112a936bfe965d9c84fec464719549dd13",
+      "coreSha256": "2f5af13539f18a9953c8eebd7c32a5e3d752fb494153bb254c3b0a9bda79dab6",
       "file": "src/FormElm/CoreRules.elm",
       "certified": ["CheckMode","Nat","Polarity","Qty","ULevel","UseStatus","allowLargeElimRule","argCheckMode","canUseVar","combineBranch","combineSeq","composePolarity","ctxDepth","ctxExtend","ctxLookup","dischargeLin","flipPolarity","isStrictlyPositive","natAdd","natLeq","natMax","shiftIdx","uImax","uLeq","uSucc"]
     }
   },
   "suites": {
     "PositivityProofs.felm": {
+      "coreSha256": "00f8b5adda8db36d8303c00e50897aac245ab81d8e7c674e8214d7d7a0ad2da6",
       "name": "PositivityProofs",
       "sources": ["FormElm.CoreRules"],
       "certified": ["formelmProofModule__"],
@@ -28,6 +31,7 @@
       ]
     },
     "QttSoundnessProofs.felm": {
+      "coreSha256": "8e6d6828327c887b9f299c05bdb96abde80bad2bbd08c8037d791bd8ebb2530d",
       "name": "QttSoundnessProofs",
       "sources": ["FormElm.CoreRules"],
       "certified": ["formelmProofModule__"],
@@ -57,6 +61,7 @@
       ]
     },
     "ScopedTermGadtProofs.felm": {
+      "coreSha256": "db4f3eebf6b88124b69024ebb580facb9f99442ee037d18318e7f037da8f1164",
       "name": "ScopedTermGadtProofs",
       "sources": ["FormElm.CoreRules"],
       "certified": [],
@@ -78,6 +83,7 @@
       ]
     },
     "UniverseProofs.felm": {
+      "coreSha256": "00f8b5adda8db36d8303c00e50897aac245ab81d8e7c674e8214d7d7a0ad2da6",
       "name": "UniverseProofs",
       "sources": ["FormElm.CoreRules"],
       "certified": ["formelmProofModule__"],

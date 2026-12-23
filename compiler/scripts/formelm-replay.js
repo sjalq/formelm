@@ -1,0 +1,575 @@
+#!/usr/bin/env node
+"use strict";
+
+// A second implementation of the axiom-free fragment of formelm-core-v1.
+// It uses fresh symbols, capture-free substitution and direct reduction.
+// It knows nothing about Elm syntax, tactics or the compiler's evaluator.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+
+const PROP = "Prop";
+const MANY = "many";
+const EMPTY = new Map();
+
+function requireThat(ok, message) {
+  if (!ok) throw new Error(message);
+}
+
+function tuple(value, size) {
+  requireThat(Array.isArray(value) && value.length === size, "Malformed node, expected " + size + " items");
+  return value;
+}
+
+function list(xs) {
+  requireThat(Array.isArray(xs), "Expected a list");
+  return xs;
+}
+
+function quantity(q) {
+  requireThat(q === 0 || q === 1 || q === MANY, "Invalid binder quantity");
+  return q;
+}
+
+function level(u) {
+  requireThat(u === PROP || (Number.isInteger(u) && u >= 0 && u < 1000000), "Invalid universe");
+  return u;
+}
+
+const sort = u => ["sort", level(u)];
+const height = u => u === PROP ? -1 : u;
+const imax = (a, b) => b === PROP ? PROP : Math.max(height(a), b);
+const application = (fn, arg) => ["app", fn, arg];
+const apply = (fn, args) => args.reduce(application, fn);
+const pi = (args, result) => args.reduceRight((body, { q, type, id }) => ["pi", q, type, id, body], result);
+const binder = (q, type) => ({ q: quantity(q), type, id: Symbol() });
+const extend = (ctx, binding) => new Map(ctx).set(binding.id, binding);
+const is = (term, tag) => Array.isArray(term) && term[0] === tag;
+
+function spine(term) {
+  const args = [];
+  while (is(term, "app")) {
+    args.push(term[2]);
+    term = term[1];
+  }
+  return [term, args.reverse()];
+}
+
+// Every binding in a decoded declaration has its own symbol. Open binders
+// are always instantiated with fresh variables before comparing their bodies.
+function replace(t, bindings) {
+  if (typeof t === "symbol") return bindings.get(t) ?? t;
+  if (!Array.isArray(t) || bindings.size === 0) return t;
+  // A recursive hypothesis contains another copy of the same minors.
+  // Its lambdas bind the same symbols again. Stop at those binders.
+  let under = bindings;
+  if ((is(t, "lam") || is(t, "pi") || is(t, "let")) && bindings.has(t[3])) {
+    under = new Map(bindings);
+    under.delete(t[3]);
+  }
+  let changed = false;
+  const result = t.map((part, i) => {
+    const substitutions = i < 3 ? bindings : under;
+    const next = is(t, "rec") && (i === 3 || i === 5 || i === 6)
+      ? part.map(term => replace(term, substitutions))
+      : replace(part, substitutions);
+    if (next !== part) changed = true;
+    return next;
+  });
+  return changed ? result : t;
+}
+
+const substitute = (t, v, x) => replace(t, new Map([[v, x]]));
+const instantiate = (fn, arg) => substitute(fn[4], fn[3], arg);
+
+function substitution(params, values) {
+  requireThat(params.length === values.length, "Telescope arity mismatch");
+  return new Map(params.map((p, i) => [p.id, values[i]]));
+}
+
+function mentions(t, name) {
+  return t === name || (Array.isArray(t) && t.some(x => mentions(x, name)));
+}
+
+// No linear variable can be evaluated twice in sequence. An unreachable
+// branch can satisfy further obligations but cannot undo a use.
+const none = { used: new Set(), impossible: false };
+
+function sequence(left, right) {
+  const used = new Set(left.used);
+  for (const x of right.used) {
+    requireThat(!used.has(x), "Linear argument used twice");
+    used.add(x);
+  }
+  return { used, impossible: left.impossible || right.impossible };
+}
+
+function discharge(binding, usage) {
+  if (binding.q !== 1) return usage;
+  const used = new Set(usage.used);
+  requireThat(used.delete(binding.id) || usage.impossible, "Unused linear argument");
+  return { used, impossible: usage.impossible };
+}
+
+function alternatives(usages) {
+  const live = usages.find(u => !u.impossible);
+  const used = new Set(usages.flatMap(u => [...u.used]));
+  for (const u of usages) {
+    requireThat(u.impossible || u.used.size === used.size, "Linear usage differs across branches");
+  }
+  return { used, impossible: !live };
+}
+
+function unrestricted(u) {
+  requireThat(u.used.size === 0, "An unrestricted computation captures a linear argument");
+}
+
+// Exactly these two proposition families may eliminate into a data type.
+// Reusing a familiar name on a different family cannot grant this rule.
+const largeElimination = new Map([
+  ["Empty", ["ind", "Empty", [], [], PROP, []]],
+  ["Eq", ["ind", "Eq", [[0, sort(0)], [0, 0]], [[0, 1]], PROP, [["Refl", [], [0]]]]],
+]);
+
+class Checker {
+  constructor() {
+    this.globals = new Map();
+    this.families = new Map();
+    this.owners = new Map();
+  }
+
+  fresh(name) {
+    requireThat(typeof name === "string" && name.length && !this.globals.has(name),
+      "Invalid or duplicate global " + name);
+  }
+
+  // Scope and shape validation is eager, including in annotations and
+  // erased arguments. No unresolved globals or out-of-scope indices.
+  term(raw, scope) {
+    if (typeof raw === "number") {
+      requireThat(Number.isInteger(raw) && raw >= 0 && raw < scope.length, "Unbound variable " + raw);
+      return scope[scope.length - 1 - raw];
+    }
+    if (typeof raw === "string") {
+      requireThat(this.globals.has(raw), "Unknown or forward reference " + raw);
+      this.references.add(this.owners.get(raw) || raw);
+      return raw;
+    }
+    const tag = list(raw)[0];
+    const read = value => this.term(value, scope);
+    switch (tag) {
+      case "sort":
+        tuple(raw, 2);
+        return sort(raw[1]);
+      case "pi":
+      case "lam": {
+        tuple(raw, 4);
+        const id = Symbol();
+        return [tag, quantity(raw[1]), read(raw[2]), id, this.term(raw[3], [...scope, id])];
+      }
+      case "app":
+        tuple(raw, 3);
+        return application(read(raw[1]), read(raw[2]));
+      case "let": {
+        tuple(raw, 4);
+        const id = Symbol();
+        return [tag, read(raw[1]), read(raw[2]), id, this.term(raw[3], [...scope, id])];
+      }
+      case "rec":
+        tuple(raw, 8);
+        requireThat(this.families.has(raw[1]), "Missing recursor for " + raw[1]);
+        this.references.add(raw[1]);
+        return [tag, raw[1], level(raw[2]), list(raw[3]).map(read), read(raw[4]),
+          list(raw[5]).map(read), list(raw[6]).map(read), read(raw[7])];
+      default:
+        throw new Error("Unsupported proof term " + tag);
+    }
+  }
+
+  // Reduce only the head. Recursive calls are made on the actual direct
+  // recursive fields, with their own indices, in constructor order.
+  reduce(ctx, t) {
+    for (;;) {
+      if (typeof t === "string") {
+        const declaration = this.globals.get(t);
+        if (!declaration.transparent) return t;
+        t = declaration.body;
+      } else if (typeof t === "symbol") {
+        const binding = ctx.get(t);
+        if (!binding || binding.value === undefined) return t;
+        t = binding.value;
+      } else if (is(t, "let")) {
+        t = substitute(t[4], t[3], t[2]);
+      } else if (is(t, "app")) {
+        const head = this.reduce(ctx, t[1]);
+        if (!is(head, "lam")) return head === t[1] ? t : application(head, t[2]);
+        t = instantiate(head, t[2]);
+      } else if (is(t, "rec")) {
+        const [, name, u, params, motive, minors, indices, target] = t;
+        const family = this.families.get(name);
+        const major = this.reduce(ctx, target);
+        const [head, args] = spine(major);
+        const index = family.ctors.findIndex(c => c.name === head);
+        if (index < 0) {
+          if (name === "Eq" && this.equal(ctx, params[1], indices[0])) {
+            t = minors[0];
+            continue;
+          }
+          return major === target ? t : ["rec", name, u, params, motive, minors, indices, major];
+        }
+        const ctor = family.ctors[index];
+        const fields = args.slice(params.length);
+        const bindings = substitution([...family.params, ...ctor.fields], args);
+        const hypotheses = ctor.recursive.map(({ position, indices: ix }) =>
+          ["rec", name, u, params, motive, minors, ix.map(term => replace(term, bindings)), fields[position]]);
+        t = apply(minors[index], fields.concat(hypotheses));
+      } else {
+        return t;
+      }
+    }
+  }
+
+  equal(ctx, left, right) {
+    if (left === right) return true;
+    const a = this.reduce(ctx, left);
+    const b = this.reduce(ctx, right);
+    if (a === b) return true;
+    const eq = (x, y) => this.equal(ctx, x, y);
+    const same = (xs, ys) => xs.length === ys.length && xs.every((x, i) => eq(x, ys[i]));
+    if (is(a, "lam") || is(b, "lam")) {
+      // Eta is only used between well-typed terms.
+      const fn = is(a, "lam") ? a : b;
+      const other = fn === a ? b : a;
+      const shape = is(other, "lam") ? other : this.reduce(ctx, this.infer(ctx, other, true).type);
+      if (!is(shape, "lam") && !is(shape, "pi")) return false;
+      if (fn[1] !== shape[1] || !eq(fn[2], shape[2])) return false;
+      const x = binder(fn[1], fn[2]);
+      return this.equal(extend(ctx, x), application(a, x.id), application(b, x.id));
+    }
+    if (!Array.isArray(a) || !Array.isArray(b) || a[0] !== b[0]) return false;
+    switch (a[0]) {
+      case "sort":
+        return a[1] === b[1];
+      case "pi": {
+        if (a[1] !== b[1] || !eq(a[2], b[2])) return false;
+        const x = binder(a[1], a[2]);
+        return this.equal(extend(ctx, x), instantiate(a, x.id), instantiate(b, x.id));
+      }
+      case "app": {
+        if (!eq(a[1], b[1])) return false;
+        if (eq(a[2], b[2])) return true;
+        // Proof irrelevance applies to inhabitants of a proposition,
+        // never to two propositions just because both have type Prop.
+        const fnTy = this.reduce(ctx, this.infer(ctx, a[1], true).type);
+        return is(fnTy, "pi") && this.sortOf(ctx, fnTy[2]) === PROP;
+      }
+      case "rec":
+        return a[1] === b[1] && a[2] === b[2] && same(a[3], b[3]) && eq(a[4], b[4]) &&
+          same(a[5], b[5]) && same(a[6], b[6]) &&
+          (this.families.get(a[1]).level === PROP || eq(a[7], b[7]));
+      default:
+        return false;
+    }
+  }
+
+  sortOf(ctx, t) {
+    const type = this.reduce(ctx, this.infer(ctx, t, true).type);
+    requireThat(is(type, "sort"), "Expected a type");
+    return type[1];
+  }
+
+  check(ctx, t, expected, erased) {
+    const mode = erased || this.sortOf(ctx, expected) === PROP;
+    if (is(t, "lam")) {
+      const goal = this.reduce(ctx, expected);
+      requireThat(is(goal, "pi") && goal[1] === t[1], "Wrong lambda quantity or expected type");
+      this.sortOf(ctx, t[2]);
+      requireThat(this.equal(ctx, t[2], goal[2]), "Lambda domain mismatch");
+      const variable = binder(t[1], goal[2]);
+      const u = this.check(extend(ctx, variable), instantiate(t, variable.id), instantiate(goal, variable.id), mode);
+      return mode ? none : discharge(variable, u);
+    }
+    const result = this.infer(ctx, t, mode);
+    requireThat(this.equal(ctx, result.type, expected), "Type mismatch");
+    return result.usage;
+  }
+
+  infer(ctx, t, erased) {
+    if (typeof t === "string") return { type: this.globals.get(t).type, usage: none };
+    if (typeof t === "symbol") {
+      const v = ctx.get(t);
+      requireThat(v !== undefined, "Unbound symbol");
+      requireThat(erased || v.q !== 0, "Erased argument used at runtime");
+      const linear = !erased && v.q === 1;
+      return { type: v.type, usage: linear ? { used: new Set([t]), impossible: false } : none };
+    }
+    switch (t[0]) {
+      case "sort":
+        return { type: sort(height(t[1]) + 1), usage: none };
+      case "pi": {
+        const domain = this.sortOf(ctx, t[2]);
+        const x = binder(t[1], t[2]);
+        const range = this.sortOf(extend(ctx, x), instantiate(t, x.id));
+        return { type: sort(imax(domain, range)), usage: none };
+      }
+      case "lam": {
+        this.sortOf(ctx, t[2]);
+        const x = binder(t[1], t[2]);
+        const result = this.infer(extend(ctx, x), instantiate(t, x.id), erased);
+        return { type: pi([x], result.type), usage: erased ? none : discharge(x, result.usage) };
+      }
+      case "app": {
+        const fn = this.infer(ctx, t[1], erased);
+        const ty = this.reduce(ctx, fn.type);
+        requireThat(is(ty, "pi"), "Expected a function");
+        const arg = this.check(ctx, t[2], ty[2], erased || ty[1] === 0);
+        if (ty[1] === MANY) unrestricted(arg);
+        return { type: instantiate(ty, t[2]), usage: sequence(fn.usage, arg) };
+      }
+      case "let": {
+        this.sortOf(ctx, t[1]);
+        const value = this.check(ctx, t[2], t[1], erased);
+        const linear = value.used.size !== 0;
+        const x = { ...binder(linear ? 1 : MANY, t[1]), value: t[2] };
+        const body = this.infer(extend(ctx, x), instantiate(t, x.id), erased);
+        return {
+          type: substitute(body.type, x.id, t[2]),
+          usage: linear ? sequence(value, discharge(x, body.usage)) : body.usage,
+        };
+      }
+      case "rec":
+        return this.inferRec(ctx, t, erased);
+      default:
+        throw new Error("Unknown expression");
+    }
+  }
+
+  checkArgs(ctx, params, values, known = new Map()) {
+    requireThat(params.length === values.length, "Wrong argument count");
+    const replacements = new Map(known);
+    params.forEach(({ id, type }, i) => {
+      this.check(ctx, values[i], replace(type, replacements), true);
+      replacements.set(id, values[i]);
+    });
+    return replacements;
+  }
+
+  inferRec(ctx, t, erased) {
+    const [, name, u, params, motive, minors, indices, major] = t;
+    const family = this.families.get(name);
+    const large = largeElimination.has(name);
+    requireThat(family.level !== PROP || u === PROP || large, "Forbidden large elimination");
+    requireThat(family.ctors.length === minors.length, "Wrong number of recursor branches");
+    const bindings = this.checkArgs(ctx, family.params, params);
+    this.checkArgs(ctx, family.indices, indices, bindings);
+    const majorType = apply(name, params.concat(family.indices.map(i => i.id)));
+    const target = binder(large ? 0 : MANY, majorType);
+    const motiveType = replace(pi([...family.indices, target], sort(u)), bindings);
+    this.check(ctx, motive, motiveType, true);
+
+    const erasedResult = erased || u === PROP;
+    const demand = this.check(ctx, major, apply(name, params.concat(indices)), large || erasedResult);
+    const branches = family.ctors.map((ctor, i) => {
+      const args = ctor.fields.map(x => x.id);
+      const hypotheses = ctor.recursive.map(field => binder(ctor.fields[field.position].q,
+        apply(motive, [...field.indices, args[field.position]])));
+      const result = apply(motive, [...ctor.indices, apply(ctor.name, params.concat(args))]);
+      const minorType = replace(pi([...ctor.fields, ...hypotheses], result), bindings);
+      return this.check(ctx, minors[i], minorType, erasedResult);
+    });
+
+    let usage = none;
+    if (!erasedResult) {
+      if (family.ctors.some(c => c.recursive.length)) {
+        branches.forEach(unrestricted);
+        usage = demand;
+      } else {
+        usage = sequence(demand, alternatives(branches));
+      }
+    }
+    return { type: apply(motive, [...indices, major]), usage };
+  }
+
+  telescope(raw, initial) {
+    const ctx = new Map(initial);
+    const variables = list(raw).map(entry => {
+      const [q, type] = tuple(entry, 2);
+      const x = binder(q, this.term(type, [...ctx.keys()]));
+      x.level = this.sortOf(ctx, x.type);
+      ctx.set(x.id, x);
+      return x;
+    });
+    return { variables, ctx };
+  }
+
+  inductive(decl) {
+    const [, name, rawParams, rawIndices, u, rawCtors] = tuple(decl, 6);
+    if (largeElimination.has(name)) assert.deepEqual(decl, largeElimination.get(name));
+    const parameters = this.telescope(rawParams, EMPTY);
+    const params = parameters.variables;
+    const indices = this.telescope(rawIndices, parameters.ctx).variables;
+    this.globals.set(name, { type: pi([...params, ...indices], sort(u)) });
+
+    // Constructor names are unavailable until every field and result
+    // has been checked. A recursive occurrence must be a direct field,
+    // fully applied to the original parameters and well-typed indices.
+    const ctors = list(rawCtors).map(raw => {
+      const [ctorName, rawArgs, rawResult] = tuple(raw, 3);
+      const { ctx, variables: fields } = this.telescope(rawArgs, parameters.ctx);
+      const recursive = [];
+      fields.forEach(({ q, type, level: fieldLevel }, position) => {
+        requireThat(u === PROP || height(fieldLevel) <= height(u), "Constructor field exceeds universe");
+        if (!mentions(type, name)) return;
+        const [head, args] = spine(type);
+        requireThat(head === name && !args.some(x => mentions(x, name)), "Non-positive or nested recursion");
+        requireThat(args.length === params.length + indices.length &&
+          params.every((p, i) => p.id === args[i]), "Non-uniform recursive parameters");
+        requireThat(q !== 1, "Linear recursive field");
+        recursive.push({ position, indices: args.slice(params.length) });
+      });
+      const result = list(rawResult).map(t => this.term(t, [...ctx.keys()]));
+      requireThat(!result.some(x => mentions(x, name)), "Inductive in constructor result index");
+      this.checkArgs(ctx, indices, result);
+      const resultType = apply(name, [...params.map(p => p.id), ...result]);
+      return { name: ctorName, type: pi([...params, ...fields], resultType), fields, indices: result, recursive };
+    });
+    for (const ctor of ctors) {
+      this.fresh(ctor.name);
+      this.globals.set(ctor.name, ctor);
+      this.owners.set(ctor.name, name);
+    }
+    this.families.set(name, { params, indices, level: u, ctors });
+  }
+
+  declare(decl) {
+    const [tag, name] = list(decl);
+    this.references = new Set();
+    this.fresh(name);
+    switch (tag) {
+      case "ind":
+        this.inductive(decl);
+        break;
+      case "opaque": {
+        tuple(decl, 4);
+        const { variables } = this.telescope(decl[2], EMPTY);
+        // Abstract effect families have no inhabitants or elimination rules
+        // supplied by the checker. They cannot be used as proof axioms.
+        requireThat(decl[3] !== PROP, "Opaque proposition");
+        this.globals.set(name, { type: pi(variables, sort(decl[3])) });
+        break;
+      }
+      case "theorem":
+      case "def": {
+        const proof = tag === "theorem";
+        tuple(decl, proof ? 4 : 5);
+        requireThat(proof || typeof decl[4] === "boolean", "Missing transparency");
+        const type = this.term(decl[2], []);
+        const u = this.sortOf(EMPTY, type);
+        requireThat(!proof || u === PROP, "Theorem must state a proposition");
+        const body = this.term(decl[3], []);
+        unrestricted(this.check(EMPTY, body, type, proof));
+        this.globals.set(name, { type, body, transparent: !proof && decl[4] });
+        break;
+      }
+      default:
+        throw new Error("Unsupported declaration " + tag);
+    }
+  }
+}
+
+// Fix the ordered v1 prelude independently of the producer. The fingerprint
+// checks identity only. Every declaration, including every prelude proof,
+// must still typecheck from an empty environment.
+const preludeSize = 48;
+const preludeFingerprint = "b6b73385d39460b1cb9a11a2dc407487ef9200015a6ecd61ddb40a8a8627bc90";
+
+function digest(text) {
+  return require("node:crypto").createHash("sha256").update(text).digest("hex");
+}
+
+function checkReport(module, entries) {
+  const { name, certified, definitions, indexed, theorems, assumptions, uncertified } = module;
+  assert.deepEqual(assumptions, [], name + " requires assumptions");
+  assert.deepEqual(uncertified, [], name + " has uncertified declarations");
+  const expected = new Map();
+  for (const [tag, names] of [["source", certified], ["def", definitions], ["ind", indexed]]) {
+    for (const id of list(names)) {
+      requireThat(!expected.has(id), "Repeated declaration in " + name);
+      expected.set(id, tag);
+    }
+  }
+  // A matching data declaration may reuse the primitive Peano family.
+  if (expected.get("Nat") === "source") expected.delete("Nat");
+  const claims = [];
+  for (const [tag, id, type] of entries) {
+    if (tag === "theorem") {
+      claims.push({ name: id, type });
+    } else if (tag === "ind" && id.startsWith("$Rec:")) {
+      continue;
+    } else {
+      const kind = expected.get(id);
+      requireThat(kind === tag || (kind === "source" && (tag === "def" || tag === "ind")),
+        "Unexpected " + tag + " " + id + " in " + name);
+      expected.delete(id);
+    }
+  }
+  requireThat(!expected.size, "Missing declarations in " + name + ": " + [...expected.keys()].join(", "));
+  assert.deepEqual(claims, theorems, "The theorem statements in " + name + " differ from their derivations");
+}
+
+function audit(certificate) {
+  requireThat(certificate.format === "formelm-core-v1", "Unsupported certificate version");
+  const declarations = list(certificate.declarations);
+  const modules = list(certificate.modules);
+  requireThat(modules.length > 0, "Missing modules");
+  const prefix = declarations.slice(0, preludeSize);
+  requireThat(digest(JSON.stringify(prefix)) === preludeFingerprint, "Changed or missing v1 prelude");
+
+  const checker = new Checker();
+  const seen = new Set();
+  let offset = preludeSize;
+  for (const module of modules) {
+    requireThat(typeof module.name === "string" && module.name.length && !seen.has(module.name),
+      "Duplicate or missing module");
+    seen.add(module.name);
+    const end = module.through;
+    requireThat(Number.isInteger(end) && offset <= end && end <= declarations.length,
+      "Invalid declaration boundary");
+    checkReport(module, declarations.slice(offset, end));
+    offset = end;
+  }
+  requireThat(offset === declarations.length, "Trailing declarations");
+  return declarations.map(decl => {
+    try {
+      checker.declare(decl);
+      const [kind, name] = decl;
+      checker.references.delete(name);
+      const signature = kind === "theorem" || kind === "def" ? decl[2] : decl.slice(2);
+      return { kind, name, signature, dependencies: [...checker.references].sort(), assumptions: [] };
+    } catch (error) {
+      throw new Error((decl && decl[1]) + ": " + error.message);
+    }
+  });
+}
+
+function replay(certificate) {
+  return audit(certificate).length;
+}
+
+if (require.main === module) {
+  try {
+    const json = process.argv[2] === "--report=json";
+    const files = process.argv.slice(json ? 3 : 2);
+    requireThat(files.length, "Usage: node formelm-replay.js [--report=json] certificate.json ...");
+    const reports = files.map(file => {
+      const declarations = audit(JSON.parse(fs.readFileSync(file, "utf8")));
+      if (!json) console.log(file + ": replayed " + declarations.length + " declarations");
+      return { file, declarations };
+    });
+    if (json) console.log(JSON.stringify(reports));
+  } catch (error) {
+    console.error("Proof replay failed. " + error.message);
+    process.exitCode = 1;
+  }
+}
+
+module.exports = { replay, audit, digest, preludeSize };

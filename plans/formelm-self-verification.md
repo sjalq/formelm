@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Independent replay, production binding and kernel proofs, projects, checked erasure and compilation semantics."
+remaining: "Production binding and kernel proofs, projects, checked erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -130,11 +130,18 @@ Exercise changes against the compiler proofs, queue, Multiverse and Zed.
   Cover standalone and offline verification, companions outside the Elm
   source tree, both compiler roots, project and local package options,
   package builds, JSON diagnostics and quiet program execution.
+* Preserve polymorphic parameter order across modules, including builtin
+  combinators. Require evidence for each record and alias. Check shadowing
+  and catch-all patterns against compiled programs before using recursion
+  laws. Fix the congruence of proof arguments and quantity-sensitive eta
+  conversion before using dependent families to reason about the checker.
 * Support the constructs exercised by the compiler, including integers,
   strings, characters, comparable keys, dictionaries, sets, derived equality,
   nested and mutual data, local recursive declarations, destructuring,
   mutual recursion and explicit termination proofs. Validate their semantics. Keep unsupported computations visible and
-  outside the certified set. No unchecked assumptions about foreign functions.
+  outside the certified set. Use pure implementations for foundational
+  operations. Keep foreign functions outside the zero-assumption profile.
+  Any target conformance claim about them needs a named boundary assumption.
 * Replace name-based refinement guesses with explicit predicates and checked
   obligations for each call, with path evidence for pattern matches. Reject
   unsupported higher-order escapes and test a function named `push` that
@@ -195,6 +202,9 @@ structural recursion, implicit type arguments and substitution. Establish
 that erasing proofs and zero-quantity arguments preserves observable results
 and cannot expose erased data. Include the correspondence of source names
 and checked declarations, so a proof of a different definition cannot pass.
+Use call-by-value semantics and distinguish short-circuit operators from
+strict functions. Require termination for arguments erased or unused by the
+logical model.
 Compare real compiled results on regression programs, including failures
 when the implementation or erasure changes. Treat external effects as
 explicit boundary assumptions.
@@ -266,6 +276,28 @@ type argument handling. The editor indexes multiline signatures.
 Equations of the proof language still erase like `def`. Runtime lowering
 and semantic contracts remain open.
 
+The independent [replay checker](../compiler/scripts/formelm-replay.js)
+uses fresh symbols and substitution. It checks all declarations from the
+empty environment, including the 48-declaration v1 prelude. Only the exact
+`Empty` and `Eq` shapes support large proposition elimination. The supported
+fragment has direct recursive fields. Nested recursive occurrences, quotient
+terms, uncertified declarations, unknown tags and assumptions fail replay.
+The checker and Node runtime are trusted in this second path. There is no
+proof that its implementation is correct. Its acceptance means the core
+derivation checks. It does not verify the frontend or runtime.
+
+The inventory binds the LF-normalized compiler input text and the ordered
+lifted declaration arrays to reviewed SHA-256 digests. Each proof suite also
+pins its definitions and families. Theorems may change proof strategy while
+retaining the exact reviewed statements. To review a core change, export with
+`--certificate`, inspect the declaration slices ending at each module's
+`through`, and compare the actual code with the source diff before updating
+the relevant digest. The fingerprint of a slice uses compact
+`JSON.stringify` without a trailing newline. A prelude change requires a
+separate review of the checker profile. The independent CLI accepts
+`--report=json` for checked signatures and direct dependencies. All four
+JS bootstrap checks and the byte comparison passed with replay enabled.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
@@ -284,3 +316,10 @@ now cover closure semantics and the neutral inference bug (C011, C012),
 compiler data and language prerequisites, proof visibility and project
 modes (C013 to C015), controlled reduction and frontend trust (C016,
 C017). It inspected the implementation and tests without executing them.
+
+The third pass raised five high and one medium issue. The inventory, replay
+and independent dependency report address evidence identity (C018).
+The plan now brings cross-module instantiation, conversion and binder
+hygiene forward (C019 to C021) and makes foreign assumptions and strict
+evaluation explicit (C022, C023). These findings need individual regression
+tests on the implementation.
