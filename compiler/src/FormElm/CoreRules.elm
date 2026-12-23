@@ -4,6 +4,7 @@ module FormElm.CoreRules exposing
     , Polarity(..)
     , Qty(..)
     , ULevel(..)
+    , Usage(..)
     , UseStatus(..)
     , allowLargeElimRule
     , argCheckMode
@@ -15,8 +16,12 @@ module FormElm.CoreRules exposing
     , ctxExtend
     , ctxLookup
     , dischargeLin
+    , dischargeUsage
+    , finishLambda
     , flipPolarity
     , isStrictlyPositive
+    , mergeAlternatives
+    , mergeSequence
     , natAdd
     , natLeq
     , natMax
@@ -24,6 +29,7 @@ module FormElm.CoreRules exposing
     , uImax
     , uLeq
     , uSucc
+    , usageSet
     )
 
 {-| Pure, self-verifiable core soundness rules of FormElm:
@@ -224,6 +230,95 @@ dischargeLin status =
 
         _ ->
             False
+
+
+
+{-| A returning computation must use exactly the given resources. An
+impossible computation may leave further obligations open, but cannot
+undo a use. The kernel supplies the representation of finite sets.
+-}
+type Usage set
+    = ExactUsage set
+    | WildUsage set
+
+
+usageSet : Usage set -> set
+usageSet usage =
+    case usage of
+        ExactUsage used ->
+            used
+
+        WildUsage used ->
+            used
+
+
+{-| The recursor immediately supplies fields and induction hypotheses.
+A returned closure captures its resources now, even if calling it would
+require an impossible witness.
+-}
+finishLambda : Bool -> Usage set -> Usage set
+finishLambda applied usage =
+    if applied then
+        usage
+
+    else
+        ExactUsage (usageSet usage)
+
+
+dischargeUsage : (set -> Bool) -> (set -> set) -> Usage set -> Maybe (Usage set)
+dischargeUsage member remove usage =
+    case usage of
+        ExactUsage used ->
+            if member used then
+                Just (ExactUsage (remove used))
+
+            else
+                Nothing
+
+        WildUsage used ->
+            Just (WildUsage (remove used))
+
+
+mergeSequence : (set -> set -> set) -> Bool -> Usage set -> Usage set -> Maybe (Usage set)
+mergeSequence union disjoint left right =
+    if disjoint then
+        case ( left, right ) of
+            ( ExactUsage a, ExactUsage b ) ->
+                Just (ExactUsage (union a b))
+
+            _ ->
+                Just (WildUsage (union (usageSet left) (usageSet right)))
+
+    else
+        Nothing
+
+
+mergeAlternatives : (set -> set -> Bool) -> (set -> set -> set) -> Usage set -> Usage set -> Maybe (Usage set)
+mergeAlternatives subset union left right =
+    case ( left, right ) of
+        ( ExactUsage a, ExactUsage b ) ->
+            if subset a b && subset b a then
+                Just left
+
+            else
+                Nothing
+
+        ( WildUsage a, ExactUsage b ) ->
+            if subset a b then
+                Just right
+
+            else
+                Nothing
+
+        ( ExactUsage a, WildUsage b ) ->
+            if subset b a then
+                Just left
+
+            else
+                Nothing
+
+        ( WildUsage a, WildUsage b ) ->
+            Just (WildUsage (union a b))
 
 
 

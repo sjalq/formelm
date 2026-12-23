@@ -332,6 +332,19 @@ The queue's `demoPeek` now certifies. Only the effectful `main` in each
 application is uncertified. All 67 Elm and 52 CLI tests passed and the
 reviewed compiler core slices were unchanged.
 
+C024 was reproducible in both inference and checking. Four programs
+incorrectly consumed a linear variable with a suspended contradiction.
+The kernel and independent checker now discharge local obligations before
+closing over the exact captured resources. Only the field and induction
+hypothesis binders supplied by the recursor run on branch entry. All six
+positive and negative kernel examples passed. Twelve new theorems over the
+actual polymorphic usage rules cover closures, sequencing, alternatives and
+discharge. The rules depend on set membership, removal, subset, overlap and
+union supplied by the kernel. Those operations remain trusted. Three changed
+source rules failed their intended proofs independently of fingerprint checks.
+All 73 Elm tests and 58 CLI tests passed. All four JS compiler stages checked
+71 theorems without assumptions and the final two compilers matched.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

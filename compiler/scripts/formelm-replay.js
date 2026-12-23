@@ -110,6 +110,12 @@ function discharge(binding, usage) {
   return { used, impossible: usage.impossible };
 }
 
+function leaveLambda(binding, body, applied) {
+  const usage = discharge(binding, body);
+  // A closure has returned even when invoking it would be impossible.
+  return applied ? usage : { used: usage.used, impossible: false };
+}
+
 function alternatives(usages) {
   const live = usages.find(u => !u.impossible);
   const used = new Set(usages.flatMap(u => [...u.used]));
@@ -281,7 +287,7 @@ class Checker {
     return type[1];
   }
 
-  check(ctx, t, expected, erased) {
+  check(ctx, t, expected, erased, applied = 0) {
     const mode = erased || this.sortOf(ctx, expected) === PROP;
     if (is(t, "lam")) {
       const goal = this.reduce(ctx, expected);
@@ -289,8 +295,9 @@ class Checker {
       this.sortOf(ctx, t[2]);
       requireThat(this.equal(ctx, t[2], goal[2]), "Lambda domain mismatch");
       const variable = binder(t[1], goal[2]);
-      const u = this.check(extend(ctx, variable), instantiate(t, variable.id), instantiate(goal, variable.id), mode);
-      return mode ? none : discharge(variable, u);
+      const u = this.check(extend(ctx, variable), instantiate(t, variable.id),
+        instantiate(goal, variable.id), mode, Math.max(0, applied - 1));
+      return mode ? none : leaveLambda(variable, u, applied);
     }
     const result = this.infer(ctx, t, mode);
     requireThat(this.equal(ctx, result.type, expected), "Type mismatch");
@@ -319,7 +326,7 @@ class Checker {
         this.sortOf(ctx, t[2]);
         const x = binder(t[1], t[2]);
         const result = this.infer(extend(ctx, x), instantiate(t, x.id), erased);
-        return { type: pi([x], result.type), usage: erased ? none : discharge(x, result.usage) };
+        return { type: pi([x], result.type), usage: erased ? none : leaveLambda(x, result.usage, 0) };
       }
       case "app": {
         const fn = this.infer(ctx, t[1], erased);
@@ -327,7 +334,7 @@ class Checker {
         requireThat(is(ty, "pi"), "Expected a function");
         const arg = this.check(ctx, t[2], ty[2], erased || ty[1] === 0);
         if (ty[1] === MANY) unrestricted(arg);
-        return { type: instantiate(ty, t[2]), usage: sequence(fn.usage, arg) };
+        return { type: instantiate(ty, t[2]), usage: ty[1] === 1 ? sequence(fn.usage, arg) : fn.usage };
       }
       case "let": {
         this.sortOf(ctx, t[1]);
@@ -378,7 +385,7 @@ class Checker {
         apply(motive, [...field.indices, args[field.position]])));
       const result = apply(motive, [...ctor.indices, apply(ctor.name, params.concat(args))]);
       const minorType = replace(pi([...ctor.fields, ...hypotheses], result), bindings);
-      return this.check(ctx, minors[i], minorType, erasedResult);
+      return this.check(ctx, minors[i], minorType, erasedResult, args.length + hypotheses.length);
     });
 
     let usage = none;

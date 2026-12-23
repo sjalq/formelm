@@ -1,0 +1,31 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const project = require("./Project");
+
+const compiler = path.resolve(__dirname, "../..");
+const source = "src/FormElm/CoreRules.elm";
+
+// Change the actual implementation in a fresh application. Invoke the verifier
+// directly so these failures cannot be due to the build's source fingerprints.
+function mutation(suite, before, after, claim) {
+  test("the proof catches a changed rule for " + claim, t => {
+    const real = fs.readFileSync(path.join(compiler, source), "utf8");
+    const changed = real.replace(before, after);
+    assert.notEqual(changed, real);
+    const proof = "proofs/" + suite + ".felm";
+    const app = project(t, {
+      [source]: changed,
+      [proof]: fs.readFileSync(path.join(compiler, proof), "utf8"),
+    });
+    const errors = app.verify(source, proof);
+    assert.ok(errors.some(e => e.message.includes(claim)), JSON.stringify(errors));
+  });
+}
+
+mutation("QttSoundnessProofs", "ExactUsage (usageSet usage)", "usage", "delayedContradictionCannotDrop");
+mutation("QttSoundnessProofs", "if disjoint then", "if True then", "overlapAlwaysFails");
+mutation("QttSoundnessProofs", "if subset a b && subset b a then", "if subset a b then", "liveBranchesMustAgree");

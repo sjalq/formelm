@@ -71,7 +71,7 @@ Soundness invariants enforced here:
 -}
 
 import Dict exposing (Dict)
-import FormElm.CoreRules as Rules
+import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
 import Set exposing (Set)
 
 
@@ -2605,24 +2605,13 @@ convertSpine fuel env ctx global args1 args2 =
 -- ====== QTT LINEAR USAGE ALGEBRA ======
 
 
-type LinearUsage
-    = ExactUsage (Set Int)
-    | WildUsage (Set Int)
+type alias LinearUsage =
+    Usage (Set Int)
 
 
 emptyUsage : LinearUsage
 emptyUsage =
     ExactUsage Set.empty
-
-
-usageSet : LinearUsage -> Set Int
-usageSet u =
-    case u of
-        ExactUsage s ->
-            s
-
-        WildUsage s ->
-            s
 
 
 toWild : LinearUsage -> LinearUsage
@@ -2653,83 +2642,47 @@ mustBeEmpty ctx u =
 mergeDisjoint : Ctx -> LinearUsage -> LinearUsage -> Result KernelError LinearUsage
 mergeDisjoint ctx u1 u2 =
     let
-        s1 =
-            usageSet u1
-
-        s2 =
-            usageSet u2
-
-        inter =
-            Set.intersect s1 s2
+        overlap =
+            Set.intersect (usageSet u1) (usageSet u2)
     in
-    if not (Set.isEmpty inter) then
-        let
-            dupLvl =
-                Set.toList inter |> List.head |> Maybe.withDefault 0
-        in
-        Err (LinearVarUsedMultipleTimes (lookupLevelName ctx dupLvl))
+    case Rules.mergeSequence Set.union (Set.isEmpty overlap) u1 u2 of
+        Just usage ->
+            Ok usage
 
-    else
-        let
-            unioned =
-                Set.union s1 s2
-        in
-        case ( u1, u2 ) of
-            ( ExactUsage _, ExactUsage _ ) ->
-                Ok (ExactUsage unioned)
-
-            _ ->
-                Ok (WildUsage unioned)
+        Nothing ->
+            let
+                duplicate =
+                    Set.toList overlap |> List.head |> Maybe.withDefault 0
+            in
+            Err (LinearVarUsedMultipleTimes (lookupLevelName ctx duplicate))
 
 
 dischargeLinearVar : String -> Int -> LinearUsage -> Result KernelError LinearUsage
-dischargeLinearVar name lvl u =
-    case u of
-        ExactUsage s ->
-            let
-                status =
-                    if Set.member lvl s then
-                        Rules.UsedOnce
+dischargeLinearVar name lvl usage =
+    Rules.dischargeUsage (Set.member lvl) (Set.remove lvl) usage
+        |> Result.fromMaybe (LinearVarNotUsed name)
 
-                    else
-                        Rules.Unused
-            in
-            if Rules.dischargeLin status then
-                Ok (ExactUsage (Set.remove lvl s))
 
-            else
-                Err (LinearVarNotUsed name)
+leaveLambda : Int -> Mode -> Quantity -> String -> Int -> LinearUsage -> Result KernelError LinearUsage
+leaveLambda applied mode qty name level usage =
+    if mode == Erased then
+        Ok emptyUsage
 
-        WildUsage s ->
-            Ok (WildUsage (Set.remove lvl s))
+    else if qty == QOne then
+        dischargeLinearVar name level usage |> Result.map (Rules.finishLambda (applied > 0))
+
+    else
+        Ok (Rules.finishLambda (applied > 0) usage)
 
 
 mergeTwoBranches : LinearUsage -> LinearUsage -> Result KernelError LinearUsage
-mergeTwoBranches u1 u2 =
-    case ( u1, u2 ) of
-        ( ExactUsage s1, ExactUsage s2 ) ->
-            if s1 == s2 then
-                Ok (ExactUsage s1)
-
-            else
-                Err LinearUsageMismatchAcrossBranches
-
-        ( WildUsage sW, ExactUsage sE ) ->
-            if Set.isEmpty (Set.diff sW sE) then
-                Ok (ExactUsage sE)
-
-            else
-                Err LinearUsageMismatchAcrossBranches
-
-        ( ExactUsage sE, WildUsage sW ) ->
-            if Set.isEmpty (Set.diff sW sE) then
-                Ok (ExactUsage sE)
-
-            else
-                Err LinearUsageMismatchAcrossBranches
-
-        ( WildUsage s1, WildUsage s2 ) ->
-            Ok (WildUsage (Set.union s1 s2))
+mergeTwoBranches left right =
+    let
+        subset a b =
+            Set.isEmpty (Set.diff a b)
+    in
+    Rules.mergeAlternatives subset Set.union left right
+        |> Result.fromMaybe LinearUsageMismatchAcrossBranches
 
 
 mergeAllBranches : List LinearUsage -> Result KernelError LinearUsage
@@ -2845,15 +2798,7 @@ inferIn env ctx mode term =
                                     inferIn env nextCtx mode body
                                         |> Result.andThen
                                             (\( bodyTy, uBody ) ->
-                                                let
-                                                    checkedUsage =
-                                                        if mode == Computational && q == QOne then
-                                                            dischargeLinearVar name binderLvl uBody
-
-                                                        else
-                                                            Ok uBody
-                                                in
-                                                checkedUsage
+                                                leaveLambda 0 mode q name binderLvl uBody
                                                     |> Result.andThen
                                                         (\finalUsage ->
                                                             quote PreserveGlobals defaultFuel env nextCtx bodyTy
@@ -3170,7 +3115,15 @@ inferIn env ctx mode term =
 
 
 checkIn : VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
-checkIn env ctx mode term expectedTy =
+checkIn =
+    checkApplied 0
+
+
+{-| Only the prefix explicitly supplied by a recursor is entered when
+the branch runs. Any further lambda belongs to its returned value.
+-}
+checkApplied : Int -> VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
+checkApplied applied env ctx mode term expectedTy =
     isPropType defaultFuel env ctx expectedTy
         |> Result.andThen
             (\expIsProp ->
@@ -3212,15 +3165,8 @@ checkIn env ctx mode term expectedTy =
                                                                                     evalClosure f1 env cod (VNeutral (NVar ctx.depth))
                                                                                         |> Result.andThen
                                                                                             (\( codVal, _ ) ->
-                                                                                                checkIn env nextCtx effectiveMode body codVal
-                                                                                                    |> Result.andThen
-                                                                                                        (\uBody ->
-                                                                                                            if effectiveMode == Computational && q == QOne then
-                                                                                                                dischargeLinearVar name binderLvl uBody
-
-                                                                                                            else
-                                                                                                                Ok uBody
-                                                                                                        )
+                                                                                                checkApplied (max 0 (applied - 1)) env nextCtx effectiveMode body codVal
+                                                                                                    |> Result.andThen (leaveLambda applied effectiveMode q name binderLvl)
                                                                                             )
                                                                                 )
                                                                     )
@@ -3545,11 +3491,15 @@ checkMinors env ctx mode ind paramValsRev motiveVal ctors minors acc =
             let
                 minorTyTerm =
                     buildMinorType ind ctor
+
+                applied =
+                    List.length ctor.args
+                        + List.length (List.filterMap (\( _, _, ty ) -> isDirectRecArgWithParams ind ty) ctor.args)
             in
             eval env (motiveVal :: paramValsRev) minorTyTerm
                 |> Result.andThen
                     (\minorTyVal ->
-                        checkIn env ctx mode minor minorTyVal
+                        checkApplied applied env ctx mode minor minorTyVal
                             |> Result.andThen (\uMinor -> checkMinors env ctx mode ind paramValsRev motiveVal restC restM (uMinor :: acc))
                     )
 

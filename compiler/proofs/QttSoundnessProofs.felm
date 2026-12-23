@@ -12,6 +12,7 @@ import FormElm.CoreRules
     exposing
         ( CheckMode(..)
         , Qty(..)
+        , Usage(..)
         , UseStatus(..)
         , allowLargeElimRule
         , argCheckMode
@@ -19,6 +20,11 @@ import FormElm.CoreRules
         , combineBranch
         , combineSeq
         , dischargeLin
+        , dischargeUsage
+        , finishLambda
+        , mergeAlternatives
+        , mergeSequence
+        , usageSet
         )
 
 
@@ -115,6 +121,119 @@ theorem branchAgreePreserves : (combineBranch Unused Unused == Just Unused) /\ (
         split
         case Left -> refl
         case Right -> refl
+
+
+-- The kernel uses these rules with sets of variable levels. These
+-- statements work for any representation, including an empty set.
+
+
+theorem closureCapturesExactly :
+    (0 set : Type) -> (body : Usage set) ->
+    finishLambda False body == ExactUsage (usageSet body)
+closureCapturesExactly body =
+    by refl
+
+
+theorem enteredBranchKeepsUsage :
+    (0 set : Type) -> (body : Usage set) ->
+    finishLambda True body == body
+enteredBranchKeepsUsage body =
+    by refl
+
+
+theorem delayedContradictionCannotDrop :
+    (0 set : Type) -> (used : set) -> (member : set -> Bool) -> (remove : set -> set) ->
+    member used == False ->
+    dischargeUsage member remove (finishLambda False (WildUsage used)) == Nothing
+delayedContradictionCannotDrop used member remove missing =
+    by
+        rewrite missing
+        refl
+
+
+theorem aUseDischargesOnlyItsOwnResource :
+    (0 set : Type) -> (used : set) -> (member : set -> Bool) -> (remove : set -> set) ->
+    member used == True ->
+    dischargeUsage member remove (ExactUsage used) == Just (ExactUsage (remove used))
+aUseDischargesOnlyItsOwnResource used member remove present =
+    by
+        rewrite present
+        refl
+
+
+theorem contradictionPreservesPriorUses :
+    (0 set : Type) -> (used : set) -> (member : set -> Bool) -> (remove : set -> set) ->
+    dischargeUsage member remove (WildUsage used) == Just (WildUsage (remove used))
+contradictionPreservesPriorUses used member remove =
+    by refl
+
+
+theorem overlapAlwaysFails :
+    (0 set : Type) -> (union : set -> set -> set) -> (a : Usage set) -> (b : Usage set) ->
+    mergeSequence union False a b == Nothing
+overlapAlwaysFails union a b =
+    by refl
+
+
+theorem disjointLiveUsesAccumulate :
+    (0 set : Type) -> (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    mergeSequence union True (ExactUsage a) (ExactUsage b) == Just (ExactUsage (union a b))
+disjointLiveUsesAccumulate union a b =
+    by refl
+
+
+theorem impossibleBranchesKeepBothUses :
+    (0 set : Type) -> (subset : set -> set -> Bool) ->
+    (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    mergeAlternatives subset union (WildUsage a) (WildUsage b) == Just (WildUsage (union a b))
+impossibleBranchesKeepBothUses subset union a b =
+    by refl
+
+
+theorem impossibleBranchCannotHideExtraUse :
+    (0 set : Type) -> (subset : set -> set -> Bool) ->
+    (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    subset a b == False ->
+    mergeAlternatives subset union (WildUsage a) (ExactUsage b) == Nothing
+impossibleBranchCannotHideExtraUse subset union a b extra =
+    by
+        rewrite extra
+        refl
+
+
+theorem liveBranchDeterminesResources :
+    (0 set : Type) -> (subset : set -> set -> Bool) ->
+    (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    subset a b == True ->
+    mergeAlternatives subset union (WildUsage a) (ExactUsage b) == Just (ExactUsage b)
+liveBranchDeterminesResources subset union a b covered =
+    by
+        rewrite covered
+        refl
+
+
+theorem liveBranchesMustAgree :
+    (0 set : Type) -> (subset : set -> set -> Bool) ->
+    (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    subset a b == True -> subset b a == False ->
+    mergeAlternatives subset union (ExactUsage a) (ExactUsage b) == Nothing
+liveBranchesMustAgree subset union a b covered extra =
+    by
+        rewrite covered
+        rewrite extra
+        refl
+
+
+theorem equalLiveBranchesPreserveUsage :
+    (0 set : Type) -> (subset : set -> set -> Bool) ->
+    (union : set -> set -> set) -> (a : set) -> (b : set) ->
+    subset a b == True -> subset b a == True ->
+    mergeAlternatives subset union (ExactUsage a) (ExactUsage b) == Just (ExactUsage a)
+equalLiveBranchesPreserveUsage subset union a b ab ba =
+    by
+        rewrite ab
+        rewrite ba
+        refl
 
 
 -- 3. Large-Elimination Soundness Guard

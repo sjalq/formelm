@@ -162,3 +162,38 @@ test("replay validates proof indices in the type and in stuck eliminations", () 
   claim[3][3][3][2][5][0][3] = "False";
   assert.throws(() => replay(c), /Type mismatch/);
 });
+
+const contradiction = ["rec", "Empty", 0, [], ["lam", 0, "Empty", "Bool"], [], [], 0];
+
+reject("a suspended contradiction escaping a closure", (_, named) => {
+  const def = named("consumeLinearBool");
+  def[2] = ["pi", 1, "Bool", ["pi", "many", "Empty", "Bool"]];
+  def[3] = ["lam", 1, "Bool", ["lam", "many", "Empty", contradiction]];
+}, /Unused linear/);
+
+reject("an impossible callback erasing an unrelated resource in an application", (_, named) => {
+  const def = named("consumeLinearBool");
+  const use = ["pi", 1, ["pi", "many", "Empty", "Bool"], "Bool"];
+  def[2] = ["pi", "many", use, ["pi", 1, "Bool", "Bool"]];
+  def[3] = ["lam", "many", use,
+    ["lam", 1, "Bool", ["app", 1, ["lam", "many", "Empty", contradiction]]]];
+}, /Unused linear/);
+
+test("replay enters a minor's fields but stops at the closure it returns", () => {
+  const c = getProof("ScopedTermGadtProofs");
+  const mod = c.modules.at(-1);
+  const rec = (result, yes, no) => ["rec", "Choice", 0, [],
+    ["lam", "many", "Choice", result], [yes, ["lam", 0, "Empty", no]], [], 1];
+  const def = (result, yes, no) => ["def", "get",
+    ["pi", "many", "Choice", ["pi", 1, "Bool", result]],
+    ["lam", "many", "Choice", ["lam", 1, "Bool", rec(result, yes, no)]], true];
+  c.declarations.push(["ind", "Choice", [], [], 0,
+    [["Available", [], []], ["Unavailable", [[0, "Empty"]], []]]], def("Bool", 0, contradiction));
+  mod.indexed.push("Choice");
+  mod.definitions.push("get");
+  mod.through += 2;
+  assert.equal(replay(c), c.declarations.length);
+  c.declarations[c.declarations.length - 1] = def(["pi", "many", "Empty", "Bool"],
+    ["lam", "many", "Empty", 1], ["lam", "many", "Empty", contradiction]);
+  assert.throws(() => replay(c), /Linear usage differs/);
+});
