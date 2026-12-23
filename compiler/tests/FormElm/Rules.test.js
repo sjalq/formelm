@@ -10,6 +10,15 @@ const { sources, suites } = require("../../proofs/obligations.json");
 const compiler = path.resolve(__dirname, "../..");
 const source = "src/FormElm/CoreRules.elm";
 
+function suiteFiles(suite) {
+  const files = {};
+  for (const name of [...suites[suite + ".felm"].sources, suite]) {
+    const file = sources[name]?.file || "proofs/" + name + ".felm";
+    files[sources[name] ? file : "src/" + name + ".felm"] = fs.readFileSync(path.join(compiler, file), "utf8");
+  }
+  return files;
+}
+
 // Change the actual implementation in a fresh application. Invoke the verifier
 // directly so these failures cannot be due to the build's source fingerprints.
 function mutation(suite, before, after, claim, target = source) {
@@ -17,15 +26,10 @@ function mutation(suite, before, after, claim, target = source) {
     const real = fs.readFileSync(path.join(compiler, target), "utf8");
     const changed = real.replace(before, after);
     assert.notEqual(changed, real);
-    const proof = "proofs/" + suite + ".felm";
-    const files = {};
-    for (const name of suites[suite + ".felm"].sources) {
-      const file = sources[name]?.file || "proofs/" + name + ".felm";
-      files[sources[name] ? file : "src/" + name + ".felm"] = fs.readFileSync(path.join(compiler, file), "utf8");
-    }
+    const proof = "src/" + suite + ".felm";
+    const files = suiteFiles(suite);
     assert.ok(target in files, target);
     files[target] = changed;
-    files[proof] = fs.readFileSync(path.join(compiler, proof), "utf8");
     const app = project(t, files);
     const errors = app.verify(proof);
     for (const name of [claim].flat()) {
@@ -103,3 +107,43 @@ mutation("VariableProofs", "Ok ( value, fuel )", "Ok ( value, 0 )", "evalAt", va
 mutation("VariableProofs", "Ok (Var index)", "Ok (Var level)", "quoteAt", variable);
 mutation("VariableProofs", "reverseIndex ctx.depth level", "level", "inferAt", variable);
 mutation("VariableProofs", "if fuel <= 0 then", "if fuel < 0 then", "exhausted", variable);
+
+mutation("ScopeProofs", "(depthUnder depth)", "depth", "mapScope, mapList", term);
+mutation("ScopeProofs", "indices = List.map same r.indices", "indices = r.indices", "mapScope, mapList", term);
+mutation("ScopeProofs", "QuotSound (same a) (same r)", "QuotSound (same a) r", "mapScope, mapList", term);
+mutation("WeakeningProofs", "Rules.shiftWith (<=)", "Rules.shiftWith (<)", "action", term);
+mutation("WeakeningProofs", "index + delta", "index", "increment", term);
+
+test("the scope and substitution proofs replay together in an Elm project", t => {
+  const app = project(t, suiteFiles("SubstitutionProofs"));
+  const { proof } = app.certificate("src/SubstitutionProofs.felm");
+  assert.equal(proof.modules.at(-1).theorems.at(-1).name, "betaScope");
+});
+
+test("rewriting under a binder handles all three cases of variable substitution", t => {
+  // Run this lemma on its own. A change to instantiate would otherwise
+  // fail the earlier cancellation proof before the verifier reaches it.
+  const files = suiteFiles("ScopeProofs");
+  const body = fs.readFileSync(path.join(compiler, "proofs/SubstitutionProofs.felm"), "utf8");
+  const lemma = body.slice(body.indexOf("theorem replaceIndex :"), body.indexOf("theorem substituteIndex :"));
+  const file = "src/Inspect.felm";
+  files[file] = [
+    "module Inspect exposing (..)",
+    "import FormElm.Kernel.Term exposing (..)",
+    "import ScopeProofs exposing (..)",
+    lemma,
+  ].join("\n\n");
+  const app = project(t, files);
+  const { proof } = app.certificate(file, "--proof-fuel=2200");
+  assert.deepEqual(proof.modules.at(-1).theorems.map(t => t.name), ["replaceIndex"]);
+  for (const [before, after] of [
+    ["shiftAbove 0 depth replacement", "replacement"],
+    ["Var (index - 1)", "Var index"],
+  ]) {
+    const changed = files[term].replace(before, after);
+    assert.notEqual(changed, files[term]);
+    app.write(term, changed);
+    const errors = app.verify(file, "--proof-fuel=2200");
+    assert.ok(errors.some(e => e.message.startsWith("theorem replaceIndex ")), JSON.stringify(errors));
+  }
+});

@@ -1,0 +1,365 @@
+module SubstitutionProofs exposing (..)
+
+import CapacityProofs exposing (relaxScope, roomAfter, translate)
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ScopeProofs exposing (..)
+import WeakeningProofs exposing (weaken)
+
+
+-- The replacement lives in the outer scope. Each intervening binder
+-- increases the cutoff. Require enough space to lift the replacement
+-- at each depth where we might encounter the variable.
+
+
+type Removal : Int -> Int -> Term -> Int -> Int -> Int -> Prop
+    = Remove :
+        (limit : Int)
+        -> (base : Int)
+        -> (x : Term)
+        -> (k : Int)
+        -> Depth base
+        -> Depth k
+        -> (0 maximum : (limit <= 9007199254740991) == True)
+        -> (0 ready :
+            (locals : Int) -> Depth locals -> (base + locals < limit) == True
+            -> Scoped (9007199254740991 - locals) base x
+           )
+        -> Removal limit base x ((base + k) + 1) (base + k) k
+
+
+theorem depthFits :
+    Depth d
+    -> (limit : Int)
+    -> (limit <= 9007199254740991) == True
+    -> (d + 1 <= limit) == True
+    -> (d < 9007199254740991) == True
+depthFits depth limit maximum room =
+    by
+        let
+            before : (d < limit) == True
+            before =
+                by
+                    rewrite <- stepLess d limit (nonnegative depth)
+                    exact room
+        in
+        exact (lessTransitive depth limit 9007199254740991 before maximum)
+
+
+theorem removalFits :
+    Removal limit base x d outDepth k
+    -> (d < limit) == True
+    -> (outDepth < 9007199254740991) == True
+removalFits smaller =
+    by
+        cases smaller
+        case Remove cap outer term cut prefix locals maximum ready ->
+            intro room
+            let
+                ok =
+                    addNonnegative outer cut (nonnegative prefix) (nonnegative locals)
+
+                safe =
+                    relax ((outer + cut) + 1) cap room
+            in
+            exact (depthFits (asDepth (outer + cut) ok) cap maximum safe)
+
+
+theorem partBelow :
+    Depth a
+    -> Depth b
+    -> (a + b < 9007199254740991) == True
+    -> (b < 9007199254740991) == True
+partBelow first second below =
+    by
+        let
+            left =
+                nonnegative first
+
+            right =
+                nonnegative second
+
+            inside : (b < a + b + 1) == True
+            inside =
+                by
+                    rewrite addCommutes a b left right
+                    rewrite <- addLeft b a right left
+                    exact (lessGrow first b (b + 1) (nextNonnegative b right) (belowSelf b right))
+
+            inclusive : ((a + b) + 1 <= 9007199254740991) == True
+            inclusive =
+                by
+                    rewrite stepLess (a + b) 9007199254740991 (addNonnegative a b left right)
+                    exact below
+        in
+        exact (lessTransitive second ((a + b) + 1) 9007199254740991 inside inclusive)
+
+
+theorem removeDeeper :
+    Removal limit base x d outDepth k
+    -> (d < limit) == True
+    -> Removal limit base x (d + 1) (outDepth + 1) (depthUnder k)
+removeDeeper smaller =
+    by
+        cases smaller
+        case Remove cap outer term cut prefix locals maximum ready ->
+            intro room
+            let
+                valid =
+                    removalFits (Remove cap outer term cut prefix locals maximum ready) room
+
+                below =
+                    partBelow prefix locals valid
+            in
+            simp [depthUnder, below]
+            rewrite <- addRight outer cut (nonnegative prefix) (nonnegative locals)
+            exact (Remove cap outer term (cut + 1) prefix (Deeper cut locals) maximum ready)
+
+
+theorem local :
+    Depth base
+    -> Depth k
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (base + k <= 9007199254740991) == True
+    -> (i < k) == True
+    -> Scoped 9007199254740991 (base + k) (Var i)
+local outer locals i valid fits before =
+    by
+        let
+            inside : (i < base + k) == True
+            inside =
+                by
+                    rewrite addCommutes base k (nonnegative outer) (nonnegative locals)
+                    exact (lessGrow outer i k (nonnegative locals) before)
+        in
+        exact (Index 9007199254740991 (base + k) i valid inside fits)
+
+
+theorem older :
+    Depth k
+    -> Depth outDepth
+    -> (i : Int)
+    -> (i < outDepth + 1) == True
+    -> (outDepth <= 9007199254740991) == True
+    -> (k < i) == True
+    -> Scoped 9007199254740991 outDepth (Var (i - 1))
+older locals target i below fits after =
+    by
+        let
+            valid =
+                nonnegative locals
+
+            past : (k <= i - 1) == True
+            past =
+                by
+                    rewrite additionBound k 1 i valid (Refl Bool True)
+                    rewrite stepLess k i valid
+                    exact after
+
+            ok =
+                lowerBound k (i - 1) valid past
+
+            inside : (i - 1 < outDepth) == True
+            inside =
+                by
+                    rewrite <- stepLess (i - 1) outDepth ok
+                    rewrite addAfterSubtract i
+                    rewrite <- stepAbove outDepth i (nonnegative target)
+                    exact below
+        in
+        exact (Index 9007199254740991 outDepth (i - 1) ok inside fits)
+
+
+theorem replaceIndex :
+    (outDepth : Int)
+    -> (x : Term)
+    -> (k : Int)
+    -> (i : Int)
+    -> ((i < k) == True -> Scoped 9007199254740991 outDepth (Var i))
+    -> ((k < i) == True -> Scoped 9007199254740991 outDepth (Var (i - 1)))
+    -> Scoped 9007199254740991 outDepth (shiftAbove 0 k x)
+    -> (before : Bool)
+    -> (after : Bool)
+    -> (i < k) == before
+    -> (k < i) == after
+    -> Scoped 9007199254740991 outDepth (instantiate x k i)
+replaceIndex outDepth x k i keep lower insert before after =
+    by
+        cases before
+        case True ->
+            intro localVar _
+            rewrite localVar
+            exact (keep localVar)
+
+        case False ->
+            intro outside
+            rewrite outside
+            cases after
+            case True ->
+                intro earlier
+                rewrite earlier
+                exact (lower earlier)
+
+            case False ->
+                intro atBinder
+                rewrite atBinder
+                exact insert
+
+
+theorem substituteIndex :
+    Removal limit base x d outDepth k
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= limit) == True
+    -> Scoped 9007199254740991 outDepth (instantiate x k i)
+substituteIndex smaller i ok =
+    by
+        cases smaller
+        case Remove cap outer term cut prefix locals maximum ready ->
+            intro below within
+            let
+                natural =
+                    addNonnegative outer cut (nonnegative prefix) (nonnegative locals)
+
+                target =
+                    asDepth (outer + cut) natural
+
+                inside : (outer + cut < cap) == True
+                inside =
+                    by
+                        rewrite <- stepLess (outer + cut) cap natural
+                        exact within
+
+                fits =
+                    relax (outer + cut) 9007199254740991 (depthFits target cap maximum within)
+
+                inserted =
+                    weaken cut 0 prefix locals (ready cut locals inside)
+            in
+            exact
+                replaceIndex (outer + cut) term cut i
+                    (local prefix locals i ok fits)
+                    (older locals target i below fits)
+                    inserted
+                    (i < cut)
+                    (cut < i)
+                    (Refl Bool (i < cut))
+                    (Refl Bool (cut < i))
+
+
+theorem substitution :
+    (limit : Int)
+    -> (base : Int)
+    -> (x : Term)
+    -> (cutoff : Int)
+    -> (term : Term)
+    -> Depth base
+    -> Depth cutoff
+    -> (limit <= 9007199254740991) == True
+    -> ((locals : Int) -> Depth locals -> (base + locals < limit) == True
+        -> Scoped (9007199254740991 - locals) base x)
+    -> Scoped limit ((base + cutoff) + 1) term
+    -> Scoped 9007199254740991 (base + cutoff) (substitute cutoff [ x ] term)
+substitution limit base x cutoff term outer locals maximum ready scope =
+    by
+        let
+            frame =
+                Relate limit (instantiate x) ((base + cutoff) + 1) (base + cutoff) cutoff
+                    (Removal limit base x)
+                    (Remove limit base x cutoff outer locals maximum ready)
+                    (substituteIndex limit base x)
+                    (removalFits limit base x)
+                    (removeDeeper limit base x)
+        in
+        exact
+            mapScope scope (instantiate x) (base + cutoff) cutoff frame
+
+
+theorem enoughSpace :
+    Depth base
+    -> Depth extra
+    -> (base + extra + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - extra) base x
+    -> (locals : Int)
+    -> Depth locals
+    -> (base + locals < base + extra + 1) == True
+    -> Scoped (9007199254740991 - locals) base x
+enoughSpace outer budget fits scope locals depth within =
+    by
+        let
+            valid =
+                addNonnegative base extra (nonnegative outer) (nonnegative budget)
+
+            enough : (base + extra < 9007199254740991) == True
+            enough =
+                by
+                    rewrite <- stepLess (base + extra) 9007199254740991 valid
+                    exact fits
+
+            small =
+                relax extra 9007199254740991 (partBelow outer budget enough)
+
+            less : (locals <= extra) == True
+            less =
+                by
+                    rewrite <- translate outer depth budget
+                    rewrite <- stepAbove (base + extra) (base + locals) valid
+                    exact within
+
+            room =
+                roomAfter depth budget 9007199254740991 less small
+        in
+        exact (relaxScope scope outer (9007199254740991 - locals) room)
+
+
+-- The body starts with an outer scope, the variable to remove and
+-- cutoff local binders. The budget covers those locals plus any binders
+-- we cross inside the body. The replacement needs this much headroom.
+
+
+theorem substituteScoped :
+    (base : Int)
+    -> (budget : Int)
+    -> (cutoff : Int)
+    -> (x : Term)
+    -> (body : Term)
+    -> Depth base
+    -> Depth budget
+    -> Depth cutoff
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + cutoff + 1) body
+    -> Scoped 9007199254740991 (base + cutoff) (substitute cutoff [ x ] body)
+substituteScoped base budget cutoff x body outer reserve locals fits replacement scope =
+    by
+        exact
+            substitution (base + budget + 1) base x cutoff body outer locals fits
+                (enoughSpace outer reserve fits replacement)
+                scope
+
+
+theorem betaScope :
+    Depth base
+    -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> Scoped 9007199254740991 base (substitute 0 [ x ] body)
+betaScope depth reserve fits replacement scope =
+    by
+        let
+            entered : Scoped (base + budget + 1) (base + 0 + 1) body
+            entered =
+                by
+                    rewrite addZero base
+                    exact scope
+
+            result =
+                substituteScoped base budget 0 x body depth reserve Initial fits replacement entered
+        in
+        rewrite <- addZero base
+        exact result

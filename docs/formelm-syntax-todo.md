@@ -543,6 +543,11 @@ extendTwice n =
 ```
 
 Each fact can refer to earlier facts. They stay inside the theorem.
+When an argument gets long, start it on the next line and indent it
+under `exact`, `apply`, `cong`, `rewrite` or `rewrite <-`. The
+[weakening proof](../compiler/proofs/WeakeningProofs.felm) uses this layout
+to line up the evidence for each step.
+
 If a proof determines all the earlier arguments of a theorem, pass
 the proof alone. For example, a proof `same` of `x == y` determines
 both `x` and `y` in `lift same` below.

@@ -128,3 +128,59 @@ for (const [name, source, reason] of [
     assert.match(errors[0].message, reason);
   });
 }
+
+const layout = `module Layout exposing (..)
+
+theorem lift : (x : Nat) -> (y : Nat) -> x == y -> Succ x == Succ y
+lift x y same =
+    by
+        cong
+            Succ
+        exact
+            same
+
+
+theorem plusOne : (n : Nat) -> Succ (n + Zero) == Succ n
+plusOne n =
+    by
+        exact
+            lift
+                (n + Zero)
+                n
+                (addNatZeroRight n)
+
+
+theorem plusTwo : (n : Nat) -> Succ ((n + Zero) + Zero) == Succ n
+plusTwo n =
+    by
+        rewrite
+            addNatZeroRight (n + Zero)
+        apply
+            plusOne n`;
+
+test("indented tactic arguments elaborate to the same proof as inline arguments", t => {
+  const inline = layout.replace("lift\n                (n + Zero)\n                n\n                (addNatZeroRight n)",
+    "lift (n + Zero) n (addNatZeroRight n)").replace(/(cong|exact|apply|rewrite)\n +/g, "$1 ");
+  const checkProof = source => {
+    const { errors, proof } = check(t, "Layout", source);
+    assert.deepEqual(errors, []);
+    const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+    audit(cert);
+    return cert.declarations;
+  };
+  assert.deepEqual(checkProof(layout), checkProof(inline));
+});
+
+test("a tactic awaiting an expression rejects a dedented argument", t => {
+  const wrong = layout.replace("            same", "        same");
+  const { errors } = check(t, "Layout", wrong);
+  assert.match(errors[0].message, /Indent.*exact/);
+  assert.equal(errors[0].line, wrong.split("\n").indexOf("        exact") + 1);
+});
+
+test("an indented argument leaves a following hole visible", t => {
+  const source = layout.replace("            same", "            same\n        ?after");
+  const { errors } = check(t, "Layout", source);
+  assert.match(errors[0].message, /unreachable/);
+  assert.equal(errors[0].line, source.split("\n").indexOf("        ?after") + 1);
+});

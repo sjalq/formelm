@@ -192,7 +192,7 @@ runInCtx env ctx goalTy tactics =
                                 Result.map3
                                     (\exprTy normExpr normGoal ->
                                         Pi QMany newVar exprTy
-                                            (abstractTerm (Elab.shiftCore 0 1 normExpr) 0 (Elab.shiftCore 0 1 normGoal))
+                                            (abstractOver normExpr normGoal)
                                     )
                                     (Elab.inferCoreInElabCtx env ctx cExpr)
                                     (normalizeTerm env ctx cExpr)
@@ -534,7 +534,7 @@ runSimp env ctx goalTy entries rest =
                 apply matchedFields fuel seen goal step =
                     let
                         cost =
-                            1 + List.length (collectSubterms step.newGoal)
+                            1 + List.length (collectSubterms CurrentScope step.newGoal)
                     in
                     if cost > fuel then
                         Err (reductionError ctx OutOfFuel)
@@ -575,11 +575,16 @@ transport env ctx goal step proof =
         }
 
 
+abstractOver : Term -> Term -> Term
+abstractOver expression goal =
+    abstractTerm (Elab.shiftCore 0 1 expression) 0 (Elab.shiftCore 0 1 goal)
+
+
 replaceIn : Term -> Term -> Term -> Maybe Term
 replaceIn goal from to =
     let
         template =
-            abstractTerm (Elab.shiftCore 0 1 from) 0 (Elab.shiftCore 0 1 goal)
+            abstractOver from goal
     in
     if K.occursVar 0 template then
         Just (Elab.substCore0 to template)
@@ -645,7 +650,7 @@ instantiateEqLemmaForGoal env ctx goal proof ty =
                 instantiate carrier left right []
 
             else
-                find carrier left right (collectSubterms goal)
+                find carrier left right (collectSubterms CurrentScope goal)
 
 
 peelCorePis : Term -> ( List ( Quantity, String, Term ), Term )
@@ -662,17 +667,64 @@ peelCorePis ty =
     go ty []
 
 
-collectSubterms : Term -> List Term
-collectSubterms term =
+type Scope
+    = CurrentScope
+    | AllScopes
+
+
+{-| Matching a lemma uses the current de Bruijn scope. Finding global
+definitions for selective unfolding is independent of local binders.
+-}
+collectSubterms : Scope -> Term -> List Term
+collectSubterms scope term =
+    let
+        descend fields =
+            term :: List.concatMap (collectSubterms scope) fields
+
+        binder fields =
+            case scope of
+                AllScopes ->
+                    descend fields
+
+                CurrentScope ->
+                    [ term ]
+    in
     case term of
+        Var _ ->
+            [ term ]
+
+        Global _ ->
+            [ term ]
+
+        Sort _ ->
+            [ term ]
+
         App f a ->
-            term :: collectSubterms f ++ collectSubterms a
+            descend [ f, a ]
 
         Rec r ->
-            term :: List.concatMap collectSubterms (r.major :: r.motive :: r.params ++ r.indices ++ r.minors)
+            descend (r.major :: r.motive :: r.params ++ r.indices ++ r.minors)
 
-        _ ->
-            [ term ]
+        Pi _ _ a b ->
+            binder [ a, b ]
+
+        Lam _ _ a b ->
+            binder [ a, b ]
+
+        Let _ ty value body ->
+            binder [ ty, value, body ]
+
+        QuotType a r ->
+            descend [ a, r ]
+
+        QuotMk a r value ->
+            descend [ a, r, value ]
+
+        QuotLift a r b f h value ->
+            descend [ a, r, b, f, h, value ]
+
+        QuotSound a r x y proof ->
+            descend [ a, r, x, y, proof ]
 
 
 inferArguments : Int -> Term -> Term -> Maybe (List Term)
@@ -1324,7 +1376,7 @@ runRewrite env ctx goal reversed syntax rest =
                         _ ->
                             Nothing
             in
-            collectSubterms term |> List.filterMap lookup |> Set.fromList
+            collectSubterms AllScopes term |> List.filterMap lookup |> Set.fromList
 
         exposeOnce proof ty (( _, lhs, rhs ) as eq) =
             let

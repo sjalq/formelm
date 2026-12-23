@@ -1,0 +1,456 @@
+module DepthProofs exposing (..)
+
+import ContextProofs exposing (..)
+import IndexProofs exposing (..)
+
+
+-- A proof of nonnegativity suitable for induction, even though the
+-- production indices themselves use binary arithmetic.
+
+
+type Depth : Int -> Prop
+    = Initial : Depth 0
+    | Deeper : (n : Int) -> Depth n -> Depth (n + 1)
+
+
+theorem nonnegative : Depth n -> (0 <= n) == True
+nonnegative depth =
+    by
+        induction depth
+        case Initial -> refl
+        case Deeper i _ ih -> exact (nextNonnegative i ih)
+
+
+theorem twiceDepth : Depth n -> Depth (Int.double n)
+twiceDepth depth =
+    by
+        induction depth
+        case Initial -> exact Initial
+        case Deeper i _ ih ->
+            rewrite plusOne i
+            rewrite doubleNext i
+            rewrite <- plusOne (Int.next (Int.double i))
+            rewrite <- plusOne (Int.double i)
+            exact (Deeper (Int.double i + 1) (Deeper (Int.double i) ih))
+
+
+theorem digitDepth : (n : Int.Digits) -> Depth (Int.Positive n)
+digitDepth n =
+    by
+        induction n
+        case Int.One -> exact (Deeper 0 Initial)
+        case Int.Even k ih -> exact (twiceDepth ih)
+        case Int.Odd k ih ->
+            let
+                deeper =
+                    Deeper (Int.Positive (Int.Even k)) (twiceDepth ih)
+
+                addOne : Int.Positive (Int.Even k) + 1 == Int.Positive (Int.Odd k)
+                addOne =
+                    by
+                        rewrite plusOne (Int.Positive (Int.Even k))
+                        refl
+            in
+            rewrite <- addOne
+            exact deeper
+
+
+theorem asDepth : (n : Int) -> (0 <= n) == True -> Depth n
+asDepth n =
+    by
+        cases n
+        case Int.ZeroInt -> intro _; exact Initial
+        case Int.Positive d -> intro _; exact (digitDepth d)
+        case Int.Negative d -> intro impossible; discriminate impossible
+
+
+theorem sumCommutes :
+    (x : Int.Digits)
+    -> (y : Int.Digits)
+    -> Int.sum x y == Int.sum y x
+sumCommutes x =
+    by
+        induction x
+        case Int.One ->
+            intro y
+            rewrite sumOne y
+            refl
+
+        case Int.Even n ih ->
+            intro y
+            cases y
+            case Int.One -> refl
+            case Int.Even m -> rewrite ih m; refl
+            case Int.Odd m -> rewrite ih m; refl
+
+        case Int.Odd n ih ->
+            intro y
+            cases y
+            case Int.One -> refl
+            case Int.Even m -> rewrite ih m; refl
+            case Int.Odd m -> rewrite ih m; refl
+
+
+theorem sumStep :
+    (x : Int.Digits)
+    -> (y : Int.Digits)
+    -> Int.sum (Int.increment x) y == Int.increment (Int.sum x y)
+sumStep x =
+    by
+        induction x
+        case Int.One ->
+            intro y
+            cases y
+            case Int.One -> refl
+            case Int.Even m -> refl
+            case Int.Odd m -> refl
+
+        case Int.Even n ih ->
+            intro y
+            cases y
+            case Int.One -> refl
+            case Int.Even m -> refl
+            case Int.Odd m -> refl
+
+        case Int.Odd n ih ->
+            intro y
+            cases y
+            case Int.One -> refl
+            case Int.Even m -> rewrite ih m; refl
+            case Int.Odd m -> rewrite ih m; refl
+
+
+theorem addZero : (n : Int) -> n + 0 == n
+addZero n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive d -> refl
+        case Int.Negative d -> refl
+
+
+theorem addCommutes :
+    (x : Int)
+    -> (y : Int)
+    -> (0 <= x) == True
+    -> (0 <= y) == True
+    -> x + y == y + x
+addCommutes x y =
+    by
+        cases x
+        case Int.ZeroInt -> intro _ _; rewrite addZero y; refl
+        case Int.Positive n ->
+            intro ok
+            cases y
+            case Int.ZeroInt -> intro _; refl
+            case Int.Positive m -> intro _; rewrite sumCommutes n m; refl
+            case Int.Negative m -> intro impossible; discriminate impossible
+
+        case Int.Negative n ->
+            intro impossible
+            discriminate impossible
+
+
+theorem addNonnegative :
+    (x : Int)
+    -> (y : Int)
+    -> (0 <= x) == True
+    -> (0 <= y) == True
+    -> (0 <= x + y) == True
+addNonnegative x y =
+    by
+        cases x
+        case Int.ZeroInt -> intro _ ok; exact ok
+        case Int.Positive n ->
+            intro ok
+            cases y
+            case Int.ZeroInt -> intro _; refl
+            case Int.Positive m -> intro _; refl
+            case Int.Negative m -> intro impossible; discriminate impossible
+
+        case Int.Negative n ->
+            intro impossible
+            discriminate impossible
+
+
+theorem addLeft :
+    (x : Int)
+    -> (y : Int)
+    -> (0 <= x) == True
+    -> (0 <= y) == True
+    -> (x + 1) + y == (x + y) + 1
+addLeft x y =
+    by
+        rewrite plusOne x
+        rewrite plusOne (x + y)
+        cases x
+        case Int.ZeroInt ->
+            intro ok
+            cases y
+            case Int.ZeroInt -> intro _; refl
+            case Int.Positive m -> intro _; refl
+            case Int.Negative m -> intro impossible; discriminate impossible
+
+        case Int.Positive n ->
+            intro ok
+            cases y
+            case Int.ZeroInt -> intro _; refl
+            case Int.Positive m -> intro _; rewrite sumStep n m; refl
+            case Int.Negative m -> intro impossible; discriminate impossible
+
+        case Int.Negative n ->
+            intro impossible
+            discriminate impossible
+
+
+theorem addRight :
+    (x : Int)
+    -> (y : Int)
+    -> (0 <= x) == True
+    -> (0 <= y) == True
+    -> x + (y + 1) == (x + y) + 1
+addRight x y ok valid =
+    by
+        rewrite addCommutes x (y + 1) ok (nextNonnegative y valid)
+        rewrite addLeft y x valid ok
+        rewrite addCommutes y x valid ok
+        refl
+
+
+theorem subtractRight :
+    (x : Int)
+    -> (n : Int)
+    -> (0 <= n) == True
+    -> x - (n + 1) == (x - n) - 1
+subtractRight x n =
+    by
+        rewrite plusOne n
+        cases n
+        case Int.ZeroInt ->
+            intro ok
+            rewrite subtractZero x
+            refl
+
+        case Int.Negative d ->
+            intro impossible
+            discriminate impossible
+
+        case Int.Positive d ->
+            intro ok
+            rewrite minusOne (x - Int.Positive d)
+            cases x
+            case Int.ZeroInt -> refl
+            case Int.Positive k ->
+                rewrite differenceSwap k (Int.increment d)
+                rewrite differenceStep d k
+                rewrite differenceSwap d k
+                refl
+
+            case Int.Negative k ->
+                rewrite sumCommutes k (Int.increment d)
+                rewrite sumStep d k
+                rewrite sumCommutes d k
+                refl
+
+
+theorem subtractBoth :
+    Depth a
+    -> (x : Int)
+    -> (b : Int)
+    -> (0 <= b) == True
+    -> (x - b) - a == x - (b + a)
+subtractBoth depth =
+    by
+        induction depth
+        case Initial ->
+            intro x b ok
+            rewrite addZero b
+            exact (subtractZero (x - b))
+
+        case Deeper i lower ih ->
+            intro x b ok
+            let
+                good =
+                    nonnegative lower
+            in
+            rewrite subtractRight (x - b) i good
+            rewrite ih x b ok
+            rewrite addRight b i ok good
+            rewrite subtractRight x (b + i) (addNonnegative b i ok good)
+            refl
+
+
+theorem additionBound :
+    (a : Int)
+    -> (b : Int)
+    -> (x : Int)
+    -> (0 <= a) == True
+    -> (0 <= b) == True
+    -> (a <= x - b) == (a + b <= x)
+additionBound a b x ok valid =
+    by
+        rewrite complement a (x - b)
+        rewrite complement (a + b) x
+        rewrite subtractBoth (asDepth a ok) x b valid
+        rewrite addCommutes b a valid ok
+        refl
+
+
+theorem lessSum :
+    Depth k
+    -> (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (0 <= b) == True
+    -> (a + k < b + k) == (a < b)
+lessSum depth =
+    by
+        induction depth
+        case Initial ->
+            intro a b l r
+            rewrite addZero a
+            rewrite addZero b
+            refl
+
+        case Deeper n prior ih ->
+            intro a b l r
+            let
+                ok =
+                    nonnegative prior
+
+                left =
+                    addNonnegative a n l ok
+
+                right =
+                    addNonnegative b n r ok
+            in
+            rewrite addRight a n l ok
+            rewrite addRight b n r ok
+            rewrite lessBoth (a + n) (b + n) left right
+            exact (ih a b l r)
+
+
+theorem lessGrow :
+    Depth k
+    -> (i : Int)
+    -> (d : Int)
+    -> (0 <= d) == True
+    -> (i < d) == True
+    -> (i < d + k) == True
+lessGrow depth =
+    by
+        induction depth
+        case Initial ->
+            intro i d ok below
+            rewrite addZero d
+            exact below
+
+        case Deeper n prior ih ->
+            intro i d ok below
+            let
+                valid =
+                    nonnegative prior
+            in
+            rewrite addRight d n ok valid
+            exact (lessAfter i (d + n) (addNonnegative d n ok valid) (ih i d ok below))
+
+
+theorem lowerBound :
+    (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (a <= b) == True
+    -> (0 <= b) == True
+lowerBound a b =
+    by
+        cases a
+        case Int.ZeroInt ->
+            intro ok below
+            exact below
+
+        case Int.Negative d ->
+            intro impossible
+            discriminate impossible
+
+        case Int.Positive d ->
+            intro ok
+            cases b
+            case Int.ZeroInt -> intro _; refl
+            case Int.Positive k -> intro _; refl
+            case Int.Negative k -> intro impossible; discriminate impossible
+
+
+theorem transitive :
+    Depth a
+    -> (b : Int)
+    -> (c : Int)
+    -> (a <= b) == True
+    -> (b <= c) == True
+    -> (a <= c) == True
+transitive depth =
+    by
+        induction depth
+        case Initial ->
+            intro b c
+            exact (lowerBound b c)
+
+        case Deeper n prior ih ->
+            intro b c
+            let
+                ok =
+                    nonnegative prior
+            in
+            rewrite <- additionBound n 1 b ok (Refl Bool True)
+            rewrite <- additionBound n 1 c ok (Refl Bool True)
+            intro left right
+            let
+                positive =
+                    lowerBound n (b - 1) ok left
+            in
+            apply ih (b - 1) (c - 1) left
+            rewrite additionBound (b - 1) 1 c positive (Refl Bool True)
+            rewrite addAfterSubtract b
+            exact right
+
+
+theorem stepLess :
+    (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (a + 1 <= b) == (a < b)
+stepLess a b ok =
+    by
+        rewrite complement (a + 1) b
+        rewrite stepAbove a b ok
+        rewrite complement b a
+        generalize (a < b) as nearer
+        intro nearer
+        cases nearer
+        case True -> refl
+        case False -> refl
+
+
+theorem lessTransitive :
+    Depth a
+    -> (b : Int)
+    -> (c : Int)
+    -> (a < b) == True
+    -> (b <= c) == True
+    -> (a < c) == True
+lessTransitive depth b c =
+    by
+        rewrite <- stepLess a b (nonnegative depth)
+        rewrite <- stepLess a c (nonnegative depth)
+        exact (transitive (Deeper a depth) b c)
+
+
+theorem relax :
+    (i : Int)
+    -> (d : Int)
+    -> (i < d) == True
+    -> (i <= d) == True
+relax i d below =
+    by
+        rewrite complement i d
+        rewrite asymmetric i d below
+        refl

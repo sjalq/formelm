@@ -1,0 +1,311 @@
+module CapacityProofs exposing (..)
+
+import BindingProofs as Binding
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ScopeProofs exposing (..)
+
+
+theorem translate :
+    Depth n
+    -> Depth a
+    -> Depth b
+    -> (n + a <= n + b) == (a <= b)
+translate amount left right =
+    by
+        let
+            count =
+                nonnegative amount
+
+            ok =
+                nonnegative left
+
+            valid =
+                nonnegative right
+        in
+        rewrite complement (n + a) (n + b)
+        rewrite addCommutes n a count ok
+        rewrite addCommutes n b count valid
+        rewrite lessSum amount b a valid ok
+        rewrite complement a b
+        refl
+
+
+theorem roomAfter :
+    Depth a
+    -> Depth b
+    -> (capacity : Int)
+    -> (a <= b) == True
+    -> (b <= capacity) == True
+    -> (capacity - b <= capacity - a) == True
+roomAfter left right capacity order large =
+    by
+        let
+            ok =
+                nonnegative left
+
+            valid =
+                nonnegative right
+
+            space : (0 <= capacity - b) == True
+            space =
+                by
+                    rewrite additionBound 0 b capacity (Refl Bool True) valid
+                    exact large
+
+            depth =
+                asDepth (capacity - b) space
+
+            smaller : ((capacity - b) + a <= (capacity - b) + b) == True
+            smaller =
+                by
+                    rewrite translate depth left right
+                    exact order
+
+            enough : ((capacity - b) + b <= capacity) == True
+            enough =
+                by
+                    rewrite <- additionBound (capacity - b) b capacity space valid
+                    rewrite differenceSelf (capacity - b) space
+                    refl
+
+            lower =
+                addNonnegative (capacity - b) a space ok
+        in
+        rewrite additionBound (capacity - b) a capacity space ok
+        exact
+            transitive (asDepth ((capacity - b) + a) lower) ((capacity - b) + b) capacity smaller enough
+
+
+theorem indexRoom :
+    (i : Int)
+    -> (d : Int)
+    -> (cap : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= cap) == True
+    -> (cap <= 9007199254740991) == True
+    -> (i <= 9007199254740991 - 1) == True
+indexRoom i d cap ok below fits room =
+    by
+        let
+            safe =
+                lessTransitive (asDepth i ok) d cap below fits
+        in
+        rewrite additionBound i 1 9007199254740991 ok (Refl Bool True)
+        rewrite stepLess i 9007199254740991 ok
+        exact (lessTransitive (asDepth i ok) cap 9007199254740991 safe room)
+
+
+theorem relaxScope :
+    Scoped limit d term
+    -> Depth d
+    -> (bound : Int)
+    -> (limit <= bound) == True
+    -> Scoped bound d term
+relaxScope scope =
+    by
+        induction scope
+        case Index cap n i valid below fits ->
+            intro depth bound larger
+            exact (Index bound n i valid below (transitive depth cap bound fits larger))
+
+        case Named cap n name ->
+            intro depth bound larger
+            exact Named name
+
+        case Universe cap n level ->
+            intro depth bound larger
+            exact Universe level
+
+        case Product cap n a b q name fits _ _ domain body ->
+            intro depth bound larger
+            exact
+                Product q name (lessTransitive depth cap bound fits larger)
+                    (domain depth bound larger)
+                    (body (Deeper n depth) bound larger)
+
+        case Lambda cap n a b q name fits _ _ domain body ->
+            intro depth bound larger
+            exact
+                Lambda q name (lessTransitive depth cap bound fits larger)
+                    (domain depth bound larger)
+                    (body (Deeper n depth) bound larger)
+
+        case Apply cap n f a _ _ fn arg ->
+            intro depth bound larger
+            exact Apply (fn depth bound larger) (arg depth bound larger)
+
+        case Bind cap n a v b name fits _ _ _ ty value body ->
+            intro depth bound larger
+            exact
+                Bind name (lessTransitive depth cap bound fits larger)
+                    (ty depth bound larger)
+                    (value depth bound larger)
+                    (body (Deeper n depth) bound larger)
+
+        case Recurse cap n ps m ms is t name level _ _ _ _ _ params motive minors indices major ->
+            intro depth bound larger
+            exact
+                Recurse name level
+                    (params depth bound larger)
+                    (motive depth bound larger)
+                    (minors depth bound larger)
+                    (indices depth bound larger)
+                    (major depth bound larger)
+
+        case Quotient cap n a r _ _ ty rel ->
+            intro depth bound larger
+            exact Quotient (ty depth bound larger) (rel depth bound larger)
+
+        case Project cap n a r v _ _ _ ty rel value ->
+            intro depth bound larger
+            exact
+                Project
+                    (ty depth bound larger)
+                    (rel depth bound larger)
+                    (value depth bound larger)
+
+        case Lift cap n a r b f h v _ _ _ _ _ _ ty rel out fn respects value ->
+            intro depth bound larger
+            exact
+                Lift
+                    (ty depth bound larger)
+                    (rel depth bound larger)
+                    (out depth bound larger)
+                    (fn depth bound larger)
+                    (respects depth bound larger)
+                    (value depth bound larger)
+
+        case Sound cap n a r x y p _ _ _ _ _ ty rel left right proof ->
+            intro depth bound larger
+            exact
+                Sound
+                    (ty depth bound larger)
+                    (rel depth bound larger)
+                    (left depth bound larger)
+                    (right depth bound larger)
+                    (proof depth bound larger)
+
+
+theorem relaxScopeList :
+    (limit : Int) -> (d : Int) -> (terms : List Term)
+    -> ScopedList limit d terms
+    -> Depth d
+    -> (bound : Int)
+    -> (limit <= bound) == True
+    -> ScopedList bound d terms
+relaxScopeList limit d terms scope =
+    by
+        induction scope
+        case EmptyList cap n ->
+            intro depth bound larger
+            exact EmptyList
+
+        case Prepend cap n t ts _ _ first rest ->
+            intro depth bound larger
+            exact Prepend (first depth bound larger) (rest depth bound larger)
+
+
+theorem withRoom :
+    Scoped limit d term
+    -> (limit <= 9007199254740991) == True
+    -> Binding.CanWeaken term
+withRoom scope =
+    by
+        induction scope
+        case Index cap n i valid below fits ->
+            intro room
+            exact (Binding.Index i valid (indexRoom i n cap valid below fits room))
+
+        case Named cap n name ->
+            intro room
+            exact Binding.Named name
+
+        case Universe cap n level ->
+            intro room
+            exact Binding.Universe level
+
+        case Product cap n a b q name fits _ _ domain body ->
+            intro room
+            exact Binding.Product q name a b (domain room) (body room)
+
+        case Lambda cap n a b q name fits _ _ domain body ->
+            intro room
+            exact Binding.Lambda q name a b (domain room) (body room)
+
+        case Apply cap n f a _ _ fn arg ->
+            intro room
+            exact Binding.Apply f a (fn room) (arg room)
+
+        case Bind cap n a v b name fits _ _ _ ty value body ->
+            intro room
+            exact Binding.Bind name a v b (ty room) (value room) (body room)
+
+        case Recurse cap n ps m ms is t name level _ _ _ _ _ params motive minors indices major ->
+            intro room
+            exact
+                Binding.Recurse name level ps m ms is t
+                    (params room)
+                    (motive room)
+                    (minors room)
+                    (indices room)
+                    (major room)
+
+        case Quotient cap n a r _ _ ty rel ->
+            intro room
+            exact Binding.Quotient a r (ty room) (rel room)
+
+        case Project cap n a r v _ _ _ ty rel value ->
+            intro room
+            exact Binding.Project a r v (ty room) (rel room) (value room)
+
+        case Lift cap n a r b f h v _ _ _ _ _ _ ty rel out fn respects value ->
+            intro room
+            exact
+                Binding.Lift a r b f h v
+                    (ty room)
+                    (rel room)
+                    (out room)
+                    (fn room)
+                    (respects room)
+                    (value room)
+
+        case Sound cap n a r x y p _ _ _ _ _ ty rel left right proof ->
+            intro room
+            exact
+                Binding.Sound a r x y p
+                    (ty room)
+                    (rel room)
+                    (left room)
+                    (right room)
+                    (proof room)
+
+
+theorem withRoomList :
+    (limit : Int) -> (d : Int) -> (terms : List Term)
+    -> ScopedList limit d terms
+    -> (limit <= 9007199254740991) == True
+    -> Binding.CanWeakenList terms
+withRoomList limit d terms scope =
+    by
+        induction scope
+        case EmptyList cap n ->
+            intro room
+            exact Binding.EmptyList
+
+        case Prepend cap n t ts _ _ first rest ->
+            intro room
+            exact Binding.Prepend t ts (first room) (rest room)
+
+
+theorem cancelScoped :
+    Scoped limit d term
+    -> (limit <= 9007199254740991) == True
+    -> (k : Int)
+    -> (x : Term)
+    -> substitute k [ x ] (shiftAbove k 1 term) == term
+cancelScoped scope fits k x =
+    Binding.cancel term (withRoom scope fits) k x

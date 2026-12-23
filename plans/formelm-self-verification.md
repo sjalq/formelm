@@ -984,6 +984,46 @@ The build independently replayed all 425 claims across 15 suites without
 assumptions. Queue and Multiverse and all 136 Elm and 347 CLI tests passed.
 The final two JavaScript bootstrap stages matched byte for byte.
 
+### Weakening and substitution preserve scope
+
+[ScopeProofs](../compiler/proofs/ScopeProofs.felm) defines `Scoped limit d term`
+independently of the traversal. An index must be between zero and `d - 1`
+with `d <= limit`. A binder requires space for another entry. The joint
+proof for `mapVariables` and its list traversal uses a relation between
+input depth, output depth and cutoff. A client supplies proofs that each
+variable maps into scope and that entering a binder preserves the relation.
+This covers all twelve term constructors, including every list of a
+recursor and all quotient syntax. No quotient principle enters the proof.
+
+Write `M` for 9007199254740991. [DepthProofs](../compiler/proofs/DepthProofs.felm)
+relates natural depths to the binary integer model. [CapacityProofs](../compiler/proofs/CapacityProofs.felm)
+lifts scope to a larger limit and derives the cancellation premise for
+any term scoped within `M`. The two clients of the traversal prove these laws.
+
+* [Weakening](../compiler/proofs/WeakeningProofs.felm) by a nonnegative
+  amount takes a term scoped at depth `d` with limit `M - amount` to
+  depth `d + amount`. This holds for any cutoff.
+* [Substitution](../compiler/proofs/SubstitutionProofs.felm) removes the
+  variable under `cutoff` local binders. For nonnegative `base`, `budget`
+  and `cutoff` with `base + budget + 1 <= M`, scope the replacement at
+  `base` with limit `M - budget` and the body at `base + cutoff + 1` with
+  limit `base + budget + 1`. The result is scoped at `base + cutoff`.
+  `betaScope` specializes this to substitution at index zero.
+
+The statements concern the kernel's actual `shiftAbove` and `substitute`.
+Well-scoped output alone cannot rule out pointing to the wrong entry.
+Typed substitution and agreement of the closure environments remain open.
+
+The proof scripts can indent arguments below an existing tactic. Rewriting
+can now find definitions beneath a binder without matching a local variable
+outside its scope. A focused test checks all three substitution branches
+at 2200 steps. Changes to binder depth, recursor indices, quotient fields,
+the cutoff comparison, index movement or the lift of the replacement break
+the relevant proofs. The 20 suites account for 480 independently replayed
+theorems and no declared assumptions. All 136 Elm and 357 CLI tests passed.
+Queue and Multiverse checked and the last two JavaScript bootstrap stages
+matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

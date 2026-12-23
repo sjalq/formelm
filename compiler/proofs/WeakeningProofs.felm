@@ -1,0 +1,237 @@
+module WeakeningProofs exposing (..)
+
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ScopeProofs exposing (..)
+
+
+-- Inserting some binders leaves every local reference alone and moves
+-- each older variable up by the number of new binders.
+
+
+type Insertion : Int -> Int -> Int -> Int -> Int -> Prop
+    = Insert :
+        (limit : Int)
+        -> (amount : Int)
+        -> (d : Int)
+        -> (k : Int)
+        -> Depth d
+        -> Depth amount
+        -> (0 room : (limit <= 9007199254740991 - amount) == True)
+        -> Insertion limit amount d (d + amount) k
+
+
+raise : Int -> Int -> Int -> Term
+raise amount k i =
+    Var
+        (if k <= i then
+            addIndex i amount
+
+         else
+            i
+        )
+
+
+theorem action :
+    (n : Int.Digits)
+    -> (k : Int)
+    -> (term : Term)
+    -> shiftAbove k (Int.Positive n) term == mapVariables (raise (Int.Positive n)) k term
+action n k term =
+    by refl
+
+
+theorem increment :
+    Depth i
+    -> Depth amount
+    -> (i <= 9007199254740991 - amount) == True
+    -> addIndex i amount == i + amount
+increment valid extra room =
+    by
+        rewrite nonnegative extra
+        rewrite room
+        refl
+
+
+theorem hasRoom :
+    Insertion limit amount d outDepth k
+    -> (d <= limit) == True
+    -> (outDepth <= 9007199254740991) == True
+hasRoom insertion =
+    by
+        cases insertion
+        case Insert cap extra n cut depth count room ->
+            intro fits
+            rewrite <- additionBound n extra 9007199254740991 (nonnegative depth) (nonnegative count)
+            exact (transitive depth cap (9007199254740991 - extra) fits room)
+
+
+theorem spaceUnder :
+    Insertion limit amount d outDepth k
+    -> (d < limit) == True
+    -> (outDepth < 9007199254740991) == True
+spaceUnder insertion =
+    by
+        cases insertion
+        case Insert cap extra n cut depth count room ->
+            intro fits
+            let
+                ok =
+                    nonnegative depth
+
+                valid =
+                    nonnegative count
+
+                stillFits =
+                    lessTransitive depth cap (9007199254740991 - extra) fits room
+            in
+            rewrite <- stepLess (n + extra) 9007199254740991 (addNonnegative n extra ok valid)
+            rewrite <- addLeft n extra ok valid
+            rewrite <- additionBound (n + 1) extra 9007199254740991 (nextNonnegative n ok) valid
+            rewrite stepLess n (9007199254740991 - extra) ok
+            exact stillFits
+
+
+theorem insertDeeper :
+    Insertion limit amount d outDepth k
+    -> (d < limit) == True
+    -> Insertion limit amount (d + 1) (outDepth + 1) (depthUnder k)
+insertDeeper insertion =
+    by
+        cases insertion
+        case Insert cap extra n cut depth count room ->
+            intro _
+            rewrite <- addLeft n extra (nonnegative depth) (nonnegative count)
+            exact (Insert cap extra (n + 1) (depthUnder cut) (Deeper n depth) count room)
+
+
+theorem placeIndex :
+    Insertion limit amount d outDepth k
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= limit) == True
+    -> Scoped 9007199254740991 outDepth (raise amount k i)
+placeIndex insertion i ok =
+    by
+        cases insertion
+        case Insert cap extra n cut depth count room ->
+            intro below fits
+            let
+                valid =
+                    nonnegative depth
+
+                natural =
+                    nonnegative count
+
+                safe =
+                    hasRoom (Insert cap extra n cut depth count room) fits
+
+                small =
+                    lessTransitive (asDepth i ok) cap (9007199254740991 - extra)
+                        (lessTransitive (asDepth i ok) n cap below fits) room
+
+                retain =
+                    lessGrow count i n valid below
+
+                within : (i + extra < n + extra) == True
+                within =
+                    by
+                        rewrite lessSum count i n ok valid
+                        exact below
+
+                choose :
+                    (move : Bool)
+                    -> (cut <= i) == move
+                    -> Scoped 9007199254740991 (n + extra) (raise extra cut i)
+                choose =
+                    by
+                        intro move
+                        cases move
+                        case False ->
+                            intro keep
+                            rewrite keep
+                            exact (Index 9007199254740991 (n + extra) i ok retain safe)
+
+                        case True ->
+                            intro shift
+                            rewrite shift
+                            rewrite increment (asDepth i ok) count (relax i (9007199254740991 - extra) small)
+                            exact
+                                Index 9007199254740991 (n + extra) (i + extra)
+                                    (addNonnegative i extra ok natural)
+                                    within
+                                    safe
+            in
+            exact (choose (cut <= i) (Refl Bool (cut <= i)))
+
+
+theorem raising :
+    (limit : Int)
+    -> (amount : Int)
+    -> (d : Int)
+    -> (k : Int)
+    -> Depth d
+    -> Depth amount
+    -> (limit <= 9007199254740991 - amount) == True
+    -> Frame limit (raise amount) d (d + amount) k
+raising limit amount d k depth count room =
+    by
+        exact
+            Relate limit (raise amount) d (d + amount) k
+                (Insertion limit amount)
+                (Insert limit amount d k depth count room)
+                (placeIndex limit amount)
+                (spaceUnder limit amount)
+                (insertDeeper limit amount)
+
+
+theorem atMostSelf : (n : Int) -> (n <= n) == True
+atMostSelf n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive x ->
+            rewrite differenceSelf (Int.Positive x) (Refl Bool True)
+            refl
+
+        case Int.Negative x ->
+            rewrite differenceSelf (Int.Positive x) (Refl Bool True)
+            refl
+
+
+theorem weaken :
+    (amount : Int)
+    -> (cutoff : Int)
+    -> Depth d
+    -> Depth amount
+    -> Scoped (9007199254740991 - amount) d term
+    -> Scoped 9007199254740991 (d + amount) (shiftAbove cutoff amount term)
+weaken amount cutoff depth =
+    by
+        cases amount
+        case Int.ZeroInt ->
+            intro count scope
+            rewrite addZero d
+            exact scope
+
+        case Int.Negative n ->
+            intro impossible
+            let
+                invalid =
+                    nonnegative impossible
+            in
+            discriminate invalid
+
+        case Int.Positive n ->
+            intro count scope
+            let
+                room =
+                    atMostSelf (9007199254740991 - Int.Positive n)
+            in
+            rewrite action n cutoff term
+            exact
+                mapScope scope (raise (Int.Positive n)) (d + Int.Positive n) cutoff
+                    (raising (9007199254740991 - Int.Positive n) (Int.Positive n) d cutoff depth count room)

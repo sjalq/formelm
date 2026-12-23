@@ -2124,9 +2124,39 @@ parseTacticsAtIndent baseIndent lines acc =
                             parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TSplit arms) :: acc)
                         )
 
+            else if List.member trimmed [ "exact", "apply", "rewrite", "rewrite <-", "cong" ] then
+                case indentedArgument ind rest [] of
+                    ( ( row, first ) :: more, after ) ->
+                        let
+                            expression =
+                                String.join "\n" (first :: List.map Tuple.second more)
+                        in
+                        parseSingleTactic row (trimmed ++ " " ++ expression)
+                            |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent after (TAt row tac :: acc))
+
+                    ( [], _ ) ->
+                        Err { line = lineNum, message = "Indent the expression below '" ++ trimmed ++ "'." }
+
             else
                 parseSingleTactic lineNum trimmed
                     |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent rest (TAt lineNum tac :: acc))
+
+
+{-| Only a tactic waiting for an argument starts a continuation. A complete
+tactic cannot swallow the next step, case arm or hole.
+-}
+indentedArgument : Int -> List ( Int, String ) -> List ( Int, String ) -> ( List ( Int, String ), List ( Int, String ) )
+indentedArgument indent pending reversed =
+    case pending of
+        (( _, raw ) as current) :: rest ->
+            if leadingSpaces raw > indent then
+                indentedArgument indent rest (current :: reversed)
+
+            else
+                ( List.reverse reversed, pending )
+
+        [] ->
+            ( List.reverse reversed, [] )
 
 
 {-| Local proof equations share the top-level grammar. Preserve blank
