@@ -4288,7 +4288,10 @@ shiftAbove cutoff delta term =
     else
         case term of
             Var i ->
-                if i >= cutoff then
+                if i >= 0 && cutoff >= 0 && delta >= 0 && i <= 64 && cutoff <= 64 && delta <= 64 then
+                    Var (fromRuleNat (Rules.shiftIdx (toRuleNat cutoff) (toRuleNat delta) (toRuleNat i)))
+
+                else if i >= cutoff then
                     Var (i + delta)
 
                 else

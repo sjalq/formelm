@@ -1,11 +1,24 @@
 module ScopedTermGadtProofs exposing (..)
 
-{-| Heavy-duty Indexed GADT Self-Verification of Well-Scoped de Bruijn Terms:
-  - `Fin : Nat -> Type` (bounded de Bruijn indices; `Fin Zero` is uninhabited!)
-  - `ScopedTerm : Nat -> Type` (intrinsically well-scoped lambda calculus AST)
-  - `Vec a : Nat -> Type` (length-indexed context vectors)
-  - Certified `omega` proofs of de Bruijn depth/rank invariants (0 axioms)
+{-| Heavy-Duty Indexed GADT & De Bruijn Context Self-Verification:
+  - Indexed GADTs: `Fin : Nat -> Type`, `ScopedTerm : Nat -> Type`, `Vec a : Nat -> Type`
+  - Live production `FormElm.CoreRules` de Bruijn `shiftIdx`, `ctxDepth`, `ctxExtend`, `ctxLookup`
+  - Certified `omega` + `simp [addNatZeroRight]` proofs of scope/depth invariants (0 axioms)
 -}
+
+import FormElm.CoreRules
+    exposing
+        ( Nat(..)
+        , ctxDepth
+        , ctxExtend
+        , ctxLookup
+        , natAdd
+        , natLeq
+        , shiftIdx
+        )
+
+
+-- 1. Intrinsically Well-Scoped Indexed GADTs
 
 
 type Fin : Nat -> Type
@@ -22,6 +35,56 @@ type ScopedTerm : Nat -> Type
 type Vec a : Nat -> Type
     = VNil : Vec a Zero
     | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
+
+
+-- 2. Live Production De Bruijn Shifting & Context Laws (`FormElm.CoreRules`)
+
+
+theorem natAddZeroRightLocal : (n : Nat) -> natAdd n Zero == n =
+    by
+        intro n
+        induction n
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem shiftZeroIsIdentity : (c : Nat) -> (i : Nat) -> shiftIdx c Zero i == i =
+    by
+        intro c i
+        generalize (natLeq c i) as b
+        intro b
+        cases b
+        case False -> refl
+        case True -> exact (natAddZeroRightLocal i)
+
+
+theorem ctxExtendIncreasesDepth : (0 a : Type) -> (x : a) -> (xs : List a) -> ctxDepth (ctxExtend x xs) == Succ (ctxDepth xs) =
+    by
+        intro a x xs
+        refl
+
+
+theorem ctxLookupZeroExtend : (0 a : Type) -> (x : a) -> (xs : List a) -> ctxLookup Zero (ctxExtend x xs) == Just x =
+    by
+        intro a x xs
+        refl
+
+
+theorem ctxLookupSuccExtend : (0 a : Type) -> (k : Nat) -> (x : a) -> (xs : List a) -> ctxLookup (Succ k) (ctxExtend x xs) == ctxLookup k xs =
+    by
+        intro a k x xs
+        refl
+
+
+theorem ctxLookupEmptyNone : (0 a : Type) -> (k : Nat) -> ctxLookup k (Nil a) == Nothing =
+    by
+        intro a k
+        refl
+
+
+-- 3. Scope Depth Arithmetic via Certified `omega` & `simp`
 
 
 theorem depthWeakeningMonotone : (d : Nat) -> (d <= Succ d) =

@@ -1,21 +1,78 @@
 module UniverseProofs exposing (..)
 
-{-| Self-verification of FormElm's Universe Hierarchy (`FormElm.CoreRules`).
+{-| Deep Self-Verification of FormElm's Universe Hierarchy (`FormElm.CoreRules`).
 
-All theorems below are checked directly against the production Elm functions
-in `compiler/src/FormElm/CoreRules.elm` with 0 axioms.
+Proves reflexivity, idempotence, commutativity, impredicative `Prop`, and
+strict-successor laws directly on the live functions executed by `FormElm.Kernel`
+with 0 axioms.
 -}
 
 import FormElm.CoreRules
     exposing
         ( Nat(..)
         , ULevel(..)
+        , natAdd
         , natLeq
         , natMax
         , uImax
         , uLeq
         , uSucc
         )
+
+
+-- 1. Natural Number Order & Max Algebra (Inductive Proofs)
+
+
+theorem natAddZeroRight : (n : Nat) -> natAdd n Zero == n =
+    by
+        intro n
+        induction n
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem natMaxZeroLeft : (n : Nat) -> natMax Zero n == n =
+    by
+        intro n
+        refl
+
+
+theorem natMaxZeroRight : (n : Nat) -> natMax n Zero == n =
+    by
+        intro n
+        cases n
+        case Zero -> refl
+        case Succ k -> refl
+
+
+theorem natMaxIdempotent : (n : Nat) -> natMax n n == n =
+    by
+        intro n
+        induction n
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem natMaxComm : (a : Nat) -> (b : Nat) -> natMax a b == natMax b a =
+    by
+        intro a
+        induction a
+        case Zero ->
+            intro b
+            cases b
+            case Zero -> refl
+            case Succ _ -> refl
+        case Succ a1 ih ->
+            intro b
+            cases b
+            case Zero -> refl
+            case Succ b1 ->
+                cong Succ
+                exact (ih b1)
 
 
 theorem natLeqZeroLeft : (n : Nat) -> natLeq Zero n == True =
@@ -30,6 +87,41 @@ theorem natLeqRefl : (n : Nat) -> natLeq n n == True =
         induction n
         case Zero -> refl
         case Succ k ih -> exact ih
+
+
+theorem natLeqSuccRight : (a : Nat) -> (b : Nat) -> (natLeq a b == True) -> (natLeq a (Succ b) == True) =
+    by
+        intro a
+        induction a
+        case Zero ->
+            intro b _
+            refl
+        case Succ a1 ih ->
+            intro b
+            cases b
+            case Zero ->
+                intro h
+                discriminate h
+            case Succ b1 ->
+                intro h
+                exact (ih b1 h)
+
+
+theorem natLeqMaxRight : (a : Nat) -> (b : Nat) -> natLeq b (natMax a b) == True =
+    by
+        intro a
+        induction a
+        case Zero ->
+            intro b
+            exact (natLeqRefl b)
+        case Succ a1 ih ->
+            intro b
+            cases b
+            case Zero -> refl
+            case Succ b1 -> exact (ih b1)
+
+
+-- 2. Universe Hierarchy Laws (`ULevel`, `uImax`, `uSucc`, `uLeq`)
 
 
 theorem uLeqPropBottom : (l : ULevel) -> uLeq UProp l == True =
@@ -58,6 +150,27 @@ theorem uImaxPropLeft : (v : ULevel) -> uImax UProp v == v =
         cases v
         case UProp -> refl
         case UType n -> refl
+
+
+theorem uImaxIdempotent : (u : ULevel) -> uImax u u == u =
+    by
+        intro u
+        cases u
+        case UProp -> refl
+        case UType n ->
+            cong UType
+            exact (natMaxIdempotent n)
+
+
+theorem uImaxUpperRight : (u : ULevel) -> (v : ULevel) -> uLeq v (uImax u v) == True =
+    by
+        intro u v
+        cases v
+        case UProp -> refl
+        case UType vn ->
+            cases u
+            case UProp -> exact (natLeqRefl vn)
+            case UType un -> exact (natLeqMaxRight un vn)
 
 
 theorem uSuccNeverProp : (l : ULevel) -> (uSucc l == UProp) -> Empty =

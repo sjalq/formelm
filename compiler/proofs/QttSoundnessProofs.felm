@@ -1,10 +1,11 @@
 module QttSoundnessProofs exposing (..)
 
-{-| Self-verification of FormElm's QTT Relevance, Linearity, and
+{-| Deep Self-Verification of FormElm's QTT Relevance, Linearity, and
 Large-Elimination Soundness Guards (`FormElm.CoreRules`).
 
-All theorems below are checked directly against the production Elm functions
-in `compiler/src/FormElm/CoreRules.elm` with 0 axioms.
+Proves monoid/algebraic laws (commutativity, associativity, idempotence),
+erasure monotonicity, linear conservation, and large-elimination safety
+directly on the live production functions called by `FormElm.Kernel` (0 axioms).
 -}
 
 import FormElm.CoreRules
@@ -44,10 +45,20 @@ theorem propArgAlwaysErased : (m : CheckMode) -> (q : Qty) -> argCheckMode m q T
         decide
 
 
--- 2. QTT Linear (Q1) Usage Algebra
+theorem compModePreservesNonZeroArg : (m : CheckMode) -> argCheckMode m Q1 False == m =
+    by
+        decide
+
+
+-- 2. QTT Linear (Q1) Usage Algebra (Commutative Monoid + Branch Safety)
 
 
 theorem combineSeqComm : (a : UseStatus) -> (b : UseStatus) -> combineSeq a b == combineSeq b a =
+    by
+        decide
+
+
+theorem combineSeqAssoc : (a : UseStatus) -> (b : UseStatus) -> (c : UseStatus) -> combineSeq (combineSeq a b) c == combineSeq a (combineSeq b c) =
     by
         decide
 
@@ -57,9 +68,19 @@ theorem combineSeqUnusedLeft : (u : UseStatus) -> combineSeq Unused u == u =
         decide
 
 
+theorem combineSeqUnusedRight : (u : UseStatus) -> combineSeq u Unused == u =
+    by
+        decide
+
+
 theorem doubleUseAlwaysMany : combineSeq UsedOnce UsedOnce == UsedMany =
     by
         refl
+
+
+theorem usedManyAbsorbs : (u : UseStatus) -> combineSeq UsedMany u == UsedMany =
+    by
+        decide
 
 
 theorem dischargeRequiresExactlyOnce : (dischargeLin Unused == False) /\ ((dischargeLin UsedOnce == True) /\ (dischargeLin UsedMany == False)) =
@@ -72,11 +93,21 @@ theorem dischargeRequiresExactlyOnce : (dischargeLin Unused == False) /\ ((disch
             case Right -> refl
 
 
+theorem combineBranchComm : (a : UseStatus) -> (b : UseStatus) -> combineBranch a b == combineBranch b a =
+    by
+        decide
+
+
 theorem branchMismatchRejected : (combineBranch Unused UsedOnce == Nothing) /\ (combineBranch UsedOnce Unused == Nothing) =
     by
         split
         case Left -> refl
         case Right -> refl
+
+
+theorem branchUsedManyRejected : (u : UseStatus) -> combineBranch UsedMany u == Nothing =
+    by
+        decide
 
 
 theorem branchAgreePreserves : (combineBranch Unused Unused == Just Unused) /\ (combineBranch UsedOnce UsedOnce == Just UsedOnce) =
@@ -104,10 +135,13 @@ theorem nonSubsingletonPropForbidsLargeElim : allowLargeElimRule True False Fals
         refl
 
 
--- 4. Top-level QTT Linear Function Verified by Kernel's Own Linearity Checker
+-- 4. Top-level QTT Linear Functions Verified by Kernel's Own Linearity Checker
 
 
 def consumeLinearBool : (1 b : Bool) -> Bool = \(1 b : Bool) -> b
+
+
+def linearPipe : (1 x : Bool) -> (f : (1 y : Bool) -> Bool) -> Bool = \(1 x : Bool) (f : (1 y : Bool) -> Bool) -> f x
 
 
 theorem linearDefPreservesValue : (b : Bool) -> consumeLinearBool b == b =

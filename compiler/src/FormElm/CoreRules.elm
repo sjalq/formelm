@@ -1,6 +1,7 @@
 module FormElm.CoreRules exposing
     ( CheckMode(..)
     , Nat(..)
+    , Polarity(..)
     , Qty(..)
     , ULevel(..)
     , UseStatus(..)
@@ -9,9 +10,17 @@ module FormElm.CoreRules exposing
     , canUseVar
     , combineBranch
     , combineSeq
+    , composePolarity
+    , ctxDepth
+    , ctxExtend
+    , ctxLookup
     , dischargeLin
+    , flipPolarity
+    , isStrictlyPositive
+    , natAdd
     , natLeq
     , natMax
+    , shiftIdx
     , uImax
     , uLeq
     , uSucc
@@ -239,3 +248,112 @@ allowLargeElimRule indIsProp motiveIsProp isSubsingleton =
 
     else
         isSubsingleton
+
+
+
+-- ====== 4. DE BRUIJN SHIFTING & CONTEXT LOOKUP ======
+
+
+natAdd : Nat -> Nat -> Nat
+natAdd a b =
+    case a of
+        Zero ->
+            b
+
+        Succ a1 ->
+            Succ (natAdd a1 b)
+
+
+{-| Shifts a de Bruijn index `idx` by `delta` if `idx >= cutoff` (i.e. `natLeq cutoff idx`).
+-}
+shiftIdx : Nat -> Nat -> Nat -> Nat
+shiftIdx cutoff delta idx =
+    if natLeq cutoff idx then
+        natAdd idx delta
+
+    else
+        idx
+
+
+ctxDepth : List a -> Nat
+ctxDepth xs =
+    case xs of
+        [] ->
+            Zero
+
+        _ :: rest ->
+            Succ (ctxDepth rest)
+
+
+ctxExtend : a -> List a -> List a
+ctxExtend x xs =
+    x :: xs
+
+
+ctxLookup : Nat -> List a -> Maybe a
+ctxLookup idx xs =
+    case xs of
+        [] ->
+            Nothing
+
+        x :: rest ->
+            case idx of
+                Zero ->
+                    Just x
+
+                Succ k ->
+                    ctxLookup k rest
+
+
+
+-- ====== 5. STRICT POSITIVITY POLARITY ALGEBRA ======
+
+
+type Polarity
+    = StrictPos
+    | Pos
+    | Neg
+
+
+flipPolarity : Polarity -> Polarity
+flipPolarity p =
+    case p of
+        StrictPos ->
+            Neg
+
+        Pos ->
+            Neg
+
+        Neg ->
+            Pos
+
+
+composePolarity : Polarity -> Polarity -> Polarity
+composePolarity outer inner =
+    case outer of
+        StrictPos ->
+            inner
+
+        Pos ->
+            case inner of
+                StrictPos ->
+                    Pos
+
+                Pos ->
+                    Pos
+
+                Neg ->
+                    Neg
+
+        Neg ->
+            flipPolarity inner
+
+
+isStrictlyPositive : Polarity -> Bool
+isStrictlyPositive p =
+    case p of
+        StrictPos ->
+            True
+
+        _ ->
+            False

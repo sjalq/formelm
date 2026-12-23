@@ -11,10 +11,11 @@ All proofs, refinements, linear definitions, and indexed GADTs live in companion
 Verify a pure `.elm` module and its companion `.felm` proof suite:
 
 ```bash
-# Verify FormElm's own self-verified kernel rules (28 theorems, 3 indexed GADTs, 0 axioms)
+# Verify FormElm's own self-verified kernel rules (59 theorems, 3 indexed GADTs, 2 linear defs, 0 axioms)
 eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/UniverseProofs.felm
 eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/QttSoundnessProofs.felm
-eco verify compiler/proofs/ScopedTermGadtProofs.felm
+eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/ScopedTermGadtProofs.felm
+eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/PositivityProofs.felm
 
 # Verify the Multiverse 80/20 security & MITI showcase (19 theorems, 0 axioms)
 cd examples/formelm/multiverse-verified
@@ -54,7 +55,7 @@ eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm --report=json
 
 | Suite / Example | Files | Verified Claims |
 |---|---|---|
-| **FormElm Self-Verification** | `compiler/src/FormElm/CoreRules.elm`, `compiler/proofs/*.felm` | 28 theorems + 3 indexed GADTs (`Fin`, `ScopedTerm`, `Vec`) + linear `def` proving live kernel rules (`imax`, `uLeq`, `canUseVar`, `argCheckMode`, `combineSeq`, `combineBranch`, `dischargeLin`, `allowLargeElimRule`), 0 axioms |
+| **FormElm Self-Verification** | `compiler/src/FormElm/CoreRules.elm`, `compiler/proofs/*.felm` | 59 theorems + 3 indexed GADTs (`Fin`, `ScopedTerm`, `Vec`) + 2 linear `def`s proving live kernel rules (`imax`, `uLeq`, `natMax`, `canUseVar`, `argCheckMode`, `combineSeq`, `combineBranch`, `dischargeLin`, `allowLargeElimRule`, `shiftIdx`, `ctxLookup`, `composePolarity`), 0 axioms |
 | **Multiverse 80/20 Showcase** | `examples/formelm/multiverse-verified/` | 19 theorems proving delegation ceilings, fail-closed `ModelAccess` policy, staged-before-publish transaction MITI, B19 blocking-holes gate, and DAG rank acyclicity, 0 axioms |
 | **Verified FIFO Queue** | `examples/formelm/verified-queue-app/` | 9 theorems + `Vec` GADT + `refine peek0` call-site contract, 0 axioms |
 
