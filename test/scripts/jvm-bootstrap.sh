@@ -130,10 +130,21 @@ stage1() {
     report_time j1 "$BIN/timing-j1.txt"
 }
 
+# Check the exact jar (including its own main class) before replacing a
+# previously verified jar. Do not prepend development classpath overrides.
+publish_jar() {
+    local candidate="$1" output="$2"
+    node "$REPO/compiler/scripts/verify-formelm-self.js" --exec \
+        "$JAVA" "-Xmx$JVM_HEAP" -Xss16m -XX:-DontCompileHugeMethods \
+        -cp "$candidate:$RUNTIME_JAR" eco.program.Main
+    mv -f "$candidate" "$output"
+}
+
 jar1() {
     [ -s "$M1" ] || die "no $M1: run stage1 first"
     echo "jvm-bootstrap: J1b: eco-jvmc -> $JAR1"
-    lower "$M1" "$JAR1"
+    lower "$M1" "$JAR1.candidate.jar"
+    publish_jar "$JAR1.candidate.jar" "$JAR1"
 }
 
 smoke() {
@@ -163,14 +174,15 @@ jvm_self_compile() {
 }
 
 stage2() {
-    rm -f "$JAR2"
     jvm_self_compile j2 2 "$M2"
     echo "jvm-bootstrap: j2: eco-jvmc -> $JAR2"
-    lower "$M2" "$JAR2"
+    lower "$M2" "$JAR2.candidate.jar"
+    publish_jar "$JAR2.candidate.jar" "$JAR2"
 }
 
 stage2jar() {
-    jvm_self_compile j2jar 3 "$JAR3"
+    jvm_self_compile j2jar 3 "$JAR3.candidate.jar"
+    publish_jar "$JAR3.candidate.jar" "$JAR3"
 }
 
 verify() {

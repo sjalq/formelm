@@ -1,49 +1,97 @@
 #!/usr/bin/env node
 "use strict";
 
-/**
- * FormElm Self-Verification Build Gate.
- *
- * Runs the freshly built FormElm compiler (`compiler/bin/index.js verify`)
- * over all 4 of FormElm's own `.felm` proof suites against `CoreRules.elm`.
- * If any of the 59 compiler proofs fail, the build aborts with exit code 1.
- */
+// Each candidate must prove the reviewed statements against the current Elm
+// sources. The build publishes a candidate only after this process succeeds.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
-const fs = require("fs");
-const path = require("path");
-const { spawnSync } = require("child_process");
-
-const repoRoot = path.resolve(__dirname, "..", "..");
-const ecoBin = path.join(repoRoot, "compiler", "bin", "index.js");
-const coreRules = path.join(repoRoot, "compiler", "src", "FormElm", "CoreRules.elm");
-const guidaJsPath = process.argv[2] || process.env.GUIDA_JS_PATH || "";
-
-const env = Object.assign({}, process.env);
-if (guidaJsPath) {
-  env.GUIDA_JS_PATH = path.resolve(guidaJsPath);
+function proofFiles(dir, prefix = "") {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const file = prefix + entry.name;
+    if (entry.isDirectory()) return proofFiles(path.join(dir, entry.name), file + "/");
+    return file.endsWith(".felm") ? [file] : [];
+  });
 }
 
-const suites = [
-  "UniverseProofs.felm",
-  "QttSoundnessProofs.felm",
-  "ScopedTermGadtProofs.felm",
-  "PositivityProofs.felm",
-];
+function checkModule(module, expected, prelude) {
+  const { name } = expected;
+  assert.equal(module.name, name, "Wrong module for " + name);
+  assert.deepEqual(module.imports, prelude.concat(expected.imports || []), name + " imports changed");
+  for (const field of ["certified", "indexed", "definitions", "refinements", "uncertified", "assumptions"]) {
+    assert.deepEqual(module[field], expected[field] || [], name + " has unexpected " + field);
+  }
 
-for (const suite of suites) {
-  const suitePath = path.join(repoRoot, "compiler", "proofs", suite);
-  const res = spawnSync(process.execPath, [ecoBin, "verify", coreRules, suitePath], {
-    cwd: repoRoot,
-    env,
-    stdio: "inherit",
+  const claims = expected.theorems || [];
+  const names = claims.map(([n]) => n);
+  assert.equal(new Set(names).size, names.length, name + " has duplicate obligations");
+  assert.deepEqual(module.theorems.map(t => t.name), names, name + " theorem list changed");
+  claims.forEach(([n, type], i) => {
+    assert.ok(type, name + "." + n + " has no statement");
+    assert.deepEqual(module.theorems[i].type, type, name + "." + n + " statement changed");
   });
-  if (res.status !== 0) {
-    if (env.GUIDA_JS_PATH && fs.existsSync(env.GUIDA_JS_PATH)) {
-      fs.unlinkSync(env.GUIDA_JS_PATH);
+}
+
+function runCompiler(args, files) {
+  const direct = args[0] === "--exec";
+  const command = direct ? args[1] : process.execPath;
+  const prefix = direct ? args.slice(2) : [path.resolve(__dirname, "../bin/index.js")];
+  const env = { ...process.env };
+  if (!direct && args[0]) env.GUIDA_JS_PATH = path.resolve(args[0]);
+  const result = spawnSync(command, [...prefix, "verify", ...files, "--strict", "--report=evidence"], {
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
+  return JSON.parse(result.stdout);
+}
+
+function checkProofs(compilerDir, args) {
+  const dir = path.join(compilerDir, "proofs");
+  const inventory = JSON.parse(fs.readFileSync(path.join(dir, "obligations.json"), "utf8"));
+  const suites = Object.keys(inventory.suites).sort();
+  assert.ok(suites.length, "Missing compiler obligations");
+  assert.deepEqual(proofFiles(dir).sort(), suites, "Proof files differ from the reviewed inventory");
+
+  const counts = { suites: 0, theorems: 0, indexed: 0, definitions: 0, assumptions: 0 };
+  const covered = new Set();
+  for (const file of suites) {
+    const suite = inventory.suites[file];
+    const sources = suite.sources.map(name => {
+      covered.add(name);
+      return { ...inventory.sources[name], name };
+    });
+    const files = sources.map(s => path.join(compilerDir, s.file)).concat(path.join(dir, file));
+    const report = runCompiler(args, files);
+    assert.equal(report.format, inventory.format);
+    assert.equal(report.modules.length, files.length, file + " source closure changed");
+    sources.forEach((source, i) => checkModule(report.modules[i], source, inventory.prelude));
+    const module = report.modules[report.modules.length - 1];
+    checkModule(module, { imports: suite.sources, ...suite }, inventory.prelude);
+    assert.ok(module.theorems.length, file + " has no theorems");
+
+    counts.suites++;
+    for (const field of ["theorems", "indexed", "definitions", "assumptions"]) {
+      counts[field] += module[field].length;
     }
-    console.error(`\nFormElm self-verification FAILED on ${suite} -- removed unverified compiler binary and aborted build!`);
-    process.exit(res.status || 1);
+  }
+  assert.deepEqual([...covered].sort(), Object.keys(inventory.sources).sort(), "Missing source coverage");
+  return counts;
+}
+
+if (require.main === module) {
+  try {
+    const counts = checkProofs(path.resolve(__dirname, ".."), process.argv.slice(2));
+    console.log("FormElm checked compiler proofs (" +
+      Object.entries(counts).map(([key, n]) => n + " " + key).join(", ") + ").");
+  } catch (error) {
+    console.error("FormElm rejected the compiler candidate. " + error.message);
+    process.exitCode = 1;
   }
 }
 
-console.log("FormElm self-verification gate PASSED (4 suites, 59 theorems, 3 GADTs, 2 linear defs, 0 axioms).");
+module.exports = { checkProofs };

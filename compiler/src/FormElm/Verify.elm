@@ -4,6 +4,8 @@ module FormElm.Verify exposing
     , verifySources
     , verifyCanonical
     , formatReport
+    , requireStrict
+    , parseElm
     )
 
 {-| End-to-end FormElm verification orchestrator.
@@ -20,14 +22,12 @@ Pipeline:
   4. `FormElm.Elab` + `FormElm.Tactic` elaborate indexed GADTs, `total`
      assertions, `refine` contracts, and `theorem` proofs, submitting every
      declaration and proof term to `FormElm.Kernel` for independent checking.
-  5. `FormElm.Refine.checkRefinements` enforces every `refine` contract at
-     every call site (rejecting direct violations, aliases, and higher-order
-     escapes).
+  5. `FormElm.Refine.checkRefinements` checks uses of the contracts in
+     scope for the current module.
 
 -}
 
 import Array
-import Compiler.Canonicalize.Effects as Effects
 import Compiler.Canonicalize.Error as CanError
 import Compiler.Canonicalize.Module as Canonicalize
 import Compiler.Core.Annotation as A
@@ -67,6 +67,8 @@ type alias VerifyReport =
     { moduleName : String
     , certifiedDefs : List String
     , uncertifiedDefs : List ( String, String )
+    , imports : List String
+    , verifiedDefinitions : List String
     , verifiedTheorems : List String
     , verifiedInductives : List String
     , checkedRefinements : List String
@@ -85,7 +87,13 @@ formatReport rep =
                 "0 axioms"
 
         header =
-            "FormElm verified module '" ++ rep.moduleName ++ "' (" ++ axiomBadge ++ "):"
+            (if List.isEmpty rep.uncertifiedDefs then
+                "FormElm verified module '"
+
+             else
+                "FormElm partially verified module '"
+            )
+                ++ rep.moduleName ++ "' (" ++ axiomBadge ++ "):"
 
         indLines =
             if List.isEmpty rep.verifiedInductives then
@@ -106,13 +114,46 @@ formatReport rep =
                     ++ String.join ", " (List.map (\( n, r ) -> n ++ " (" ++ r ++ ")") rep.uncertifiedDefs)
                 ]
 
+        depLines =
+            List.map (\n -> "  [OK] def " ++ n ++ "  (kernel verified)") rep.verifiedDefinitions
+
         thmLines =
             List.map (\t -> "  [OK] theorem " ++ t ++ "  (kernel verified)") rep.verifiedTheorems
 
         refLines =
-            List.map (\r -> "  [OK] refine  " ++ r ++ "  (all call sites verified)") rep.checkedRefinements
+            List.map (\r -> "  [OK] refine  " ++ r ++ "  (checked within the supplied sources)") rep.checkedRefinements
     in
-    String.join "\n" (header :: indLines ++ defLines ++ uncertLines ++ thmLines ++ refLines)
+    String.join "\n" (header :: indLines ++ defLines ++ uncertLines ++ depLines ++ thmLines ++ refLines)
+
+
+{-| Strict mode covers all supplied modules, including modules containing
+proofs. An export list cannot hide an uncertified private helper.
+-}
+requireStrict : List VerifyReport -> Result (List String) (List VerifyReport)
+requireStrict reports =
+    let
+        issues r =
+            List.map
+                (\( n, reason ) -> "Uncertified " ++ r.moduleName ++ "." ++ n ++ " (" ++ reason ++ ")")
+                r.uncertifiedDefs
+                ++ (if K.usesQuotient r.env then
+                        [ "Quotient assumption in the dependencies of " ++ r.moduleName ]
+
+                    else
+                        []
+                   )
+    in
+    case List.concatMap issues reports of
+        [] ->
+            Ok reports
+
+        errors ->
+            Err errors
+
+
+initialize : Result (List String) K.VerifiedEnv
+initialize =
+    K.initEnv |> Result.mapError (\e -> [ "FormElm kernel initialization failed: " ++ K.errorToString e ])
 
 
 {-| Verifies a standalone `.felm` or `.elm` source string against `ifaces`. -}
@@ -122,7 +163,8 @@ verifySource :
     -> String
     -> Result (List String) VerifyReport
 verifySource pkg ifaces source =
-    verifySourceIn pkg ifaces K.emptyEnv Dict.empty source
+    initialize
+        |> Result.andThen (\env -> verifySourceIn pkg ifaces env Dict.empty source)
         |> Result.map (\r -> r.report)
 
 
@@ -144,17 +186,24 @@ verifySources pkg initialIfaces modules =
                     (\st ->
                         verifySourceIn pkg st.ifaces st.env st.refines src
                             |> Result.mapError (List.map (\e -> label ++ ": " ++ e))
-                            |> Result.map
+                            |> Result.andThen
                                 (\res ->
-                                    { ifaces = Dict.insert res.report.moduleName res.iface st.ifaces
-                                    , env = res.report.env
-                                    , refines = res.refines
-                                    , reports = res.report :: st.reports
-                                    }
+                                    if Dict.member res.report.moduleName st.ifaces then
+                                        Err [ label ++ ": duplicate module '" ++ res.report.moduleName ++ "'" ]
+
+                                    else
+                                        Ok
+                                            { ifaces = Dict.insert res.report.moduleName res.iface st.ifaces
+                                            , env = res.report.env
+                                            , refines = res.refines
+                                            , reports = res.report :: st.reports
+                                            }
                                 )
                     )
     in
-    List.foldl step (Ok { ifaces = initialIfaces, env = K.emptyEnv, refines = Dict.empty, reports = [] }) modules
+    List.foldl step
+        (Result.map (\env -> { ifaces = initialIfaces, env = env, refines = Dict.empty, reports = [] }) initialize)
+        modules
         |> Result.map (\st -> List.reverse st.reports)
 
 
@@ -166,83 +215,102 @@ verifySourceIn :
     -> String
     -> Result (List String) { report : VerifyReport, iface : I.Interface, refines : Dict String Refine.RefineSpec }
 verifySourceIn pkg ifaces env0 refines0 source =
-    case FParse.parseSource source of
-        Err parseErr ->
-            Err [ FParse.errorToString parseErr ]
+    case parseElm pkg source of
+        Err err ->
+            Err [ err ]
 
-        Ok parsed ->
+        Ok ( parsed, (Src.Module data) as srcMod ) ->
             let
-                projectType =
-                    if pkg == Pkg.core then
-                        ParseModule.Package pkg
-
-                    else
-                        ParseModule.Application
-
                 codeSource =
                     Code.toSource parsed.erasedElm
+
+                imports =
+                    List.map Src.getImportName data.imports
+
+                missing =
+                    List.filter (\name -> not (Dict.member name ifaces)) imports
             in
-            case ParseModule.fromByteString projectType parsed.erasedElm of
-                Err syntaxErr ->
-                    Err [ renderEcoReport (ParseError.toReport codeSource syntaxErr) ]
+            if not (List.isEmpty missing) then
+                Err [ "Unresolved imports for " ++ Src.getName srcMod ++ ": " ++ String.join ", " missing ]
 
-                Ok srcMod ->
-                    case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
-                        Err canErrs ->
-                            let
-                                (NE.Nonempty firstErr restErrs) =
-                                    OneOrMore.destruct NE.Nonempty canErrs
-                            in
-                            Err (List.map (\e -> renderEcoReport (CanError.toReport codeSource e)) (firstErr :: restErrs))
+            else
+                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
+                    Err canErrs ->
+                        let
+                            (NE.Nonempty firstErr restErrs) =
+                                OneOrMore.destruct NE.Nonempty canErrs
+                        in
+                        Err (List.map (\e -> renderEcoReport (CanError.toReport codeSource e)) (firstErr :: restErrs))
 
-                        Ok canMod ->
-                            let
-                                ioRes =
-                                    TypeTyped.constrainWithIds canMod
-                                        |> TypeCheck.andThen
-                                            (\( constraint, nodeVars, _ ) ->
-                                                TypeSolve.runWithIds constraint nodeVars
-                                            )
-                                        |> TypeCheck.unsafePerformIO
-                            in
-                            case ioRes of
-                                Err typeErrs ->
-                                    let
-                                        localizer =
-                                            Localizer.fromModule srcMod
+                    Ok canMod ->
+                        let
+                            ioRes =
+                                TypeTyped.constrainWithIds canMod
+                                    |> TypeCheck.andThen
+                                        (\( constraint, nodeVars, _ ) ->
+                                            TypeSolve.runWithIds constraint nodeVars
+                                        )
+                                    |> TypeCheck.unsafePerformIO
+                        in
+                        case ioRes of
+                            Err typeErrs ->
+                                let
+                                    localizer =
+                                        Localizer.fromModule srcMod
 
-                                        (NE.Nonempty firstErr restErrs) =
-                                            typeErrs
-                                    in
-                                    Err (List.map (\e -> renderEcoReport (TypeError.toReport codeSource localizer e)) (firstErr :: restErrs))
+                                    (NE.Nonempty firstErr restErrs) =
+                                        typeErrs
+                                in
+                                Err (List.map (\e -> renderEcoReport (TypeError.toReport codeSource localizer e)) (firstErr :: restErrs))
 
-                                Ok { annotations, nodeTypes } ->
-                                    let
-                                        solvedAnns =
-                                            Dict.map (\_ e -> e.annotation) annotations
+                            Ok { annotations, nodeTypes } ->
+                                let
+                                    solvedAnns =
+                                        Dict.map (\_ e -> e.annotation) annotations
 
-                                        postSolved =
-                                            PostSolve.postSolve solvedAnns canMod nodeTypes
+                                    postSolved =
+                                        PostSolve.postSolve solvedAnns canMod nodeTypes
 
-                                        nodeTypesDict =
-                                            Array.toIndexedList postSolved.nodeTypes
-                                                |> List.filterMap (\( i, maybeT ) -> Maybe.map (\t -> ( i, t )) maybeT)
-                                                |> Dict.fromList
+                                    nodeTypesDict =
+                                        Array.toIndexedList postSolved.nodeTypes
+                                            |> List.filterMap (\( i, maybeT ) -> Maybe.map (\t -> ( i, t )) maybeT)
+                                            |> Dict.fromList
 
-                                        iface =
-                                            I.fromModule pkg canMod solvedAnns
-                                    in
-                                    case PatternMatches.check canMod of
-                                        Err patErrs ->
-                                            let
-                                                (NE.Nonempty firstErr restErrs) =
-                                                    patErrs
-                                            in
-                                            Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
+                                    iface =
+                                        I.fromModule pkg canMod solvedAnns
+                                in
+                                case PatternMatches.check canMod of
+                                    Err patErrs ->
+                                        let
+                                            (NE.Nonempty firstErr restErrs) =
+                                                patErrs
+                                        in
+                                        Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
 
-                                        Ok () ->
-                                            verifyCanonicalWith env0 refines0 (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
-                                                |> Result.map (\( rep, nextRefines ) -> { report = rep, iface = iface, refines = nextRefines })
+                                    Ok () ->
+                                        verifyCanonicalWith env0 refines0 (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
+                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports }, iface = iface, refines = nextRefines })
+
+
+{-| Read the same parsed import list for dependency discovery and checking. -}
+parseElm : Pkg.Name -> String -> Result String ( FParse.ParsedSource, Src.Module )
+parseElm pkg source =
+    FParse.parseSource source
+        |> Result.mapError FParse.errorToString
+        |> Result.andThen
+            (\parsed ->
+                let
+                    projectType =
+                        if pkg == Pkg.core then
+                            ParseModule.Package pkg
+
+                        else
+                            ParseModule.Application
+                in
+                ParseModule.fromByteString projectType parsed.erasedElm
+                    |> Result.mapError (ParseError.toReport (Code.toSource parsed.erasedElm) >> renderEcoReport)
+                    |> Result.map (Tuple.pair parsed)
+            )
 
 
 renderEcoReport : R.Report -> String
@@ -265,7 +333,8 @@ verifyCanonical :
     -> S.Module
     -> Result (List String) VerifyReport
 verifyCanonical modName canMod annotations nodeTypes surface =
-    verifyCanonicalWith K.emptyEnv Dict.empty modName canMod annotations nodeTypes surface
+    initialize
+        |> Result.andThen (\env -> verifyCanonicalWith env Dict.empty modName canMod annotations nodeTypes surface)
         |> Result.map Tuple.first
 
 
@@ -278,7 +347,7 @@ verifyCanonicalWith :
     -> Dict Int (Can.Type Name)
     -> S.Module
     -> Result (List String) ( VerifyReport, Dict String Refine.RefineSpec )
-verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
+verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
     let
         -- 1. First elaborate and check any IndexedTypeDecl (GADTs) so they are in VerifiedEnv
         --    before lifting Elm functions or theorems.
@@ -311,9 +380,10 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
 
         Ok ( envWithGadts, gadtNamesRev ) ->
             let
-                -- 2. Lift the real Elm module into VerifiedEnv
+                -- The erased projection of an indexed declaration has fewer
+                -- fields by design. Check it against that declaration once.
                 bridgeRes =
-                    Bridge.liftModule envWithGadts canMod annotations nodeTypes
+                    Bridge.liftWithIndexed gadtNamesRev envWithGadts canMod annotations nodeTypes
 
                 -- 3. Check `total` enforcement assertions, `refine` specs, and `theorem` proofs
                 stepDecl decl st =
@@ -395,7 +465,7 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                                         Ok coreBody ->
                                             case K.checkDef st.env { name = name, ty = coreTy, body = coreBody, transparent = True } of
                                                 Ok nextEnv ->
-                                                    { st | env = nextEnv }
+                                                    { st | env = nextEnv, defs = name :: st.defs }
 
                                                 Err kErr ->
                                                     { st | errs = ("def " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
@@ -405,7 +475,7 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
 
                 stepResult =
                     List.foldl stepDecl
-                        { env = bridgeRes.env, refines = refines0, thms = [], errs = [] }
+                        { env = bridgeRes.env, refines = refines0, thms = [], defs = [], errs = [] }
                         surface.decls
 
                 finalEnv =
@@ -420,7 +490,7 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                 declErrors =
                     stepResult.errs
 
-                -- 4. Enforce all `refine` contracts at every call site in the module
+                -- 4. Check the refinement contracts currently in scope.
                 refineErrs =
                     Refine.checkRefinements finalEnv refineSpecs canMod
                         |> List.map Refine.errorToString
@@ -445,6 +515,17 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                                             Nothing
                                 )
 
+                    effectIssues =
+                        case moduleData.effects of
+                            Can.NoEffects ->
+                                []
+
+                            Can.Ports ports ->
+                                List.map (\n -> ( n, "external port" )) (Dict.keys ports)
+
+                            Can.Manager _ _ _ _ ->
+                                [ ( modName, "effect manager" ) ]
+
                     uncertified =
                         Dict.toList bridgeRes.certifications
                             |> List.filterMap
@@ -460,7 +541,9 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                 Ok
                     ( { moduleName = modName
                       , certifiedDefs = certified
-                      , uncertifiedDefs = uncertified
+                      , imports = []
+                      , verifiedDefinitions = List.reverse stepResult.defs
+                      , uncertifiedDefs = uncertified ++ effectIssues
                       , verifiedTheorems = List.reverse verifiedThmsRev
                       , verifiedInductives = List.reverse gadtNamesRev
                       , checkedRefinements = Dict.keys refineSpecs

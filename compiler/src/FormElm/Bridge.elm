@@ -3,6 +3,7 @@ module FormElm.Bridge exposing
     , UncertifiedReason(..)
     , BridgeResult
     , liftModule
+    , liftWithIndexed
     , liftCanType
     , certificationToString
     )
@@ -99,7 +100,18 @@ liftModule :
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> BridgeResult
-liftModule env0 (Can.Module modData) annotations nodeTypes =
+liftModule =
+    liftWithIndexed []
+
+
+liftWithIndexed :
+    List Name
+    -> K.VerifiedEnv
+    -> Can.Module
+    -> Dict Name (Can.Annotation Name)
+    -> Dict Int (Can.Type Name)
+    -> BridgeResult
+liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
     let
         -- 0. Intern every closed record shape referenced in the module
         envWithRecords =
@@ -119,7 +131,10 @@ liftModule env0 (Can.Module modData) annotations nodeTypes =
                         Just union ->
                             case K.lookupInd uName accEnv of
                                 Just existingInd ->
-                                    if unionMatchesInd union existingInd then
+                                    if List.member uName indexed && unionMatchesErasure union existingInd then
+                                        ( accEnv, accCerts )
+
+                                    else if uName == "Nat" && matchesBuiltinNat modData.name union then
                                         ( accEnv, Dict.insert uName CertifiedTotal accCerts )
 
                                     else
@@ -142,12 +157,12 @@ liftModule env0 (Can.Module modData) annotations nodeTypes =
                 unionNames
 
         -- 1.5. Register closed `type alias` definitions as transparent Core type defs
-        envAfterAliases =
-            liftAliases envAfterUnions modData.aliases
+        ( envAfterAliases, typeCerts ) =
+            liftAliases envAfterUnions unionCerts modData.aliases
 
         -- 2. Lift top-level decls in source/canonical order
         ( finalEnv, finalCerts, paramVarsMap ) =
-            liftDecls modData.decls annotations nodeTypes envAfterAliases unionCerts Dict.empty
+            liftDecls modData.decls annotations nodeTypes envAfterAliases typeCerts Dict.empty
     in
     { env = finalEnv
     , certifications = finalCerts
@@ -394,38 +409,34 @@ liftUnion env uName (Can.Union u) =
 
 
 
-liftAliases : K.VerifiedEnv -> Dict Name Can.Alias -> K.VerifiedEnv
-liftAliases env0 aliases =
+liftAliases : K.VerifiedEnv -> Dict Name Certification -> Dict Name Can.Alias -> ( K.VerifiedEnv, Dict Name Certification )
+liftAliases env0 certs0 aliases =
     Dict.foldl
-        (\aName (Can.Alias tvars bodyCanTy) accEnv ->
-            if K.lookupDef aName accEnv /= Nothing || K.lookupInd aName accEnv /= Nothing then
-                accEnv
+        (\aName (Can.Alias tvars bodyCanTy) ( accEnv, certs ) ->
+            let
+                varEnv =
+                    List.map (\v -> "$tv_" ++ v) (List.reverse tvars)
+            in
+            case liftCanType accEnv varEnv bodyCanTy of
+                Ok coreBody ->
+                    let
+                        aliasTy =
+                            List.foldr (\tv acc -> Pi QMany tv (Sort (LType 0)) acc) (Sort (LType 0)) tvars
 
-            else
-                let
-                    varEnv =
-                        List.map (\v -> "$tv_" ++ v) (List.reverse tvars)
-                in
-                case liftCanType accEnv varEnv bodyCanTy of
-                    Ok coreBody ->
-                        let
-                            aliasTy =
-                                List.foldr (\tv acc -> Pi QMany tv (Sort (LType 0)) acc) (Sort (LType 0)) tvars
+                        aliasBody =
+                            List.foldr (\tv acc -> Lam QMany tv (Sort (LType 0)) acc) coreBody tvars
+                    in
+                    case K.checkDef accEnv { name = aName, ty = aliasTy, body = aliasBody, transparent = True } of
+                        Ok nextEnv ->
+                            ( nextEnv, Dict.insert aName CertifiedTotal certs )
 
-                            aliasBody =
-                                List.foldr (\tv acc -> Lam QMany tv (Sort (LType 0)) acc) coreBody tvars
-                        in
-                        case K.checkDef accEnv { name = aName, ty = aliasTy, body = aliasBody, transparent = True } of
-                            Ok nextEnv ->
-                                nextEnv
+                        Err err ->
+                            ( accEnv, Dict.insert aName (Uncertified (KernelRejected err)) certs )
 
-                            Err _ ->
-                                accEnv
-
-                    Err _ ->
-                        accEnv
+                Err reason ->
+                    ( accEnv, Dict.insert aName (Uncertified reason) certs )
         )
-        env0
+        ( env0, certs0 )
         aliases
 
 
@@ -529,16 +540,36 @@ mapCoreTypeName home name =
         name
 
 
-unionMatchesInd : Can.Union -> K.IndDecl -> Bool
-unionMatchesInd (Can.Union u) ind =
+{-| Only the explicit Peano encoding may reuse the proof kernel's Nat.
+Constructor names and arities alone would also admit Succ Bool.
+-}
+matchesBuiltinNat : ModuleName.Canonical -> Can.Union -> Bool
+matchesBuiltinNat home (Can.Union u) =
+    case ( u.vars, u.alts ) of
+        ( [], [ Can.Ctor zero, Can.Ctor succ ] ) ->
+            zero.name == "Zero" && List.isEmpty zero.args && succ.name == "Succ"
+                && (case succ.args of
+                        [ Can.TType owner "Nat" [] ] ->
+                            owner == home
+
+                        _ ->
+                            False
+                   )
+
+        _ ->
+            False
+
+
+unionMatchesErasure : Can.Union -> K.IndDecl -> Bool
+unionMatchesErasure (Can.Union u) ind =
+    let
+        matches (Can.Ctor c) ctor =
+            c.name == ctor.name
+                && List.length c.args == List.length (List.filter (\( q, _, _ ) -> q /= QZero) ctor.args)
+    in
     List.length u.vars == List.length ind.params
         && List.length u.alts == List.length ind.ctors
-        && List.all identity
-            (List.map2
-                (\(Can.Ctor c) kCtor -> c.name == kCtor.name && List.length c.args == List.length kCtor.args)
-                u.alts
-                ind.ctors
-            )
+        && List.all identity (List.map2 matches u.alts ind.ctors)
 
 
 substCanType : Dict Name (Can.Type Name) -> Can.Type Name -> Can.Type Name

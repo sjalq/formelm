@@ -1,6 +1,7 @@
 module Terminal.Verify exposing
     ( run
     , Flags(..)
+    , ReportMode(..)
     , verifyPathsForMake
     )
 
@@ -21,6 +22,7 @@ import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source.Binop as Binop
 import Compiler.Reporting.Doc as D
 import Dict exposing (Dict)
+import FormElm.Certificate as Certificate
 import FormElm.Parse as FParse
 import FormElm.Report as FReport
 import FormElm.Verify as Verify
@@ -29,10 +31,17 @@ import System.IO as IO exposing (FilePath)
 import Task exposing (Task)
 
 
+type ReportMode
+    = Diagnostics
+    | Evidence
+
+
 type Flags
     = Flags
         { eraseOutput : Maybe FilePath
-        , jsonReport : Bool
+        , reportMode : Maybe ReportMode
+        , certificate : Maybe FilePath
+        , strict : Bool
         }
 
 
@@ -40,7 +49,7 @@ run : List FilePath -> Flags -> Task Never ()
 run paths (Flags flags) =
     case paths of
         [] ->
-            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>] [--report=json]"
+            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>] [--strict] [--report=json|evidence] [--certificate=<path>]"
                 |> Task.andThen (\_ -> Exit.exitFailure)
 
         _ ->
@@ -53,36 +62,64 @@ run paths (Flags flags) =
                                     |> Task.andThen (\_ -> Exit.exitFailure)
 
                             Ok sources ->
-                                case Verify.verifySources Pkg.dummyName coreIfaces sources of
-                                    Ok reports ->
-                                        if flags.jsonReport then
-                                            IO.writeLn IO.stdout "[]"
+                                let
+                                    enforce =
+                                        if flags.strict then
+                                            Verify.requireStrict
 
                                         else
-                                            List.foldl
-                                                (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
-                                                (Task.succeed ())
-                                                reports
-                                                |> Task.andThen
-                                                    (\_ ->
-                                                        case ( flags.eraseOutput, List.reverse sources ) of
-                                                            ( Just outPath, ( _, lastSrc ) :: _ ) ->
-                                                                case FParse.parseSource lastSrc of
-                                                                    Ok parsed ->
-                                                                        File.writeUtf8 outPath parsed.erasedElm
-                                                                            |> Task.andThen (\_ -> IO.writeLn IO.stdout ("  Wrote proof-erased Elm -> " ++ outPath))
-
-                                                                    Err _ ->
-                                                                        Task.succeed ()
-
-                                                            _ ->
-                                                                Task.succeed ()
-                                                    )
-
+                                            Ok
+                                in
+                                case Verify.verifySources Pkg.dummyName coreIfaces sources |> Result.andThen enforce of
                                     Err errs ->
-                                        renderErrors flags.jsonReport sources errs
+                                        renderErrors (flags.reportMode /= Nothing) sources errs
                                             |> Task.andThen (\_ -> Exit.exitFailure)
+
+                                    Ok reports ->
+                                        let
+                                            erase =
+                                                case ( flags.eraseOutput, List.reverse sources ) of
+                                                    ( Just outPath, ( _, lastSrc ) :: _ ) ->
+                                                        case FParse.parseSource lastSrc of
+                                                            Ok parsed ->
+                                                                File.writeUtf8 outPath parsed.erasedElm
+
+                                                            Err err ->
+                                                                IO.writeLn IO.stderr (FParse.errorToString err)
+                                                                    |> Task.andThen (\_ -> Exit.exitFailure)
+
+                                                    _ ->
+                                                        Task.succeed ()
+
+                                            certificate =
+                                                case flags.certificate of
+                                                    Just path ->
+                                                        File.writeUtf8 path (Certificate.export reports)
+
+                                                    Nothing ->
+                                                        Task.succeed ()
+                                        in
+                                        erase
+                                            |> Task.andThen (\_ -> certificate)
+                                            |> Task.andThen (\_ -> printReports flags.reportMode reports)
                     )
+
+
+printReports : Maybe ReportMode -> List Verify.VerifyReport -> Task Never ()
+printReports mode reports =
+    case mode of
+        Just Diagnostics ->
+            IO.writeLn IO.stdout "[]"
+
+        Just Evidence ->
+            IO.writeLn IO.stdout (Certificate.evidence reports)
+
+        Nothing ->
+            List.foldl
+                (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
+                (Task.succeed ())
+                reports
+
 
 
 renderErrors : Bool -> List ( FilePath, String ) -> List String -> Task Never ()

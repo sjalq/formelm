@@ -117,7 +117,7 @@ set(ELM_ENTRY "${COMPILER_DIR}/src/Terminal/Main.elm")
 # ELM_EXECUTABLE is provided by cmake/toolchain.cmake above.
 
 # Collect all Elm source files for dependency tracking
-file(GLOB_RECURSE ELM_SOURCES
+file(GLOB_RECURSE ELM_SOURCES CONFIGURE_DEPENDS
     "${COMPILER_DIR}/src/*.elm"
 )
 list(APPEND ELM_SOURCES "${ECO_VERSION_BUILD_ELM}")
@@ -170,25 +170,42 @@ add_custom_command(
     COMMENT "Generating the stock-Elm eco/system and eco/kernel modules"
 )
 
-file(GLOB FORMELM_PROOF_SOURCES "${COMPILER_DIR}/proofs/*.felm")
+# Regenerate the list on additions and deletions. The list itself is a
+# dependency so deleting a suite cannot leave an up-to-date output behind.
+file(GLOB_RECURSE FORMELM_PROOF_SOURCES CONFIGURE_DEPENDS "${COMPILER_DIR}/proofs/*.felm")
+set(FORMELM_INPUT_LIST "${CMAKE_CURRENT_BINARY_DIR}/formelm-inputs.txt")
+file(GENERATE OUTPUT "${FORMELM_INPUT_LIST}" CONTENT "${FORMELM_PROOF_SOURCES};${ELM_SOURCES}\n")
+set(FORMELM_GATE "${COMPILER_DIR}/scripts/verify-formelm-self.js")
+set(FORMELM_INPUTS ${FORMELM_PROOF_SOURCES} ${FORMELM_INPUT_LIST} ${FORMELM_GATE}
+    "${COMPILER_DIR}/proofs/obligations.json" "${COMPILER_DIR}/bin/index.js")
+set(FORMELM_VERIFY ${NODE_EXECUTABLE} ${FORMELM_GATE})
 
-# Step 1: Build the compiler with stock Elm, post-process it, then run FormElm's
-# own self-verification gate (59 theorems + 3 GADTs + 2 linear defs) so a broken
-# proof fails the compiler build itself.
+# Step 1: publish only a freshly checked candidate. Failure leaves the
+# previous compiler intact and the output older than its changed inputs.
+set(COMPILER_CANDIDATE "${BUILD_XHR_DIR}/bin/guida.candidate.js")
 add_custom_command(
     OUTPUT ${COMPILER_OUTPUT}
-    COMMAND ${ELM_EXECUTABLE} make --output=${COMPILER_OUTPUT} ${ELM_ENTRY}
-    COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/post-process-stock-elm.js ${COMPILER_OUTPUT} ${STAGE1_KERNELS_DIR}
-    COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/verify-formelm-self.js ${COMPILER_OUTPUT}
-    DEPENDS ${NPM_STAMP} ${ELM_SOURCES} ${FORMELM_PROOF_SOURCES} ${COMPILER_CONFIG_FILES}
-        ${COMPILER_DIR}/scripts/verify-formelm-self.js
+    COMMAND ${ELM_EXECUTABLE} make --output=${COMPILER_CANDIDATE} ${ELM_ENTRY}
+    COMMAND ${NODE_EXECUTABLE} ${COMPILER_DIR}/scripts/post-process-stock-elm.js ${COMPILER_CANDIDATE} ${STAGE1_KERNELS_DIR}
+    COMMAND ${FORMELM_VERIFY} ${COMPILER_CANDIDATE}
+    COMMAND ${CMAKE_COMMAND} -E rename ${COMPILER_CANDIDATE} ${COMPILER_OUTPUT}
+    DEPENDS ${NPM_STAMP} ${ELM_SOURCES} ${FORMELM_INPUTS} ${COMPILER_CONFIG_FILES}
         ${STAGE1_KERNELS_DIR}/GENERATED ${_stage1_kernel_js}
     WORKING_DIRECTORY ${BUILD_XHR_DIR}
-    COMMENT "Building & self-verifying FormElm compiler (step 1: stock Elm + 59 self-proofs)"
+    COMMENT "Building and checking the FormElm compiler (step 1: stock Elm)"
+    VERBATIM
 )
 
 # Create target for the compiler
 add_custom_target(guida ALL DEPENDS ${COMPILER_OUTPUT})
+
+file(GLOB FORMELM_CLI_TESTS CONFIGURE_DEPENDS "${COMPILER_DIR}/tests/FormElm/*.test.js")
+add_custom_target(formelm-cli-tests
+    COMMAND ${CMAKE_COMMAND} -E env "GUIDA_JS_PATH=${COMPILER_OUTPUT}"
+        ${NODE_EXECUTABLE} --test ${FORMELM_CLI_TESTS}
+    DEPENDS guida
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    VERBATIM)
 
 # Convenience wrapper: run the elm-test-rs suite against the build-xhr shadow
 # root. Replaces `cd compiler && npx elm-test-rs --project build-xhr`.
@@ -494,10 +511,12 @@ add_custom_command(
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
-        --output=${ECO_BOOT_OUTPUT}
+        --output=${ECO_BOOT_OUTPUT}.candidate.js
         ${ELM_ENTRY}
+    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_OUTPUT}.candidate.js
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_OUTPUT}.candidate.js ${ECO_BOOT_OUTPUT}
     COMMAND ${CMAKE_COMMAND} -E copy ${ECO_BOOT_RUNNER_TEMPLATE} ${ECO_BOOT_RUNNER_OUTPUT}
-    DEPENDS ${COMPILER_OUTPUT} ${ELM_SOURCES} ${KERNEL_SOURCES}
+    DEPENDS ${COMPILER_OUTPUT} ${FORMELM_INPUTS} ${ELM_SOURCES} ${KERNEL_SOURCES}
         ${ECO_BOOT_RUNNER_TEMPLATE} "${BUILD_KERNEL_DIR}/elm.json"
     WORKING_DIRECTORY ${BUILD_KERNEL_DIR}
     COMMENT "Building eco-boot compiler (step 2: kernel)"
@@ -519,10 +538,12 @@ add_custom_command(
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
-        --output=bin/eco-boot-2.js
+        --output=${ECO_BOOT_2_OUTPUT}.candidate.js
         ${ELM_ENTRY}
+    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_2_OUTPUT}.candidate.js
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_2_OUTPUT}.candidate.js ${ECO_BOOT_2_OUTPUT}
     COMMAND ${CMAKE_COMMAND} -E copy ${ECO_BOOT_2_RUNNER_TEMPLATE} ${ECO_BOOT_2_RUNNER_OUTPUT}
-    DEPENDS ${ECO_BOOT_OUTPUT} ${ECO_BOOT_RUNNER_OUTPUT} ${ELM_SOURCES} ${KERNEL_SOURCES}
+    DEPENDS ${ECO_BOOT_OUTPUT} ${ECO_BOOT_RUNNER_OUTPUT} ${FORMELM_INPUTS} ${ELM_SOURCES} ${KERNEL_SOURCES}
         ${ECO_BOOT_2_RUNNER_TEMPLATE}
     WORKING_DIRECTORY ${BUILD_KERNEL_DIR}
     COMMENT "Building eco-boot-2 (step 3: self-verify)"
@@ -550,9 +571,11 @@ add_custom_command(
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
-        --output=bin/eco-boot-3.js
+        --output=${ECO_BOOT_3_OUTPUT}.candidate.js
         ${ELM_ENTRY}
-    DEPENDS ${ECO_BOOT_2_OUTPUT} ${ECO_BOOT_2_RUNNER_OUTPUT}
+    COMMAND ${FORMELM_VERIFY} ${ECO_BOOT_3_OUTPUT}.candidate.js
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_BOOT_3_OUTPUT}.candidate.js ${ECO_BOOT_3_OUTPUT}
+    DEPENDS ${ECO_BOOT_2_OUTPUT} ${ECO_BOOT_2_RUNNER_OUTPUT} ${FORMELM_INPUTS}
         ${ELM_SOURCES} ${KERNEL_SOURCES}
     WORKING_DIRECTORY ${BUILD_KERNEL_DIR}
     COMMENT "Stage 4a: eco-boot-2.js → eco-boot-3.js"
@@ -662,8 +685,10 @@ add_custom_command(
     OUTPUT ${ECO_COMPILER_ELF}
     COMMAND $<TARGET_FILE:eco-boot-native>
         ${ECO_COMPILER_MLIR}
-        -o ${ECO_COMPILER_ELF}
-    DEPENDS ${ECO_COMPILER_MLIR} eco-boot-native
+        -o ${ECO_COMPILER_ELF}.candidate
+    COMMAND ${FORMELM_VERIFY} --exec ${ECO_COMPILER_ELF}.candidate
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_COMPILER_ELF}.candidate ${ECO_COMPILER_ELF}
+    DEPENDS ${ECO_COMPILER_MLIR} eco-boot-native ${FORMELM_INPUTS}
     COMMENT "Stage 6: eco-compiler.mlir → eco-compiler (native ELF)"
 )
 
@@ -718,9 +743,11 @@ add_custom_command(
     COMMAND ${_stage7b_time_prefix}
         $<TARGET_FILE:eco-boot-native>
         ${ECO_COMPILER_BOOT_MLIR}
-        -o ${ECO_COMPILER_BOOT_ELF}
+        -o ${ECO_COMPILER_BOOT_ELF}.candidate
+    COMMAND ${FORMELM_VERIFY} --exec ${ECO_COMPILER_BOOT_ELF}.candidate
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_COMPILER_BOOT_ELF}.candidate ${ECO_COMPILER_BOOT_ELF}
     BYPRODUCTS ${_stage7b_byproducts}
-    DEPENDS ${ECO_COMPILER_BOOT_MLIR} eco-boot-native
+    DEPENDS ${ECO_COMPILER_BOOT_MLIR} eco-boot-native ${FORMELM_INPUTS}
     COMMENT "Stage 7b: eco-compiler-boot.mlir → eco-compiler-boot (native ELF, timed)"
 )
 
@@ -750,8 +777,10 @@ add_custom_command(
     OUTPUT ${ECO_COMPILER_BOOT_2_ELF}
     COMMAND $<TARGET_FILE:eco-boot-native>
         ${ECO_COMPILER_BOOT_2_MLIR}
-        -o ${ECO_COMPILER_BOOT_2_ELF}
-    DEPENDS ${ECO_COMPILER_BOOT_2_MLIR} eco-boot-native
+        -o ${ECO_COMPILER_BOOT_2_ELF}.candidate
+    COMMAND ${FORMELM_VERIFY} --exec ${ECO_COMPILER_BOOT_2_ELF}.candidate
+    COMMAND ${CMAKE_COMMAND} -E rename ${ECO_COMPILER_BOOT_2_ELF}.candidate ${ECO_COMPILER_BOOT_2_ELF}
+    DEPENDS ${ECO_COMPILER_BOOT_2_MLIR} eco-boot-native ${FORMELM_INPUTS}
     COMMENT "Stage 8b: eco-compiler-boot-2.mlir → eco-compiler-boot-2 (native ELF)"
 )
 
@@ -1136,10 +1165,23 @@ function(eco_apply_unified_link target)
     endif()
 endfunction()
 
+# Link in a staging directory. Keep bin/eco usable if the next link or
+# proof check fails. CMake's dependent targets wait for POST_BUILD too.
+function(eco_check_linked_compiler target)
+    set(published "${BUILD_KERNEL_DIR}/bin/${target}${CMAKE_EXECUTABLE_SUFFIX}")
+    set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${BUILD_KERNEL_DIR}/candidates")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${FORMELM_INPUTS}")
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${FORMELM_VERIFY} --exec "$<TARGET_FILE:${target}>"
+        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${target}>" "${published}.checked"
+        COMMAND ${CMAKE_COMMAND} -E rename "${published}.checked" "${published}"
+        BYPRODUCTS "${published}"
+        VERBATIM)
+endfunction()
+
 add_executable(eco EXCLUDE_FROM_ALL ${ECO_STAGE9_OBJ})
-set_target_properties(eco PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${BUILD_KERNEL_DIR}/bin"
-)
+eco_check_linked_compiler(eco)
 eco_apply_unified_link(eco)
 
 # Stage C: install the eco binary alongside the lib/eco-runtime/ tree
@@ -1228,9 +1270,7 @@ set_source_files_properties(${ECO_STAGE9_QUICK_OBJ} PROPERTIES
 )
 
 add_executable(eco-quick EXCLUDE_FROM_ALL ${ECO_STAGE9_QUICK_OBJ})
-set_target_properties(eco-quick PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${BUILD_KERNEL_DIR}/bin"
-)
+eco_check_linked_compiler(eco-quick)
 eco_apply_unified_link(eco-quick)
 
 # `eco run` starts eco-run (plans/eco-run-jit-09-cli.md); building eco builds it too, so the
@@ -1278,7 +1318,7 @@ if(ECO_STATIC)
     eco_apply_unified_link(eco-static-link-probe)
 endif()
 
-set(ECO_STAGE9_OUTPUT "${BUILD_KERNEL_DIR}/bin/eco")
+set(ECO_STAGE9_OUTPUT "${BUILD_KERNEL_DIR}/bin/eco${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_target(eco-bootstrap DEPENDS eco)
 
 # -- Stage 9b: eco self-compiles to a second binary (eco-2).
@@ -1304,9 +1344,11 @@ add_custom_command(
         --kernel-package eco/compiler
         --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
-        --output=bin/eco-2
+        --output=bin/eco-2-candidate
         ${ELM_ENTRY}
-    DEPENDS ${ECO_STAGE9_OUTPUT} ${ELM_SOURCES} ${KERNEL_SOURCES}
+    COMMAND ${FORMELM_VERIFY} --exec ${BUILD_KERNEL_DIR}/bin/eco-2-candidate
+    COMMAND ${CMAKE_COMMAND} -E rename ${BUILD_KERNEL_DIR}/bin/eco-2-candidate ${ECO_STAGE9_2_OUTPUT}
+    DEPENDS eco ${ECO_STAGE9_OUTPUT} ${ELM_SOURCES} ${KERNEL_SOURCES} ${FORMELM_INPUTS}
     WORKING_DIRECTORY ${BUILD_KERNEL_DIR}
     COMMENT "Stage 9b: eco → eco-2 (in-process MLIR -> ELF via NativeDriver)"
 )

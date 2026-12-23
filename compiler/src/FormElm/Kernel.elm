@@ -11,6 +11,8 @@ module FormElm.Kernel exposing
     , DefDecl
     , OpaqueDecl
     , VerifiedEnv
+    , Declaration(..)
+    , declarations
     , KernelError(..)
     , emptyEnv
     , initEnv
@@ -214,6 +216,16 @@ type alias CtorInfo =
     }
 
 
+{-| A declaration retained in dependency order for replay. Constructing a
+Declaration cannot extend a VerifiedEnv. Only successful checks record one.
+-}
+type Declaration
+    = Inductive IndDecl
+    | Opaque OpaqueDecl
+    | Definition DefDecl
+    | Theorem String Term Term
+
+
 type VerifiedEnv
     = VerifiedEnv
         { inductives : Dict String CheckedInd
@@ -222,7 +234,13 @@ type VerifiedEnv
         , defs : Dict String DefDecl
         , theorems : Dict String Term
         , quotientUsers : Set String
+        , history : List Declaration
         }
+
+
+declarations : VerifiedEnv -> List Declaration
+declarations (VerifiedEnv data) =
+    List.reverse data.history
 
 
 usesQuotient : VerifiedEnv -> Bool
@@ -588,6 +606,7 @@ emptyEnv =
                 , defs = Dict.empty
                 , theorems = Dict.empty
                 , quotientUsers = Set.empty
+                , history = []
                 }
 
 
@@ -607,6 +626,7 @@ initEnv =
                     , defs = Dict.empty
                     , theorems = Dict.empty
                     , quotientUsers = Set.empty
+                    , history = []
                     }
                 )
 
@@ -3589,7 +3609,11 @@ checkOpaqueType ((VerifiedEnv envData) as env) decl =
                     checkParams decl.params emptyCtx
                         |> Result.map
                             (\() ->
-                                VerifiedEnv { envData | opaques = Dict.insert decl.name decl envData.opaques }
+                                VerifiedEnv
+                                    { envData
+                                        | opaques = Dict.insert decl.name decl envData.opaques
+                                        , history = Opaque decl :: envData.history
+                                    }
                             )
                 )
 
@@ -3658,6 +3682,7 @@ checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) dec
                                 VerifiedEnv
                                     { envData
                                         | inductives = Dict.insert decl.name finalInd envData.inductives
+                                        , history = Inductive decl :: envData.history
                                         , ctors = newCtors
                                         , quotientUsers = nextQUsers
                                     }
@@ -3987,6 +4012,7 @@ checkDef ((VerifiedEnv envData) as env) def =
                                             VerifiedEnv
                                                 { envData
                                                     | defs = Dict.insert def.name def envData.defs
+                                                    , history = Definition def :: envData.history
                                                     , quotientUsers = nextQUsers
                                                 }
                                         )
@@ -4024,6 +4050,7 @@ checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
                                                 VerifiedEnv
                                                     { envData
                                                         | theorems = Dict.insert name thmTy envData.theorems
+                                                        , history = Theorem name thmTy proof :: envData.history
                                                         , quotientUsers = nextQUsers
                                                     }
                                             )

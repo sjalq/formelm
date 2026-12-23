@@ -4,9 +4,9 @@
 
 # FormElm (built on Eco)
 
-**FormElm** extends the [Eco](https://eco-lang.org/) Elm compiler with a standalone, zero-axiom dependent type-theory proof kernel (QTT `0`/`1`/`ω`, indexed GADTs, `Prop` proof irrelevance, dedicated Quotients, tactics, and refinement contracts) while keeping **ordinary `.elm` files 100% untouched**.
+**FormElm** extends the [Eco](https://eco-lang.org/) Elm compiler with a dependent type-theory proof kernel (QTT `0`/`1`/`ω`, indexed GADTs, `Prop` proof irrelevance, dedicated Quotients, tactics, and refinement contracts) while keeping **ordinary `.elm` files 100% untouched**.
 
-All proofs, refinements, linear definitions, and indexed GADTs live in companion **`.felm`** modules that import ordinary `.elm` modules one-way (`.felm -> .elm`). Every proof erases to **0 bytes** in compiled JavaScript/native output, so `elm-format`, `elm-review`, Elm LSPs, and Eco's native/JS/JVM backends continue to work unchanged on `.elm`.
+All proofs, refinements, linear definitions, and indexed GADTs live in companion **`.felm`** modules that import ordinary `.elm` modules one-way (`.felm -> .elm`). Proofs are erased before runtime compilation. Use ordinary Elm tools on the `.elm` files.
 
 ---
 
@@ -15,11 +15,12 @@ All proofs, refinements, linear definitions, and indexed GADTs live in companion
 Verify a pure `.elm` module and its companion `.felm` proof suite:
 
 ```bash
-# Verify FormElm's own self-verified kernel rules (59 theorems, 3 indexed GADTs, 2 linear defs, 0 axioms)
-eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/UniverseProofs.felm
-eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/QttSoundnessProofs.felm
-eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/ScopedTermGadtProofs.felm
-eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/PositivityProofs.felm
+# Check all reviewed compiler obligations during the build
+cmake --build build --target guida
+
+# Inspect one suite and save its checked core declarations
+eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/UniverseProofs.felm \
+    --strict --report=evidence --certificate=universe.json
 
 # Verify the Multiverse 80/20 security & MITI showcase (19 theorems, 0 axioms)
 cd examples/formelm/multiverse-verified
@@ -27,15 +28,18 @@ eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm
 eco make src/VerifiedMultiverse.felm --output=dist/multiverse.js
 
 # Verify the persistent two-list FIFO Queue + Vec GADT showcase (9 theorems + refine)
-cd examples/formelm/verified-queue-app
+cd ../verified-queue-app
 eco verify src/Queue.elm src/VerifiedQueue.felm
 eco make src/VerifiedQueue.felm --output=dist/app.js
 ```
 
-For editors and LSPs, pass `--report=json`:
+Use `--strict` to reject uncertified declarations in the supplied modules
+and uses of the quotient assumption. The default allows partial coverage
+and lists any uncertified declarations. Use `--report=evidence` to inspect
+the checked statements and coverage or `--report=json` for editor diagnostics.
 
 ```bash
-eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm --report=json
+eco verify src/Queue.elm src/VerifiedQueue.felm --report=json
 ```
 
 ---
@@ -59,8 +63,8 @@ eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm --report=json
 
 | Suite / Example | Files | Verified Claims |
 |---|---|---|
-| **FormElm Self-Verification** | `compiler/src/FormElm/CoreRules.elm`, `compiler/proofs/*.felm` | 59 theorems + 3 indexed GADTs (`Fin`, `ScopedTerm`, `Vec`) + 2 linear `def`s proving live kernel rules (`imax`, `uLeq`, `natMax`, `canUseVar`, `argCheckMode`, `combineSeq`, `combineBranch`, `dischargeLin`, `allowLargeElimRule`, `shiftIdx`, `ctxLookup`, `composePolarity`), 0 axioms |
-| **Multiverse 80/20 Showcase** | `examples/formelm/multiverse-verified/` | 19 theorems proving delegation ceilings, fail-closed `ModelAccess` policy, staged-before-publish transaction MITI, B19 blocking-holes gate, and DAG rank acyclicity, 0 axioms |
+| **Compiler rules** | [Obligations](compiler/proofs/obligations.json), [plan and trust boundary](plans/formelm-self-verification.md) | Checked laws about core helpers, indexed types and linear definitions. Kernel correctness and end-to-end compilation remain open. |
+| **Multiverse 80/20 Showcase** | `examples/formelm/multiverse-verified/` | 19 theorems proving delegation ceilings, fail-closed `ModelAccess` policy, staged-before-publish transaction MITI, B19 blocking-holes gate, and natural-number rank lemmas |
 | **Verified FIFO Queue** | `examples/formelm/verified-queue-app/` | 9 theorems + `Vec` GADT + `refine peek0` call-site contract, 0 axioms |
 
 ---

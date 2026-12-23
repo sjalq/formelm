@@ -62,7 +62,7 @@ add_dependencies(eco-compiler-jvm-mlir guida)
 add_custom_command(
     OUTPUT "${_boot_jar1}"
     COMMAND ${_boot_env} jar1
-    DEPENDS "${_boot_m1}" eco-jvmc "${ECO_JVM_RUNTIME_JAR}" "${_boot_script}"
+    DEPENDS "${_boot_m1}" eco-jvmc "${ECO_JVM_RUNTIME_JAR}" "${_boot_script}" ${FORMELM_INPUTS}
     COMMENT "J1b: eco-jvmc eco-compiler-jvm.mlir -> eco-compiler.jar"
     VERBATIM)
 add_custom_target(eco-jar DEPENDS "${_boot_jar1}")
@@ -79,14 +79,14 @@ add_dependencies(jvm-bootstrap-smoke eco-jar)
 add_custom_command(
     OUTPUT "${_boot_m2}" "${_boot_jar2}"
     COMMAND ${_boot_env} stage2
-    DEPENDS "${_boot_jar1}" "${ECO_JVM_RUNTIME_JAR}" eco-jvmc "${_boot_script}"
+    DEPENDS "${_boot_jar1}" "${ECO_JVM_RUNTIME_JAR}" eco-jvmc "${_boot_script}" ${FORMELM_INPUTS}
     COMMENT "J2: eco-compiler.jar compiles the compiler on the JVM (eco-compiler-jvm-2.mlir, timed)"
     USES_TERMINAL
     VERBATIM)
 add_custom_command(
     OUTPUT "${_boot_jar3}"
     COMMAND ${_boot_env} stage2jar
-    DEPENDS "${_boot_jar1}" "${ECO_JVM_RUNTIME_JAR}" eco-jvmc "${_boot_script}" "${_boot_m2}"
+    DEPENDS "${_boot_jar1}" "${ECO_JVM_RUNTIME_JAR}" eco-jvmc "${_boot_script}" "${_boot_m2}" ${FORMELM_INPUTS}
     COMMENT "J2j: eco-compiler.jar runs make --output=eco-compiler-3.jar on the compiler (timed)"
     USES_TERMINAL
     VERBATIM)

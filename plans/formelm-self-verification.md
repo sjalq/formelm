@@ -1,5 +1,6 @@
 ---
-status: not-started
+status: partial
+remaining: "Independent replay, production binding and kernel proofs, Elm-like syntax, projects, checked erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -98,6 +99,18 @@ portable integer claims to exact inputs, intermediates and results with
 absolute value at most 9007199254740991. Treat host JS numbers and native
 and JVM signed 64-bit operations separately outside this range.
 
+## Surface design throughout the work
+
+Use [the syntax checklist](../docs/formelm-syntax-todo.md) as a release
+criterion. Leave ordinary Elm alone. In a companion, a signature can describe
+dependencies and argument uses once. Prefer an Elm equation beneath it.
+Keep explicit `def` as a compatible spelling and compare checked terms and
+erased output in tests. Keep `theorem`, direct proofs, `by`, holes and
+explicit `total`. Automatically check every proof dependency. An imported
+signature needs a precise implementation and caller obligation. Introduce
+a new word only if existing syntax cannot convey that distinction clearly.
+Exercise changes against the compiler proofs, queue, Multiverse and Zed.
+
 ## 4. Verify projects and indexed programs
 
 * Resolve globals by package, module and declaration throughout lifting,
@@ -111,10 +124,16 @@ and JVM signed 64-bit operations separately outside this range.
   Make verification and compilation use the same sources, including cached
   builds and imported proof modules. Read the transitive implementation bodies
   even when the Elm interfaces have not changed. A proof cache, if introduced,
-  must key on every such body and the checking configuration.
+  must key on every such body and the checking configuration. Separate
+  the proof interface from runtime exports. Respect private definitions,
+  detect dual file extensions and propagate companion parse errors.
+  Cover standalone and offline verification, companions outside the Elm
+  source tree, both compiler roots, project and local package options,
+  package builds, JSON diagnostics and quiet program execution.
 * Support the constructs exercised by the compiler, including integers,
-  dictionaries, sets, nested data, mutual recursion and explicit termination
-  proofs. Validate their semantics. Keep unsupported computations visible and
+  strings, characters, comparable keys, dictionaries, sets, derived equality,
+  nested and mutual data, local recursive declarations, destructuring,
+  mutual recursion and explicit termination proofs. Validate their semantics. Keep unsupported computations visible and
   outside the certified set. No unchecked assumptions about foreign functions.
 * Replace name-based refinement guesses with explicit predicates and checked
   obligations for each call, with path evidence for pattern matches. Reject
@@ -152,6 +171,13 @@ Fuel exhaustion must never establish a judgment. Distinguish conformance to
 the rules from consistency of the rules themselves. State precisely the
 universes and effects covered by each result.
 
+The evaluator stores closures. Specify its context depth, entry list and
+value environment together, and prove the index to level conversion and
+evaluation and quotation correspondence with substitution. First fix
+neutral type inference to preserve fuel, errors and context. Keep reduction
+bounded and failures explicit. Use named intermediate results and controlled
+unfolding to avoid normalizing entire implementations in every lemma.
+
 After defining the judgments, prove weakening and typed substitution for
 whole terms including binders, lets, applications, recursors and quotients.
 Use indexed contexts and terms in companions to rule out bad scopes, with a
@@ -160,7 +186,10 @@ the opaque environment preserves its invariants.
 
 ## 6. Relate the bridge, proofs and running program
 
-Define the input semantics separately for the supported Elm subset. Prove
+Treat parsing, canonicalization, constraint solving, post-solve types,
+pattern checking and the association of source locations with checked code
+as trusted until validated. Reuse compiler phase results and project and
+effect settings wherever possible. Define the input semantics separately for the supported Elm subset. Prove
 each lifting case agrees with it, including ordered pattern matching, records,
 structural recursion, implicit type arguments and substitution. Establish
 that erasing proofs and zero-quantity arguments preserves observable results
@@ -198,6 +227,26 @@ source specification through each supported transformation and its emitted
 program, plus independent replay of the compiler's own proofs. Publish the
 exact remaining trust boundary with that result.
 
+## Build evidence
+
+The build now checks the current candidate against
+[`obligations.json`](../compiler/proofs/obligations.json). The checked
+conclusions use de Bruijn indices, so renaming a binder leaves the claim
+unchanged. Review any change to this inventory with the corresponding
+source proof. Do not regenerate expected statements during the build.
+The four declarations in the unused `Terminal.FormElmEntry` example are
+covered by `erasedVarBlockedInComp`, `dischargeRequiresExactlyOnce`,
+`nonSubsingletonPropForbidsLargeElim` and `uImaxPropRight`.
+The stock entry remains `Terminal.Main`.
+
+The initial gate ran on the stock-compiled and three self-compiled JS
+artifacts. The last two matched byte for byte. The 53 existing FormElm tests
+and six gate regressions passed, including the weakened-statement test.
+Native and JVM gates require the corresponding backend builds. Only the
+frontend configuration was available for this run. The current strict flag
+checks the supplied inputs. Project discovery and the representation
+correspondence proofs remain separate obligations.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
@@ -210,3 +259,9 @@ erasure, transitive body invalidation and refinement migration (C003, C004,
 C008, C010). Section 7 separates the two real compilation paths (C006).
 The review inspected code and configuration. It did not run the build or
 audit foreign lowering internals. Each decision needs executable evidence.
+
+The second pass found five high and two medium issues. Sections 4 to 6
+now cover closure semantics and the neutral inference bug (C011, C012),
+compiler data and language prerequisites, proof visibility and project
+modes (C013 to C015), controlled reduction and frontend trust (C016,
+C017). It inspected the implementation and tests without executing them.

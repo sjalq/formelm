@@ -1,0 +1,176 @@
+module FormElm.Certificate exposing (evidence, export)
+
+{-| Serialize only accepted declarations, in insertion order. Local references
+are de Bruijn indices, so the encoding omits binder names. Global references
+are strings. Every other term is a tagged array with a fixed arity. A
+consumer can reconstruct all types without the parser or tactic engine.
+-}
+
+import Compiler.Json.Encode as E
+import Dict
+import FormElm.Kernel as K
+import FormElm.Verify exposing (VerifyReport)
+
+
+evidence : List VerifyReport -> String
+evidence reports =
+    E.encodeUgly (E.object (header reports))
+
+
+export : List VerifyReport -> String
+export reports =
+    let
+        history =
+            case List.reverse reports of
+                last :: _ ->
+                    K.declarations last.env
+
+                [] ->
+                    []
+    in
+    E.object (header reports ++ [ ( "declarations", E.list declaration history ) ])
+        |> E.encodeUgly
+
+
+header : List VerifyReport -> List ( String, E.Value )
+header reports =
+    [ ( "format", E.string "formelm-core-v1" )
+    , ( "modules", E.list moduleReport reports )
+    ]
+
+
+moduleReport : VerifyReport -> E.Value
+moduleReport report =
+    let
+        statements =
+            Dict.fromList (K.listTheorems report.env)
+
+        theorem name =
+            E.object
+                [ ( "name", E.string name )
+                , ( "type", Dict.get name statements |> Maybe.map term |> Maybe.withDefault E.null )
+                ]
+    in
+    E.object
+        [ ( "name", E.string report.moduleName )
+        , ( "imports", E.list E.string report.imports )
+        , ( "certified", E.list E.string report.certifiedDefs )
+        , ( "uncertified", E.list (\( n, reason ) -> E.array [ E.string n, E.string reason ]) report.uncertifiedDefs )
+        , ( "indexed", E.list E.string report.verifiedInductives )
+        , ( "definitions", E.list E.string report.verifiedDefinitions )
+        , ( "theorems", E.list theorem report.verifiedTheorems )
+        , ( "refinements", E.list E.string report.checkedRefinements )
+        , ( "assumptions"
+          , E.list E.string
+                (if K.usesQuotient report.env then
+                    [ "quotient" ]
+
+                 else
+                    []
+                )
+          )
+        , ( "through", E.int (List.length (K.declarations report.env)) )
+        ]
+
+
+declaration : K.Declaration -> E.Value
+declaration decl =
+    case decl of
+        K.Inductive d ->
+            node "ind"
+                [ E.string d.name
+                , telescope d.params
+                , telescope d.indices
+                , level d.resultLevel
+                , E.list (\c -> E.array [ E.string c.name, telescope c.args, E.list term c.indexArgs ]) d.ctors
+                ]
+
+        K.Opaque d ->
+            node "opaque" [ E.string d.name, telescope d.params, level d.resultLevel ]
+
+        K.Definition d ->
+            node "def" [ E.string d.name, term d.ty, term d.body, E.bool d.transparent ]
+
+        K.Theorem name ty proof ->
+            node "theorem" [ E.string name, term ty, term proof ]
+
+
+telescope : List ( K.Quantity, String, K.Term ) -> E.Value
+telescope =
+    E.list (\( q, _, t ) -> E.array [ quantity q, term t ])
+
+
+quantity : K.Quantity -> E.Value
+quantity q =
+    case q of
+        K.QZero ->
+            E.int 0
+
+        K.QOne ->
+            E.int 1
+
+        K.QMany ->
+            E.string "many"
+
+
+level : K.Level -> E.Value
+level l =
+    case l of
+        K.LProp ->
+            E.string "Prop"
+
+        K.LType n ->
+            E.int n
+
+
+node : String -> List E.Value -> E.Value
+node tag args =
+    E.array (E.string tag :: args)
+
+
+term : K.Term -> E.Value
+term t =
+    case t of
+        K.Var i ->
+            E.int i
+
+        K.Global name ->
+            E.string name
+
+        K.Sort l ->
+            node "sort" [ level l ]
+
+        K.Pi q _ dom cod ->
+            node "pi" [ quantity q, term dom, term cod ]
+
+        K.Lam q _ dom body ->
+            node "lam" [ quantity q, term dom, term body ]
+
+        K.App fn arg ->
+            node "app" [ term fn, term arg ]
+
+        K.Let _ ty value body ->
+            node "let" [ term ty, term value, term body ]
+
+        K.Rec r ->
+            node "rec"
+                [ E.string r.indName
+                , level r.motiveLevel
+                , E.list term r.params
+                , term r.motive
+                , E.list term r.minors
+                , E.list term r.indices
+                , term r.major
+                ]
+
+        K.QuotType a r ->
+            node "quot" (List.map term [ a, r ])
+
+        K.QuotMk a r x ->
+            node "quotMk" (List.map term [ a, r, x ])
+
+        K.QuotLift a r b f h q ->
+            node "quotLift" (List.map term [ a, r, b, f, h, q ])
+
+        K.QuotSound a r x y h ->
+            node "quotSound" (List.map term [ a, r, x, y, h ])

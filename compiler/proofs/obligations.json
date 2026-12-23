@@ -1,0 +1,107 @@
+{
+  "format": "formelm-core-v1",
+  "prelude": ["Platform.Sub","Platform.Cmd","Platform","Tuple","Char","String","Result","Maybe","List","Debug","Basics"],
+  "sources": {
+    "FormElm.CoreRules": {
+      "file": "src/FormElm/CoreRules.elm",
+      "certified": ["CheckMode","Nat","Polarity","Qty","ULevel","UseStatus","allowLargeElimRule","argCheckMode","canUseVar","combineBranch","combineSeq","composePolarity","ctxDepth","ctxExtend","ctxLookup","dischargeLin","flipPolarity","isStrictlyPositive","natAdd","natLeq","natMax","shiftIdx","uImax","uLeq","uSucc"]
+    }
+  },
+  "suites": {
+    "PositivityProofs.felm": {
+      "name": "PositivityProofs",
+      "sources": ["FormElm.CoreRules"],
+      "certified": ["formelmProofModule__"],
+      "indexed": [],
+      "definitions": [],
+      "theorems": [
+        ["arrowDomainFlipsStrictPosToNeg",["app",["app",["app","Eq","Polarity"],["app","flipPolarity","StrictPos"]],"Neg"]],
+        ["arrowDomainFlipsPosToNeg",["app",["app",["app","Eq","Polarity"],["app","flipPolarity","Pos"]],"Neg"]],
+        ["flipNegRestoresPosNotStrictPos",["app",["app","And",["app",["app",["app","Eq","Polarity"],["app","flipPolarity","Neg"]],"Pos"]],["app",["app",["app","Eq","Bool"],["app","isStrictlyPositive",["app","flipPolarity","Neg"]]],"False"]]],
+        ["strictPosUnderNegIsRejected",["app",["app",["app","Eq","Bool"],["app","isStrictlyPositive",["app",["app","composePolarity","Neg"],"StrictPos"]]],"False"]],
+        ["strictPosUnderPosIsRejected",["app",["app",["app","Eq","Bool"],["app","isStrictlyPositive",["app",["app","composePolarity","Pos"],"StrictPos"]]],"False"]],
+        ["strictPosUnderStrictPosPreserved",["app",["app",["app","Eq","Bool"],["app","isStrictlyPositive",["app",["app","composePolarity","StrictPos"],"StrictPos"]]],"True"]],
+        ["composePolarityStrictPosLeft",["pi","many","Polarity",["app",["app",["app","Eq","Polarity"],["app",["app","composePolarity","StrictPos"],0]],0]]],
+        ["composePolarityStrictPosRight",["pi","many","Polarity",["app",["app",["app","Eq","Polarity"],["app",["app","composePolarity",0],"StrictPos"]],0]]],
+        ["composePolarityAssoc",["pi","many","Polarity",["pi","many","Polarity",["pi","many","Polarity",["app",["app",["app","Eq","Polarity"],["app",["app","composePolarity",["app",["app","composePolarity",2],1]],0]],["app",["app","composePolarity",2],["app",["app","composePolarity",1],0]]]]]]],
+        ["doubleNegationNeverStrictPos",["pi","many","Polarity",["app",["app",["app","Eq","Bool"],["app","isStrictlyPositive",["app","flipPolarity",["app","flipPolarity",0]]]],"False"]]]
+      ]
+    },
+    "QttSoundnessProofs.felm": {
+      "name": "QttSoundnessProofs",
+      "sources": ["FormElm.CoreRules"],
+      "certified": ["formelmProofModule__"],
+      "indexed": [],
+      "definitions": ["consumeLinearBool","linearPipe"],
+      "theorems": [
+        ["erasedVarBlockedInComp",["app",["app",["app","Eq","Bool"],["app",["app","canUseVar","CompMode"],"Q0"]],"False"]],
+        ["erasedModeAllowsAll",["pi","many","Qty",["app",["app",["app","Eq","Bool"],["app",["app","canUseVar","ErasedMode"],0]],"True"]]],
+        ["qZeroArgAlwaysErased",["pi","many","CheckMode",["pi","many","Bool",["app",["app",["app","Eq","CheckMode"],["app",["app",["app","argCheckMode",1],"Q0"],0]],"ErasedMode"]]]],
+        ["propArgAlwaysErased",["pi","many","CheckMode",["pi","many","Qty",["app",["app",["app","Eq","CheckMode"],["app",["app",["app","argCheckMode",1],0],"True"]],"ErasedMode"]]]],
+        ["compModePreservesNonZeroArg",["pi","many","CheckMode",["app",["app",["app","Eq","CheckMode"],["app",["app",["app","argCheckMode",0],"Q1"],"False"]],0]]],
+        ["combineSeqComm",["pi","many","UseStatus",["pi","many","UseStatus",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq",1],0]],["app",["app","combineSeq",0],1]]]]],
+        ["combineSeqAssoc",["pi","many","UseStatus",["pi","many","UseStatus",["pi","many","UseStatus",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq",["app",["app","combineSeq",2],1]],0]],["app",["app","combineSeq",2],["app",["app","combineSeq",1],0]]]]]]],
+        ["combineSeqUnusedLeft",["pi","many","UseStatus",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq","Unused"],0]],0]]],
+        ["combineSeqUnusedRight",["pi","many","UseStatus",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq",0],"Unused"]],0]]],
+        ["doubleUseAlwaysMany",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq","UsedOnce"],"UsedOnce"]],"UsedMany"]],
+        ["usedManyAbsorbs",["pi","many","UseStatus",["app",["app",["app","Eq","UseStatus"],["app",["app","combineSeq","UsedMany"],0]],"UsedMany"]]],
+        ["dischargeRequiresExactlyOnce",["app",["app","And",["app",["app",["app","Eq","Bool"],["app","dischargeLin","Unused"]],"False"]],["app",["app","And",["app",["app",["app","Eq","Bool"],["app","dischargeLin","UsedOnce"]],"True"]],["app",["app",["app","Eq","Bool"],["app","dischargeLin","UsedMany"]],"False"]]]],
+        ["combineBranchComm",["pi","many","UseStatus",["pi","many","UseStatus",["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch",1],0]],["app",["app","combineBranch",0],1]]]]],
+        ["branchMismatchRejected",["app",["app","And",["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch","Unused"],"UsedOnce"]],["app","Nothing","UseStatus"]]],["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch","UsedOnce"],"Unused"]],["app","Nothing","UseStatus"]]]],
+        ["branchUsedManyRejected",["pi","many","UseStatus",["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch","UsedMany"],0]],["app","Nothing","UseStatus"]]]],
+        ["branchAgreePreserves",["app",["app","And",["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch","Unused"],"Unused"]],["app",["app","Just","UseStatus"],"Unused"]]],["app",["app",["app","Eq",["app","Maybe","UseStatus"]],["app",["app","combineBranch","UsedOnce"],"UsedOnce"]],["app",["app","Just","UseStatus"],"UsedOnce"]]]],
+        ["typeIndAlwaysAllowsElim",["pi","many","Bool",["pi","many","Bool",["app",["app",["app","Eq","Bool"],["app",["app",["app","allowLargeElimRule","False"],1],0]],"True"]]]],
+        ["propToPropAlwaysAllowed",["pi","many","Bool",["app",["app",["app","Eq","Bool"],["app",["app",["app","allowLargeElimRule","True"],"True"],0]],"True"]]],
+        ["nonSubsingletonPropForbidsLargeElim",["app",["app",["app","Eq","Bool"],["app",["app",["app","allowLargeElimRule","True"],"False"],"False"]],"False"]],
+        ["linearDefPreservesValue",["pi","many","Bool",["app",["app",["app","Eq","Bool"],["app","consumeLinearBool",0]],0]]]
+      ]
+    },
+    "ScopedTermGadtProofs.felm": {
+      "name": "ScopedTermGadtProofs",
+      "sources": ["FormElm.CoreRules"],
+      "certified": [],
+      "indexed": ["Fin","ScopedTerm","Vec"],
+      "definitions": [],
+      "theorems": [
+        ["natAddZeroRightLocal",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natAdd",0],"Zero"]],0]]],
+        ["shiftZeroIsIdentity",["pi","many","Nat",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app",["app","shiftIdx",1],"Zero"],0]],0]]]],
+        ["ctxExtendIncreasesDepth",["pi",0,["sort",0],["pi","many",0,["pi","many",["app","List",1],["app",["app",["app","Eq","Nat"],["app",["app","ctxDepth",2],["app",["app",["app","ctxExtend",2],1],0]]],["app","Succ",["app",["app","ctxDepth",2],0]]]]]]],
+        ["ctxLookupZeroExtend",["pi",0,["sort",0],["pi","many",0,["pi","many",["app","List",1],["app",["app",["app","Eq",["app","Maybe",2]],["app",["app",["app","ctxLookup",2],"Zero"],["app",["app",["app","ctxExtend",2],1],0]]],["app",["app","Just",2],1]]]]]],
+        ["ctxLookupSuccExtend",["pi",0,["sort",0],["pi","many","Nat",["pi","many",1,["pi","many",["app","List",2],["app",["app",["app","Eq",["app","Maybe",3]],["app",["app",["app","ctxLookup",3],["app","Succ",2]],["app",["app",["app","ctxExtend",3],1],0]]],["app",["app",["app","ctxLookup",3],2],0]]]]]]],
+        ["ctxLookupEmptyNone",["pi",0,["sort",0],["pi","many","Nat",["app",["app",["app","Eq",["app","Maybe",1]],["app",["app",["app","ctxLookup",1],0],["app","Nil",1]]],["app","Nothing",1]]]]],
+        ["depthWeakeningMonotone",["pi","many","Nat",["app",["app","LeNat",0],["app","Succ",0]]]],
+        ["shiftDepthTransitive",["pi","many","Nat",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app","LeNat",2],1],["pi","many",["app",["app","LeNat",2],1],["app",["app","LeNat",4],2]]]]]]],
+        ["shiftSuccPreservesBound",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app","LeNat",1],0],["app",["app","LeNat",["app","Succ",2]],["app","Succ",1]]]]]],
+        ["noNegativeScopeDepth",["pi","many","Nat",["pi","many",["app",["app","LeNat",["app","Succ",0]],"Zero"],"Empty"]]],
+        ["zeroScopeLeqAny",["pi","many","Nat",["app",["app","LeNat","Zero"],0]]],
+        ["addDepthZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","addNat",0],"Zero"]],0]]]
+      ]
+    },
+    "UniverseProofs.felm": {
+      "name": "UniverseProofs",
+      "sources": ["FormElm.CoreRules"],
+      "certified": ["formelmProofModule__"],
+      "indexed": [],
+      "definitions": [],
+      "theorems": [
+        ["natAddZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natAdd",0],"Zero"]],0]]],
+        ["natMaxZeroLeft",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natMax","Zero"],0]],0]]],
+        ["natMaxZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natMax",0],"Zero"]],0]]],
+        ["natMaxIdempotent",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natMax",0],0]],0]]],
+        ["natMaxComm",["pi","many","Nat",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","natMax",1],0]],["app",["app","natMax",0],1]]]]],
+        ["natLeqZeroLeft",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","natLeq","Zero"],0]],"True"]]],
+        ["natLeqRefl",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",0],0]],"True"]]],
+        ["natLeqSuccRight",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",1],0]],"True"],["app",["app",["app","Eq","Bool"],["app",["app","natLeq",2],["app","Succ",1]]],"True"]]]]],
+        ["natLeqMaxRight",["pi","many","Nat",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","natLeq",0],["app",["app","natMax",1],0]]],"True"]]]],
+        ["uLeqPropBottom",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq","UProp"],0]],"True"]]],
+        ["uLeqRefl",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],0]],"True"]]],
+        ["uImaxPropRight",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax",0],"UProp"]],"UProp"]]],
+        ["uImaxPropLeft",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax","UProp"],0]],0]]],
+        ["uImaxIdempotent",["pi","many","ULevel",["app",["app",["app","Eq","ULevel"],["app",["app","uImax",0],0]],0]]],
+        ["uImaxUpperRight",["pi","many","ULevel",["pi","many","ULevel",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",0],["app",["app","uImax",1],0]]],"True"]]]],
+        ["uSuccNeverProp",["pi","many","ULevel",["pi","many",["app",["app",["app","Eq","ULevel"],["app","uSucc",0]],"UProp"],"Empty"]]],
+        ["uTypeNeverLeqProp",["pi","many","Nat",["app",["app",["app","Eq","Bool"],["app",["app","uLeq",["app","UType",0]],"UProp"]],"False"]]]
+      ]
+    }
+  }
+}

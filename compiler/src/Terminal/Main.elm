@@ -144,7 +144,7 @@ verify =
 
         details : String
         details =
-            "The `verify` command runs the FormElm dependent-type kernel and refinement checker on .felm files."
+            "Check companion proofs and contracts. Use --strict to require certification of every input without quotient assumptions."
 
         example : D.Doc
         example =
@@ -164,15 +164,26 @@ verify =
             Terminal.Parser
                 { singular = "report type"
                 , plural = "report types"
-                , suggest = \_ -> Task.succeed [ "json" ]
-                , examples = \_ -> Task.succeed [ "json" ]
+                , suggest = \_ -> Task.succeed [ "json", "evidence" ]
+                , examples = \_ -> Task.succeed [ "json", "evidence" ]
+                }
+
+        certificateParser : Terminal.Parser
+        certificateParser =
+            Terminal.Parser
+                { singular = "certificate path"
+                , plural = "certificate paths"
+                , suggest = \_ -> Task.succeed []
+                , examples = \_ -> Task.succeed [ "proof.json" ]
                 }
 
         verifyFlags : Terminal.Flags
         verifyFlags =
             Terminal.flags
                 |> Terminal.more (Terminal.flag "erase" eraseParser "Write the proof-erased plain .elm file to this path.")
-                |> Terminal.more (Terminal.flag "report" reportTypeParser "You can say --report=json to get machine-readable diagnostics for editors and LSPs.")
+                |> Terminal.more (Terminal.flag "report" reportTypeParser "Use json for editor diagnostics or evidence for the checked declarations.")
+                |> Terminal.more (Terminal.flag "certificate" certificateParser "Write an ordered JSON proof certificate for independent replay.")
+                |> Terminal.more (Terminal.onOff "strict" "Reject uncertified declarations and quotient assumptions.")
     in
     Terminal.Command
         { name = "verify"
@@ -194,9 +205,32 @@ verify =
                 Chomp.chomp Nothing
                     chunks
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile parseFileArg ]
-                    (Chomp.pure (\eraseOut reportMode -> Verify.Flags { eraseOutput = eraseOut, jsonReport = reportMode == Just "json" })
+                    (Chomp.pure
+                        (\eraseOut reportMode certificate strict ->
+                            Verify.Flags
+                                { eraseOutput = eraseOut
+                                , reportMode = reportMode
+                                , certificate = certificate
+                                , strict = strict
+                                }
+                        )
                         |> Chomp.apply (Chomp.chompNormalFlag "erase" eraseParser Just)
-                        |> Chomp.apply (Chomp.chompNormalFlag "report" reportTypeParser (\s -> if s == "json" then Just "json" else Nothing))
+                        |> Chomp.apply
+                            (Chomp.chompNormalFlag "report" reportTypeParser
+                                (\s ->
+                                    case s of
+                                        "json" ->
+                                            Just Verify.Diagnostics
+
+                                        "evidence" ->
+                                            Just Verify.Evidence
+
+                                        _ ->
+                                            Nothing
+                                )
+                            )
+                        |> Chomp.apply (Chomp.chompNormalFlag "certificate" certificateParser Just)
+                        |> Chomp.apply (Chomp.chompOnOffFlag "strict")
                         |> Chomp.andThen
                             (\value ->
                                 Chomp.checkForUnknownFlags verifyFlags
