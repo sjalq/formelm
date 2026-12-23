@@ -270,6 +270,50 @@ to run such a definition fails. A theorem about a computational equation
 describes the checked term. The projection and the backend still require
 separate validation.
 
+## Pass a type as a value
+
+`Bool` has type `Type`. A list containing `Bool` and `Nat` therefore
+has type `List Type`. Its elements are types. This is useful when
+specifying a compiler.
+
+```elm
+choose : (option : Maybe Type) -> Type
+choose option =
+    case option of
+        Nothing ->
+            Nat
+
+        Just a ->
+            a
+
+
+theorem chooseBool : choose (Just Bool) == Bool =
+    by refl
+
+
+theorem sameList :
+    (a : Type 1)
+    -> (b : Type 1)
+    -> a == b
+    -> List a == List b
+sameList a b same =
+    by
+        cong List
+        exact same
+```
+
+`choose` computes during verification. Its result has no ordinary Elm
+representation. The named argument tells FormElm to check this equation.
+For the shorter signature `Maybe Type -> Type`, use `def choose` to
+distinguish the definition from Elm code with a custom type named `Type`.
+
+`Type` is short for `Type 0`. It lives in `Type 1`, which lives in
+`Type 2`, and so on. These levels are distinct. Equality, lists, `Maybe`,
+`Result`, pairs and triples infer their levels from their arguments.
+A tuple such as `( Bool, True )` can mix levels. Its type is
+`( Type, Bool )`. No level annotations are needed on constructors,
+`==`, `refl`, `rewrite` or `cong`.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.

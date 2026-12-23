@@ -132,6 +132,9 @@ collect env scope bound expected term acc =
         SPair a b ->
             gather tipe a (Ok acc) |> gather tipe b
 
+        STriple a b c ->
+            gather tipe a (Ok acc) |> gather tipe b |> gather tipe c
+
         SRecord fields ->
             List.foldl (Tuple.second >> gather tipe) (Ok acc) fields
 

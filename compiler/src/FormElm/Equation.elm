@@ -9,6 +9,8 @@ import Compiler.IR.Source as Src
 import Compiler.Lexer.Primitives as P
 import Compiler.Parse.Error as E
 import Compiler.Parse.Expression as Expression
+import FormElm.Kernel as K
+import FormElm.Levels as Levels
 import FormElm.Surface as S exposing (STerm(..))
 
 
@@ -137,6 +139,12 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                 List.foldr (\( e, _ ) acc -> join (go e) acc) (go last) args
     in
     case node of
+        Src.Var _ "Prop" ->
+            Ok (SSort K.LProp)
+
+        Src.Var _ "Type" ->
+            Ok (SSort (K.LType 0))
+
         Src.Var _ name ->
             if String.startsWith prefix name then
                 Ok (SHole (String.dropLeft (String.length prefix) name))
@@ -158,6 +166,21 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
 
         Src.Tuple a b [] ->
             Result.map2 SPair (go (Src.c2Value a)) (go (Src.c2Value b))
+
+        Src.Tuple a b [ c ] ->
+            Result.map3 STriple (go (Src.c2Value a)) (go (Src.c2Value b)) (go (Src.c2Value c))
+
+        Src.Call (A.At _ (Src.Var _ "Type")) first [] ->
+            case Src.c1Value first of
+                A.At _ (Src.Int n digits) ->
+                    if n >= 0 && n < Levels.limit && String.fromInt n == digits then
+                        Ok (SSort (K.LType n))
+
+                    else
+                        invalid "Expected a universe level in decimal."
+
+                _ ->
+                    invalid "Expected a universe level in decimal."
 
         Src.Call fn first rest ->
             Result.map2 (List.foldl (\arg f -> SApp f arg))

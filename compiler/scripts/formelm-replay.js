@@ -137,15 +137,50 @@ const largeElimination = new Map([
 ]);
 
 class Checker {
-  constructor() {
+  constructor(prefix) {
+    this.templates = new Map();
+    this.equalities = new Set(["Eq"]);
+    for (const decl of prefix) {
+      if (decl[0] === "ind" && ["Eq", "List", "Maybe", "Result", "Pair", "Triple"].includes(decl[1])) {
+        this.templates.set(decl[1], decl);
+        for (const [name] of decl[5]) this.templates.set(name, decl);
+      }
+    }
     this.globals = new Map();
     this.families = new Map();
     this.owners = new Map();
   }
 
-  fresh(name) {
-    requireThat(typeof name === "string" && name.length && !this.globals.has(name),
+  fresh(name, derived = false) {
+    requireThat(typeof name === "string" && name.length && !this.globals.has(name) &&
+      (derived || !name.startsWith("$u:")),
       "Invalid or duplicate global " + name);
+  }
+
+  // Reconstruct the template only from the checked, pinned prelude. No
+  // declaration in a certificate can confer special elimination rights.
+  ensure(name) {
+    if (this.globals.has(name) || typeof name !== "string" || !name.startsWith("$u:")) return;
+    const [, member, digits, ...extra] = name.split(":");
+    const template = this.templates.get(member);
+    requireThat(template && digits && !extra.length, "Invalid universe instance " + name);
+    const [, base, params, indices, result, ctors] = template;
+    const levels = digits.split(",").map(Number);
+    requireThat(levels.length === (base === "Eq" ? 1 : params.length) &&
+      levels.join(",") === digits && levels.some(u => u !== 0) &&
+      levels.every(u => Number.isInteger(u) && ((u >= 0 && u < 1000000) || (base === "Eq" && u === -1))),
+    "Invalid universe instance " + name);
+    const key = id => "$u:" + id + ":" + digits;
+    const family = key(base);
+    const rename = t => Array.isArray(t) ? t.map(rename) : t === base ? family : t;
+    const binders = params.map(([q, type], i) =>
+      [q, i < levels.length ? sort(levels[i] === -1 ? PROP : levels[i]) : type]);
+    const constructors = ctors.map(([id, fields, args]) => [key(id), rename(fields), rename(args)]);
+    this.fresh(family, true);
+    this.owners.set(family, base);
+    this.inductive(["ind", family, binders, indices, result === PROP ? PROP : Math.max(...levels), constructors], true);
+    if (base === "Eq") this.equalities.add(family);
+    for (const [ctor] of constructors) this.owners.set(ctor, base);
   }
 
   // Scope and shape validation is eager, including in annotations and
@@ -156,6 +191,7 @@ class Checker {
       return scope[scope.length - 1 - raw];
     }
     if (typeof raw === "string") {
+      this.ensure(raw);
       requireThat(this.globals.has(raw), "Unknown or forward reference " + raw);
       this.references.add(this.owners.get(raw) || raw);
       return raw;
@@ -182,8 +218,9 @@ class Checker {
       }
       case "rec":
         tuple(raw, 8);
+        this.ensure(raw[1]);
         requireThat(this.families.has(raw[1]), "Missing recursor for " + raw[1]);
-        this.references.add(raw[1]);
+        this.references.add(this.owners.get(raw[1]) || raw[1]);
         return [tag, raw[1], level(raw[2]), list(raw[3]).map(read), read(raw[4]),
           list(raw[5]).map(read), list(raw[6]).map(read), read(raw[7])];
       default:
@@ -216,7 +253,7 @@ class Checker {
         const [head, args] = spine(major);
         const index = family.ctors.findIndex(c => c.name === head);
         if (index < 0) {
-          if (name === "Eq" && this.equal(ctx, params[1], indices[0])) {
+          if (this.equalities.has(name) && this.equal(ctx, params[1], indices[0])) {
             t = minors[0];
             continue;
           }
@@ -367,7 +404,7 @@ class Checker {
   inferRec(ctx, t, erased) {
     const [, name, u, params, motive, minors, indices, major] = t;
     const family = this.families.get(name);
-    const large = largeElimination.has(name);
+    const large = name === "Empty" || this.equalities.has(name);
     requireThat(family.level !== PROP || u === PROP || large, "Forbidden large elimination");
     requireThat(family.ctors.length === minors.length, "Wrong number of recursor branches");
     const bindings = this.checkArgs(ctx, family.params, params);
@@ -412,7 +449,7 @@ class Checker {
     return { variables, ctx };
   }
 
-  inductive(decl) {
+  inductive(decl, derived = false) {
     const [, name, rawParams, rawIndices, u, rawCtors] = tuple(decl, 6);
     if (largeElimination.has(name)) assert.deepEqual(decl, largeElimination.get(name));
     const parameters = this.telescope(rawParams, EMPTY);
@@ -444,7 +481,7 @@ class Checker {
       return { name: ctorName, type: pi([...params, ...fields], resultType), fields, indices: result, recursive };
     });
     for (const ctor of ctors) {
-      this.fresh(ctor.name);
+      this.fresh(ctor.name, derived);
       this.globals.set(ctor.name, ctor);
       this.owners.set(ctor.name, name);
     }
@@ -724,7 +761,8 @@ function checkAdapters(checker, modules) {
 
 function audit(certificate) {
   const legacy = certificate.format === "formelm-core-v1";
-  const executable = certificate.format === "formelm-core-v3";
+  const instances = certificate.format === "formelm-core-v4";
+  const executable = instances || certificate.format === "formelm-core-v3";
   requireThat(legacy || executable || certificate.format === "formelm-core-v2", "Unsupported certificate version");
   const declarations = list(certificate.declarations);
   const modules = list(certificate.modules);
@@ -732,7 +770,7 @@ function audit(certificate) {
   const prefix = declarations.slice(0, preludeSize);
   requireThat(digest(JSON.stringify(prefix)) === preludeFingerprint, "Changed or missing v1 prelude");
 
-  const checker = new Checker();
+  const checker = new Checker(instances ? prefix : []);
   const seen = new Set();
   let offset = preludeSize;
   for (const module of modules) {

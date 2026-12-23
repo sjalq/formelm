@@ -80,6 +80,7 @@ type STerm
     | SList (List STerm)
     | SCons STerm STerm
     | SPair STerm STerm
+    | STriple STerm STerm STerm
     | SEq STerm STerm
     | SNotEqual STerm STerm
     | SAnd STerm STerm

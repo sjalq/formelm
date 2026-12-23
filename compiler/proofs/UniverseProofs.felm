@@ -260,3 +260,66 @@ resultBelowMaximum leq maximum reflexive upper domain result =
             cases domain
             case UProp -> exact (reflexive i)
             case UType j -> exact (upper j i)
+
+-- Interpret a level using an arbitrary family of types. This makes no
+-- assumption that every universe fits inside the first one.
+
+
+interpret : (at : Nat -> Type) -> ULevel Nat -> Type
+interpret at level =
+    case level of
+        UProp ->
+            Prop
+
+        UType n ->
+            at n
+
+
+theorem interpretSucc :
+    (at : Nat -> Type)
+    -> (n : Nat)
+    -> interpret at (uSucc (UType n)) == at (Succ n)
+interpretSucc at n =
+    by refl
+
+
+theorem interpretImpredicative :
+    (at : Nat -> Type)
+    -> (domain : ULevel Nat)
+    -> interpret at (uImax domain UProp) == Prop
+interpretImpredicative at domain =
+    by
+        rewrite uImaxPropRight domain
+        refl
+
+
+theorem interpretIdempotent :
+    (at : Nat -> Type)
+    -> (level : ULevel Nat)
+    -> interpret at (uImax level level) == interpret at level
+interpretIdempotent at level =
+    by
+        cong (interpret at)
+        exact (uImaxIdempotent level)
+
+
+theorem interpretComm :
+    (at : Nat -> Type)
+    -> (i : Nat)
+    -> (j : Nat)
+    -> interpret at (uImax (UType i) (UType j)) == interpret at (uImax (UType j) (UType i))
+interpretComm at i j =
+    by
+        cong at
+        exact (natMaxComm i j)
+
+
+theorem sameLevelRepresentation :
+    (a : Type)
+    -> (b : Type)
+    -> a == b
+    -> ULevel a == ULevel b
+sameLevelRepresentation a b same =
+    by
+        cong ULevel
+        exact same

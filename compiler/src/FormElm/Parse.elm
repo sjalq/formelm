@@ -18,6 +18,7 @@ equations. Ordinary Elm files bypass this grammar entirely.
 import Dict exposing (Dict)
 import FormElm.Equation as Equation
 import FormElm.Kernel as K
+import FormElm.Levels as Levels
 import FormElm.Surface as S exposing (CaseArm, Decl(..), ProofBody(..), SCtor, STerm(..), Tactic(..))
 import Set exposing (Set)
 
@@ -276,6 +277,9 @@ usesIndices families block =
 
                 SPair a b ->
                     indexed a || indexed b
+
+                STriple a b c ->
+                    indexed a || indexed b || indexed c
 
                 SRecord fields ->
                     List.any (Tuple.second >> indexed) fields
@@ -1127,6 +1131,12 @@ eraseTypeToElm families term =
                 Nothing ->
                     application h (List.map project args)
 
+        ( SPair a b, [] ) ->
+            application "Pair" [ project a, project b ]
+
+        ( STriple a b c, [] ) ->
+            application "Triple" [ project a, project b, project c ]
+
         ( SPi K.QZero _ _ cod, [] ) ->
             project cod
 
@@ -1177,8 +1187,7 @@ type Tok
     | TEq
     | TConsOp
     | TBackslash
-    | TZero
-    | TOne
+    | TNumber Int
     | TSemi
     | TAndProp
     | TOrProp
@@ -1296,11 +1305,27 @@ tokenize lineNum input =
                     if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
                         go rest acc
 
-                    else if c == '0' && not (nextIsIdentChar rest) then
-                        go rest (TZero :: acc)
+                    else if Char.isDigit c then
+                        let
+                            ( digits, after ) =
+                                spanSimpleIdent (c :: rest)
 
-                    else if c == '1' && not (nextIsIdentChar rest) then
-                        go rest (TOne :: acc)
+                            token =
+                                String.fromList digits
+
+                            invalid =
+                                Err { line = lineNum, message = "Invalid universe level or quantity '" ++ token ++ "'." }
+                        in
+                        case String.toInt token of
+                            Just n ->
+                                if n < Levels.limit && String.fromInt n == token then
+                                    go after (TNumber n :: acc)
+
+                                else
+                                    invalid
+
+                            Nothing ->
+                                invalid
 
                     else if isIdentStart c then
                         let
@@ -1334,16 +1359,6 @@ dropUntilNewline cs =
 
         _ :: rest ->
             dropUntilNewline rest
-
-
-nextIsIdentChar : List Char -> Bool
-nextIsIdentChar cs =
-    case cs of
-        c :: _ ->
-            isIdentContinue False c
-
-        [] ->
-            False
 
 
 isIdentStart : Char -> Bool
@@ -1497,10 +1512,10 @@ parseBinderList lineNum toks acc =
 tryParsePiBinder : Int -> List Tok -> Maybe (Result ParseError ( List ( K.Quantity, String, STerm ), List Tok ))
 tryParsePiBinder lineNum toks =
     case toks of
-        TLParen :: TZero :: TIdent _ :: TColon :: _ ->
+        TLParen :: TNumber 0 :: TIdent _ :: TColon :: _ ->
             Just (parsePiBindersThenArrow lineNum toks)
 
-        TLParen :: TOne :: TIdent _ :: TColon :: _ ->
+        TLParen :: TNumber 1 :: TIdent _ :: TColon :: _ ->
             Just (parsePiBindersThenArrow lineNum toks)
 
         TLParen :: TIdent _ :: TColon :: _ ->
@@ -1534,10 +1549,10 @@ parseOneParenBinder lineNum toks =
     let
         ( qty, afterQty ) =
             case toks of
-                TZero :: r ->
+                TNumber 0 :: r ->
                     ( K.QZero, r )
 
-                TOne :: r ->
+                TNumber 1 :: r ->
                     ( K.QOne, r )
 
                 _ ->
@@ -1758,8 +1773,8 @@ parseAtom lineNum toks =
         TIdent "Prop" :: rest ->
             Ok ( SSort K.LProp, rest )
 
-        TIdent "Type" :: TZero :: rest ->
-            Ok ( SSort (K.LType 0), rest )
+        TIdent "Type" :: TNumber n :: rest ->
+            Ok ( SSort (K.LType n), rest )
 
         TIdent "Type" :: rest ->
             Ok ( SSort (K.LType 0), rest )
@@ -1785,6 +1800,18 @@ parseAtom lineNum toks =
                                             case afterSecond of
                                                 TRParen :: rem ->
                                                     Ok ( SPair first second, rem )
+
+                                                TComma :: thirdToks ->
+                                                    parseTerm lineNum thirdToks
+                                                        |> Result.andThen
+                                                            (\( third, afterThird ) ->
+                                                                case afterThird of
+                                                                    TRParen :: rem ->
+                                                                        Ok ( STriple first second third, rem )
+
+                                                                    _ ->
+                                                                        Err { line = lineNum, message = "A tuple has two or three parts. For more, use a record." }
+                                                            )
 
                                                 _ ->
                                                     Err { line = lineNum, message = "Expected ')' closing pair" }

@@ -12,6 +12,7 @@ module FormElm.Elab exposing
     , instantiateTypes
     , lookupValueType
     , elmShape
+    , instanceName
     , inferCoreInElabCtx
     , shiftCore
     , substCore0
@@ -39,6 +40,7 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 
 import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Levels as Levels
 import FormElm.Match as Match
 import FormElm.Names as Names
 import FormElm.Signature as Signature
@@ -158,7 +160,7 @@ elabAs asType env ctx maybeExpected sterm =
                             (\coreName ->
                                 case maybeExpected of
                                     Just expTy ->
-                                        maybeInsertImplicitForNullary env ctx coreName expTy
+                                        maybeInsertImplicitForNullary env ctx coreName expTy |> Result.map (specialize env ctx maybeExpected)
 
                                     Nothing ->
                                         Ok (Global coreName)
@@ -236,7 +238,7 @@ elabAs asType env ctx maybeExpected sterm =
                         Just expTy ->
                             case extractListElemTy expTy of
                                 Just elemTy ->
-                                    Ok (App (Global "Nil") elemTy)
+                                    Ok (App (Global (instanceName env ctx "Nil" [ elemTy ])) elemTy)
 
                                 Nothing ->
                                     Err "Cannot infer element type of empty list '[]'; provide type annotation or use 'Nil a'"
@@ -252,7 +254,7 @@ elabAs asType env ctx maybeExpected sterm =
                                     |> Result.andThen
                                         (\elemTy ->
                                             elabListRest env ctx elemTy rest
-                                                |> Result.map (\cRest -> App (App (App (Global "Cons") elemTy) cH) cRest)
+                                                |> Result.map (\cRest -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cRest)
                                         )
                             )
 
@@ -263,24 +265,16 @@ elabAs asType env ctx maybeExpected sterm =
                         inferCoreInElabCtx env ctx cH
                             |> Result.andThen
                                 (\elemTy ->
-                                    elabTermWithExpected env ctx (Just (App (Global "List") elemTy)) t
-                                        |> Result.map (\cT -> App (App (App (Global "Cons") elemTy) cH) cT)
+                                    elabTermWithExpected env ctx (Just (App (Global (instanceName env ctx "List" [ elemTy ])) elemTy)) t
+                                        |> Result.map (\cT -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cT)
                                 )
                     )
 
         SPair a b ->
-            elabTerm env ctx a
-                |> Result.andThen
-                    (\cA ->
-                        elabTerm env ctx b
-                            |> Result.andThen
-                                (\cB ->
-                                    Result.map2
-                                        (\ta tb -> App (App (App (App (Global "MkPair") ta) tb) cA) cB)
-                                        (inferCoreInElabCtx env ctx cA)
-                                        (inferCoreInElabCtx env ctx cB)
-                                )
-                    )
+            elabTuple env ctx asType maybeExpected "Pair" [ a, b ]
+
+        STriple a b c ->
+            elabTuple env ctx asType maybeExpected "Triple" [ a, b, c ]
 
         SEq lhs rhs ->
             elabTerm env ctx lhs
@@ -290,7 +284,7 @@ elabAs asType env ctx maybeExpected sterm =
                             |> Result.andThen
                                 (\lhsTy ->
                                     elabTermWithExpected env ctx (Just lhsTy) rhs
-                                        |> Result.map (\cRhs -> App (App (App (Global "Eq") lhsTy) cLhs) cRhs)
+                                        |> Result.map (\cRhs -> App (App (App (Global (instanceName env ctx "Eq" [ lhsTy ])) lhsTy) cLhs) cRhs)
                                 )
                     )
 
@@ -662,18 +656,55 @@ elabFunction env ctx names ty body =
                     Err ("Unexpected argument '" ++ name ++ "'. The signature has no more arrows.")
 
 
+elabTuple : K.VerifiedEnv -> ElabCtx -> Bool -> Maybe Term -> String -> List STerm -> Result String Term
+elabTuple env ctx asType expected family items =
+    let
+        apply name types values =
+            List.foldl (\arg fn -> App fn arg)
+                (Global (instanceName env ctx name types))
+                (types ++ values)
+
+        check item ty =
+            elabTermWithExpected env ctx ty item
+
+        domains =
+            case Maybe.map K.unrollApp expected of
+                Just ( Global key, types ) ->
+                    if Levels.base key == family && List.length types == List.length items then
+                        List.map Just types
+
+                    else
+                        List.map (always Nothing) items
+
+                _ ->
+                    List.map (always Nothing) items
+    in
+    if asType then
+        traverseResult (elabType env ctx) items
+            |> Result.map (\types -> apply family types [])
+
+    else
+        List.map2 check items domains
+            |> List.foldr (Result.map2 (::)) (Ok [])
+            |> Result.andThen
+                (\values ->
+                    traverseResult (inferCoreInElabCtx env ctx) values
+                        |> Result.map (\types -> apply ("Mk" ++ family) types values)
+                )
+
+
 elabListRest : K.VerifiedEnv -> ElabCtx -> Term -> List STerm -> Result String Term
 elabListRest env ctx elemTy elems =
     case elems of
         [] ->
-            Ok (App (Global "Nil") elemTy)
+            Ok (App (Global (instanceName env ctx "Nil" [ elemTy ])) elemTy)
 
         h :: rest ->
             elabTermWithExpected env ctx (Just elemTy) h
                 |> Result.andThen
                     (\cH ->
                         elabListRest env ctx elemTy rest
-                            |> Result.map (\cRest -> App (App (App (Global "Cons") elemTy) cH) cRest)
+                            |> Result.map (\cRest -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cRest)
                     )
 
 
@@ -734,6 +765,100 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
             elabNormalGlobalApp env ctx maybeExpected gName sArgs
 
 
+{-| Specialize the primitive family after elaborating its arguments. The
+signature of a family describes the lowest instance. Infer the sort of
+each actual parameter, including open terms. For an ill-typed argument
+leave the original application intact so checking can explain the error.
+-}
+instanceName : K.VerifiedEnv -> ElabCtx -> String -> List Term -> String
+instanceName env ctx name args =
+    chooseInstance env ctx Nothing name args
+
+
+chooseInstance : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List Term -> String
+chooseInstance env ctx expected name args =
+    let
+        -- A partially applied family can also be passed as a function.
+        -- Its expected domains then determine the remaining levels.
+        domains ty =
+            case ty of
+                Pi QZero _ (Sort (LType n)) rest ->
+                    Just n :: domains rest
+
+                Pi QZero _ (Sort LProp) rest ->
+                    Just -1 :: domains rest
+
+                _ ->
+                    []
+
+        level ty =
+            case inferCoreInElabCtx env ctx ty of
+                Ok (Sort LProp) ->
+                    Just -1
+
+                Ok (Sort (LType n)) ->
+                    Just n
+
+                _ ->
+                    case K.sortInCtx env ctx.locals ty of
+                        Ok LProp ->
+                            Just -1
+
+                        Ok (LType n) ->
+                            Just n
+
+                        Err _ ->
+                            Nothing
+    in
+    case Levels.owner name of
+        Just ( family, count ) ->
+            let
+                supplied =
+                    List.map level (List.take count args)
+
+                remaining =
+                    count - List.length supplied
+
+                levels =
+                    if remaining > 0 then
+                        supplied ++ (Maybe.map domains expected |> Maybe.withDefault [] |> List.take remaining)
+
+                    else
+                        supplied
+            in
+            case sequenceMaybes levels of
+                Just ns ->
+                    if List.length ns == count && List.all (Levels.valid family) ns then
+                        Levels.key name ns
+
+                    else
+                        name
+
+                Nothing ->
+                    name
+
+        Nothing ->
+            name
+
+
+specialize : K.VerifiedEnv -> ElabCtx -> Maybe Term -> Term -> Term
+specialize env ctx expected term =
+    case K.unrollApp term of
+        ( Global name, args ) ->
+            let
+                key =
+                    chooseInstance env ctx expected name args
+            in
+            if key == name then
+                term
+
+            else
+                List.foldl (\arg fn -> App fn arg) (Global key) args
+
+        _ ->
+            term
+
+
 elabNormalGlobalApp : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List STerm -> Result String Term
 elabNormalGlobalApp env ctx maybeExpected gName sArgs =
     case lookupGlobalCoreType env gName of
@@ -764,6 +889,7 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
                         hidden
             in
             elabArguments env ctx fn remaining sArgs
+                |> Result.map (specialize env ctx maybeExpected)
 
 
 {-| Infer a prefix of erased binders from the result and the argument
@@ -959,8 +1085,18 @@ implicitArguments env ctx signature args expected =
 
                 _ ->
                     False
+        -- A type can itself be data. In "some : Maybe Type", "Just Bool"
+        -- supplies the value Bool. A bare "Just Bool" can still denote
+        -- the partial function from Bool to Maybe Bool.
+        higherResult =
+            case Maybe.map K.unrollApp expected of
+                Just ( Global family, _ ) ->
+                    Levels.reserved family
+
+                _ ->
+                    False
     in
-    if maxHidden <= 0 || explicit then
+    if maxHidden <= 0 || (explicit && not higherResult) then
         Nothing
 
     else
@@ -1160,7 +1296,7 @@ inferCoreInElabCtx env ctx term =
                     Err ("Unknown global '" ++ name ++ "'")
 
         Sort lvl ->
-            Ok (Sort (K.levelSucc lvl))
+            K.sortOfLevel lvl |> Result.map Sort |> Result.mapError K.errorToString
 
         Pi _ _ _ _ ->
             K.sortInCtx env ctx.locals term |> Result.map Sort |> Result.mapError K.errorToString
@@ -1367,8 +1503,12 @@ formatCoreTerm ctx term =
             in
             "\\(" ++ n ++ " : " ++ tyStr ++ ") -> " ++ bodyStr
 
-        App (App (App (Global "Eq") _) lhs) rhs ->
-            "(" ++ formatCoreTerm ctx lhs ++ " == " ++ formatCoreTerm ctx rhs ++ ")"
+        App ((App (App (Global name) _) lhs) as fn) rhs ->
+            if Levels.base name == "Eq" then
+                "(" ++ formatCoreTerm ctx lhs ++ " == " ++ formatCoreTerm ctx rhs ++ ")"
+
+            else
+                "(" ++ formatCoreTerm ctx fn ++ " " ++ formatCoreTerm ctx rhs ++ ")"
 
         App (App (Global "And") p) q ->
             "(" ++ formatCoreTerm ctx p ++ " /\\ " ++ formatCoreTerm ctx q ++ ")"
@@ -1407,7 +1547,7 @@ peelLeadingTypeImplicits ty =
     let
         go t acc =
             case t of
-                Pi QZero name (Sort (LType 0)) cod ->
+                Pi QZero name (Sort (LType _)) cod ->
                     go cod (name :: acc)
 
                 _ ->
@@ -1496,8 +1636,12 @@ unifyOpenArgs count prior initial =
 extractListElemTy : Term -> Maybe Term
 extractListElemTy ty =
     case ty of
-        App (Global "List") elemTy ->
-            Just elemTy
+        App (Global name) elemTy ->
+            if Levels.base name == "List" then
+                Just elemTy
+
+            else
+                Nothing
 
         _ ->
             Nothing

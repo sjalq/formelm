@@ -7,6 +7,7 @@ no recursive global in the environment under construction.
 
 import FormElm.Eliminate as Eliminate exposing (Binder)
 import FormElm.Kernel as K exposing (Quantity(..), Term(..))
+import FormElm.Levels as Levels
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (STerm(..))
 import Set
@@ -44,7 +45,7 @@ select : Names.Scope -> K.IndDecl -> List S.Branch -> Result String (List ( K.Ct
 select names family arms =
     let
         constructors =
-            List.map .name family.ctors
+            List.map (.name >> Levels.base) family.ctors
 
         resolve remaining seen rev =
             case remaining of
@@ -77,12 +78,12 @@ select names family arms =
                                 )
 
         pair available ctor acc =
-            case List.filter (\a -> a.ctor == ctor.name || a.ctor == "_") available |> List.head of
+            case List.filter (\a -> a.ctor == Levels.base ctor.name || a.ctor == "_") available |> List.head of
                 Just arm ->
                     Result.map ((::) ( ctor, arm )) acc
 
                 Nothing ->
-                    Err ("Missing case for " ++ Names.local ctor.name ++ ".")
+                    Err ("Missing case for " ++ Names.local (Levels.base ctor.name) ++ ".")
     in
     resolve arms Set.empty []
         |> Result.andThen (\available -> List.foldr (pair available) (Ok []) family.ctors)

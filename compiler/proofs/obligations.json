@@ -1,5 +1,5 @@
 {
-  "format": "formelm-core-v3",
+  "format": "formelm-core-v4",
   "prelude": ["Platform.Sub","Platform.Cmd","Platform","Tuple","Char","String","Result","Maybe","List","Debug","Basics"],
   "sources": {
     "FormElm.CoreRules": {
@@ -141,12 +141,13 @@
       ]
     },
     "UniverseProofs.felm": {
-      "coreSha256": "65a551d9573382f416bfcd9f393017f4f84dd418d404b7ff7bc629046e68f56d",
+      "coreSha256": "e57ef09195a3d8fdd5a6c6651beac533957bb91e4886b9f2dff667b87ce28a62",
       "name": "UniverseProofs",
       "sources": ["FormElm.CoreRules"],
       "certified": ["formelmProofModule__"],
       "indexed": [],
-      "definitions": [],
+      "definitions": ["interpret"],
+      "logical": ["interpret"],
       "theorems": [
         ["natAddZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","author/project:FormElm.CoreRules:value:natAdd",0],"Zero"]],0]]],
         ["natMaxZeroLeft",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","author/project:FormElm.CoreRules:value:natMax","Zero"],0]],0]]],
@@ -172,7 +173,12 @@
         ["typeHasSuccessor",["pi",0,["sort",0],["pi","many",0,["pi","many",["pi","many",1,2],["pi","many",2,["app",["app",["app","Eq",["app","author/project:FormElm.CoreRules:type:ULevel",3]],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uSuccWith",3],2],1],["app",["app","author/project:FormElm.CoreRules:value:UType",3],0]]],["app",["app","author/project:FormElm.CoreRules:value:UType",3],["app",1,0]]]]]]]],
         ["typesStayAboveProp",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",1,["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uLeqWith",2],1],["app",["app","author/project:FormElm.CoreRules:value:UType",2],0]],["app","author/project:FormElm.CoreRules:value:UProp",2]]],"False"]]]]],
         ["comparisonPreservesOrder",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",1,["pi","many",2,["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uLeqWith",3],2],["app",["app","author/project:FormElm.CoreRules:value:UType",3],1]],["app",["app","author/project:FormElm.CoreRules:value:UType",3],0]]],["app",["app",2,1],0]]]]]]],
-        ["resultBelowMaximum",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",["pi","many",1,["pi","many",2,3]],["pi","many",["pi","many",2,["app",["app",["app","Eq","Bool"],["app",["app",2,0],0]],"True"]],["pi","many",["pi","many",3,["pi","many",4,["app",["app",["app","Eq","Bool"],["app",["app",4,0],["app",["app",3,1],0]]],"True"]]],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel",4],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel",5],["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uLeqWith",6],5],0],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uImaxWith",6],4],1],0]]],"True"]]]]]]]]]
+        ["resultBelowMaximum",["pi",0,["sort",0],["pi","many",["pi","many",0,["pi","many",1,"Bool"]],["pi","many",["pi","many",1,["pi","many",2,3]],["pi","many",["pi","many",2,["app",["app",["app","Eq","Bool"],["app",["app",2,0],0]],"True"]],["pi","many",["pi","many",3,["pi","many",4,["app",["app",["app","Eq","Bool"],["app",["app",4,0],["app",["app",3,1],0]]],"True"]]],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel",4],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel",5],["app",["app",["app","Eq","Bool"],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uLeqWith",6],5],0],["app",["app",["app",["app","author/project:FormElm.CoreRules:value:uImaxWith",6],4],1],0]]],"True"]]]]]]]]],
+        ["interpretSucc",["pi","many",["pi","many","Nat",["sort",0]],["pi","many","Nat",["app",["app",["app","$u:Eq:1",["sort",0]],["app",["app","author/project:UniverseProofs:value:interpret",1],["app","author/project:FormElm.CoreRules:value:uSucc",["app",["app","author/project:FormElm.CoreRules:value:UType","Nat"],0]]]],["app",1,["app","Succ",0]]]]]],
+        ["interpretImpredicative",["pi","many",["pi","many","Nat",["sort",0]],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel","Nat"],["app",["app",["app","$u:Eq:1",["sort",0]],["app",["app","author/project:UniverseProofs:value:interpret",1],["app",["app","author/project:FormElm.CoreRules:value:uImax",0],["app","author/project:FormElm.CoreRules:value:UProp","Nat"]]]],["sort","Prop"]]]]],
+        ["interpretIdempotent",["pi","many",["pi","many","Nat",["sort",0]],["pi","many",["app","author/project:FormElm.CoreRules:type:ULevel","Nat"],["app",["app",["app","$u:Eq:1",["sort",0]],["app",["app","author/project:UniverseProofs:value:interpret",1],["app",["app","author/project:FormElm.CoreRules:value:uImax",0],0]]],["app",["app","author/project:UniverseProofs:value:interpret",1],0]]]]],
+        ["interpretComm",["pi","many",["pi","many","Nat",["sort",0]],["pi","many","Nat",["pi","many","Nat",["app",["app",["app","$u:Eq:1",["sort",0]],["app",["app","author/project:UniverseProofs:value:interpret",2],["app",["app","author/project:FormElm.CoreRules:value:uImax",["app",["app","author/project:FormElm.CoreRules:value:UType","Nat"],1]],["app",["app","author/project:FormElm.CoreRules:value:UType","Nat"],0]]]],["app",["app","author/project:UniverseProofs:value:interpret",2],["app",["app","author/project:FormElm.CoreRules:value:uImax",["app",["app","author/project:FormElm.CoreRules:value:UType","Nat"],0]],["app",["app","author/project:FormElm.CoreRules:value:UType","Nat"],1]]]]]]]],
+        ["sameLevelRepresentation",["pi","many",["sort",0],["pi","many",["sort",0],["pi","many",["app",["app",["app","$u:Eq:1",["sort",0]],1],0],["app",["app",["app","$u:Eq:1",["sort",0]],["app","author/project:FormElm.CoreRules:type:ULevel",2]],["app","author/project:FormElm.CoreRules:type:ULevel",1]]]]]]
       ]
     }
   }

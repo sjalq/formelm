@@ -518,6 +518,25 @@ passed each JS stage and the final stages matched. All 94 Elm and 171
 CLI tests passed. A further test compiles the tutorial directly from
 the syntax guide and observes its output.
 
+### Higher universes and type-valued equations
+
+The parser recognizes `Type n` and keeps `Type` as level zero.
+Elaboration infers each parameter level, even for partially applied
+families and mixed tuples. The kernel builds the requested instance
+of a checked prelude family and checks its header, fields and indices.
+It reserves the internal names. Only the corresponding equality
+instances inherit the equality eliminator. Type-valued definitions
+are checked and appear as logical definitions in the report.
+
+Certificate v4 lets replay derive these instances from the pinned
+prelude. The checker validates levels, arities and the constructed
+telescope, and keeps the base family in its dependency report. Version
+3 and earlier cannot use the new names. Five proofs in UniverseProofs
+interpret `ULevel Nat` with a family of types, or transport a change of
+representation. They use the live successor and maximum operations.
+The interpretation assumes no global type of all types. This leaves
+the machine representation and the general typing judgment to prove.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

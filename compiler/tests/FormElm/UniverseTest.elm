@@ -3,6 +3,7 @@ module FormElm.UniverseTest exposing (suite)
 import Expect
 import FormElm.CoreRules as Rules exposing (Nat(..), ULevel(..))
 import FormElm.Kernel as K exposing (KernelError(..), Level(..), Term(..), Value(..))
+import FormElm.Levels as Levels
 import Fuzz
 import Test exposing (Test, describe, fuzz2, test)
 
@@ -26,6 +27,31 @@ suite =
             \i j ->
                 ( K.imax (LType i) (LType j), K.levelLeq (LType i) (LType j) )
                     |> Expect.equal ( LType (max i j), i <= j )
+        , fuzz2 level level "paired level keys round trip without a lower tower" <|
+            \i j ->
+                let
+                    key =
+                        Levels.key "MkPair" [ i, j ]
+
+                    expected =
+                        if i == 0 && j == 0 then
+                            Nothing
+
+                        else
+                            Just { family = "Pair", member = "MkPair", levels = [ i, j ] }
+                in
+                Expect.equal ( "MkPair", expected ) ( Levels.base key, Levels.instance key )
+        , test "levels have one spelling and users cannot define a derived family" <|
+            \_ ->
+                let
+                    impossible =
+                        { name = "$u:Eq:2", params = [], indices = [], resultLevel = LProp, ctors = [] }
+                in
+                ( List.filterMap Levels.instance
+                    [ "$u:Eq:0", "$u:Eq:03", "$u:Eq:-2", "$u:Pair:1", "$u:List:-1", "$u:Nil:1000000" ]
+                , K.checkInductive K.emptyEnv impossible |> Result.map (always ())
+                )
+                    |> Expect.equal ( [], Err (DuplicateGlobal "$u:Eq:2") )
         , test "Prop interacts with the largest level in constant space" <|
             \_ ->
                 let

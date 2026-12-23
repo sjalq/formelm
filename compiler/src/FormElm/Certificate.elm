@@ -50,7 +50,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v3" )
+    [ ( "format", E.string "formelm-core-v4" )
     , ( "modules", E.list moduleReport reports )
     ]
 

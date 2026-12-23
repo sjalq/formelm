@@ -29,6 +29,7 @@ import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source as Src
 import Dict exposing (Dict)
 import FormElm.Kernel as K
+import FormElm.Levels as Levels
 import FormElm.Surface as S
 import Set exposing (Set)
 
@@ -50,7 +51,7 @@ local name =
             short
 
         _ ->
-            name
+            Levels.base name
 
 
 display : String -> String
@@ -60,7 +61,7 @@ display name =
             modName ++ "." ++ short
 
         _ ->
-            name
+            Levels.base name
 
 
 {-| Only an exact, local Peano declaration can implement the primitive.

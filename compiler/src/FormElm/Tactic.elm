@@ -31,6 +31,7 @@ Supported tactics:
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Levels as Levels
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
 
@@ -158,26 +159,49 @@ runInCtx env ctx goalTy tactics =
                     runInjection env ctx goalTy hypName newNames rest
 
                 TCong sFn ->
-                    case extractEq (normalizeTerm env ctx goalTy) of
-                        Just ( eqTy, App fn x, App _ y ) ->
-                            Elab.inferCoreInElabCtx env ctx fn
-                                |> Result.andThen (\fnTy -> Elab.elabTermWithExpected env ctx (Just fnTy) sFn)
-                                |> Result.andThen
-                                    (\cFn ->
-                                        Elab.inferCoreInElabCtx env ctx x
-                                            |> Result.andThen
-                                                (\xTy ->
-                                                    let
-                                                        subGoal =
-                                                            App (App (App (Global "Eq") xTy) x) y
-                                                    in
-                                                    runInCtx env ctx subGoal rest
-                                                        |> Result.map (buildCongProof xTy eqTy cFn x y)
-                                                )
-                                    )
+                    let
+                        -- Use the named application before it unfolds into a
+                        -- case expression. Normalize only to expose a different
+                        -- function, for example the result of a reduction.
+                        prepare raw goal =
+                            case extractEq goal of
+                                Just ( eqTy, App fn x, App other y ) ->
+                                    Elab.inferCoreInElabCtx env ctx fn
+                                        |> Result.andThen (\fnTy -> Elab.elabTermWithExpected env ctx (Just fnTy) sFn)
+                                        |> Result.andThen
+                                            (\cFn ->
+                                                if raw && (cFn /= fn || fn /= other) then
+                                                    Err "The function differs."
 
-                        _ ->
-                            Err "cong requires goal of form Eq (f x) (f y)"
+                                                else
+                                                    Ok ( eqTy, cFn, ( x, y ) )
+                                            )
+
+                                _ ->
+                                    Err "cong requires goal of form Eq (f x) (f y)"
+
+                        prepared =
+                            case prepare True goalTy of
+                                Ok result ->
+                                    Ok result
+
+                                Err _ ->
+                                    prepare False (normalizeTerm env ctx goalTy)
+                    in
+                    prepared
+                        |> Result.andThen
+                            (\( eqTy, cFn, ( x, y ) ) ->
+                                Elab.inferCoreInElabCtx env ctx x
+                                    |> Result.andThen
+                                        (\xTy ->
+                                            let
+                                                subGoal =
+                                                    App (App (App (Global (Elab.instanceName env ctx "Eq" [ xTy ])) xTy) x) y
+                                            in
+                                            runInCtx env ctx subGoal rest
+                                                |> Result.map (buildCongProof env ctx xTy eqTy cFn x y)
+                                        )
+                            )
 
 
 runIntro : K.VerifiedEnv -> ElabCtx -> Term -> List String -> List Tactic -> Result String Term
@@ -223,9 +247,22 @@ proveReflexive : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 proveReflexive env ctx normGoal =
     case extractEq normGoal of
         Just ( eqTy, lhs, rhs ) ->
-            case K.convertInCtx env ctx.locals lhs rhs of
+            let
+                witness =
+                    Elab.instanceName env ctx "Refl" [ eqTy ]
+
+                conversion =
+                    if witness == Levels.key "Refl" [ -1 ] then
+                        -- Proof arguments of a proposition are irrelevant.
+                        -- Checking Refl still verifies both endpoints.
+                        Ok ()
+
+                    else
+                        K.convertInCtx env ctx.locals lhs rhs
+            in
+            case conversion of
                 Ok () ->
-                    Ok (App (App (Global "Refl") eqTy) lhs)
+                    Ok (App (App (Global witness) eqTy) lhs)
 
                 Err K.OutOfFuel ->
                     Err (K.errorToString K.OutOfFuel)
@@ -319,7 +356,7 @@ runSimp fuel env ctx goalTy lemmas rest =
                         motive =
                             Lam QZero "_y" step.eqA
                                 (Lam QZero "_h"
-                                    (App (App (App (Global "Eq") (Elab.shiftCore 0 1 step.eqA)) (Elab.shiftCore 0 1 step.replacementTerm)) (Var 0))
+                                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ step.eqA ])) (Elab.shiftCore 0 1 step.eqA)) (Elab.shiftCore 0 1 step.replacementTerm)) (Var 0))
                                     motiveBodyClean
                                 )
                     in
@@ -327,7 +364,7 @@ runSimp fuel env ctx goalTy lemmas rest =
                         |> Result.map
                             (\subProof ->
                                 Rec
-                                    { indName = "Eq"
+                                    { indName = Elab.instanceName env ctx "Eq" [ step.eqA ]
                                     , motiveLevel = LProp
                                     , params = [ step.eqA, step.replacementTerm ]
                                     , motive = motive
@@ -403,7 +440,7 @@ instantiateEqLemmaForGoal env ctx normGoal cLem lemTy =
                         { targetTerm = normLhs
                         , replacementTerm = normRhs
                         , eqA = eqA
-                        , usedProof = buildSymProof eqA normLhs normRhs cLem
+                        , usedProof = buildSymProof env ctx eqA normLhs normRhs cLem
                         , newGoal = newGoal
                         }
 
@@ -454,7 +491,7 @@ instantiateEqLemmaForGoal env ctx normGoal cLem lemTy =
                                                         { targetTerm = instLhs
                                                         , replacementTerm = instRhs
                                                         , eqA = instEqA
-                                                        , usedProof = buildSymProof instEqA instLhs instRhs appliedProof
+                                                        , usedProof = buildSymProof env ctx instEqA instLhs instRhs appliedProof
                                                         , newGoal = newGoal
                                                         }
 
@@ -848,7 +885,7 @@ runOmega env ctx goalTy =
                     case extractEq normGoal of
                         Just ( eqTy, lhs, rhs ) ->
                             if lhs == rhs then
-                                Ok (App (App (Global "Refl") eqTy) lhs)
+                                Ok (App (App (Global (Elab.instanceName env ctx "Refl" [ eqTy ])) eqTy) lhs)
 
                             else
                                 Err "omega: could not prove Nat equality"
@@ -1054,7 +1091,7 @@ runRewrite env ctx goalTy reversed sTerm rest =
                                                 ( eqRhs, eqLhs, rawEqProof )
 
                                             else
-                                                ( eqLhs, eqRhs, buildSymProof eqA eqLhs eqRhs rawEqProof )
+                                                ( eqLhs, eqRhs, buildSymProof env ctx eqA eqLhs eqRhs rawEqProof )
 
                                         normGoal =
                                             normalizeTerm env ctx goalTy
@@ -1077,7 +1114,7 @@ runRewrite env ctx goalTy reversed sTerm rest =
                                         motive =
                                             Lam QZero "_y" eqA
                                                 (Lam QZero "_h"
-                                                    (App (App (App (Global "Eq") (Elab.shiftCore 0 1 eqA)) (Elab.shiftCore 0 1 replacementTerm)) (Var 0))
+                                                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ eqA ])) (Elab.shiftCore 0 1 eqA)) (Elab.shiftCore 0 1 replacementTerm)) (Var 0))
                                                     motiveBodyClean
                                                 )
                                     in
@@ -1085,7 +1122,7 @@ runRewrite env ctx goalTy reversed sTerm rest =
                                         |> Result.map
                                             (\subProof ->
                                                 Rec
-                                                    { indName = "Eq"
+                                                    { indName = Elab.instanceName env ctx "Eq" [ eqA ]
                                                     , motiveLevel = LProp
                                                     , params = [ eqA, replacementTerm ]
                                                     , motive = motive
@@ -1132,7 +1169,7 @@ runCases env ctx goalTy varName withIH arms =
                         Just indDecl ->
                             let
                                 validCtorNames =
-                                    List.map .name indDecl.ctors
+                                    List.map (.name >> Levels.base) indDecl.ctors
 
                                 armNames =
                                     List.map .ctorName arms
@@ -1166,7 +1203,7 @@ runCases env ctx goalTy varName withIH arms =
                                     buildArm reintroduce current ctor =
                                         let
                                             explicit =
-                                                findArm ctor.name arms
+                                                findArm (Levels.base ctor.name) arms
 
                                             selected =
                                                 case explicit of
@@ -1590,13 +1627,13 @@ runDiscriminate env ctx goalTy hypName =
                                             eqMotive =
                                                 Lam QZero "_y" eqTy
                                                     (Lam QZero "_h"
-                                                        (App (App (App (Global "Eq") (Elab.shiftCore 0 1 eqTy)) (Elab.shiftCore 0 1 lhs)) (Var 0))
+                                                        (App (App (App (Global (Elab.instanceName env ctx "Eq" [ eqTy ])) (Elab.shiftCore 0 1 eqTy)) (Elab.shiftCore 0 1 lhs)) (Var 0))
                                                         discrApp
                                                     )
 
                                             emptyProof =
                                                 Rec
-                                                    { indName = "Eq"
+                                                    { indName = Elab.instanceName env ctx "Eq" [ eqTy ]
                                                     , motiveLevel = LProp
                                                     , params = [ eqTy, lhs ]
                                                     , motive = eqMotive
@@ -1670,10 +1707,10 @@ runInjection env ctx goalTy hypName newNames rest =
                                                                     buildProjectionFn indDecl paramTerms eqTy c1 fieldIdx fieldTy uVal
 
                                                                 eqProof =
-                                                                    buildCongProof eqTy fieldTy projFn lhs rhs (Var hypIdx)
+                                                                    buildCongProof env ctx eqTy fieldTy projFn lhs rhs (Var hypIdx)
 
                                                                 eqFieldTy =
-                                                                    App (App (App (Global "Eq") fieldTy) uVal) vVal
+                                                                    App (App (App (Global (Elab.instanceName env ctx "Eq" [ fieldTy ])) fieldTy) uVal) vVal
                                                             in
                                                             ( eqFieldTy, eqProof )
                                                         )
@@ -1774,41 +1811,41 @@ buildProjectionFn indDecl paramTerms eqTy targetCtor fieldIdx fieldTy defaultVal
 -- ====== PURE CORE PROOF COMBINATORS (ZERO AXIOMS) ======
 
 
-buildSymProof : Term -> Term -> Term -> Term -> Term
-buildSymProof tyA x y eqProof =
+buildSymProof : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> Term -> Term
+buildSymProof env ctx tyA x y eqProof =
     Rec
-        { indName = "Eq"
+        { indName = Elab.instanceName env ctx "Eq" [ tyA ]
         , motiveLevel = LProp
         , params = [ tyA, x ]
         , motive =
             Lam QZero "_y" tyA
                 (Lam QZero "_h"
-                    (App (App (App (Global "Eq") (Elab.shiftCore 0 1 tyA)) (Elab.shiftCore 0 1 x)) (Var 0))
-                    (App (App (App (Global "Eq") (Elab.shiftCore 0 2 tyA)) (Var 1)) (Elab.shiftCore 0 2 x))
+                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ tyA ])) (Elab.shiftCore 0 1 tyA)) (Elab.shiftCore 0 1 x)) (Var 0))
+                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ tyA ])) (Elab.shiftCore 0 2 tyA)) (Var 1)) (Elab.shiftCore 0 2 x))
                 )
-        , minors = [ App (App (Global "Refl") tyA) x ]
+        , minors = [ App (App (Global (Elab.instanceName env ctx "Refl" [ tyA ])) tyA) x ]
         , indices = [ y ]
         , major = eqProof
         }
 
 
-buildCongProof : Term -> Term -> Term -> Term -> Term -> Term -> Term
-buildCongProof tyA tyB fn x y eqProof =
+buildCongProof : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> Term -> Term -> Term -> Term
+buildCongProof env ctx tyA tyB fn x y eqProof =
     let
         fx =
             App fn x
     in
     Rec
-        { indName = "Eq"
+        { indName = Elab.instanceName env ctx "Eq" [ tyA ]
         , motiveLevel = LProp
         , params = [ tyA, x ]
         , motive =
             Lam QZero "_y" tyA
                 (Lam QZero "_h"
-                    (App (App (App (Global "Eq") (Elab.shiftCore 0 1 tyA)) (Elab.shiftCore 0 1 x)) (Var 0))
-                    (App (App (App (Global "Eq") (Elab.shiftCore 0 2 tyB)) (Elab.shiftCore 0 2 fx)) (App (Elab.shiftCore 0 2 fn) (Var 1)))
+                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ tyA ])) (Elab.shiftCore 0 1 tyA)) (Elab.shiftCore 0 1 x)) (Var 0))
+                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ tyB ])) (Elab.shiftCore 0 2 tyB)) (Elab.shiftCore 0 2 fx)) (App (Elab.shiftCore 0 2 fn) (Var 1)))
                 )
-        , minors = [ App (App (Global "Refl") tyB) fx ]
+        , minors = [ App (App (Global (Elab.instanceName env ctx "Refl" [ tyB ])) tyB) fx ]
         , indices = [ y ]
         , major = eqProof
         }
@@ -1832,8 +1869,12 @@ normalizeTerm env ctx term =
 extractEq : Term -> Maybe ( Term, Term, Term )
 extractEq term =
     case term of
-        App (App (App (Global "Eq") ty) lhs) rhs ->
-            Just ( ty, lhs, rhs )
+        App (App (App (Global name) ty) lhs) rhs ->
+            if Levels.base name == "Eq" then
+                Just ( ty, lhs, rhs )
+
+            else
+                Nothing
 
         _ ->
             Nothing

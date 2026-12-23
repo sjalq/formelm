@@ -50,6 +50,7 @@ module FormElm.Kernel exposing
     , errorToString
     , imax
     , levelSucc
+    , sortOfLevel
     , levelLeq
     )
 
@@ -83,6 +84,7 @@ Soundness invariants enforced here:
 
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
+import FormElm.Levels as Levels
 import Set exposing (Set)
 
 
@@ -344,7 +346,12 @@ errorToString err =
             "KernelError: duplicate global '" ++ name ++ "'"
 
         UnknownGlobal name ->
-            "KernelError: unknown global '" ++ name ++ "'"
+            case Levels.instance name of
+                Just requested ->
+                    "KernelError: " ++ requested.member ++ " needs a higher universe for its parameters. Each parameter must itself have a sort."
+
+                Nothing ->
+                    "KernelError: unknown global '" ++ name ++ "'"
 
         UnboundVar idx ->
             "KernelError: unbound de Bruijn index " ++ String.fromInt idx
@@ -413,7 +420,7 @@ errorToString err =
 
 maxUniverseLevel : Int
 maxUniverseLevel =
-    1000000
+    Levels.limit
 
 
 validateLevel : Level -> Result KernelError Level
@@ -493,6 +500,11 @@ levelSucc level =
     Rules.uSuccWith 0 ((+) 1) (toRuleLevel level) |> fromRuleLevel
 
 
+sortOfLevel : Level -> Result KernelError Level
+sortOfLevel l =
+    validateLevel l |> Result.andThen (levelSucc >> validateLevel)
+
+
 levelLeq : Level -> Level -> Bool
 levelLeq a b =
     Rules.uLeqWith (<=) (toRuleLevel a) (toRuleLevel b)
@@ -512,15 +524,100 @@ levelToString l =
 -- ====== QUERIES ======
 
 
+{-| Specialize the exact checked prelude declaration. Recheck the
+specialization through the same formation operation as the prelude.
+The private instance names cannot be introduced by client declarations.
+No additional axiom or rule for equality is introduced here.
+-}
+primitiveInstance : Levels.Instance -> VerifiedEnv -> Maybe VerifiedEnv
+primitiveInstance inst ((VerifiedEnv data) as env) =
+    let
+        at name =
+            Levels.key name inst.levels
+
+        parameter i ( q, name, ty ) =
+            case ( ty, listGet i inst.levels ) of
+                ( Sort (LType 0), Just n ) ->
+                    if n == -1 then
+                        ( q, name, Sort LProp )
+
+                    else
+                        ( q, name, Sort (LType n) )
+
+                _ ->
+                    ( q, name, ty )
+
+        rename term =
+            case term of
+                Global name ->
+                    if name == inst.family then
+                        Global (at name)
+
+                    else
+                        term
+
+                _ ->
+                    mapChildren rename rename term
+
+        constructor ctor =
+            { name = at ctor.name
+            , args = List.map (\( q, n, ty ) -> ( q, n, rename ty )) ctor.args
+            , indexArgs = List.map rename ctor.indexArgs
+            }
+
+        specialize checked =
+            let
+                base =
+                    checked.decl
+
+                resultLevel =
+                    if base.resultLevel == LProp then
+                        LProp
+
+                    else
+                        LType (List.foldl max 0 inst.levels)
+
+                decl =
+                    { name = at inst.family
+                    , params = List.indexedMap parameter base.params
+                    , indices = base.indices
+                    , ctors = List.map constructor base.ctors
+                    , resultLevel = resultLevel
+                    }
+            in
+            checkInductiveInternal checked.allowLargeElim checked.erasedMajor env decl |> Result.toMaybe
+    in
+    Dict.get inst.family data.inductives |> Maybe.andThen specialize
+
+
+lookupChecked : String -> VerifiedEnv -> Maybe CheckedInd
+lookupChecked name ((VerifiedEnv data) as env) =
+    case Dict.get name data.inductives of
+        Just ind ->
+            Just ind
+
+        Nothing ->
+            case Levels.instance name of
+                Just inst ->
+                    if inst.member == inst.family then
+                        primitiveInstance inst env |> Maybe.andThen (\(VerifiedEnv local) -> Dict.get name local.inductives)
+
+                    else
+                        Nothing
+
+                Nothing ->
+                    Nothing
+
+
 lookupInd : String -> VerifiedEnv -> Maybe IndDecl
-lookupInd name (VerifiedEnv env) =
-    Dict.get name env.inductives |> Maybe.map .decl
+lookupInd name env =
+    lookupChecked name env |> Maybe.map .decl
 
 
 {-| Which parameters can safely contain a recursive occurrence? -}
 parameterPositivity : String -> VerifiedEnv -> Maybe (List Bool)
-parameterPositivity name (VerifiedEnv env) =
-    Dict.get name env.inductives |> Maybe.map .paramStrictlyPositive
+parameterPositivity name env =
+    lookupChecked name env |> Maybe.map .paramStrictlyPositive
 
 
 lookupOpaque : String -> VerifiedEnv -> Maybe OpaqueDecl
@@ -529,8 +626,15 @@ lookupOpaque name (VerifiedEnv env) =
 
 
 lookupCtor : String -> VerifiedEnv -> Maybe { indName : String, ctorIndex : Int, ctor : CtorDecl }
-lookupCtor name (VerifiedEnv env) =
-    Dict.get name env.ctors
+lookupCtor name ((VerifiedEnv data) as env) =
+    case Dict.get name data.ctors of
+        Just ctor ->
+            Just ctor
+
+        Nothing ->
+            Levels.instance name
+                |> Maybe.andThen (\inst -> primitiveInstance inst env)
+                |> Maybe.andThen (\(VerifiedEnv local) -> Dict.get name local.ctors)
 
 
 lookupDef : String -> VerifiedEnv -> Maybe DefDecl
@@ -1809,15 +1913,18 @@ evalListWithFuel fuel env envVals terms =
 
 
 evalGlobal : VerifiedEnv -> String -> Value
-evalGlobal (VerifiedEnv env) name =
-    if Dict.member name env.inductives then
-        VInd name []
+evalGlobal env name =
+    case lookupChecked name env of
+        Just _ ->
+            VInd name []
 
-    else if Dict.member name env.ctors then
-        VCtor name []
+        Nothing ->
+            case lookupCtor name env of
+                Just _ ->
+                    VCtor name []
 
-    else
-        VNeutral (NGlobal name)
+                Nothing ->
+                    VNeutral (NGlobal name)
 
 
 vApp : Int -> VerifiedEnv -> Value -> Value -> Result KernelError ( Value, Int )
@@ -1944,7 +2051,7 @@ whnfNeutralIn fuel ((VerifiedEnv envData) as env) ctx neu =
                                 VNeutral majorNeu ->
                                     -- Guarded Eq.rec reduction when endpoints x and y are definitionally equal
                                     -- in `ctx`: restores conversion transitivity and subject reduction!
-                                    if r.indName == "Eq" then
+                                    if Levels.base r.indName == "Eq" then
                                         case ( r.params, r.indices, r.minors ) of
                                             ( [ _, xVal ], [ yVal ], [ minorVal ] ) ->
                                                 case convertNoIrrel (f1 - 1) env ctx xVal yVal of
@@ -2006,14 +2113,14 @@ evalRec :
         , major : Value
         }
     -> Result KernelError ( Value, Int )
-evalRec fuel ((VerifiedEnv envData) as env) r =
+evalRec fuel env r =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
         case r.major of
             VCtor ctorName ctorAllArgs ->
-                case ( Dict.get r.indName envData.inductives, Dict.get ctorName envData.ctors ) of
+                case ( lookupChecked r.indName env, lookupCtor ctorName env ) of
                     ( Just checkedInd, Just ctorInfo ) ->
                         if ctorInfo.indName /= r.indName then
                             Err (InvalidRecursorArity ("constructor '" ++ ctorName ++ "' does not belong to '" ++ r.indName ++ "'"))
@@ -2147,7 +2254,7 @@ unrollApp term =
 
 
 isPropType : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Bool
-isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
+isPropType fuel env ctx ty =
     if fuel <= 0 then
         Err OutOfFuel
 
@@ -2160,7 +2267,7 @@ isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
                             Ok False
 
                         VInd indName _ ->
-                            case Dict.get indName envData.inductives of
+                            case lookupChecked indName env of
                                 Just ci ->
                                     Ok (ci.decl.resultLevel == LProp)
 
@@ -2441,7 +2548,7 @@ applyType env ctx args ( ty, fuel ) =
 
 
 convertNeutralFast : Int -> VerifiedEnv -> Ctx -> Neutral -> Neutral -> Result KernelError ()
-convertNeutralFast fuel ((VerifiedEnv envData) as env) ctx n1 n2 =
+convertNeutralFast fuel env ctx n1 n2 =
     if fuel <= 0 then
         Err OutOfFuel
 
@@ -2485,7 +2592,7 @@ convertNeutralFast fuel ((VerifiedEnv envData) as env) ctx n1 n2 =
                 else
                     let
                         majorIsProp =
-                            case Dict.get r1.indName envData.inductives of
+                            case lookupChecked r1.indName env of
                                 Just ci ->
                                     ci.decl.resultLevel == LProp
 
@@ -2734,15 +2841,7 @@ inferIn env ctx mode term =
             inferGlobal defaultFuel env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
 
         Sort l ->
-            validateLevel l
-                |> Result.andThen
-                    (\validL ->
-                        let
-                            nextL =
-                                levelSucc validL
-                        in
-                        validateLevel nextL |> Result.map (\v -> ( VSort v, emptyUsage ))
-                    )
+            sortOfLevel l |> Result.map (\v -> ( VSort v, emptyUsage ))
 
         Pi q name dom cod ->
             inferSort env ctx dom
@@ -3195,7 +3294,7 @@ inferGlobal fuel ((VerifiedEnv envData) as env) name =
                     evalWithFuel fuel env [] thmTy
 
                 Nothing ->
-                    case Dict.get name envData.inductives of
+                    case lookupChecked name env of
                         Just checkedInd ->
                             evalWithFuel fuel env [] (inductiveTypeTerm checkedInd.decl)
 
@@ -3205,9 +3304,9 @@ inferGlobal fuel ((VerifiedEnv envData) as env) name =
                                     evalWithFuel fuel env [] (wrapPis opq.params (Sort opq.resultLevel))
 
                                 Nothing ->
-                                    case Dict.get name envData.ctors of
+                                    case lookupCtor name env of
                                         Just ctorInfo ->
-                                            case Dict.get ctorInfo.indName envData.inductives of
+                                            case lookupChecked ctorInfo.indName env of
                                                 Just checkedInd ->
                                                     evalWithFuel fuel env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
 
@@ -3258,8 +3357,8 @@ inferNeutral fuel env ctx neu =
 
 
 inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError ( Value, LinearUsage )
-inferRec ((VerifiedEnv envData) as env) ctx mode r =
-    case Dict.get r.indName envData.inductives of
+inferRec env ctx mode r =
+    case lookupChecked r.indName env of
         Nothing ->
             Err (UnknownGlobal r.indName)
 
@@ -3421,10 +3520,10 @@ checkTelescope env ctx mode binders terms envSoFar =
 and dependent pattern matching. The result is syntax, never evidence.
 -}
 recursorMotive : VerifiedEnv -> IndDecl -> Level -> List Term -> Term
-recursorMotive (VerifiedEnv env) ind level params =
+recursorMotive env ind level params =
     let
         erased =
-            Dict.get ind.name env.inductives |> Maybe.map .erasedMajor |> Maybe.withDefault False
+            lookupChecked ind.name env |> Maybe.map .erasedMajor |> Maybe.withDefault False
     in
     substitute 0 params (buildMotiveType ind erased level)
 
@@ -3585,7 +3684,7 @@ buildMinorType ind ctor =
 
 checkOpaqueType : VerifiedEnv -> OpaqueDecl -> Result KernelError VerifiedEnv
 checkOpaqueType ((VerifiedEnv envData) as env) decl =
-    if hasGlobal decl.name env then
+    if Levels.reserved decl.name || hasGlobal decl.name env then
         Err (DuplicateGlobal decl.name)
 
     else
@@ -3620,7 +3719,11 @@ checkOpaqueType ((VerifiedEnv envData) as env) decl =
 
 checkInductive : VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
 checkInductive env decl =
-    checkInductiveInternal False False env decl
+    if Levels.reserved decl.name || List.any (.name >> Levels.reserved) decl.ctors then
+        Err (DuplicateGlobal decl.name)
+
+    else
+        checkInductiveInternal False False env decl
 
 
 checkInductiveInternal : Bool -> Bool -> VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
@@ -3804,7 +3907,7 @@ For a parameter the starting depth is its de Bruijn index. For a family
 it is the number of binders above the parameter telescope.
 -}
 checkOccurrences : VerifiedEnv -> OccurrenceTarget -> Int -> Rules.Polarity -> Term -> Maybe Rules.PositivityError
-checkOccurrences ((VerifiedEnv data) as env) target depth polarity ty =
+checkOccurrences env target depth polarity ty =
     let
         occurs =
             case target of
@@ -3824,7 +3927,7 @@ checkOccurrences ((VerifiedEnv data) as env) target depth polarity ty =
         argumentsOf name args =
             let
                 flags =
-                    Dict.get name data.inductives
+                    lookupChecked name env
                         |> Maybe.map .paramStrictlyPositive
                         |> Maybe.withDefault []
             in
@@ -3931,7 +4034,7 @@ isVarStrictlyPositive env index ty =
 
 checkDef : VerifiedEnv -> DefDecl -> Result KernelError VerifiedEnv
 checkDef ((VerifiedEnv envData) as env) def =
-    if hasGlobal def.name env then
+    if Levels.reserved def.name || hasGlobal def.name env then
         Err (DuplicateGlobal def.name)
 
     else
@@ -3968,7 +4071,7 @@ checkBody env ty body =
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
-    if hasGlobal name env then
+    if Levels.reserved name || hasGlobal name env then
         Err (DuplicateGlobal name)
 
     else
