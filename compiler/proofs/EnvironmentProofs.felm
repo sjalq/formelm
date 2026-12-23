@@ -1,0 +1,134 @@
+module EnvironmentProofs exposing (..)
+
+import ContextProofs exposing (..)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import IndexProofs exposing (complement)
+import ParallelProofs exposing (..)
+import PushProofs exposing (..)
+
+
+-- A saved value denotes the term at the corresponding index. The
+-- relation can depend on the outer context. An empty list places no
+-- constraints on out-of-scope indices, since their lookup fails.
+
+
+type Environment : (Value -> Term -> Prop) -> List Value -> (Int -> Term) -> Prop
+    = Vacant :
+        (0 relates : Value -> Term -> Prop)
+        -> (f : Int -> Term)
+        -> Environment relates [] f
+
+    | Capture :
+        (0 relates : Value -> Term -> Prop)
+        -> (values : List Value) -> (f : Int -> Term)
+        -> (value : Value) -> (x : Term)
+        -> Environment relates values f
+        -> (0 denotes : relates value x)
+        -> Environment relates (value :: values) (push x f)
+
+
+theorem skipLookup :
+    (i : Int) -> (v : Value) -> (values : List Value)
+    -> listGet (skip i) (v :: values) == listGet i values
+skipLookup i v values =
+    by
+        cases i
+        case Int.ZeroInt -> auto
+        case Int.Negative n -> auto
+        case Int.Positive n ->
+            rewrite skipPositive (Int.Positive n) (Refl Bool True)
+            exact (lookupFurther (Int.Positive n) v values (Refl Bool True))
+
+
+theorem lookupEnvironment :
+    Environment relates values f
+    -> (i : Int)
+    -> (value : Value)
+    -> listGet i values == Just value
+    -> relates value (f i)
+lookupEnvironment environment =
+    by
+        induction environment
+        case Vacant relation sub ->
+            intro i value
+            cases i
+            case Int.ZeroInt -> auto
+            case Int.Negative n -> auto
+            case Int.Positive n -> auto
+
+        case Capture relation rest sub v x _ denotes ih ->
+            intro i value
+            cases i
+            case Int.ZeroInt ->
+                intro found
+                injection found as same
+                rewrite <- same
+                exact denotes
+
+            case Int.Negative n -> auto
+            case Int.Positive n ->
+                rewrite <- positiveIsOld n
+                rewrite skipLookup (Int.decrement n) v rest
+                rewrite pushOlder x sub (Int.decrement n)
+                exact (ih (Int.decrement n) value)
+
+
+theorem evalLookup :
+    Environment relates values f
+    -> (i : Int) -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> (0 < fuel) == True
+    -> (result : Maybe Value)
+    -> listGet i values == result
+    -> Variable.eval fuel values i == Ok ( value, left )
+    -> relates value (f i) /\ (left == fuel) /\ ((0 < left) == True)
+evalLookup environment i fuel value left positive result =
+    by
+        rewrite complement fuel 0
+        rewrite positive
+        cases result
+        case Nothing ->
+            intro missing
+            rewrite missing
+            intro impossible
+            discriminate impossible
+
+        case Just v ->
+            intro found
+            rewrite found
+            intro success
+            injection success as answer
+            injection answer as same kept
+            rewrite <- same
+            rewrite <- kept
+            split
+            case Left -> exact (lookupEnvironment environment i v found)
+            case Right -> auto
+
+
+theorem evalVariable :
+    Environment relates values f
+    -> (i : Int) -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> Variable.eval fuel values i == Ok ( value, left )
+    -> relates value (f i) /\ (left == fuel) /\ ((0 < left) == True)
+evalVariable environment i fuel value left =
+    by
+        cases fuel
+        case Int.ZeroInt -> auto
+        case Int.Negative n -> auto
+        case Int.Positive n ->
+            exact
+                evalLookup environment i (Int.Positive n) value left (Refl Bool True)
+                    (listGet i values) (Refl (Maybe Value) (listGet i values))
+
+
+theorem outOfFuel :
+    (fuel : Int) -> (values : List Value) -> (i : Int)
+    -> (fuel <= 0) == True
+    -> Variable.eval fuel values i == Err OutOfFuel
+outOfFuel fuel values i exhausted =
+    by
+        rewrite exhausted
+        refl

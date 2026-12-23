@@ -170,3 +170,22 @@ keepInt x =
   const { proof } = app.certificate(file);
   assert.ok(!proof.declarations.some(d => d[1].startsWith("formelm/standard:LinearProofs:")));
 });
+
+test("induction can refute an impossible sign before splitting a conjunction", t => {
+  const source = `module Arithmetic exposing (..)
+
+stop : Int -> Bool
+stop fuel =
+    if fuel <= 0 then True else False
+
+
+theorem exhausted :
+    (fuel : Int) -> (fuel <= 0) == True
+    -> (stop fuel == True) /\\ (stop fuel == True)
+exhausted fuel =
+    by induction fuel`;
+  const app = project(t, { [file]: source });
+  app.certificate(file);
+  app.write(file, source.replace("if fuel <=", "if fuel <"));
+  assert.match(app.verify(file)[0].message, /exhausted proof error/);
+});

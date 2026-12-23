@@ -1,0 +1,57 @@
+module PushProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+import ParallelProofs exposing (..)
+
+
+-- A closure remembers the values of its free variables. Its argument
+-- occupies index zero. Every other index refers to the saved environment.
+
+
+push : (x : Term) -> (f : Int -> Term) -> Int -> Term
+push x f i =
+    if i == 0 then
+        x
+
+    else
+        f (prior i)
+
+
+theorem pushOlder :
+    (x : Term)
+    -> (f : Int -> Term)
+    -> (i : Int)
+    -> push x f (skip i) == f i
+pushOlder x f i =
+    by
+        simp [push, skipIsOld i, undoSkip i]
+
+
+theorem pushIndex :
+    (x : Term)
+    -> (f : Int -> Term)
+    -> (i : Int)
+    -> parallel (single x) (extend f i) == push x f i
+pushIndex x f =
+    by
+        let
+            older : (j : Int) -> parallel (single x) (extend f (skip j)) == push x f (skip j)
+            older =
+                by
+                    intro j
+                    simp [extendOlder f j, singleSkip x (f j), pushOlder x f j]
+        in
+        exact
+            byPosition (\i -> parallel (single x) (extend f i) == push x f i)
+                (Refl Term x)
+                older
+
+
+theorem applyClosure :
+    (x : Term)
+    -> (f : Int -> Term)
+    -> (body : Term)
+    -> parallel (single x) (parallel (extend f) body) == parallel (push x f) body
+applyClosure x f =
+    by
+        exact (parallelTwice (extend f) (single x) (push x f) (pushIndex x f))

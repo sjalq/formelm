@@ -263,3 +263,30 @@ test("a type supplied across a lambda keeps its original binder", t => {
   const errors = app.verify(file);
   assert.ok(errors.some(e => e.message.startsWith("theorem openIdentity ")), JSON.stringify(errors));
 });
+
+mutation("EnvironmentProofs", "listGet index envVals", "listGet 0 envVals", "evalLookup", variable);
+mutation("TelescopeProofs", "(shiftAbove 0 depth)\n                            (index - depth)",
+  "identity\n                            (index - depth)", ["telescopeAt", "telescope"], term);
+
+function changedLaw(suite, before, after, ...claims) {
+  test("reject a changed premise or conclusion in " + suite, t => {
+    const files = suiteFiles(suite);
+    const file = "src/" + suite + ".felm";
+    const changed = files[file].replaceAll(before, after);
+    assert.notEqual(changed, files[file]);
+    const app = project(t, { ...files, [file]: changed });
+    const errors = app.verify(file);
+    for (const name of claims) {
+      assert.ok(errors.some(e => e.message.startsWith("theorem " + name + " ")), JSON.stringify(errors));
+    }
+  });
+}
+
+changedLaw("PushProofs", "then\n        x", "then\n        Var 0", "pushIndex");
+changedLaw("ReductionProofs", "(substitute 0 [ x ] body)", "(substitute 0 [ a ] body)",
+  "substituteBeta", "substituteZeta");
+changedLaw("TypedTelescopeProofs", "checked : Derives sig target x (parallel f a)",
+  "checked : Derives sig target x a", "argumentSubstitution");
+changedLaw("SignatureProofs", "-> Fresh sig name\n        -> Checked sig ty value",
+  "-> Fresh (Nil Binding) name\n        -> Checked sig ty value",
+  "justifiedLookup", "uniqueDeclaration");

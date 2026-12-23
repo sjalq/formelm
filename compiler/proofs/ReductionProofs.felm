@@ -1,0 +1,172 @@
+module ReductionProofs exposing (..)
+
+import DepthProofs exposing (Depth)
+import FormElm.Kernel.Term exposing (..)
+import InstantiationProofs exposing (betaMeaning)
+import ParallelProofs exposing (parallel, single)
+import ScopeProofs exposing (Scoped)
+import TypingProofs exposing (..)
+
+
+-- A step at the root, before any reduction in a child. The judgment
+-- relates syntax. It does not ask the type checker or evaluator to run.
+
+
+type Step : Term -> Term -> Prop
+    = Beta :
+        (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (x : Term)
+        -> Step (App (Lam q name a body) x) (parallel (single x) body)
+    | Zeta :
+        (name : String) -> (a : Term) -> (x : Term) -> (body : Term)
+        -> Step (Let name a x body) (parallel (single x) body)
+
+
+theorem instantiateLambda :
+    Derives sig ctx term ty
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> term == Lam q name a body
+    -> (p : Quantity) -> (label : String) -> (domain : Term) -> (result : Term)
+    -> ty == Pi p label domain result
+    -> (x : Term) -> Derives sig ctx x domain
+    -> Derives sig ctx (parallel (single x) body) (parallel (single x) result)
+instantiateLambda typed =
+    by
+        cases typed
+        case Abstract s source r tag input output inner u v w _ _ _ derivation ->
+            intro q name a body same p label domain result function
+            injection same as qty binder annotation expression
+            injection function as usage bound argument codomain
+            rewrite <- argument
+            rewrite <- codomain
+            rewrite <- expression
+            intro x supplied
+            exact (substituteNewest supplied derivation)
+
+        case Cumulative _ _ _ _ _ _ _ ->
+            intro _ _ _ _ _ _ _ _ _ impossible
+            discriminate impossible
+
+        case _ ->
+            intro _ _ _ _ impossible
+            discriminate impossible
+
+
+theorem betaPreserves :
+    Derives sig ctx term ty
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (x : Term)
+    -> term == App (Lam q name a body) x
+    -> Derives sig ctx (parallel (single x) body) ty
+betaPreserves derivation =
+    by
+        induction derivation
+        case Apply s source p label domain result fn arg function supplied _ _ ->
+            intro q name a body x same
+            injection same as head value
+            rewrite <- value
+            exact
+                instantiateLambda function q name a body head p label domain result
+                    (Refl Term (Pi p label domain result)) arg supplied
+
+        case Cumulative s source t u v _ below prior ->
+            intro q name a body x same
+            exact
+                Cumulative s source (parallel (single x) body) u v
+                    (prior q name a body x same) below
+
+        case _ ->
+            intro _ _ _ _ _ impossible
+            discriminate impossible
+
+
+theorem zetaPreserves :
+    Derives sig ctx term ty
+    -> (name : String) -> (a : Term) -> (x : Term) -> (body : Term)
+    -> term == Let name a x body
+    -> Derives sig ctx (parallel (single x) body) ty
+zetaPreserves derivation =
+    by
+        induction derivation
+        case Local s source label domain result arg inner u _ supplied typed _ _ _ ->
+            intro name a x body same
+            injection same as binder annotation value expression
+            rewrite <- value
+            rewrite <- expression
+            exact (substituteNewest supplied typed)
+
+        case Cumulative s source t u v _ below prior ->
+            intro name a x body same
+            exact
+                Cumulative s source (parallel (single x) body) u v
+                    (prior name a x body same) below
+
+        case _ ->
+            intro _ _ _ _ impossible
+            discriminate impossible
+
+
+theorem preserve :
+    Step term next
+    -> Derives sig ctx term ty
+    -> Derives sig ctx next ty
+preserve step =
+    by
+        cases step
+        case Beta q name a body x ->
+            intro derivation
+            exact
+                betaPreserves derivation q name a body x
+                    (Refl Term (App (Lam q name a body) x))
+
+        case Zeta name a x body ->
+            intro derivation
+            exact
+                zetaPreserves derivation name a x body
+                    (Refl Term (Let name a x body))
+
+
+type Steps : Term -> Term -> Prop
+    = Done : (term : Term) -> Steps term term
+    | Then :
+        (term : Term) -> (next : Term) -> (result : Term)
+        -> Step term next -> Steps next result
+        -> Steps term result
+
+
+theorem preserveSteps :
+    Steps term result
+    -> Derives sig ctx term ty
+    -> Derives sig ctx result ty
+preserveSteps steps =
+    by induction steps
+
+
+-- On the domain where machine indices fit, the kernel's own substitution
+-- computes the reduct specified by each rule.
+
+
+theorem substituteBeta :
+    Depth base
+    -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> Derives sig ctx (App (Lam q name a body) x) ty
+    -> Derives sig ctx (substitute 0 [ x ] body) ty
+substituteBeta depth reserve fits replacement scope typed =
+    by
+        rewrite betaMeaning depth reserve fits replacement scope
+        exact (preserve (Beta q name a body x) typed)
+
+
+theorem substituteZeta :
+    Depth base
+    -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) base x
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> Derives sig ctx (Let name a x body) ty
+    -> Derives sig ctx (substitute 0 [ x ] body) ty
+substituteZeta depth reserve fits replacement scope typed =
+    by
+        rewrite betaMeaning depth reserve fits replacement scope
+        exact (preserve (Zeta name a x body) typed)

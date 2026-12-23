@@ -1,0 +1,37 @@
+module ClosureProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+import ParallelProofs exposing (..)
+import PushProofs exposing (..)
+import TypingProofs exposing (..)
+
+
+-- The closure body is checked in its original context. Transport it
+-- beneath a fresh binder, then supply a value at the transported type.
+
+
+theorem instantiateClosure :
+    (0 a : Term)
+    -> Substitutes sig f source target
+    -> Derives sig target x (parallel f a)
+    -> Derives sig (a :: source) body b
+    -> Derives sig target (parallel (push x f) body) (parallel (push x f) b)
+instantiateClosure a mapping argument derivation =
+    by
+        rewrite <- applyClosure x f body
+        rewrite <- applyClosure x f b
+        exact (substituteNewest argument (parallelDerivation derivation (liftSubstitution a mapping)))
+
+
+theorem pushSubstitution :
+    (0 a : Term)
+    -> Substitutes sig f source target
+    -> Derives sig target x (parallel f a)
+    -> Substitutes sig (push x f) (a :: source) target
+pushSubstitution a mapping argument =
+    by
+        exact
+            Substitution sig (push x f) (a :: source) target
+                (\i b found ->
+                    instantiateClosure a mapping argument (Variable sig (a :: source) i b found)
+                )

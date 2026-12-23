@@ -2152,7 +2152,17 @@ solver. Keep the usual normalization for explicit simp and decide.
 searchNormal : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 searchNormal env ctx goal =
     if Linear.signedGoal goal then
-        expose env ctx goal
+        -- A comparison can already be decided after a case split
+        -- on the sign. Expose just its head, keeping unknown digits
+        -- out of the normalizer.
+        case goal of
+            App (App eq left) right ->
+                Result.map2 (\a b -> App (App eq a) b)
+                    (expose env ctx left)
+                    (expose env ctx right)
+
+            _ ->
+                Ok goal
 
     else
         normalizeTerm env ctx goal

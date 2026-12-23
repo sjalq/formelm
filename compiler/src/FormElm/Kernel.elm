@@ -85,6 +85,7 @@ import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
 import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Quotation as Quotation
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
@@ -4400,181 +4401,158 @@ type QuoteMode
     | UnfoldDefinitions
 
 
+type alias Quoted a =
+    Result KernelError ( a, Int )
+
+
 quote : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Term
-quote mode fuel env ctx val =
+quote mode fuel env ctx value =
+    quoteWithFuel mode env ctx fuel value |> Result.map Tuple.first
+
+
+{-| In a normal form, unfolding an open definition can duplicate all of
+its branches. Charge that work to one budget across the whole output.
+Reading back an already evaluated term without unfolding definitions
+keeps the kernel's original path bound.
+-}
+quoteWithFuel : QuoteMode -> VerifiedEnv -> Ctx -> Quotation.Quote Value
+quoteWithFuel mode env ctx fuel value =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
         case mode of
             PreserveGlobals ->
-                quoteHead mode fuel env ctx val
+                quoteHead mode env ctx (fuel - 1) value
+                    |> Result.map (\( term, _ ) -> ( term, fuel ))
 
             UnfoldDefinitions ->
-                whnfIn fuel env ctx val
-                    |> Result.andThen (\( w, remaining ) -> quoteHead mode remaining env ctx w)
+                whnfIn fuel env ctx value
+                    |> Result.andThen
+                        (\( head, remaining ) ->
+                            if remaining <= 0 then
+                                Err OutOfFuel
+
+                            else
+                                quoteHead mode env ctx (remaining - 1) head
+                        )
 
 
-quoteHead : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Term
-quoteHead mode fuel env ctx val =
+withArgument : Quotation.Quote value -> value -> Quoted (Term -> a) -> Quoted a
+withArgument read value =
+    Result.andThen
+        (\( build, fuel ) ->
+            read fuel value |> Result.map (Tuple.mapFirst build)
+        )
+
+
+quoteHead : QuoteMode -> VerifiedEnv -> Ctx -> Int -> Value -> Quoted Term
+quoteHead mode env ctx fuel val =
+    let
+        read =
+            quoteWithFuel mode env ctx
+
+        binder build q name dom closure =
+            read fuel dom
+                |> Result.andThen
+                    (\( domain, available ) ->
+                        evalClosure available env closure (VNeutral (NVar ctx.depth))
+                            |> Result.andThen
+                                (\( body, left ) ->
+                                    quoteWithFuel mode env (extendCtx name q dom Nothing ctx) left body
+                                        |> Result.map (Tuple.mapFirst (build q name domain))
+                                )
+                    )
+
+        spine name args =
+            Quotation.quoteList read fuel args
+                |> Result.map (Tuple.mapFirst (List.foldl (\a f -> App f a) (Global name)))
+    in
     case val of
         VSort l ->
-            Ok (Sort l)
+            Ok ( Sort l, fuel )
 
         VPi q name dom cod ->
-            quote mode (fuel - 1) env ctx dom
-                |> Result.andThen
-                    (\qDom ->
-                        evalClosure (fuel - 1) env cod (VNeutral (NVar ctx.depth))
-                            |> Result.andThen
-                                (\( cVal, f1 ) ->
-                                    quote mode f1 env (extendCtx name q dom Nothing ctx) cVal
-                                        |> Result.map (\qCod -> Pi q name qDom qCod)
-                                )
-                    )
+            binder Pi q name dom cod
 
         VLam q name ty cl ->
-            quote mode (fuel - 1) env ctx ty
-                |> Result.andThen
-                    (\qTy ->
-                        evalClosure (fuel - 1) env cl (VNeutral (NVar ctx.depth))
-                            |> Result.andThen
-                                (\( bVal, f1 ) ->
-                                    quote mode f1 env (extendCtx name q ty Nothing ctx) bVal
-                                        |> Result.map (\qBody -> Lam q name qTy qBody)
-                                )
-                    )
+            binder Lam q name ty cl
 
         VInd name args ->
-            quoteList mode (fuel - 1) env ctx args
-                |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+            spine name args
 
         VCtor name args ->
-            quoteList mode (fuel - 1) env ctx args
-                |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+            spine name args
 
         VQuotType a r ->
-            Result.map2 QuotType
-                (quote mode (fuel - 1) env ctx a)
-                (quote mode (fuel - 1) env ctx r)
+            Ok ( QuotType, fuel )
+                |> withArgument read a
+                |> withArgument read r
 
         VQuotMk a r x ->
-            Result.map3 QuotMk
-                (quote mode (fuel - 1) env ctx a)
-                (quote mode (fuel - 1) env ctx r)
-                (quote mode (fuel - 1) env ctx x)
+            Ok ( QuotMk, fuel )
+                |> withArgument read a
+                |> withArgument read r
+                |> withArgument read x
 
         VNeutral neu ->
-            quoteNeutral mode (fuel - 1) env ctx neu
+            quoteNeutral mode env ctx fuel neu
 
 
-quoteList : QuoteMode -> Int -> VerifiedEnv -> Ctx -> List Value -> Result KernelError (List Term)
-quoteList mode fuel env ctx vals =
-    let
-        go vs acc =
-            case vs of
-                [] ->
-                    Ok (List.reverse acc)
-
-                v :: rest ->
-                    quote mode fuel env ctx v
-                        |> Result.andThen (\qt -> go rest (qt :: acc))
-    in
-    go vals []
-
-
-quoteNeutral : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError Term
-quoteNeutral mode fuel env ctx neu =
+quoteNeutral : QuoteMode -> VerifiedEnv -> Ctx -> Quotation.Quote Neutral
+quoteNeutral mode env ctx fuel neu =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
+        let
+            read =
+                quoteWithFuel mode env ctx
+
+            stuck available head =
+                case mode of
+                    PreserveGlobals ->
+                        quoteNeutral mode env ctx available head
+                            |> Result.map (\( term, _ ) -> ( term, available ))
+
+                    UnfoldDefinitions ->
+                        quoteNeutral mode env ctx available head
+
+            left =
+                fuel - 1
+        in
         case neu of
             NVar lvl ->
                 Variable.quote fuel ctx.depth lvl
+                    |> Result.map (\term -> ( term, left ))
 
             NGlobal name ->
-                Ok (Global name)
+                Ok ( Global name, left )
 
             NApp fn arg ->
-                Result.map2 App
-                    (quoteNeutral mode (fuel - 1) env ctx fn)
-                    (quote mode (fuel - 1) env ctx arg)
+                Ok ( App, left )
+                    |> withArgument stuck fn
+                    |> withArgument read arg
 
             NRec r ->
-                quoteList mode (fuel - 1) env ctx r.params
-                    |> Result.andThen
-                        (\qParams ->
-                            quote mode (fuel - 1) env ctx r.motive
-                                |> Result.andThen
-                                    (\qMotive ->
-                                        quoteList mode (fuel - 1) env ctx r.minors
-                                            |> Result.andThen
-                                                (\qMinors ->
-                                                    quoteList mode (fuel - 1) env ctx r.indices
-                                                        |> Result.andThen
-                                                            (\qIndices ->
-                                                                quoteNeutral mode (fuel - 1) env ctx r.major
-                                                                    |> Result.map
-                                                                        (\qMajor ->
-                                                                            Rec
-                                                                                { indName = r.indName
-                                                                                , motiveLevel = r.motiveLevel
-                                                                                , params = qParams
-                                                                                , motive = qMotive
-                                                                                , minors = qMinors
-                                                                                , indices = qIndices
-                                                                                , major = qMajor
-                                                                                }
-                                                                        )
-                                                            )
-                                                )
-                                    )
-                        )
+                Quotation.quoteRec read stuck left r
 
             NQuotLift ql ->
-                quote mode (fuel - 1) env ctx ql.a
-                    |> Result.andThen
-                        (\qa ->
-                            quote mode (fuel - 1) env ctx ql.r
-                                |> Result.andThen
-                                    (\qr ->
-                                        quote mode (fuel - 1) env ctx ql.b
-                                            |> Result.andThen
-                                                (\qb ->
-                                                    quote mode (fuel - 1) env ctx ql.f
-                                                        |> Result.andThen
-                                                            (\qf ->
-                                                                quote mode (fuel - 1) env ctx ql.h
-                                                                    |> Result.andThen
-                                                                        (\qh ->
-                                                                            quoteNeutral mode (fuel - 1) env ctx ql.q
-                                                                                |> Result.map (\qq -> QuotLift qa qr qb qf qh qq)
-                                                                        )
-                                                            )
-                                                )
-                                    )
-                        )
+                Ok ( QuotLift, left )
+                    |> withArgument read ql.a
+                    |> withArgument read ql.r
+                    |> withArgument read ql.b
+                    |> withArgument read ql.f
+                    |> withArgument read ql.h
+                    |> withArgument stuck ql.q
 
             NQuotSound qs ->
-                quote mode (fuel - 1) env ctx qs.a
-                    |> Result.andThen
-                        (\qa ->
-                            quote mode (fuel - 1) env ctx qs.r
-                                |> Result.andThen
-                                    (\qr ->
-                                        quote mode (fuel - 1) env ctx qs.x
-                                            |> Result.andThen
-                                                (\qx ->
-                                                    quote mode (fuel - 1) env ctx qs.y
-                                                        |> Result.andThen
-                                                            (\qy ->
-                                                                quote mode (fuel - 1) env ctx qs.rxy
-                                                                    |> Result.map (\qrxy -> QuotSound qa qr qx qy qrxy)
-                                                            )
-                                                )
-                                    )
-                        )
+                Ok ( QuotSound, left )
+                    |> withArgument read qs.a
+                    |> withArgument read qs.r
+                    |> withArgument read qs.x
+                    |> withArgument read qs.y
+                    |> withArgument read qs.rxy
 
 
 inductiveTypeTerm : IndDecl -> Term

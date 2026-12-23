@@ -1,0 +1,229 @@
+module FreshProofs exposing (..)
+
+import ContextProofs exposing (..)
+import EnvironmentProofs exposing (..)
+import FormElm.Kernel.Context exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import LookupProofs exposing (..)
+import ParallelProofs exposing (..)
+import PushProofs exposing (..)
+import VariableProofs exposing (Quotes(..), parameterRoundTrip, quoteAt, quoteSound)
+
+
+-- Quotation opens a closure with a fresh neutral at the current depth.
+-- The newest variable has index zero. Old levels stay fixed, so their
+-- indices move one place when the context grows.
+
+
+theorem freshNeutral :
+    Aligned ctx
+    -> (name : String) -> (q : Quantity) -> (ty : Value)
+    -> (ctx.depth < 9007199254740991) == True
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> (Variable.eval fuel (extendCtx name q ty Nothing ctx).envVals 0
+            == Ok ( VNeutral (NVar ctx.depth), fuel ))
+        /\ (Variable.quote fuel (extendCtx name q ty Nothing ctx).depth ctx.depth == Ok (Var 0))
+        /\ (Variable.inferNeutral fuel (extendCtx name q ty Nothing ctx) ctx.depth == Ok ( ty, fuel ))
+freshNeutral valid name q ty room fuel available =
+    by
+        rewrite extension name q ty Nothing ctx room
+        exact
+            parameterRoundTrip (Here ctx (CtxEntry name q ty Nothing) room valid)
+                (Refl (Maybe Value) Nothing) fuel available
+
+
+theorem quoteOlder :
+    Quotes ctx level term
+    -> (name : String) -> (q : Quantity) -> (ty : Value)
+    -> (ctx.depth < 9007199254740991) == True
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> Variable.quote fuel (extendCtx name q ty Nothing ctx).depth level == Ok (rename skip term)
+quoteOlder quoted =
+    by
+        cases quoted
+        case ByEntry context i l entry found ->
+            intro name q ty room fuel available
+            rewrite extension name q ty Nothing context room
+            rewrite quoteAt (weakenEntry found (CtxEntry name q ty Nothing) room) fuel available
+            rewrite <- skipPositive i (indexNonnegative found)
+            refl
+
+
+theorem quoteUnder :
+    Aligned ctx
+    -> (level : Int) -> (fuel : Int) -> (term : Term)
+    -> Variable.quote fuel ctx.depth level == Ok term
+    -> (name : String) -> (q : Quantity) -> (ty : Value)
+    -> (ctx.depth < 9007199254740991) == True
+    -> Variable.quote fuel (extendCtx name q ty Nothing ctx).depth level == Ok (rename skip term)
+quoteUnder valid level fuel =
+    by
+        cases fuel
+        case Int.ZeroInt -> auto
+        case Int.Negative n -> auto
+        case Int.Positive n ->
+            intro term success name q ty room
+            exact
+                quoteOlder (quoteSound valid level (Int.Positive n) term success)
+                    name q ty room (Int.Positive n) (Refl Bool True)
+
+
+theorem openClosure :
+    (f : Int -> Term)
+    -> (body : Term)
+    -> parallel (push (Var 0) (\i -> rename skip (f i))) body == parallel (extend f) body
+openClosure f body =
+    by auto
+
+
+-- The saved substitution may compute the same answers in a different
+-- order. Compare individual lookups, without assuming function equality.
+
+
+type Realizes : (Value -> Term -> Prop) -> List Value -> (Int -> Term) -> Prop
+    = RealizedBy :
+        (0 relates : Value -> Term -> Prop)
+        -> (values : List Value) -> (f : Int -> Term) -> (g : Int -> Term)
+        -> Environment relates values g
+        -> (0 same : (i : Int) -> g i == f i)
+        -> Realizes relates values f
+
+
+theorem realize :
+    Environment relates values f
+    -> Realizes relates values f
+realize env =
+    by
+        exact (RealizedBy relates values f f env (\i -> Refl Term (f i)))
+
+
+theorem captureAs :
+    Realizes relates values f
+    -> (v : Value) -> (x : Term)
+    -> relates v x
+    -> (h : Int -> Term)
+    -> h 0 == x
+    -> ((i : Int) -> h (skip i) == f i)
+    -> Realizes relates (v :: values) h
+captureAs saved =
+    by
+        cases saved
+        case RealizedBy relation rest view sub env same ->
+            intro v x denotes h newest older
+            let
+                head : push x sub 0 == h 0
+                head =
+                    by
+                        rewrite newest
+                        refl
+
+                tail : (i : Int) -> push x sub (skip i) == h (skip i)
+                tail =
+                    by
+                        intro i
+                        simp [pushOlder x sub i, same i, older i]
+            in
+            exact
+                RealizedBy relation (v :: rest) h (push x sub)
+                    (Capture relation rest sub v x env denotes)
+                    (byPosition (\i -> push x sub i == h i) head tail)
+
+
+theorem raiseEnvironment :
+    Environment relates values f
+    -> (0 next : Value -> Term -> Prop)
+    -> ((v : Value) -> (t : Term) -> relates v t -> next v (rename skip t))
+    -> Realizes next values (\i -> rename skip (f i))
+raiseEnvironment environment =
+    by
+        induction environment
+        case Vacant relation sub ->
+            intro next stable
+            exact (realize (Vacant next (\i -> rename skip (sub i))))
+
+        case Capture relation rest sub v x _ denotes ih ->
+            intro next stable
+            let
+                tail : (i : Int) -> rename skip (push x sub (skip i)) == rename skip (sub i)
+                tail =
+                    by
+                        intro i
+                        rewrite pushOlder x sub i
+                        refl
+            in
+            exact
+                captureAs (ih next stable) v (rename skip x) (stable v x denotes)
+                    (\i -> rename skip (push x sub i)) (Refl Term (rename skip x)) tail
+
+
+theorem underNeutral :
+    Environment relates values f
+    -> (0 next : Value -> Term -> Prop)
+    -> ((v : Value) -> (t : Term) -> relates v t -> next v (rename skip t))
+    -> (depth : Int)
+    -> next (VNeutral (NVar depth)) (Var 0)
+    -> Realizes next (VNeutral (NVar depth) :: values) (extend f)
+underNeutral environment next stable depth newest =
+    by
+        exact
+            captureAs (raiseEnvironment environment next stable) (VNeutral (NVar depth)) (Var 0)
+                newest (extend f) (Refl Term (Var 0)) (extendOlder f)
+
+
+theorem freshEnvironment :
+    (ctx : Ctx)
+    -> (name : String) -> (q : Quantity) -> (ty : Value)
+    -> (ctx.depth < 9007199254740991) == True
+    -> Environment relates ctx.envVals f
+    -> (0 next : Value -> Term -> Prop)
+    -> ((v : Value) -> (t : Term) -> relates v t -> next v (rename skip t))
+    -> next (VNeutral (NVar ctx.depth)) (Var 0)
+    -> Realizes next (extendCtx name q ty Nothing ctx).envVals (extend f)
+freshEnvironment ctx name q ty room environment next stable newest =
+    by
+        rewrite extension name q ty Nothing ctx room
+        exact (underNeutral environment next stable ctx.depth newest)
+
+
+theorem evalRealized :
+    Realizes relates values f
+    -> (i : Int) -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> Variable.eval fuel values i == Ok ( value, left )
+    -> relates value (f i) /\ (left == fuel) /\ ((0 < left) == True)
+evalRealized saved =
+    by
+        cases saved
+        case RealizedBy relation rest view sub env same ->
+            intro i fuel value left
+            rewrite <- same i
+            exact (evalVariable env i fuel value left)
+
+
+theorem pointwise :
+    (f : Int -> Term)
+    -> (g : Int -> Term)
+    -> ((i : Int) -> g i == f i)
+    -> (body : Term)
+    -> parallel g body == parallel f body
+pointwise f g same body =
+    by
+        rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) body
+        rewrite parallelTwice Var g f same body
+        rewrite parallelIdentity Var (\i -> Refl Term (Var i)) body
+        refl
+
+
+theorem withEnvironment :
+    Realizes relates values f
+    -> (body : Term)
+    -> (0 claim : Term -> Prop)
+    -> ((g : Int -> Term) -> Environment relates values g -> claim (parallel g body))
+    -> claim (parallel f body)
+withEnvironment saved =
+    by
+        cases saved
+        case RealizedBy relation rest view sub env same ->
+            intro body claim prove
+            rewrite <- pointwise view sub same body
+            exact (prove sub env)

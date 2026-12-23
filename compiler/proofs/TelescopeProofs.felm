@@ -1,0 +1,218 @@
+module TelescopeProofs exposing (..)
+
+import CapacityProofs exposing (roomAfter, translate)
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.CoreRules exposing (resolveIndex)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ParallelProofs exposing (..)
+import ParameterProofs exposing (..)
+import ScopeProofs exposing (Scoped, ScopedList)
+import TraversalProofs exposing (Matches(..), agree)
+
+
+-- prefix counts all binders in scope before the retained locals,
+-- including the parameters. Each binder in the body adds one local.
+
+
+type Spine : Int -> List Term -> Int -> Int -> (Int -> Term) -> Prop
+    = Under :
+        (prefix : Int) -> (budget : Int) -> (base : Int)
+        -> (xs : List Term) -> (env : Int -> Term)
+        -> (k : Int) -> (f : Int -> Term)
+        -> Depth prefix -> Depth budget -> Depth base -> Depth k
+        -> (0 fits : (prefix + budget <= 9007199254740991) == True)
+        -> Stack (9007199254740991 - budget) base xs env
+        -> (0 same : (i : Int) -> Depth i -> f i == retain k env i)
+        -> Spine (prefix + budget) xs (prefix + k) k f
+
+
+theorem partFits :
+    (n : Int) -> (k : Int) -> (limit : Int) -> (cap : Int)
+    -> (0 <= n) == True
+    -> (n + k <= limit) == True
+    -> (limit <= cap) == True
+    -> (k <= cap) == True
+partFits n k limit cap ok within safe =
+    by omega
+
+
+theorem partUnder :
+    (n : Int) -> (k : Int) -> (limit : Int) -> (cap : Int)
+    -> (0 <= n) == True
+    -> (n + k < limit) == True
+    -> (limit <= cap) == True
+    -> (k < cap) == True
+partUnder n k limit cap ok within safe =
+    by omega
+
+
+theorem spineDeeper :
+    (limit : Int) -> (xs : List Term)
+    -> (d : Int) -> (k : Int) -> (f : Int -> Term)
+    -> Spine limit xs d k f
+    -> (d < limit) == True
+    -> Spine limit xs (d + 1) (depthUnder k) (extend f)
+spineDeeper limit xs d k f law =
+    by
+        cases law
+        case Under n budget base terms env count old pre extra outer locals fits stack same ->
+            intro room
+            let
+                inside =
+                    partUnder n count (n + budget) 9007199254740991 (nonnegative pre) room fits
+            in
+            simp [depthUnder, inside]
+            rewrite <- addRight n count (nonnegative pre) (nonnegative locals)
+            exact
+                Under n budget base terms env (count + 1) (extend old)
+                    pre extra outer (Deeper count locals) fits stack
+                    (retainDeeper env locals old same)
+
+
+resolve : (xs : List Term) -> Int -> Int -> Term
+resolve xs k i =
+    if k < 0 then
+        Var -1
+
+    else if i < k then
+        Var i
+
+    else
+        resolveIndex previousIndex (\j -> Var (addIndex k j)) (shiftAbove 0 k) (i - k) xs
+
+
+theorem offsetDepth :
+    (i : Int) -> (k : Int)
+    -> (i < k) == False
+    -> (0 <= i - k) == True
+offsetDepth i k outside =
+    by omega
+
+
+theorem offsetFits :
+    (i : Int) -> (k : Int) -> (d : Int) -> (limit : Int) -> (cap : Int)
+    -> (i < d) == True
+    -> (d <= limit) == True
+    -> (limit <= cap) == True
+    -> (i - k <= cap - k) == True
+offsetFits i k d limit cap below inside safe =
+    by omega
+
+
+theorem spineIndex :
+    (limit : Int) -> (xs : List Term)
+    -> (d : Int) -> (k : Int) -> (f : Int -> Term)
+    -> Spine limit xs d k f
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> (d <= limit) == True
+    -> resolve xs k i == f i
+spineIndex limit xs d k f law =
+    by
+        cases law
+        case Under n budget base terms env count old pre extra outer locals fits stack same ->
+            intro i valid below inside
+            let
+                safe =
+                    partFits n count (n + budget) 9007199254740991 (nonnegative pre) inside fits
+
+                order : (count <= budget) == True
+                order =
+                    by
+                        rewrite <- translate pre locals extra
+                        exact inside
+
+                room =
+                    roomAfter locals extra 9007199254740991 order
+                        (partFits n budget 9007199254740991 9007199254740991
+                            (nonnegative pre) fits (Refl Bool True)
+                        )
+
+                tail =
+                    offsetFits i count (n + count) (n + budget) 9007199254740991
+                        below inside fits
+
+                choose : (b : Bool) -> (i < count) == b -> resolve terms count i == retain count env i
+                choose =
+                    by
+                        intro b
+                        cases b
+                        case True ->
+                            intro before
+                            simp [resolve, retain, notNegative count (nonnegative locals), before]
+
+                        case False ->
+                            intro outside
+                            simp [resolve, retain, notNegative count (nonnegative locals), outside]
+                            exact
+                                resolveStack stack outer count locals safe room (i - count)
+                                    (asDepth (i - count) (offsetDepth i count outside)) tail
+            in
+            rewrite same i (asDepth i valid)
+            exact (choose (i < count) (Refl Bool (i < count)))
+
+
+theorem parametersMeaning :
+    (prefix : Int) -> (budget : Int) -> (base : Int) -> (k : Int)
+    -> (args : List Term) -> (body : Term) -> (f : Int -> Term)
+    -> Depth prefix -> Depth budget -> Depth base -> Depth k
+    -> (prefix + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base args
+    -> Scoped (prefix + budget) (prefix + k) body
+    -> ((i : Int) -> Depth i -> f i == retain k (parameters args) i)
+    -> mapVariables (resolve (List.reverse args)) k body == parallel f body
+parametersMeaning prefix budget base k args body f pre extra outer locals fits valid scope same =
+    by
+        let
+            law =
+                Under prefix budget base (List.reverse args) (parameters args) k f
+                    pre extra outer locals fits (stackArguments valid) same
+
+            relation =
+                Match (prefix + budget) (Action (resolve (List.reverse args)) depthUnder)
+                    replacing (prefix + k) k f
+                    (Spine (prefix + budget) (List.reverse args)) law
+                    (spineIndex (prefix + budget) (List.reverse args))
+                    (spineDeeper (prefix + budget) (List.reverse args))
+        in
+        exact (agree scope relation)
+
+
+theorem telescopeAt :
+    (x : Term) -> (y : Term) -> (rest : List Term)
+    -> Depth prefix -> Depth budget -> Depth base -> Depth k
+    -> (prefix + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base (x :: y :: rest)
+    -> Scoped (prefix + budget) (prefix + k) body
+    -> substitute k (x :: y :: rest) body == parallel (retain k (parameters (x :: y :: rest))) body
+telescopeAt x y rest pre extra outer locals fits valid scope =
+    by
+        exact
+            parametersMeaning prefix budget base k (x :: y :: rest) body
+                (retain k (parameters (x :: y :: rest))) pre extra outer locals
+                fits valid scope (\i depth -> Refl Term (retain k (parameters (x :: y :: rest)) i))
+
+
+theorem telescope :
+    (x : Term) -> (y : Term) -> (rest : List Term)
+    -> Depth prefix -> Depth budget -> Depth base
+    -> (prefix + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base (x :: y :: rest)
+    -> Scoped (prefix + budget) prefix body
+    -> substitute 0 (x :: y :: rest) body == parallel (parameters (x :: y :: rest)) body
+telescope x y rest pre extra outer fits valid scope =
+    by
+        let
+            entered : Scoped (prefix + budget) (prefix + 0) body
+            entered =
+                by
+                    rewrite addZero prefix
+                    exact scope
+        in
+        exact
+            parametersMeaning prefix budget base 0 (x :: y :: rest) body
+                (parameters (x :: y :: rest)) pre extra outer Initial fits valid entered
+                (retainZero (parameters (x :: y :: rest)))

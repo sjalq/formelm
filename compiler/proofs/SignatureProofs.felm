@@ -1,0 +1,567 @@
+module SignatureProofs exposing (..)
+
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Universe exposing (Normal(..))
+import MembershipProofs exposing (Member(..))
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (Natural(..), Reads(..), functionLevel, propHasType)
+import TypedBindingProofs as Local exposing (Context)
+import TypingProofs exposing (..)
+
+
+-- A larger signature keeps every declaration, including its value when
+-- one is visible. The order of unrelated declarations does not matter.
+
+
+type Includes : List Binding -> List Binding -> Prop
+    = Inclusion :
+        (small : List Binding) -> (large : List Binding)
+        -> (0 keep :
+            (name : String) -> (ty : Term) -> (value : Maybe Term)
+            -> Declares small name ty value
+            -> Declares large name ty value
+           )
+        -> Includes small large
+
+
+theorem preserveDeclaration :
+    Includes small large
+    -> Declares small name ty value
+    -> Declares large name ty value
+preserveDeclaration inclusion =
+    by
+        cases inclusion
+        case Inclusion old new keep ->
+            exact (keep name ty value)
+
+
+theorem includesSelf :
+    (sig : List Binding)
+    -> Includes sig sig
+includesSelf sig =
+    Inclusion sig sig (\name ty value found -> found)
+
+
+theorem includesEarlier :
+    (sig : List Binding) -> (entry : Binding)
+    -> Includes sig (entry :: sig)
+includesEarlier sig entry =
+    Inclusion sig (entry :: sig) (\name ty value found -> Later sig name ty value entry found)
+
+
+theorem includesBoth :
+    Includes small middle
+    -> Includes middle large
+    -> Includes small large
+includesBoth first second =
+    Inclusion small large
+        (\name ty value found ->
+            preserveDeclaration second (preserveDeclaration first found)
+        )
+
+
+theorem preserveTyping :
+    Derives small ctx term ty
+    -> (0 large : List Binding)
+    -> Includes small large
+    -> Derives large ctx term ty
+preserveTyping derivation =
+    by induction derivation
+
+
+theorem preserveContext :
+    Context small ctx d
+    -> (0 large : List Binding)
+    -> Includes small large
+    -> Context large ctx d
+preserveContext valid =
+    by induction valid
+
+
+theorem preserveSubstitution :
+    Includes small large
+    -> Substitutes small f ctx target
+    -> Substitutes large f ctx target
+preserveSubstitution inclusion mapping =
+    Substitution large f ctx target
+        (\i ty found -> preserveTyping (substituteMember mapping found) inclusion)
+
+
+-- A theorem hides its proof at lookup. The evidence for extending a
+-- signature still contains that proof checked in the earlier signature.
+
+
+type Fresh : List Binding -> String -> Prop
+    = Unused :
+        (sig : List Binding) -> (name : String)
+        -> (0 refuse : (ty : Term) -> (value : Maybe Term) -> Declares sig name ty value -> Empty)
+        -> Fresh sig name
+
+
+type Checked : List Binding -> Term -> Maybe Term -> Prop
+    = Definition :
+        (sig : List Binding) -> (ty : Term) -> (body : Term) -> (level : Level)
+        -> Scoped 9007199254740991 0 ty
+        -> Scoped 9007199254740991 0 body
+        -> Derives sig [] ty (Sort level)
+        -> Derives sig [] body ty
+        -> Checked sig ty (Just body)
+    | Theorem :
+        (sig : List Binding) -> (claim : Term) -> (proof : Term)
+        -> Scoped 9007199254740991 0 claim
+        -> Scoped 9007199254740991 0 proof
+        -> Derives sig [] claim (Sort LProp)
+        -> Derives sig [] proof claim
+        -> Checked sig claim Nothing
+
+
+type Valid : List Binding -> Prop
+    = Vacant : Valid []
+    | Extend :
+        (sig : List Binding) -> (name : String) -> (ty : Term) -> (value : Maybe Term)
+        -> Valid sig
+        -> Fresh sig name
+        -> Checked sig ty value
+        -> Valid (Binding name ty value :: sig)
+
+
+theorem notDeclared :
+    Fresh sig name
+    -> Declares sig name ty value
+    -> Empty
+notDeclared unused =
+    by
+        cases unused
+        case Unused old label refuse ->
+            exact (refuse ty value)
+
+
+theorem noDeclaration :
+    Declares sig name ty value
+    -> sig == []
+    -> Empty
+noDeclaration found =
+    by induction found
+
+
+theorem firstName : (name : String) -> Fresh [] name
+firstName name =
+    Unused [] name (\ty value found -> noDeclaration found (Refl (List Binding) []))
+
+
+theorem preserveChecked :
+    Checked small ty value
+    -> (0 large : List Binding)
+    -> Includes small large
+    -> Checked large ty value
+preserveChecked evidence =
+    by
+        cases evidence
+        case Definition old a body level closed local formed typed ->
+            intro dest inclusion
+            exact
+                Definition dest a body level closed local
+                    (preserveTyping formed inclusion) (preserveTyping typed inclusion)
+
+        case Theorem old claim proof closed local formed typed ->
+            intro dest inclusion
+            exact
+                Theorem dest claim proof closed local
+                    (preserveTyping formed inclusion) (preserveTyping typed inclusion)
+
+
+-- A declaration in an extended signature is either its head or a
+-- declaration in the previous signature. The result is arbitrary.
+
+
+theorem inspect :
+    Declares sig name ty value
+    -> (entry : Binding) -> (old : List Binding)
+    -> sig == entry :: old
+    -> (goal : Prop)
+    -> (Binding name ty value == entry -> goal)
+    -> (Declares old name ty value -> goal)
+    -> goal
+inspect found =
+    by
+        cases found
+        case Head s n a v ->
+            intro entry old same goal here _
+            injection same as top rest
+            exact (here top)
+
+        case Later s n a v other earlier ->
+            intro entry old same goal _
+            injection same as top rest
+            rewrite <- rest
+            intro there
+            exact (there earlier)
+
+
+theorem stillFresh :
+    Fresh sig name
+    -> (other : String) -> (ty : Term) -> (value : Maybe Term)
+    -> name /= other
+    -> Fresh (Binding other ty value :: sig) name
+stillFresh unused other ty value separate =
+    by
+        let
+            mismatch :
+                (a : Term) -> (v : Maybe Term)
+                -> Binding name a v == Binding other ty value
+                -> Empty
+            mismatch =
+                by
+                    intro a v same
+                    injection same as label claim body
+                    exact (separate label)
+        in
+        exact
+            Unused (Binding other ty value :: sig) name
+                (\a v found ->
+                    inspect found (Binding other ty value) sig
+                        (Refl (List Binding) (Binding other ty value :: sig))
+                        Empty (mismatch a v) (\earlier -> notDeclared unused earlier)
+                )
+
+
+-- Reading a name recovers a check from a valid signature in which
+-- the name was absent. This rules out justifying a global by itself.
+
+
+type Justified : List Binding -> String -> Term -> Maybe Term -> Prop
+    = FromEarlier :
+        (sig : List Binding) -> (old : List Binding)
+        -> (name : String) -> (ty : Term) -> (value : Maybe Term)
+        -> Valid old
+        -> Includes old sig
+        -> Fresh old name
+        -> Checked old ty value
+        -> Justified sig name ty value
+
+
+theorem preserveJustification :
+    Justified small name ty value
+    -> (0 large : List Binding)
+    -> Includes small large
+    -> Justified large name ty value
+preserveJustification reason =
+    by
+        cases reason
+        case FromEarlier s old n a v prior kept unused checked ->
+            intro dest inclusion
+            exact (FromEarlier dest old n a v prior (includesBoth kept inclusion) unused checked)
+
+
+theorem justifiedLookup :
+    Valid sig
+    -> (0 name : String) -> (0 ty : Term) -> (0 value : Maybe Term)
+    -> Declares sig name ty value
+    -> Justified sig name ty value
+justifiedLookup valid =
+    by
+        induction valid
+        case Vacant ->
+            intro n a v found
+            let
+                impossible =
+                    noDeclaration found (Refl (List Binding) [])
+            in
+            cases impossible
+
+        case Extend old name ty value previous unused checked ih ->
+            intro n a v found
+            let
+                newest : Binding n a v == Binding name ty value -> Justified old n a v
+                newest =
+                    by
+                        intro same
+                        injection same as label claim body
+                        rewrite label
+                        rewrite claim
+                        rewrite body
+                        exact (FromEarlier old old name ty value previous (includesSelf old) unused checked)
+            in
+            exact
+                preserveJustification
+                    (inspect found (Binding name ty value) old
+                        (Refl (List Binding) (Binding name ty value :: old)) (Justified old n a v)
+                        newest (\earlier -> ih earlier)
+                    )
+                    (includesEarlier old (Binding name ty value))
+
+
+theorem checkedLookup :
+    Valid sig
+    -> Declares sig name ty value
+    -> Checked sig ty value
+checkedLookup valid found =
+    by
+        let
+            reason =
+                justifiedLookup valid found
+        in
+        cases reason
+        case FromEarlier s old n a v _ inclusion _ checked ->
+            exact (preserveChecked checked inclusion)
+
+
+theorem definitionBody :
+    Checked sig ty value
+    -> (0 body : Term) -> value == Just body
+    -> Derives sig [] body ty
+definitionBody evidence =
+    by
+        cases evidence
+        case Definition s a x u _ _ _ typed ->
+            intro body same
+            injection same as result
+            rewrite <- result
+            exact typed
+
+        case Theorem s a proof _ _ _ _ ->
+            intro body same
+            discriminate same
+
+
+theorem unfoldDefinition :
+    (0 body : Term)
+    -> Valid sig
+    -> Declares sig name ty (Just body)
+    -> Derives sig [] body ty
+unfoldDefinition valid found =
+    definitionBody (checkedLookup valid found) (Refl (Maybe Term) (Just body))
+
+
+theorem theoremProof :
+    Checked sig claim value
+    -> value == Nothing
+    -> (goal : Prop)
+    -> ((proof : Term) -> Scoped 9007199254740991 0 proof
+        -> Derives sig [] claim (Sort LProp)
+        -> Derives sig [] proof claim
+        -> goal
+       )
+    -> goal
+theoremProof evidence =
+    by
+        cases evidence
+        case Definition s a body u _ _ _ _ ->
+            intro impossible
+            discriminate impossible
+
+        case Theorem s a proof _ closed formed typed ->
+            intro _ goal use
+            exact (use proof closed formed typed)
+
+
+theorem impossible :
+    (goal : Prop) -> Empty -> goal
+impossible goal never =
+    by cases never
+
+
+theorem differentNames :
+    Fresh old name
+    -> Declares old n a v
+    -> (b : Term) -> (w : Maybe Term)
+    -> (ty : Term) -> (value : Maybe Term)
+    -> Binding n b w == Binding name ty value
+    -> Empty
+differentNames unused earlier b w ty value same =
+    by
+        injection same as label claim body
+        let
+            conflict : Declares old name a v
+            conflict =
+                by
+                    rewrite <- label
+                    exact earlier
+        in
+        exact (notDeclared unused conflict)
+
+
+theorem latest :
+    (name : String) -> (ty : Term) -> (value : Maybe Term)
+    -> Fresh sig name
+    -> Declares (Binding name ty value :: sig) name a v
+    -> Binding name a v == Binding name ty value
+latest name ty value unused found =
+    inspect found (Binding name ty value) sig
+        (Refl (List Binding) (Binding name ty value :: sig))
+        (Binding name a v == Binding name ty value)
+        (\same -> same)
+        (\earlier ->
+            impossible (Binding name a v == Binding name ty value) (notDeclared unused earlier)
+        )
+
+
+theorem uniqueDeclaration :
+    Valid sig
+    -> (0 name : String)
+    -> (0 a : Term) -> (0 v : Maybe Term)
+    -> (0 b : Term) -> (0 w : Maybe Term)
+    -> Declares sig name a v
+    -> Declares sig name b w
+    -> Binding name a v == Binding name b w
+uniqueDeclaration valid =
+    by
+        induction valid
+        case Vacant ->
+            intro name a v b w found _
+            exact
+                impossible (Binding name a v == Binding name b w)
+                    (noDeclaration found (Refl (List Binding) []))
+
+        case Extend old name ty value _ unused _ ih ->
+            intro n a v b w found
+            let
+                newest :
+                    Binding n a v == Binding name ty value
+                    -> Declares (Binding name ty value :: old) n b w
+                    -> Binding n a v == Binding n b w
+                newest =
+                    by
+                        intro same
+                        injection same as label claim body
+                        rewrite label
+                        rewrite claim
+                        rewrite body
+                        intro second
+                        rewrite latest name ty value unused second
+                        refl
+
+                older :
+                    Declares old n a v
+                    -> Declares (Binding name ty value :: old) n b w
+                    -> Binding n a v == Binding n b w
+                older =
+                    by
+                        intro first second
+                        exact
+                            inspect second (Binding name ty value) old
+                                (Refl (List Binding) (Binding name ty value :: old))
+                                (Binding n a v == Binding n b w)
+                                (\same ->
+                                    impossible (Binding n a v == Binding n b w)
+                                        (differentNames unused first b w ty value same)
+                                )
+                                (\prior -> ih first prior)
+            in
+            exact
+                inspect found (Binding name ty value) old
+                    (Refl (List Binding) (Binding name ty value :: old))
+                    (Declares (Binding name ty value :: old) n b w -> Binding n a v == Binding n b w)
+                    newest older
+
+
+theorem declarationClosed :
+    Checked sig ty value -> Scoped 9007199254740991 0 ty
+declarationClosed checked =
+    by induction checked
+
+
+theorem registered :
+    Valid sig
+    -> Declares sig name ty value
+    -> (ctx : List Term)
+    -> Derives sig ctx (Global name) ty
+registered valid found ctx =
+    Constant sig ctx name ty value 9007199254740991 found
+        (declarationClosed (checkedLookup valid found))
+
+
+theorem definitionExtension :
+    Valid sig
+    -> Fresh sig name
+    -> Scoped 9007199254740991 0 ty
+    -> Scoped 9007199254740991 0 body
+    -> Derives sig [] ty (Sort level)
+    -> Derives sig [] body ty
+    -> Valid (Binding name ty (Just body) :: sig)
+definitionExtension valid unused closed local formed typed =
+    Extend sig name ty (Just body) valid unused
+        (Definition sig ty body level closed local formed typed)
+
+
+theorem theoremExtension :
+    Valid sig
+    -> Fresh sig name
+    -> Scoped 9007199254740991 0 claim
+    -> Scoped 9007199254740991 0 proof
+    -> Derives sig [] claim (Sort LProp)
+    -> Derives sig [] proof claim
+    -> Valid (Binding name claim Nothing :: sig)
+theoremExtension valid unused closed local formed typed =
+    Extend sig name claim Nothing valid unused
+        (Theorem sig claim proof closed local formed typed)
+
+
+theorem theoremOpaque :
+    (0 body : Term)
+    -> Valid sig
+    -> Declares sig name claim Nothing
+    -> Declares sig name ty (Just body)
+    -> Empty
+theoremOpaque valid opaque found =
+    by
+        let
+            same =
+                uniqueDeclaration valid opaque found
+        in
+        injection same as label statement visible
+        discriminate visible
+
+
+-- A closed first theorem, for every proposition P and every proof of P.
+-- The registered type remains available but the proof cannot unfold.
+
+
+theorem registerIdentity :
+    (name : String)
+    -> Valid
+        [ Binding name (Pi QZero "P" (Sort LProp) (Pi QMany "x" (Var 0) (Var 1))) Nothing ]
+registerIdentity name =
+    by
+        let
+            base =
+                Universe [] [] LProp (LType 0) propHasType
+
+            premise =
+                Variable [] [ Sort LProp ] 0 (Sort LProp) (Newest [] (Sort LProp))
+
+            implication =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+
+            quantify =
+                functionLevel (LType 0) LProp LProp (UType (Form One [])) UProp
+                    (Number 0 One Origin) Proposition Proposition
+
+            result =
+                Product [] [ Sort LProp ] QMany "x" (Var 0) (Var 1) LProp LProp LProp
+                    premise (weaken (Var 0) premise) implication
+
+            claim =
+                Product [] [] QZero "P" (Sort LProp) (Pi QMany "x" (Var 0) (Var 1))
+                    (LType 0) LProp LProp base result quantify
+
+            proof =
+                Abstract [] [] QZero "P" (Sort LProp) (Pi QMany "x" (Var 0) (Var 1))
+                    (Lam QMany "x" (Var 0) (Var 0))
+                    (LType 0) LProp LProp base result quantify (identityAt premise implication)
+
+            closed :
+                Scoped 9007199254740991 0
+                    (Pi QZero "P" (Sort LProp) (Pi QMany "x" (Var 0) (Var 1)))
+            closed =
+                by auto
+
+            local :
+                Scoped 9007199254740991 0
+                    (Lam QZero "P" (Sort LProp) (Lam QMany "x" (Var 0) (Var 0)))
+            local =
+                by auto
+        in
+        exact (theoremExtension Vacant (firstName name) closed local claim proof)

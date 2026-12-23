@@ -1170,6 +1170,35 @@ unsupported strict inequality still failed. All 136 Elm and 183 selected
 CLI tests passed. The arithmetic suite also passed with the additional
 conversion regression. Queue and Multiverse verified.
 
+### Substitution under dependent binders
+
+The 42 suites now cover 733 claims with no declared assumptions.
+[TypedTelescopeProofs](../compiler/proofs/TypedTelescopeProofs.felm)
+connects the production `substitute` to simultaneous substitution of
+zero, one or many terms. Each argument has the type obtained by
+substituting its predecessors. The result covers both the term and
+its type within the stated scope and exact integer bounds. In
+`openConstant`, supplying an outer type and value together beneath a
+lambda leaves them at indices three and two. The environment proofs
+cover variable lookup with fuel and quotation of a fresh neutral.
+
+[ReductionProofs](../compiler/proofs/ReductionProofs.felm) proves
+preservation for root beta and let reduction and their finite sequences
+in the independent dependent function rules. General conversion and
+congruence remain open. [SignatureProofs](../compiler/proofs/SignatureProofs.felm)
+proves that fresh, closed, typed extensions preserve earlier derivations.
+Its flat signature retains witnesses for opaque theorems and gives each
+name a unique declaration. Connecting it to the kernel's actual environment
+and registration code remains a separate obligation.
+
+An incorrect beta or let rewrite used to expand an open substitution until
+the verifier ran out of memory. When normalizing, siblings now spend the
+same finite budget in order. The original counterexample reports both
+failed tactics even with a 768 MB heap. Readback without unfolding retains
+the existing per-path bound. Search also inspects the head of each side
+of an integer comparison, so a case split can exclude positive fuel
+without forcing the remaining binary arithmetic.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

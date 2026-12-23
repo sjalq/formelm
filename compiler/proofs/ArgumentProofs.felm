@@ -1,0 +1,184 @@
+module ArgumentProofs exposing (..)
+
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import InstantiationProofs exposing (betaMeaning, slotDeeper, slotZero, substituteMeaning)
+import ParallelProofs exposing (..)
+import ParameterProofs exposing (parameters, retain, retainDeeper, retainZero)
+import PushProofs exposing (push)
+import RenamingProofs exposing (riseAt)
+import ScopeProofs exposing (Scoped, ScopedList(..))
+import TelescopeProofs exposing (offsetDepth, telescope, telescopeAt)
+
+
+-- Count one binder for each parameter, starting in the outer context.
+
+
+extent : (base : Int) -> List Term -> Int
+extent base args =
+    List.foldl (\_ n -> n + 1) base args
+
+
+theorem extentDepth :
+    (args : List Term) -> (base : Int)
+    -> Depth base
+    -> Depth (extent base args)
+extentDepth args =
+    by
+        induction args
+        case Nil -> auto
+        case Cons x rest ih ->
+            intro d depth
+            exact (ih (d + 1) (Deeper d depth))
+
+
+theorem oneExtent :
+    (base : Int) -> (x : Term) -> extent base [ x ] == base + 1
+oneExtent base x =
+    by refl
+
+
+-- An empty environment keeps every variable. With one argument, the
+-- environment selects exactly the slot that the fast path replaces.
+
+
+theorem retainVariable :
+    (k : Int) -> (i : Int)
+    -> retain k Var i == Var i
+retainVariable k i =
+    by
+        let
+            choose : (local : Bool) -> (i < k) == local -> retain k Var i == Var i
+            choose =
+                by
+                    intro local
+                    cases local
+                    case True ->
+                        intro before
+                        simp [retain, before]
+
+                    case False ->
+                        intro outside
+                        let
+                            back : (i - k) + k == i
+                            back =
+                                by omega
+                        in
+                        simp [retain, outside]
+                        apply liftVar (rise k (i - k)) i
+                        rewrite riseAt k (i - k) (offsetDepth i k outside)
+                        exact back
+        in
+        exact (choose (i < k) (Refl Bool (i < k)))
+
+
+theorem retainOne :
+    (x : Term) -> Depth k
+    -> (i : Int) -> Depth i
+    -> retain k (push x Var) i == slot x k i
+retainOne x locals =
+    by
+        induction locals
+        case Initial ->
+            intro i index
+            rewrite <- retainZero (push x Var) i index
+            exact (slotZero x i index)
+
+        case Deeper count cut ih ->
+            intro i index
+            let
+                deeper =
+                    retainDeeper (push x Var) cut (retain count (push x Var))
+                        (\j _ -> Refl Term (retain count (push x Var) j)) i index
+            in
+            rewrite <- deeper
+            exact (slotDeeper x cut (retain count (push x Var)) ih i index)
+
+
+theorem onlyArgument :
+    (args : List Term)
+    -> ScopedList limit base args
+    -> (x : Term) -> args == [ x ]
+    -> Scoped limit base x
+onlyArgument args scoped =
+    by
+        cases scoped
+        case EmptyList cap d ->
+            intro x impossible
+            discriminate impossible
+
+        case Prepend cap d first rest valid _ ->
+            intro x same
+            injection same as top tail
+            rewrite <- top
+            exact valid
+
+
+theorem allAt :
+    (args : List Term)
+    -> Depth base -> Depth budget -> Depth k
+    -> (extent base args + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base args
+    -> Scoped (extent base args + budget) (extent base args + k) body
+    -> substitute k args body == parallel (retain k (parameters args)) body
+allAt args =
+    by
+        cases args
+        case Nil ->
+            intro _ _ _ _ _ _
+            rewrite parallelIdentity (retain k (parameters [])) (retainVariable k) body
+            refl
+
+        case Cons x rest ->
+            cases rest
+            case Nil ->
+                intro outer extra locals
+                rewrite oneExtent base x
+                rewrite addLeft base budget (nonnegative outer) (nonnegative extra)
+                rewrite addLeft base k (nonnegative outer) (nonnegative locals)
+                intro fits valid scope
+                exact
+                    substituteMeaning base budget k x (retain k (push x Var)) body
+                        outer extra locals fits
+                        (onlyArgument [ x ] valid x (Refl (List Term) [ x ]))
+                        scope (retainOne x locals)
+
+            case Cons y tail ->
+                intro outer extra locals
+                exact
+                    telescopeAt x y tail (extentDepth (x :: y :: tail) base outer)
+                        extra outer locals
+
+
+theorem allArguments :
+    (args : List Term)
+    -> Depth base -> Depth budget
+    -> (extent base args + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base args
+    -> Scoped (extent base args + budget) (extent base args) body
+    -> substitute 0 args body == parallel (parameters args) body
+allArguments args =
+    by
+        cases args
+        case Nil ->
+            intro _ _ _ _ _
+            rewrite parallelIdentity (parameters []) (\i -> Refl Term (Var i)) body
+            refl
+
+        case Cons x rest ->
+            cases rest
+            case Nil ->
+                intro outer extra
+                rewrite oneExtent base x
+                rewrite addLeft base budget (nonnegative outer) (nonnegative extra)
+                intro fits valid scope
+                exact
+                    betaMeaning outer extra fits
+                        (onlyArgument [ x ] valid x (Refl (List Term) [ x ]))
+                        scope
+
+            case Cons y tail ->
+                intro outer extra
+                exact
+                    telescope x y tail (extentDepth (x :: y :: tail) base outer)
+                        extra outer

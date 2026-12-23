@@ -1,0 +1,198 @@
+module ParameterProofs exposing (..)
+
+import CapacityProofs exposing (relaxScope)
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.CoreRules exposing (resolveIndex)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+import ParallelProofs exposing (..)
+import PushProofs exposing (push, pushOlder)
+import RenamingProofs exposing (renameRiseNext, riseAt, riseZero, shiftMeaning)
+import ScopeProofs exposing (Scoped, ScopedList(..))
+import WeakeningProofs exposing (increment)
+
+
+-- Arguments arrive in declaration order. Pushing the last one puts it
+-- at index zero. The implementation reads the reversed list instead.
+
+
+parameters : (args : List Term) -> Int -> Term
+parameters args =
+    List.foldl push Var args
+
+
+type Stack : Int -> Int -> List Term -> (Int -> Term) -> Prop
+    = Vacant :
+        (0 limit : Int) -> (0 base : Int)
+        -> Stack limit base [] Var
+    | Place :
+        (0 limit : Int) -> (0 base : Int) -> (0 x : Term)
+        -> (0 xs : List Term) -> (0 env : Int -> Term)
+        -> Scoped limit base x
+        -> Stack limit base xs env
+        -> Stack limit base (x :: xs) (push x env)
+
+
+theorem stackOnto :
+    ScopedList limit base args
+    -> (tail : List Term) -> (env : Int -> Term)
+    -> Stack limit base tail env
+    -> Stack limit base (List.foldl (\x xs -> x :: xs) tail args) (List.foldl push env args)
+stackOnto scoped =
+    by induction scoped
+
+
+theorem stackArguments :
+    ScopedList limit base args
+    -> Stack limit base (List.reverse args) (parameters args)
+stackArguments scoped =
+    by exact (stackOnto scoped [] Var Vacant)
+
+
+-- The remaining index after exhausting the stack is an outer variable.
+-- Its sum with the cutoff cannot exceed the original in-scope index.
+
+
+theorem exchangeRoom :
+    (i : Int) -> (k : Int) -> (cap : Int)
+    -> (i <= cap - k) == True
+    -> (k <= cap - i) == True
+exchangeRoom i k cap fits =
+    by omega
+
+
+theorem previousFits :
+    (i : Int) -> (cap : Int)
+    -> (i + 1 <= cap) == True
+    -> (i <= cap) == True
+previousFits i cap fits =
+    by omega
+
+
+theorem resolveStack :
+    Stack limit base xs env
+    -> Depth base
+    -> (k : Int)
+    -> Depth k
+    -> (k <= 9007199254740991) == True
+    -> (limit <= 9007199254740991 - k) == True
+    -> (i : Int)
+    -> Depth i
+    -> (i <= 9007199254740991 - k) == True
+    -> resolveIndex previousIndex (\j -> Var (addIndex k j)) (shiftAbove 0 k) i xs
+        == rename (rise k) (env i)
+resolveStack stack =
+    by
+        induction stack
+        case Vacant cap depth ->
+            intro outer k locals safe _ i index fits
+            let
+                room : (k <= 9007199254740991 - i) == True
+                room =
+                    exchangeRoom i k 9007199254740991 fits
+            in
+            rewrite increment locals index room
+            rewrite riseAt k i (nonnegative index)
+            exact (liftVar (k + i) (i + k) (addCommutes k i (nonnegative locals) (nonnegative index)))
+
+        case Place cap depth x rest f scope _ ih ->
+            intro outer k locals safe room i index
+            cases index
+            case Initial ->
+                intro _
+                exact
+                    shiftMeaning k outer locals safe
+                        (relaxScope scope outer (9007199254740991 - k) room)
+
+            case Deeper j valid ->
+                intro fits
+                let
+                    ok =
+                        nonnegative valid
+
+                    next : (j <= 9007199254740991 - k) == True
+                    next =
+                        previousFits j (9007199254740991 - k) fits
+                in
+                rewrite <- skipPositive j ok
+                rewrite pushOlder x f j
+                rewrite skipPositive j ok
+                rewrite complement (j + 1) 0
+                rewrite pastZero j ok
+                rewrite stepBack j
+                exact (ih outer k locals safe room j valid next)
+
+
+-- Preserve the k innermost variables. A parameter or outer variable
+-- crosses k binders on its way into the body.
+
+
+retain : (k : Int) -> (env : Int -> Term) -> Int -> Term
+retain k env i =
+    if i < k then
+        Var i
+
+    else
+        rename (rise k) (env (i - k))
+
+
+theorem retainZero :
+    (env : Int -> Term)
+    -> (i : Int)
+    -> Depth i
+    -> env i == retain 0 env i
+retainZero env i index =
+    by
+        simp [retain, notNegative i (nonnegative index), subtractZero i]
+        rewrite renameIdentity (rise 0) riseZero (env i)
+        refl
+
+
+theorem retainOlder :
+    (env : Int -> Term)
+    -> Depth k
+    -> Depth i
+    -> (before : Bool)
+    -> (i < k) == before
+    -> rename skip (retain k env i) == retain (k + 1) env (i + 1)
+retainOlder env cut index before =
+    by
+        let
+            valid =
+                nonnegative index
+
+            ok =
+                nonnegative cut
+        in
+        cases before
+        case True ->
+            intro local
+            simp [retain, lessBoth i k valid ok, local]
+            exact (liftVar (skip i) (i + 1) (skipPositive i valid))
+
+        case False ->
+            intro older
+            simp [retain, lessBoth i k valid ok, older, stepBoth i k valid ok, renameRiseNext cut (env (i - k))]
+
+
+theorem retainDeeper :
+    (env : Int -> Term)
+    -> Depth k
+    -> (f : Int -> Term)
+    -> ((i : Int) -> Depth i -> f i == retain k env i)
+    -> (i : Int)
+    -> Depth i
+    -> extend f i == retain (k + 1) env i
+retainDeeper env cut f same i index =
+    by
+        cases index
+        case Initial ->
+            simp [retain, pastZero k (nonnegative cut)]
+
+        case Deeper j valid ->
+            rewrite <- skipPositive j (nonnegative valid)
+            rewrite extendOlder f j
+            rewrite same j valid
+            rewrite skipPositive j (nonnegative valid)
+            exact (retainOlder env cut valid (j < k) (Refl Bool (j < k)))

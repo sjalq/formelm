@@ -1,0 +1,211 @@
+module TypedTelescopeProofs exposing (..)
+
+import ArgumentProofs exposing (allArguments, extent)
+import ClosureProofs exposing (pushSubstitution)
+import DepthProofs exposing (Depth(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (parallel, parallelIdentity)
+import PushProofs exposing (push)
+import ScopeProofs as Scope exposing (Scoped, ScopedList)
+import SortProofs exposing (smallProduct, typeHasType)
+import TypedBindingProofs exposing (Context(..), contextDepth)
+import TypingProofs exposing (..)
+
+
+-- The binder type is formed in the source context. The supplied term
+-- lives in the target context, so its expected type uses the arguments
+-- already consumed. The remaining arguments see one more parameter.
+
+
+type Supplies : List Binding -> List Term -> List Term -> (Int -> Term) -> List Term -> List Term -> Prop
+    = End :
+        (sig : List Binding) -> (target : List Term)
+        -> (src : List Term) -> (f : Int -> Term)
+        -> Supplies sig target src f [] src
+
+    | Supply :
+        (sig : List Binding) -> (target : List Term)
+        -> (src : List Term) -> (f : Int -> Term)
+        -> (x : Term) -> (xs : List Term) -> (full : List Term)
+        -> (a : Term) -> (u : Level)
+        -> (0 formed : Derives sig src a (Sort u))
+        -> (0 checked : Derives sig target x (parallel f a))
+        -> Supplies sig target (a :: src) (push x f) xs full
+        -> Supplies sig target src f (x :: xs) full
+
+
+theorem argumentContext :
+    Supplies sig target src f args full
+    -> (base : Int)
+    -> Context sig src base
+    -> Context sig full (extent base args)
+argumentContext arguments =
+    by
+        induction arguments
+        case End s dest start env -> auto
+        case Supply s dest start env x xs finish a u formed _ _ ih ->
+            intro d valid
+            exact (ih (d + 1) (Bind s start d a u valid formed))
+
+
+theorem argumentSubstitution :
+    Supplies sig target src f args full
+    -> Substitutes sig f src target
+    -> Substitutes sig (List.foldl push f args) full target
+argumentSubstitution arguments =
+    by induction arguments
+
+
+theorem variables :
+    (sig : List Binding)
+    -> (ctx : List Term)
+    -> Substitutes sig Var ctx ctx
+variables sig ctx =
+    by
+        let
+            entry : (i : Int) -> (a : Term) -> Member ctx i a -> Derives sig ctx (Var i) (parallel Var a)
+            entry =
+                by
+                    intro i a found
+                    rewrite parallelIdentity Var (\j -> Refl Term (Var j)) a
+                    exact (Variable sig ctx i a found)
+        in
+        exact (Substitution sig Var ctx ctx entry)
+
+
+theorem typedTelescope :
+    Context sig ctx base
+    -> Supplies sig ctx ctx Var args full
+    -> Depth budget
+    -> Derives sig full body ty
+    -> (extent base args + budget <= 9007199254740991) == True
+    -> ScopedList (9007199254740991 - budget) base args
+    -> Scoped (extent base args + budget) (extent base args) body
+    -> Scoped (extent base args + budget) (extent base args) ty
+    -> Derives sig ctx (substitute 0 args body) (substitute 0 args ty)
+typedTelescope valid arguments reserve derivation fits supplied term result =
+    by
+        let
+            depth =
+                contextDepth valid
+
+            mapping =
+                argumentSubstitution arguments (variables sig ctx)
+        in
+        rewrite allArguments args depth reserve fits supplied term
+        rewrite allArguments args depth reserve fits supplied result
+        exact (parallelDerivation derivation mapping)
+
+
+-- Supply a type A followed by a value x of A. The second binder is
+-- declared with Var 0. Checking x must look through that first argument.
+
+
+theorem dependentPair :
+    Derives sig ctx a (Sort (LType 0))
+    -> Derives sig ctx x a
+    -> Supplies sig ctx ctx Var [ a, x ] (Var 0 :: Sort (LType 0) :: ctx)
+dependentPair ty value =
+    by
+        let
+            formed =
+                Universe sig ctx (LType 0) (LType 1) typeHasType
+
+            domain =
+                Variable sig (Sort (LType 0) :: ctx) 0 (Sort (LType 0))
+                    (Newest ctx (Sort (LType 0)))
+
+            done =
+                End sig ctx (Var 0 :: Sort (LType 0) :: ctx) (push x (push a Var))
+
+            second =
+                Supply sig ctx (Sort (LType 0) :: ctx) (push a Var)
+                    x [] (Var 0 :: Sort (LType 0) :: ctx)
+                    (Var 0) (LType 0) domain value done
+        in
+        exact
+            Supply sig ctx ctx Var a [ x ] (Var 0 :: Sort (LType 0) :: ctx)
+                (Sort (LType 0)) (LType 1) formed ty second
+
+
+theorem constantBody :
+    (sig : List Binding) -> (ctx : List Term)
+    -> Derives sig (Var 0 :: Sort (LType 0) :: ctx)
+        (Lam QMany "y" (Var 1) (Var 1))
+        (Pi QMany "y" (Var 1) (Var 2))
+constantBody sig ctx =
+    by
+        let
+            first =
+                Variable sig (Sort (LType 0) :: ctx) 0 (Sort (LType 0))
+                    (Newest ctx (Sort (LType 0)))
+
+            domain =
+                weaken (Var 0) first
+
+            second =
+                Variable sig (Var 0 :: Sort (LType 0) :: ctx) 0 (Var 1)
+                    (Newest (Sort (LType 0) :: ctx) (Var 0))
+        in
+        exact
+            Abstract sig (Var 0 :: Sort (LType 0) :: ctx)
+                QMany "y" (Var 1) (Var 2) (Var 1)
+                (LType 0) (LType 0) (LType 0)
+                domain (weaken (Var 1) domain) smallProduct (weaken (Var 1) second)
+
+
+-- In [ B, x : A, A ], apply the open constant function's telescope to
+-- A and x. Inside the lambda, x moves from index 1 to 2 and A to 3.
+
+
+theorem openConstant :
+    Derives [] [ Sort (LType 0), Var 0, Sort (LType 0) ]
+        (Lam QMany "y" (Var 2) (Var 2))
+        (Pi QMany "y" (Var 2) (Var 3))
+openConstant =
+    by
+        let
+            typeOfA =
+                Universe [] [] (LType 0) (LType 1) typeHasType
+
+            a =
+                Variable [] [ Sort (LType 0) ] 0 (Sort (LType 0))
+                    (Newest [] (Sort (LType 0)))
+
+            x =
+                Variable [] [ Var 0, Sort (LType 0) ] 0 (Var 1)
+                    (Newest [ Sort (LType 0) ] (Var 0))
+
+            one =
+                Bind [] [] 0 (Sort (LType 0)) (LType 1) (Empty []) typeOfA
+
+            two =
+                Bind [] [ Sort (LType 0) ] 1 (Var 0) (LType 0) one a
+
+            three =
+                Bind [] [ Var 0, Sort (LType 0) ] 2 (Sort (LType 0)) (LType 1)
+                    two (Universe [] [ Var 0, Sort (LType 0) ] (LType 0) (LType 1) typeHasType)
+
+            arguments =
+                dependentPair (weaken (Sort (LType 0)) (weaken (Var 0) a))
+                    (weaken (Sort (LType 0)) x)
+
+            body =
+                constantBody [] [ Sort (LType 0), Var 0, Sort (LType 0) ]
+
+            supplied : ScopedList 9007199254740990 3 [ Var 2, Var 1 ]
+            supplied =
+                by auto
+
+            expression : Scoped 6 5 (Lam QMany "y" (Var 1) (Var 1))
+            expression =
+                by auto
+
+            result : Scoped 6 5 (Pi QMany "y" (Var 1) (Var 2))
+            result =
+                by auto
+        in
+        exact
+            typedTelescope three arguments (Deeper 0 Initial) body (Refl Bool True) supplied
+                expression result
