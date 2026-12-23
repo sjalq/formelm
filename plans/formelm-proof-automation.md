@@ -1,6 +1,5 @@
 ---
-status: partial
-remaining: "Held-out comparisons and the return to the kernel proofs."
+status: done
 updated: 2026-12-23
 ---
 
@@ -16,7 +15,7 @@ appendEmpty xs =
     by induction xs
 ```
 
-This is the proposed behavior. The empty branch reduces by computation.
+The empty branch reduces by computation.
 In the cons branch, rewrite the recursive call using the induction
 hypothesis and finish by reflexivity. Use the same machinery to solve
 `mapIdentity` without a rule specific to either function.
@@ -284,3 +283,46 @@ actual run. The LSP uses one-based compiler spans as zero-based editor
 ranges, gives the client a versioned edit when supported and discards a
 stale suggestion on any buffer change. A fix in an imported file cannot
 overwrite the open file.
+
+### Held-out benchmarks
+
+The comparison froze the automated compiler at `70e266c8f` before trying
+these three laws. The reference compiler and original sequence proofs
+came from `2372be3f`. Both compilers checked the same production bodies.
+All runs below used zero assumptions and passed independent replay.
+
+**Two existing list laws.** In the original suite, replace only the bodies
+of `appendAssociative` and `mapComposition` by `by auto`. Both passed on
+the first try, taking 2 lines instead of 12. The first comparison took
+12 seconds including setup. No new helper or hint was needed. Neither
+generated proof referenced another sequence theorem. All 30 statements
+matched. The explicit suite took 480 ms to verify and 130 ms to replay
+with 322,094 bytes. The automated suite took 473 ms and 141 ms with
+321,827 bytes. Dropping the recursive append or duplicating each mapped
+element broke the intended law in both versions.
+
+**One new kernel law.** [Mapped lookup](../compiler/proofs/LookupMapProofs.felm)
+asks what happens when we transform every context entry before lookup.
+Prepare the statement, runner and mutation first. Time from writing the
+proof through strict checking, independent replay and rejection of a
+lookup that always returns `Nothing`.
+
+| Run in order | Lines | Failed rounds | Verify | Replay | Mutation | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Assisted | 11 | 3 | 370 ms | 86 ms | 1,262 ms | 25.781 s |
+| Explicit | 13 | 0 | 358 ms | 83 ms | 330 ms | 5.653 s |
+
+The assisted version needed two generalizations, a case split and
+`exact (ih prior)`. Both versions used the same hints and no new helpers.
+They produced identical declaration streams in 156,075-byte certificates.
+The assisted run includes a runner reporting fix after its first proof
+failure. The explicit run benefited from knowing the proof by then.
+
+The **10x elapsed-time target was missed**. This one ordered comparison
+measured 0.22x. Any improvement on this example after the freeze is a
+regression test, no longer an unseen benchmark.
+
+Across the nine repetitive tuning proofs, handwritten bodies fell from
+124 lines to 9, a **92.7% reduction** against a 75% target. That measure
+excludes the one-time cost of the 41 new arithmetic helpers (240 lines)
+and the search implementation. It measures proof size alone.

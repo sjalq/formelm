@@ -1124,6 +1124,17 @@ independently replayed 581 theorems in 30 suites without assumptions.
 All 372 CLI and 136 Elm tests passed, Queue and Multiverse verified and
 the last two bootstrap stages produced identical JavaScript.
 
+### Proof automation and mapped lookup
+
+The [automation results](formelm-proof-automation.md#held-out-benchmarks)
+cover local simplification, induction, signed bounds, bounded search,
+joint hypotheses and checked hole edits. All nine tuning proofs now fit
+in nine lines. Both unseen list laws checked with `by auto`. The new
+[lookup law](../compiler/proofs/LookupMapProofs.felm) needed an explicit
+step at the predecessor index and missed the elapsed-time goal.
+The gate now checks 644 claims in 32 suites with no assumptions. Search
+produces ordinary terms and adds no rule to either checker.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

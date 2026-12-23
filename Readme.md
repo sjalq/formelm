@@ -62,6 +62,7 @@ to return `Just ( x, [] )` and the proof fails.
 on `xs`. The empty case computes directly. For a nonempty list, FormElm
 uses the same law on the tail. You can also write `by induction xs` or
 give the [cases](docs/formelm-syntax-todo.md#induction) yourself.
+See [what it solved](plans/formelm-proof-automation.md#held-out-benchmarks) on new proofs.
 
 Stuck on a step? Write `by ?next`. The [CLI and Zed](docs/formelm-syntax-todo.md#inspect-a-goal)
 show the goal, what you know and a checked replacement when one works.
@@ -158,7 +159,7 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **643 theorems in 31 suites** and independently replays
+The build checks **644 theorems in 32 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and

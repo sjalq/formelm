@@ -58,6 +58,8 @@ mutation("PositivityProofs", "True :: _ ->\n                            StrictPo
 
 mutation("ScopedTermGadtProofs", "resolveIndex previous (\\_ -> Nothing) Just",
   "resolveIndex previous (\\_ -> Nothing) (\\_ -> Nothing)", "lookupInside");
+mutation("LookupMapProofs", "resolveIndex previous (\\_ -> Nothing) Just",
+  "resolveIndex previous (\\_ -> Nothing) (\\_ -> Nothing)", "lookupMapped");
 mutation("ScopedTermGadtProofs", "ctxLookupWith predecessor", "ctxLookupWith (\\_ -> Nothing)", "lookupEncoding");
 mutation("ScopedTermGadtProofs", "Succ (ctxDepth rest)", "ctxDepth rest", "entriesHaveDepth");
 

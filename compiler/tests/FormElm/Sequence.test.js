@@ -140,6 +140,8 @@ for (const [name, from, to, reason] of [
   ["reversal", "foldl (\\x acc -> x :: acc) [] xs", "xs", "reverseOnto"],
   ["filtering", "y :: filterMap choose rest", "filterMap choose rest", "keepEveryResult"],
   ["append", "x :: append rest ys", "append rest ys", "appendEmpty"],
+  ["associativity", "x :: append rest ys", "x :: ys", "appendAssociative"],
+  ["composition", "f x :: map f rest", "f x :: f x :: map f rest", "mapComposition"],
   ["map", "f x :: map f rest", "map f rest", "mapIdentity"],
 ]) {
   test("a changed " + name + " breaks a universal proof", t => {

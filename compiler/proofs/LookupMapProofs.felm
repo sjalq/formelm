@@ -1,0 +1,24 @@
+module LookupMapProofs exposing (..)
+
+import FormElm.CoreRules exposing (ctxLookupWith, resolveIndex)
+
+
+theorem lookupMapped :
+    (previous : n -> Maybe n)
+    -> (index : n)
+    -> (entries : List a)
+    -> (f : a -> b)
+    -> ctxLookupWith previous index (List.map f entries)
+        == resolveIndex previous (\_ -> Nothing) (\x -> Just (f x)) index entries
+lookupMapped previous index entries f =
+    by
+        generalize index as i
+        induction entries
+        case Nil -> auto
+        case Cons x rest ih ->
+            intro i
+            generalize (previous i) as at
+            intro at
+            cases at
+            case Nothing -> auto
+            case Just prior -> exact (ih prior)

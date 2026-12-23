@@ -79,6 +79,17 @@
     }
   },
   "suites": {
+    "LookupMapProofs.felm": {
+      "coreSha256": "6d4d7972f56f03b5e3e1b20376147c17c47e36867f94a3cbbf38d1f0718d9bd6",
+      "name": "LookupMapProofs",
+      "sources": ["FormElm.CoreRules"],
+      "certified": ["formelmProofModule__"],
+      "indexed": [],
+      "definitions": [],
+      "theorems": [
+        ["lookupMapped",["pi",0,["sort",0],["pi",0,["sort",0],["pi",0,["sort",0],["pi","many",["pi","many",2,["app","Maybe",3]],["pi","many",3,["pi","many",["app","List",3],["pi","many",["pi","many",4,4],["app",["app",["app","Eq",["app","Maybe",4]],["app",["app",["app",["app",["app","author/project:FormElm.CoreRules:value:ctxLookupWith",4],6],3],2],["app",["app",["app",["app","formelm/standard:FormElm.Sequence:value:map",5],4],0],1]]],["app",["app",["app",["app",["app",["app",["app",["app","author/project:FormElm.CoreRules:value:resolveIndex",5],6],["app","Maybe",4]],3],["lam","many",6,["app","Nothing",5]]],["lam","many",5,["app",["app","Just",5],["app",1,0]]]],2],1]]]]]]]]]]
+      ]
+    },
     "LinearProofs.felm": {
       "coreSha256": "6fdcf488efec7d100baeaca308f8e695a0e0bdb385982d6dbb459351d7f39b25",
       "name": "LinearProofs",
