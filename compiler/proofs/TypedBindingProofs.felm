@@ -1,0 +1,131 @@
+module TypedBindingProofs exposing (..)
+
+import DepthProofs exposing (Depth(..))
+import FormElm.Kernel.Term exposing (..)
+import InstantiationProofs exposing (betaMeaning)
+import MembershipProofs exposing (Member(..))
+import RenamingProofs exposing (weakenMeaning)
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (smallProduct, typeHasType)
+import TypingProofs exposing (..)
+
+
+-- Each local type is formed in the preceding context. Its depth is
+-- the number of binders before it, in the same units as Scoped.
+
+
+type Context : List Binding -> List Term -> Int -> Prop
+    = Empty : (sig : List Binding) -> Context sig [] 0
+    | Bind :
+        (sig : List Binding) -> (ctx : List Term) -> (depth : Int)
+        -> (a : Term) -> (u : Level)
+        -> Context sig ctx depth
+        -> Derives sig ctx a (Sort u)
+        -> Context sig (a :: ctx) (depth + 1)
+
+
+theorem contextDepth :
+    Context sig ctx d
+    -> Depth d
+contextDepth valid =
+    by
+        induction valid
+        case Empty s -> exact Initial
+        case Bind s outer n a u previous formed ih ->
+            exact (Deeper n ih)
+
+
+theorem weakenTyped :
+    Context sig ctx d
+    -> Derives sig ctx a (Sort u)
+    -> Derives sig ctx term ty
+    -> Scoped 9007199254740990 d term
+    -> Scoped 9007199254740990 d ty
+    -> Derives sig (a :: ctx) (shiftAbove 0 1 term) (shiftAbove 0 1 ty)
+weakenTyped valid formed derivation scope result =
+    by
+        let
+            depth =
+                contextDepth valid
+        in
+        rewrite weakenMeaning depth scope
+        rewrite weakenMeaning depth result
+        exact (weaken a derivation)
+
+
+theorem substituteTyped :
+    Context sig ctx d
+    -> Depth budget
+    -> Derives sig ctx x a
+    -> Derives sig (a :: ctx) body b
+    -> (d + budget + 1 <= 9007199254740991) == True
+    -> Scoped (9007199254740991 - budget) d x
+    -> Scoped (d + budget + 1) (d + 1) body
+    -> Scoped (d + budget + 1) (d + 1) b
+    -> Derives sig ctx (substitute 0 [ x ] body) (substitute 0 [ x ] b)
+substituteTyped valid reserve supplied derivation fits replacement scope result =
+    by
+        let
+            depth =
+                contextDepth valid
+        in
+        rewrite betaMeaning depth reserve fits replacement scope
+        rewrite betaMeaning depth reserve fits replacement result
+        exact (substituteNewest supplied derivation)
+
+
+-- In the context [ B, A ], replace the type parameter of the identity
+-- function with A. The domain sees A at index 1. In the result type it
+-- is index 2, because the lambda's argument now occupies index 0.
+
+
+theorem openIdentity :
+    Derives [] [ Sort (LType 0), Sort (LType 0) ]
+        (Lam QMany "x" (Var 1) (Var 0))
+        (Pi QMany "x" (Var 1) (Var 2))
+openIdentity =
+    by
+        let
+            first =
+                Universe [] [] (LType 0) (LType 1) typeHasType
+
+            second =
+                weaken (Sort (LType 0)) first
+
+            one =
+                Bind [] [] 0 (Sort (LType 0)) (LType 1) (Empty []) first
+
+            two =
+                Bind [] [ Sort (LType 0) ] 1 (Sort (LType 0)) (LType 1) one second
+
+            oldest =
+                Variable [] [ Sort (LType 0) ] 0 (Sort (LType 0))
+                    (Newest [] (Sort (LType 0)))
+
+            supplied =
+                weaken (Sort (LType 0)) oldest
+
+            parameter =
+                Variable [] [ Sort (LType 0), Sort (LType 0), Sort (LType 0) ] 0 (Sort (LType 0))
+                    (Newest [ Sort (LType 0), Sort (LType 0) ] (Sort (LType 0)))
+
+            derivation =
+                identityAt parameter smallProduct
+
+            replacement =
+                Scope.Index 9007199254740990 2 1 (Refl Bool True) (Refl Bool True) (Refl Bool True)
+
+            domain =
+                Scope.Index 4 3 0 (Refl Bool True) (Refl Bool True) (Refl Bool True)
+
+            body =
+                Scope.Index 4 4 0 (Refl Bool True) (Refl Bool True) (Refl Bool True)
+
+            result =
+                Scope.Index 4 4 1 (Refl Bool True) (Refl Bool True) (Refl Bool True)
+        in
+        exact
+            substituteTyped two (Deeper 0 Initial) supplied derivation
+                (Refl Bool True) replacement
+                (Scope.Lambda QMany "x" (Refl Bool True) domain body)
+                (Scope.Product QMany "x" (Refl Bool True) domain result)

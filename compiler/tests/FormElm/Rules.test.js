@@ -225,3 +225,23 @@ test("a parallel substitution has to lift under a binder", t => {
   const errors = app.verify(file);
   assert.ok(errors.some(e => e.message.startsWith("theorem extendOlder ")), JSON.stringify(errors));
 });
+
+test("a type supplied across a lambda keeps its original binder", t => {
+  const files = suiteFiles("TypedBindingProofs");
+  const file = "src/TypedBindingProofs.felm";
+  const app = project(t, files);
+  const { proof, checked } = app.certificate(file);
+  assert.deepEqual(proof.modules.at(-1).theorems.map(t => t.name),
+    ["contextDepth", "weakenTyped", "substituteTyped", "openIdentity"]);
+  const depends = name => checked.find(d => d.name.endsWith(":" + name)).dependencies;
+  assert.ok(depends("openIdentity").includes("author/project:TypedBindingProofs:value:substituteTyped"));
+  assert.ok(depends("substituteTyped").includes("author/project:InstantiationProofs:value:betaMeaning"));
+  assert.ok(depends("substituteTyped").includes("author/project:TypingProofs:value:substituteNewest"));
+  // Inside the lambda, index zero points at the new argument.
+  const original = '(Pi QMany "x" (Var 1) (Var 2))';
+  const captured = files[file].replace(original, '(Pi QMany "x" (Var 1) (Var 0))');
+  assert.notEqual(captured, files[file]);
+  app.write(file, captured);
+  const errors = app.verify(file);
+  assert.ok(errors.some(e => e.message.startsWith("theorem openIdentity ")), JSON.stringify(errors));
+});

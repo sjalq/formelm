@@ -330,7 +330,12 @@ Use ordinary Elm layout for `case`, `if`, `let` and pipes. Constructor
 patterns can leave erased fields unnamed. Use a name or `_` for each
 remaining field. The compiler generalizes free type variables and indices
 whose domains follow from the family declaration, including imported
-families. Bind ordinary values and hypotheses explicitly.
+families. In [`Derives sig ctx a (Sort u)`](../compiler/proofs/TypedBindingProofs.felm),
+the family supplies `List Binding`, `List Term` and `Term` for the first
+three arguments. The `Sort` constructor tells us that `u` is a `Level`.
+A function can be an index too. Give the index an explicit binder if
+its type depends on an earlier parameter. Bind ordinary values and
+hypotheses explicitly.
 
 ## Leave out an impossible case
 

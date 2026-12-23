@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Typed binding, kernel soundness, proof foundations, erasure and compilation semantics."
+remaining: "Recursors and conversion in typing, evaluation, kernel acceptance, erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -1084,6 +1084,45 @@ between proofs leaves the checked declarations identical. All 368 CLI
 and 136 Elm tests passed. Queue and Multiverse checked, the bootstrap
 stages matched byte for byte and all 548 theorems across 25 suites replayed
 without assumptions.
+
+### Typed weakening and substitution
+
+[TypingProofs](../compiler/proofs/TypingProofs.felm) defines `Derives`
+independently of the checker for the erased dependent function fragment.
+A signature records named types and optional bodies. The local context lists
+types from the nearest binder outwards. The rules cover variables, closed
+globals, sorts, cumulative universes, products, lambdas, application and
+`let`. The signature is an input. A separate judgment must establish its
+validity. Quantities survive in the syntax. Resource checking, conversion,
+indexed elimination and quotient principles are outside this judgment.
+
+[MembershipProofs](../compiler/proofs/MembershipProofs.felm) proves how
+a type follows its variable under a binder.
+[ClosedProofs](../compiler/proofs/ClosedProofs.felm) proves that a substitution
+depends only on entries in scope, so a closed global type never changes.
+[SortProofs](../compiler/proofs/SortProofs.felm) gives the level premises a
+meaning at every universe assignment. It connects normalized successor,
+product and ordering to those premises. The conversion between machine
+integers and binary normal forms still needs a production proof.
+
+Renaming and simultaneous substitution preserve derivations by induction
+on the rules. In the application and `let` cases the result type contains
+a substitution. The composition laws transport that type. When entering a
+lambda, the newest variable remains bound and weakening transports each
+older replacement. [TypedBindingProofs](../compiler/proofs/TypedBindingProofs.felm)
+then proves `weakenTyped` and `substituteTyped` for the production functions
+within the bounds of the scope proofs. These results transform both the
+term and its type. They do not yet show that an inference run constructs
+the corresponding derivation.
+
+In `openIdentity` the type parameter is supplied by the older of two open
+variables. It has index one in the domain and two in the result under the
+lambda. Replacing that two with zero breaks the proof in a real project.
+All five modules give identical certificates when the closed list, function
+and constructor indices are inferred or written out. The build checked and
+independently replayed 581 theorems in 30 suites without assumptions.
+All 372 CLI and 136 Elm tests passed, Queue and Multiverse verified and
+the last two bootstrap stages produced identical JavaScript.
 
 ## Review decisions
 

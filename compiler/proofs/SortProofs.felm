@@ -1,0 +1,144 @@
+module SortProofs exposing (..)
+
+import FormElm.CoreRules exposing (Nat(..), ULevel(..), natMax, uLeqWith)
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (Level(..))
+import FormElm.Universe exposing (Normal(..), leq, product, successor)
+import IntegerProofs exposing (before)
+import NormalizationProofs exposing (nextSort, order, productMeaning, read, readProduct, readSort, readSuccessor)
+
+
+-- Read a concrete or symbolic kernel level as a mathematical universe.
+-- The constant in a normal form is stored one higher than its value.
+-- No rule here asks the kernel to compare levels or to infer a sort.
+
+
+type Natural : Int -> Nat -> Prop
+    = Origin : Natural 0 Zero
+    | Step : (i : Int) -> (n : Nat) -> Natural i n -> Natural (i + 1) (Succ n)
+
+
+type Reads : Level -> ULevel Normal -> Prop
+    = Proposition : Reads LProp UProp
+    | Number :
+        (i : Int) -> (n : Digits) -> Natural i (before n)
+        -> Reads (LType i) (UType (Form n []))
+    | Symbolic : (level : Normal) -> Reads (LSymbolic level) (UType level)
+
+
+type Higher : Level -> Level -> Prop
+    = Next :
+        (a : Level) -> (b : Level) -> (x : ULevel Normal) -> (y : ULevel Normal)
+        -> Reads a x -> Reads b y
+        -> (0 step : (env : Nat -> Nat) -> readSort env y == nextSort (readSort env x))
+        -> Higher a b
+
+
+type Forms : Level -> Level -> Level -> Prop
+    = FunctionSort :
+        (a : Level) -> (b : Level) -> (c : Level)
+        -> (x : ULevel Normal) -> (y : ULevel Normal) -> (z : ULevel Normal)
+        -> Reads a x -> Reads b y -> Reads c z
+        -> (0 result :
+            (env : Nat -> Nat)
+            -> readSort env z == productMeaning (readSort env x) (readSort env y)
+           )
+        -> Forms a b c
+
+
+type Below : Level -> Level -> Prop
+    = Bottom : (b : Level) -> (y : ULevel Normal) -> Reads b y -> Below LProp b
+    | Included :
+        (a : Level) -> (b : Level) -> (x : Normal) -> (y : Normal)
+        -> Reads a (UType x) -> Reads b (UType y)
+        -> (0 within :
+            (env : Nat -> Nat) -> natMax (read env x) (read env y) == read env y
+           )
+        -> Below a b
+
+
+theorem nextHigher :
+    (a : Level) -> (b : Level)
+    -> (x : ULevel Normal)
+    -> Reads a x
+    -> Reads b (successor x)
+    -> Higher a b
+nextHigher a b x left right =
+    Next a b x (successor x) left right (\env -> readSuccessor env x)
+
+
+theorem functionLevel :
+    (a : Level) -> (b : Level) -> (c : Level)
+    -> (x : ULevel Normal) -> (y : ULevel Normal)
+    -> Reads a x
+    -> Reads b y
+    -> Reads c (product x y)
+    -> Forms a b c
+functionLevel a b c x y left right result =
+    FunctionSort a b c x y (product x y) left right result (\env -> readProduct env x y)
+
+
+theorem includeTypes :
+    (a : Level) -> (b : Level)
+    -> (x : Normal) -> (y : ULevel Normal)
+    -> Reads a (UType x)
+    -> Reads b y
+    -> uLeqWith leq (UType x) y == True
+    -> Below a b
+includeTypes a b x y left right =
+    by
+        cases right
+        case Proposition -> intro impossible; discriminate impossible
+        case Number d n same ->
+            intro ok
+            exact
+                Included a (LType d) x (Form n [])
+                    left (Number d n same)
+                    (\env -> order env x (Form n []) ok)
+
+        case Symbolic level ->
+            intro ok
+            exact
+                Included a (LSymbolic level) x level left (Symbolic level)
+                    (\env -> order env x level ok)
+
+
+theorem includes :
+    (a : Level) -> (b : Level)
+    -> (x : ULevel Normal) -> (y : ULevel Normal)
+    -> Reads a x
+    -> Reads b y
+    -> uLeqWith leq x y == True
+    -> Below a b
+includes a b x y left =
+    by
+        cases left
+        case Proposition ->
+            intro right _
+            exact (Bottom b y right)
+
+        case Number d n same ->
+            exact
+                includeTypes (LType d) b (Form n []) y (Number d n same)
+
+        case Symbolic level ->
+            exact (includeTypes (LSymbolic level) b level y (Symbolic level))
+
+
+theorem propHasType : Higher LProp (LType 0)
+propHasType =
+    nextHigher LProp (LType 0) UProp Proposition (Number 0 One Origin)
+
+
+theorem typeHasType : Higher (LType 0) (LType 1)
+typeHasType =
+    nextHigher (LType 0) (LType 1) (UType (Form One []))
+        (Number 0 One Origin)
+        (Number 1 (Even One) (Step 0 Zero Origin))
+
+
+theorem smallProduct : Forms (LType 0) (LType 0) (LType 0)
+smallProduct =
+    functionLevel (LType 0) (LType 0) (LType 0)
+        (UType (Form One [])) (UType (Form One []))
+        (Number 0 One Origin) (Number 0 One Origin) (Number 0 One Origin)

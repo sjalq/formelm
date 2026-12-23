@@ -1,0 +1,130 @@
+module ClosedProofs exposing (..)
+
+import ContextProofs exposing (..)
+import DepthProofs exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import ParallelProofs exposing (..)
+import ScopeProofs exposing (Scoped)
+import TraversalProofs exposing (Matches(..), agree)
+
+
+-- A substitution can only observe entries in the scope of its input.
+
+
+type AgreeOn : Int -> (Int -> Term) -> (Int -> Term) -> Prop
+    = Same :
+        (d : Int) -> (f : Int -> Term) -> (g : Int -> Term)
+        -> Depth d
+        -> (0 same : (i : Int) -> Depth i -> (i < d) == True -> f i == g i)
+        -> AgreeOn d f g
+
+
+theorem sameEntry :
+    (limit : Int)
+    -> (d : Int) -> (f : Int -> Term) -> (g : Int -> Term)
+    -> AgreeOn d f g
+    -> (i : Int) -> (0 <= i) == True -> (i < d) == True -> (d <= limit) == True
+    -> f i == g i
+sameEntry limit d f g agreement =
+    by
+        cases agreement
+        case Same n left right depth same ->
+            intro i valid below _
+            exact (same i (asDepth i valid) below)
+
+
+theorem sameUnder :
+    Depth d
+    -> (f : Int -> Term) -> (g : Int -> Term)
+    -> ((i : Int) -> Depth i -> (i < d) == True -> f i == g i)
+    -> (i : Int) -> Depth i -> (i < d + 1) == True
+    -> extend f i == extend g i
+sameUnder depth f g same i index =
+    by
+        cases index
+        case Initial -> intro _; refl
+        case Deeper j ok ->
+            rewrite lessBoth j d (nonnegative ok) (nonnegative depth)
+            intro below
+            rewrite <- skipPositive j (nonnegative ok)
+            rewrite extendOlder f j
+            rewrite extendOlder g j
+            rewrite same j ok below
+            refl
+
+
+theorem sameDeeper :
+    (limit : Int)
+    -> (d : Int) -> (f : Int -> Term) -> (g : Int -> Term)
+    -> AgreeOn d f g
+    -> (d < limit) == True
+    -> AgreeOn (d + 1) (extend f) (extend g)
+sameDeeper limit d f g agreement =
+    by
+        cases agreement
+        case Same n left right depth same ->
+            intro _
+            exact
+                Same (n + 1) (extend left) (extend right)
+                    (Deeper n depth) (sameUnder depth left right same)
+
+
+theorem parallelAgree :
+    Scoped limit d term
+    -> AgreeOn d f g
+    -> parallel f term == parallel g term
+parallelAgree scope same =
+    by
+        let
+            relation =
+                Match limit replacing replacing d f g
+                    AgreeOn same (sameEntry limit) (sameDeeper limit)
+        in
+        exact (agree scope relation)
+
+
+theorem emptyAgreement :
+    (f : Int -> Term) -> (g : Int -> Term)
+    -> AgreeOn 0 f g
+emptyAgreement f g =
+    by
+        let
+            empty : (i : Int) -> Depth i -> (i < 0) == True -> f i == g i
+            empty =
+                by
+                    intro i depth
+                    rewrite notNegative i (nonnegative depth)
+                    intro impossible
+                    discriminate impossible
+        in
+        exact (Same 0 f g Initial empty)
+
+
+theorem closedSubstitution :
+    (f : Int -> Term)
+    -> Scoped limit 0 term
+    -> parallel f term == term
+closedSubstitution f scope =
+    by
+        rewrite parallelAgree scope (emptyAgreement f Var)
+        exact (parallelIdentity Var (\i -> Refl Term (Var i)) term)
+
+
+theorem asSubstitution :
+    (f : Int -> Int)
+    -> (term : Term)
+    -> rename f term == parallel (\i -> Var (f i)) term
+asSubstitution f term =
+    by
+        rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) (rename f term)
+        exact (subAfterRename f Var (\i -> Var (f i)) (\i -> Refl Term (Var (f i))) term)
+
+
+theorem closedRenaming :
+    (f : Int -> Int)
+    -> Scoped limit 0 term
+    -> rename f term == term
+closedRenaming f scope =
+    by
+        rewrite asSubstitution f term
+        exact (closedSubstitution (\i -> Var (f i)) scope)

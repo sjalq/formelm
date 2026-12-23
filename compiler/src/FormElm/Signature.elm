@@ -102,45 +102,57 @@ collect env scope bound expected term acc =
                         key =
                             Names.resolve scope True name |> Result.toMaybe |> Maybe.withDefault name
 
-                        add ( ( _, _, domain ), value ) result =
-                            case domain of
-                                Sort _ ->
-                                    gather domain value result
+                        -- A closed domain such as List Term or Int -> Term
+                        -- can be moved to the front of a signature. Never
+                        -- move a reference to an earlier family argument
+                        -- out of its telescope.
+                        add ( ( prior, ( _, _, domain ) ), value ) result =
+                            if List.any (\i -> K.occursVar i domain) (List.range 0 (prior - 1)) then
+                                result
 
-                                Global _ ->
-                                    gather domain value result
+                            else
+                                gather domain value result
+
+                        arguments binders =
+                            List.map2 Tuple.pair (List.indexedMap Tuple.pair binders) args
+                                |> List.foldl add (Ok acc)
+
+                        -- In HasType ctx t (Sort u), the constructor gives
+                        -- u its type. Restrict this to a known index type
+                        -- and a complete, unambiguous list of fields.
+                        indexConstructor =
+                            case ( expected, K.lookupCtor key env ) of
+                                ( Global parent, Just info ) ->
+                                    if info.indName == parent && List.length args == List.length info.ctor.args then
+                                        arguments info.ctor.args
+
+                                    else
+                                        Ok acc
 
                                 _ ->
-                                    result
+                                    Ok acc
                     in
                     case K.lookupInd key env of
                         Just ind ->
                             if List.isEmpty ind.indices || String.contains ":type:" key then
-                                List.map2 Tuple.pair (ind.params ++ ind.indices) args
-                                    |> List.foldl add (Ok acc)
+                                arguments (ind.params ++ ind.indices)
 
                             else
                                 Ok acc
 
                         Nothing ->
-                            case ( key, expected, args ) of
-                                ( "Succ", Global "Nat", [ n ] ) ->
-                                    gather expected n (Ok acc)
+                            -- An imported Elm type alias is a checked
+                            -- definition whose parameters are types.
+                            if String.contains ":type:" key then
+                                case K.lookupDef key env of
+                                    Just def ->
+                                        aliasArgs def.ty args (Ok acc)
 
-                                _ ->
-                                    -- An imported Elm type alias is a checked
-                                    -- definition whose parameters are types.
-                                    -- Its body may be a record or a function.
-                                    if String.contains ":type:" key then
-                                        case K.lookupDef key env of
-                                            Just def ->
-                                                aliasArgs def.ty args (Ok acc)
-
-                                            Nothing ->
-                                                Ok acc
-
-                                    else
+                                    Nothing ->
                                         Ok acc
+
+                            else
+                                indexConstructor
 
                 _ ->
                     Ok acc

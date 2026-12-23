@@ -1,0 +1,90 @@
+module MembershipProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+import ParallelProofs exposing (..)
+
+
+-- A binder's type was written before the binder was in scope.
+-- When reading that type we cross the binder itself as well as
+-- every more recent binder. Index zero always names the newest one.
+
+
+type Member : List Term -> Int -> Term -> Prop
+    = Newest :
+        (ctx : List Term) -> (domain : Term)
+        -> Member (domain :: ctx) 0 (rename skip domain)
+    | Earlier :
+        (ctx : List Term) -> (i : Int) -> (ty : Term) -> (domain : Term)
+        -> Member ctx i ty
+        -> Member (domain :: ctx) (skip i) (rename skip ty)
+
+
+type Renames : (Int -> Int) -> List Term -> List Term -> Prop
+    = Renaming :
+        (f : Int -> Int) -> (ctx : List Term) -> (target : List Term)
+        -> (0 change :
+            (i : Int) -> (ty : Term) -> Member ctx i ty
+            -> Member target (f i) (rename f ty)
+           )
+        -> Renames f ctx target
+
+
+theorem renameMember :
+    Renames f ctx target
+    -> Member ctx i ty
+    -> Member target (f i) (rename f ty)
+renameMember mapping =
+    by
+        cases mapping
+        case Renaming r source dest change ->
+            exact (change i ty)
+
+
+theorem underBinder :
+    (ctx : List Term) -> (i : Int) -> (ty : Term)
+    -> Member ctx i ty
+    -> (outer : List Term) -> (a : Term)
+    -> (target : List Term) -> (f : Int -> Int)
+    -> ctx == a :: outer
+    -> Renames f outer target
+    -> Member (rename f a :: target) (lift f i) (rename (lift f) ty)
+underBinder ctx i ty entry =
+    by
+        cases entry
+        case Newest tail domain ->
+            intro outer a target f same _
+            injection same as top rest
+            rewrite renameSkip f domain
+            rewrite top
+            exact (Newest target (rename f a))
+
+        case Earlier tail j b domain found ->
+            intro outer a target f same
+            injection same as top rest
+            rewrite <- rest
+            intro mapping
+            rewrite liftOlder f j
+            rewrite renameSkip f b
+            exact (Earlier target (f j) (rename f b) (rename f a) (renameMember mapping found))
+
+
+theorem liftRenaming :
+    (a : Term)
+    -> Renames f ctx target
+    -> Renames (lift f) (a :: ctx) (rename f a :: target)
+liftRenaming a mapping =
+    by
+        exact
+            Renaming (lift f) (a :: ctx) (rename f a :: target)
+                (\i b found ->
+                    underBinder (a :: ctx) i b found ctx a target f
+                        (Refl (List Term) (a :: ctx)) mapping
+                )
+
+
+theorem weakening :
+    (ctx : List Term)
+    -> (a : Term)
+    -> Renames skip ctx (a :: ctx)
+weakening ctx a =
+    Renaming skip ctx (a :: ctx) (\i ty entry -> Earlier ctx i ty a entry)

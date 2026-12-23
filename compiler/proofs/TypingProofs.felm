@@ -1,0 +1,348 @@
+module TypingProofs exposing (..)
+
+import ClosedProofs exposing (closedRenaming, closedSubstitution)
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (..)
+import ParallelProofs exposing (..)
+import ScopeProofs exposing (Scoped)
+import SortProofs exposing (..)
+
+
+-- Declarative typing for the dependent function fragment. The first
+-- context is the signature. The second lists local types, nearest first.
+-- Quantities are part of the syntax. This judgment concerns erased proofs.
+
+
+type Binding
+    = Binding String Term (Maybe Term)
+
+
+type Declares : List Binding -> String -> Term -> Maybe Term -> Prop
+    = Head :
+        (sig : List Binding) -> (name : String) -> (ty : Term) -> (value : Maybe Term)
+        -> Declares (Binding name ty value :: sig) name ty value
+    | Later :
+        (sig : List Binding) -> (name : String) -> (ty : Term) -> (value : Maybe Term)
+        -> (other : Binding)
+        -> Declares sig name ty value
+        -> Declares (other :: sig) name ty value
+
+
+type Derives : List Binding -> List Term -> Term -> Term -> Prop
+    = Variable :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (i : Int) -> (ty : Term)
+        -> Member ctx i ty
+        -> Derives sig ctx (Var i) ty
+
+    | Constant :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (name : String) -> (ty : Term) -> (value : Maybe Term) -> (limit : Int)
+        -> Declares sig name ty value
+        -> Scoped limit 0 ty
+        -> Derives sig ctx (Global name) ty
+
+    | Universe :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (u : Level) -> (v : Level)
+        -> Higher u v
+        -> Derives sig ctx (Sort u) (Sort v)
+
+    | Product :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> (u : Level) -> (v : Level) -> (w : Level)
+        -> Derives sig ctx a (Sort u)
+        -> Derives sig (a :: ctx) b (Sort v)
+        -> Forms u v w
+        -> Derives sig ctx (Pi q name a b) (Sort w)
+
+    | Abstract :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term) -> (body : Term)
+        -> (u : Level) -> (v : Level) -> (w : Level)
+        -> Derives sig ctx a (Sort u)
+        -> Derives sig (a :: ctx) b (Sort v)
+        -> Forms u v w
+        -> Derives sig (a :: ctx) body b
+        -> Derives sig ctx (Lam q name a body) (Pi q name a b)
+
+    | Apply :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> (fn : Term) -> (x : Term)
+        -> Derives sig ctx fn (Pi q name a b)
+        -> Derives sig ctx x a
+        -> Derives sig ctx (App fn x) (parallel (single x) b)
+
+    | Local :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (name : String) -> (a : Term) -> (b : Term)
+        -> (x : Term) -> (body : Term) -> (u : Level)
+        -> Derives sig ctx a (Sort u)
+        -> Derives sig ctx x a
+        -> Derives sig (a :: ctx) body b
+        -> Derives sig ctx (Let name a x body) (parallel (single x) b)
+
+    | Cumulative :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (ty : Term) -> (u : Level) -> (v : Level)
+        -> Derives sig ctx ty (Sort u)
+        -> Below u v
+        -> Derives sig ctx ty (Sort v)
+
+
+theorem renameDerivation :
+    Derives sig ctx term ty
+    -> (0 target : List Term) -> (0 f : Int -> Int)
+    -> Renames f ctx target
+    -> Derives sig target (rename f term) (rename f ty)
+renameDerivation derivation =
+    by
+        induction derivation
+        case Variable s source i a found ->
+            intro dest change mapping
+            exact (Variable s dest (change i) (rename change a) (renameMember mapping found))
+
+        case Constant s source name a value limit declared closed ->
+            intro dest change _
+            rewrite closedRenaming change closed
+            exact (Constant s dest name a value limit declared closed)
+
+        case Universe s source u v next ->
+            intro dest change _
+            exact (Universe s dest u v next)
+
+        case Product s source q name a b u v w _ _ forms domain result ->
+            intro dest change mapping
+            exact
+                Product s dest q name (rename change a) (rename (lift change) b)
+                    u v w (domain mapping) (result (liftRenaming a mapping)) forms
+
+        case Abstract s source q name a b body u v w _ _ forms _ domain result inner ->
+            intro dest change mapping
+            let
+                lifted =
+                    liftRenaming a mapping
+            in
+            exact
+                Abstract s dest q name (rename change a) (rename (lift change) b)
+                    (rename (lift change) body) u v w
+                    (domain mapping) (result lifted) forms (inner lifted)
+
+        case Apply s source q name a b fn x _ _ fun arg ->
+            intro dest change mapping
+            rewrite renameBeta change x b
+            exact
+                Apply s dest q name (rename change a) (rename (lift change) b)
+                    (rename change fn) (rename change x) (fun mapping) (arg mapping)
+
+        case Local s source name a b x body u _ _ _ domain value inner ->
+            intro dest change mapping
+            rewrite renameBeta change x b
+            exact
+                Local s dest name (rename change a) (rename (lift change) b)
+                    (rename change x) (rename (lift change) body) u
+                    (domain mapping) (value mapping) (inner (liftRenaming a mapping))
+
+        case Cumulative s source a u v _ below prev ->
+            intro dest change mapping
+            exact (Cumulative s dest (rename change a) u v (prev mapping) below)
+
+
+theorem weaken :
+    (a : Term)
+    -> Derives sig ctx term ty
+    -> Derives sig (a :: ctx) (rename skip term) (rename skip ty)
+weaken a derivation =
+    by
+        exact (renameDerivation derivation (weakening ctx a))
+
+
+-- A simultaneous substitution supplies each source variable with a
+-- derivation at its substituted type, in the target context.
+
+
+type Substitutes : List Binding -> (Int -> Term) -> List Term -> List Term -> Prop
+    = Substitution :
+        (sig : List Binding) -> (f : Int -> Term) -> (ctx : List Term) -> (target : List Term)
+        -> (0 entry :
+            (i : Int) -> (ty : Term) -> Member ctx i ty
+            -> Derives sig target (f i) (parallel f ty)
+           )
+        -> Substitutes sig f ctx target
+
+
+theorem substituteMember :
+    Substitutes sig f ctx target
+    -> Member ctx i ty
+    -> Derives sig target (f i) (parallel f ty)
+substituteMember mapping =
+    by
+        cases mapping
+        case Substitution s env source dest entry ->
+            exact (entry i ty)
+
+
+theorem underSubstitution :
+    (ctx : List Term) -> (i : Int) -> (ty : Term)
+    -> Member ctx i ty
+    -> (sig : List Binding)
+    -> (outer : List Term) -> (a : Term)
+    -> (target : List Term) -> (f : Int -> Term)
+    -> ctx == a :: outer
+    -> Substitutes sig f outer target
+    -> Derives sig (parallel f a :: target) (extend f i) (parallel (extend f) ty)
+underSubstitution ctx i ty entry =
+    by
+        cases entry
+        case Newest tail domain ->
+            intro s outer a target f same _
+            injection same as top rest
+            rewrite parallelSkip f domain
+            rewrite top
+            exact
+                Variable s (parallel f a :: target) 0 (rename skip (parallel f a))
+                    (Newest target (parallel f a))
+
+        case Earlier tail j b domain found ->
+            intro s outer a target f same
+            injection same as top rest
+            rewrite <- rest
+            intro mapping
+            rewrite extendOlder f j
+            rewrite parallelSkip f b
+            exact (weaken (parallel f a) (substituteMember mapping found))
+
+
+theorem liftSubstitution :
+    (a : Term)
+    -> Substitutes sig f ctx target
+    -> Substitutes sig (extend f) (a :: ctx) (parallel f a :: target)
+liftSubstitution a mapping =
+    by
+        exact
+            Substitution sig (extend f) (a :: ctx) (parallel f a :: target)
+                (\i b found ->
+                    underSubstitution (a :: ctx) i b found sig ctx a target f
+                        (Refl (List Term) (a :: ctx)) mapping
+                )
+
+
+theorem singleMember :
+    (ctx : List Term) -> (i : Int) -> (ty : Term)
+    -> Member ctx i ty
+    -> (sig : List Binding)
+    -> (outer : List Term) -> (a : Term) -> (x : Term)
+    -> ctx == a :: outer
+    -> Derives sig outer x a
+    -> Derives sig outer (single x i) (parallel (single x) ty)
+singleMember ctx i ty entry =
+    by
+        cases entry
+        case Newest tail domain ->
+            intro s outer a x same supplied
+            injection same as top rest
+            rewrite singleSkip x domain
+            rewrite top
+            exact supplied
+
+        case Earlier tail j b domain found ->
+            intro s outer a x same _
+            injection same as top rest
+            rewrite <- rest
+            rewrite singleOlder x j
+            rewrite singleSkip x b
+            exact (Variable s tail j b found)
+
+
+theorem replaceNewest :
+    Derives sig ctx x a
+    -> Substitutes sig (single x) (a :: ctx) ctx
+replaceNewest supplied =
+    by
+        exact
+            Substitution sig (single x) (a :: ctx) ctx
+                (\i b found ->
+                    singleMember (a :: ctx) i b found sig ctx a x
+                        (Refl (List Term) (a :: ctx)) supplied
+                )
+
+
+theorem parallelDerivation :
+    Derives sig ctx term ty
+    -> (0 target : List Term) -> (0 f : Int -> Term)
+    -> Substitutes sig f ctx target
+    -> Derives sig target (parallel f term) (parallel f ty)
+parallelDerivation derivation =
+    by
+        induction derivation
+        case Variable s source i a found ->
+            intro dest change mapping
+            exact (substituteMember mapping found)
+
+        case Constant s source name a value limit declared closed ->
+            intro dest change _
+            rewrite closedSubstitution change closed
+            exact (Constant s dest name a value limit declared closed)
+
+        case Universe s source u v next ->
+            intro dest change _
+            exact (Universe s dest u v next)
+
+        case Product s source q name a b u v w _ _ forms domain result ->
+            intro dest change mapping
+            exact
+                Product s dest q name (parallel change a) (parallel (extend change) b)
+                    u v w (domain mapping) (result (liftSubstitution a mapping)) forms
+
+        case Abstract s source q name a b body u v w _ _ forms _ domain result inner ->
+            intro dest change mapping
+            let
+                lifted =
+                    liftSubstitution a mapping
+            in
+            exact
+                Abstract s dest q name (parallel change a) (parallel (extend change) b)
+                    (parallel (extend change) body) u v w
+                    (domain mapping) (result lifted) forms (inner lifted)
+
+        case Apply s source q name a b fn x _ _ fun arg ->
+            intro dest change mapping
+            rewrite parallelBeta change x b
+            exact
+                Apply s dest q name (parallel change a) (parallel (extend change) b)
+                    (parallel change fn) (parallel change x) (fun mapping) (arg mapping)
+
+        case Local s source name a b x body u _ _ _ domain value inner ->
+            intro dest change mapping
+            rewrite parallelBeta change x b
+            exact
+                Local s dest name (parallel change a) (parallel (extend change) b)
+                    (parallel change x) (parallel (extend change) body) u
+                    (domain mapping) (value mapping) (inner (liftSubstitution a mapping))
+
+        case Cumulative s source a u v _ below prev ->
+            intro dest change mapping
+            exact (Cumulative s dest (parallel change a) u v (prev mapping) below)
+
+
+theorem substituteNewest :
+    Derives sig ctx x a
+    -> Derives sig (a :: ctx) body b
+    -> Derives sig ctx (parallel (single x) body) (parallel (single x) b)
+substituteNewest supplied derivation =
+    by
+        exact (parallelDerivation derivation (replaceNewest supplied))
+
+
+theorem identityAt :
+    Derives sig ctx a (Sort u)
+    -> Forms u u w
+    -> Derives sig ctx (Lam QMany "x" a (Var 0)) (Pi QMany "x" a (rename skip a))
+identityAt formed product =
+    by
+        exact
+            Abstract sig ctx QMany "x" a (rename skip a) (Var 0) u u w
+                formed (weaken a formed) product
+                (Variable sig (a :: ctx) 0 (rename skip a) (Newest ctx a))

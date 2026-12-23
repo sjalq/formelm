@@ -344,3 +344,44 @@ test("the index of a nonempty family can be inferred through Succ", t => {
   checked(t, "weaken : Fin n -> Fin (Succ n)\nweaken i = FS i\n" +
     "first : Fin (Succ n)\nfirst = FZ\n");
 });
+
+const dependency = `type Code
+    = Tag Bool
+
+
+type Focus : List Bool -> (Bool -> Bool) -> Code -> Prop
+    = At :
+        (0 xs : List Bool) -> (0 f : Bool -> Bool) -> (0 code : Code)
+        -> Focus xs f code
+
+
+`;
+
+test("a list, function and constructor index have the same proof as their explicit binders", t => {
+  const ty = "Focus xs f (Tag n)";
+  const inferred = checked(t, dependency +
+    `theorem retain : ${ty} -> ${ty}\nretain found = found\n`);
+  const explicit = checked(t, dependency +
+    `theorem retain : (0 xs : List Bool) -> (0 f : Bool -> Bool) -> (0 n : Bool) -> ${ty} -> ${ty}\n` +
+    "retain xs f n found = found\n");
+  assert.deepEqual(inferred.declarations, explicit.declarations);
+});
+
+test("two fields cannot disagree on the type of an inferred index", t => {
+  const { errors } = verify(t, dependency +
+    "theorem clash : Focus xs xs (Tag n) -> True == True\nclash found = by refl\n");
+  assert.match(errors[0].message, /disagree.*xs/);
+});
+
+test("an inferred list index cannot capture a bound type from another telescope", t => {
+  const family = `type Box a : List a -> Prop
+    = Packed : (0 xs : List a) -> Box a xs
+
+
+`;
+  const { errors } = verify(t, family +
+    "theorem bad : (a : Type) -> Box a xs -> Box a xs\nbad a box = box\n");
+  assert.match(errors[0].message, /xs/);
+  checked(t, family +
+    "theorem good : (a : Type) -> (0 xs : List a) -> Box a xs -> Box a xs\ngood a xs box = box\n");
+});
