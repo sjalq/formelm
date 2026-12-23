@@ -916,6 +916,43 @@ certificate with zero assumptions. All 136 Elm and 334 CLI tests passed.
 Queue and Multiverse verified, and the final two JavaScript bootstrap
 stages produced identical output.
 
+### Context lookup and shadowing
+
+The production [context](../compiler/src/FormElm/Kernel/Context.elm)
+holds names, quantities and semantic types alongside the values used by
+closures. A variable in a term counts outward from the newest binder. A
+free variable in a value keeps a level counted from the oldest binder.
+`reverseIndex` converts in both directions after checking the bounds.
+Inference, level diagnostics and quotation now share that operation.
+
+[ContextProofs](../compiler/proofs/ContextProofs.felm) defines binding
+independently by prepending an entry and either its definition or a
+fresh neutral. It proves that `extendCtx` implements this operation when
+the depth has room for a successor. [LookupProofs](../compiler/proofs/LookupProofs.felm)
+defines `Aligned` by empty and extended contexts. Its `At` relation follows
+binders, with no list indexing or subtraction in the rules. Every
+successful entry lookup in an aligned context derives `At`. Conversely a
+derivation recovers the entry, its value and both index conversions.
+Adding a binder, including one with the same name, preserves the old
+value at the next index. This establishes layout and reference identity.
+Whether an entry has a valid type and its definition has that type
+remain separate obligations.
+
+The bridge expands imported record aliases before comparing retained
+fields. Signature inference learns type parameters from checked aliases.
+Implicit arguments recovered from a result now respect the head of an
+application. The fields of an expanded record cannot stand in for the
+arguments of the function that built it. The compiler checks the short
+form `levelFor : At ctx i level entry -> reverseIndex ctx.depth i == level`
+and nested uses of such evidence.
+
+Changing the chosen level, dropping a let value or an environment slot,
+changing the reflection formula or skipping the predecessor in lookup
+breaks the corresponding proof. The previous 358 claims remain intact.
+The build verified and independently replayed 399 theorems in 14 suites
+with no assumptions. All 136 Elm and 340 CLI tests passed. Queue and
+Multiverse verified and the JavaScript bootstrap matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

@@ -1,8 +1,5 @@
 module FormElm.Kernel exposing
-    ( Value(..)
-    , Closure(..)
-    , Neutral(..)
-    , IndDecl
+    ( IndDecl
     , CtorDecl
     , DefDecl
     , OpaqueDecl
@@ -87,60 +84,12 @@ Soundness invariants enforced here:
 
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (Usage(..), usageSet)
+import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
 import FormElm.Sort as Sorts
 import Set exposing (Set)
-
-
-
--- ====== SEMANTIC VALUES (DE BRUIJN LEVELS, EXPLICIT CLOSURES) ======
-
-
-type Value
-    = VSort Level
-    | VPi Quantity String Value Closure
-    | VLam Quantity String Value Closure
-    | VCtor String (List Value)
-    | VInd String (List Value)
-    | VQuotType Value Value
-    | VQuotMk Value Value Value
-    | VNeutral Neutral
-
-
-type Closure
-    = Closure (List Value) Term
-
-
-type Neutral
-    = NVar Int
-    | NGlobal String
-    | NApp Neutral Value
-    | NRec
-        { indName : String
-        , motiveLevel : Level
-        , params : List Value
-        , motive : Value
-        , minors : List Value
-        , indices : List Value
-        , major : Neutral
-        }
-    | NQuotLift
-        { a : Value
-        , r : Value
-        , b : Value
-        , f : Value
-        , h : Value
-        , q : Neutral
-        }
-    | NQuotSound
-        { a : Value
-        , r : Value
-        , x : Value
-        , y : Value
-        , rxy : Value
-        }
 
 
 
@@ -240,47 +189,6 @@ usesQuotient (VerifiedEnv envData) =
 type Mode
     = Computational
     | Erased
-
-
-type alias CtxEntry =
-    { name : String
-    , qty : Quantity
-    , ty : Value
-    , defVal : Maybe Value
-    }
-
-
-type alias Ctx =
-    { depth : Int
-    , entries : List CtxEntry
-    , envVals : List Value
-    }
-
-
-emptyCtx : Ctx
-emptyCtx =
-    { depth = 0
-    , entries = []
-    , envVals = []
-    }
-
-
-extendCtx : String -> Quantity -> Value -> Maybe Value -> Ctx -> Ctx
-extendCtx name qty ty maybeVal ctx =
-    let
-        v =
-            case maybeVal of
-                Just val ->
-                    val
-
-                Nothing ->
-                    VNeutral (NVar ctx.depth)
-    in
-    { depth = ctx.depth + 1
-    , entries = Rules.ctxExtend { name = name, qty = qty, ty = ty, defVal = maybeVal } ctx.entries
-    , envVals = Rules.ctxExtend v ctx.envVals
-    }
-
 
 
 -- ====== ERRORS ======
@@ -2931,7 +2839,7 @@ lookupLevelName : Ctx -> Int -> String
 lookupLevelName ctx lvl =
     let
         idx =
-            ctx.depth - lvl - 1
+            reverseIndex ctx.depth lvl
     in
     case listGet idx ctx.entries of
         Just entry ->
@@ -2973,7 +2881,7 @@ inferIn env ctx mode term =
                             QOne ->
                                 let
                                     lvl =
-                                        ctx.depth - idx - 1
+                                        reverseIndex ctx.depth idx
                                 in
                                 Ok ( entry.ty, ExactUsage (Set.singleton lvl) )
 
@@ -3473,7 +3381,7 @@ inferNeutral fuel env ctx neu =
             NVar lvl ->
                 let
                     idx =
-                        ctx.depth - lvl - 1
+                        reverseIndex ctx.depth lvl
                 in
                 case listGet idx ctx.entries of
                     Just entry ->
@@ -4673,11 +4581,15 @@ quoteNeutral mode fuel env ctx neu =
     else
         case neu of
             NVar lvl ->
-                if lvl < 0 || lvl >= ctx.depth then
-                    Err (UnboundVar (ctx.depth - lvl - 1))
+                let
+                    idx =
+                        reverseIndex ctx.depth lvl
+                in
+                if idx < 0 then
+                    Err (UnboundVar idx)
 
                 else
-                    Ok (Var (ctx.depth - lvl - 1))
+                    Ok (Var idx)
 
             NGlobal name ->
                 Ok (Global name)

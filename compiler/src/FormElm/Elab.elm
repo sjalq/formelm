@@ -6,6 +6,7 @@ module FormElm.Elab exposing
     , withLevels
     , elabTerm
     , elabType
+    , unfoldTypeAlias
     , scoped
     , elabTermWithExpected
     , elabDefinition
@@ -1169,7 +1170,11 @@ applyEvidence env ctx name signature supplied normal =
                         case normal of
                             Ok partial ->
                                 -- Reuse elaborated arguments when calls are nested.
-                                Just (Tuple.second (K.unrollApp partial))
+                                let
+                                    applied =
+                                        Tuple.second (K.unrollApp partial)
+                                in
+                                Just (List.drop (List.length applied - List.length supplied) applied)
 
                             Err _ ->
                                 traverseResult (elabTerm env ctx) supplied |> Result.toMaybe
@@ -2105,8 +2110,20 @@ unifyOpenArgs count prior initial =
                     else
                         ( pos, shiftCore 0 -(depth + extra) actual ) :: acc
 
-                ( App f1 a1, App f2 a2 ) ->
-                    match depth extra a1 a2 (match depth extra f1 f2 acc)
+                ( App _ _, App _ _ ) ->
+                    -- An expected index can be a reduced expression. A
+                    -- function call and the constructor it computes to do
+                    -- not have corresponding argument positions.
+                    case ( K.unrollApp template, K.unrollApp actual ) of
+                        ( ( Global f, xs ), ( Global g, ys ) ) ->
+                            if Sorts.base f == Sorts.base g && List.length xs == List.length ys then
+                                List.foldl (\( x, y ) -> match depth extra x y) acc (List.map2 Tuple.pair xs ys)
+
+                            else
+                                acc
+
+                        _ ->
+                            acc
 
                 ( App _ _, Pi QZero _ _ body ) ->
                     -- A bare VNil reveals its zero length even when

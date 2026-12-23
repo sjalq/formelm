@@ -127,13 +127,15 @@ theorem cancel :
 `CanWeaken` means every variable index is nonnegative and has room to
 grow by one. [Joint induction](docs/formelm-syntax-todo.md#joint-induction)
 covers binders, recursors and their lists of subterms.
+The [lookup proof](compiler/proofs/LookupProofs.felm) shows why a new
+binder can shadow a name without changing what an older variable refers to.
 
 The [universe proof](compiler/proofs/NormalizationProofs.felm) shows
 that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **358 theorems in 12 suites** and independently replays
+The build checks **399 theorems in 14 suites** and independently replays
 their proofs with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 See the [reviewed statements](compiler/proofs/obligations.json) and

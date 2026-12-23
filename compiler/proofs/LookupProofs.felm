@@ -1,0 +1,305 @@
+module LookupProofs exposing (..)
+
+import ContextProofs exposing (..)
+import FormElm.Kernel.Context exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+
+
+type Aligned : Ctx -> Prop
+    = Base : Aligned (Ctx 0 [] [])
+    | Extend :
+        (ctx : Ctx)
+        -> (entry : CtxEntry)
+        -> (0 room : (ctx.depth < 9007199254740991) == True)
+        -> Aligned ctx
+        -> Aligned (bind entry ctx)
+
+
+type At : Ctx -> Int -> Int -> CtxEntry -> Prop
+    = Here :
+        (ctx : Ctx)
+        -> (entry : CtxEntry)
+        -> (0 room : (ctx.depth < 9007199254740991) == True)
+        -> Aligned ctx
+        -> At (bind entry ctx) 0 ctx.depth entry
+    | Further :
+        (ctx : Ctx)
+        -> (i : Int)
+        -> (level : Int)
+        -> (entry : CtxEntry)
+        -> (new : CtxEntry)
+        -> (0 room : (ctx.depth < 9007199254740991) == True)
+        -> At ctx i level entry
+        -> At (bind new ctx) (i + 1) level entry
+
+
+theorem emptyAligned : Aligned emptyCtx
+emptyAligned =
+    Base
+
+
+theorem depthNonnegative : Aligned ctx -> (0 <= ctx.depth) == True
+depthNonnegative valid =
+    by
+        induction valid
+        case Base -> refl
+        case Extend prior entry room aligned ih ->
+            exact (nextNonnegative prior.depth ih)
+
+
+theorem extendedAligned :
+    (name : String)
+    -> (q : Quantity)
+    -> (ty : Value)
+    -> (v : Maybe Value)
+    -> (ctx : Ctx)
+    -> (ctx.depth < 9007199254740991) == True
+    -> Aligned ctx
+    -> Aligned (extendCtx name q ty v ctx)
+extendedAligned name q ty v ctx room valid =
+    by
+        rewrite extension name q ty v ctx room
+        exact (Extend ctx (CtxEntry name q ty v) room valid)
+
+
+theorem atAligned : At ctx i level entry -> Aligned ctx
+atAligned found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (Extend prior item room valid)
+
+        case Further prior index l item new room seen ih ->
+            exact (Extend prior new room ih)
+
+
+theorem indexNonnegative : At ctx i level entry -> (0 <= i) == True
+indexNonnegative found =
+    by
+        induction found
+        case Here prior item room valid ->
+            refl
+
+        case Further prior index l item new room seen ih ->
+            exact (nextNonnegative index ih)
+
+
+theorem levelNonnegative : At ctx i level entry -> (0 <= level) == True
+levelNonnegative found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (depthNonnegative valid)
+
+        case Further prior index l item new room seen ih ->
+            exact ih
+
+
+theorem indexBelow : At ctx i level entry -> (i < ctx.depth) == True
+indexBelow found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (pastZero prior.depth (depthNonnegative valid))
+
+        case Further prior index l item new room seen ih ->
+            rewrite lessBoth index prior.depth (indexNonnegative seen) (depthNonnegative (atAligned seen))
+            exact ih
+
+
+theorem levelBelow : At ctx i level entry -> (level < ctx.depth) == True
+levelBelow found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (belowSelf prior.depth (depthNonnegative valid))
+
+        case Further prior index l item new room seen ih ->
+            exact (lessAfter l prior.depth (depthNonnegative (atAligned seen)) ih)
+
+
+theorem levelFor : At ctx i level entry -> reverseIndex ctx.depth i == level
+levelFor found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (newestLevel prior.depth (depthNonnegative valid))
+
+        case Further prior index l item new room seen ih ->
+            let
+                depth =
+                    depthNonnegative (atAligned seen)
+
+                valid =
+                    indexNonnegative seen
+
+                below =
+                    indexBelow seen
+            in
+            rewrite sameLevel prior.depth index depth valid below
+            exact ih
+
+
+theorem indexFor : At ctx i level entry -> reverseIndex ctx.depth level == i
+indexFor found =
+    by
+        induction found
+        case Here prior item room valid ->
+            exact (newestIndex prior.depth (depthNonnegative valid))
+
+        case Further prior index l item new room seen ih ->
+            let
+                depth =
+                    depthNonnegative (atAligned seen)
+
+                valid =
+                    levelNonnegative seen
+
+                below =
+                    levelBelow seen
+            in
+            rewrite nextIndex prior.depth l depth valid below
+            rewrite ih
+            refl
+
+
+theorem entryAt : At ctx i level entry -> listGet i ctx.entries == Just entry
+entryAt found =
+    by
+        induction found
+        case Here prior item room valid ->
+            refl
+
+        case Further prior index l item new room seen ih ->
+            rewrite lookupFurther index new prior.entries (indexNonnegative seen)
+            exact ih
+
+
+theorem valueAt : At ctx i level entry -> listGet i ctx.envVals == Just (stored entry level)
+valueAt found =
+    by
+        induction found
+        case Here prior item room valid ->
+            refl
+
+        case Further prior index l item new room seen ih ->
+            let
+                valid =
+                    indexNonnegative seen
+            in
+            rewrite lookupFurther index (stored new prior.depth) prior.envVals valid
+            exact ih
+
+
+theorem previousNonnegative :
+    (d : Int.Digits) -> (0 <= Int.Positive d - 1) == True
+previousNonnegative d =
+    by
+        rewrite minusOne (Int.Positive d)
+        cases d
+        case Int.One -> refl
+        case Int.Even k -> refl
+        case Int.Odd k -> refl
+
+
+theorem reflected :
+    At ctx i level entry -> At ctx i (reverseIndex ctx.depth i) entry
+reflected found =
+    by
+        rewrite levelFor found
+        exact found
+
+
+theorem weakenEntry :
+    At ctx i level entry
+    -> (new : CtxEntry)
+    -> (ctx.depth < 9007199254740991) == True
+    -> At (bind new ctx) (i + 1) level entry
+weakenEntry found new room =
+    Further ctx i level entry new room found
+
+
+theorem lookupSound :
+    (ctx : Ctx)
+    -> Aligned ctx
+    -> (i : Int)
+    -> (entry : CtxEntry)
+    -> listGet i ctx.entries == Just entry
+    -> At ctx i (reverseIndex ctx.depth i) entry
+lookupSound ctx valid =
+    by
+        induction valid
+        case Base ->
+            intro i entry
+            cases i
+            case Int.ZeroInt -> intro impossible; discriminate impossible
+            case Int.Negative d -> intro impossible; discriminate impossible
+            case Int.Positive d -> intro impossible; discriminate impossible
+
+        case Extend prior item room aligned ih ->
+            intro i entry
+            cases i
+            case Int.ZeroInt ->
+                intro hit
+                injection hit as same
+                rewrite <- same
+                exact (reflected (Here prior item room aligned))
+
+            case Int.Negative d ->
+                intro impossible
+                discriminate impossible
+
+            case Int.Positive d ->
+                rewrite <- addAfterSubtract (Int.Positive d)
+                rewrite lookupFurther (Int.Positive d - 1) item prior.entries (previousNonnegative d)
+                intro hit
+                exact (reflected (weakenEntry (ih (Int.Positive d - 1) entry hit) item room))
+
+
+-- An old variable still denotes the same value, even under a shadowing let.
+
+
+theorem valueAfterBinding :
+    At ctx i level entry
+    -> (name : String)
+    -> (q : Quantity)
+    -> (ty : Value)
+    -> (v : Maybe Value)
+    -> (ctx.depth < 9007199254740991) == True
+    -> listGet (i + 1) (extendCtx name q ty v ctx).envVals == Just (stored entry level)
+valueAfterBinding found name q ty v room =
+    by
+        rewrite extension name q ty v ctx room
+        exact (valueAt (weakenEntry found (CtxEntry name q ty v) room))
+
+
+theorem parameterValue :
+    At ctx i level entry
+    -> entry.defVal == Nothing
+    -> listGet i ctx.envVals == Just (VNeutral (NVar level))
+parameterValue found parameter =
+    by
+        rewrite valueAt found
+        rewrite parameter
+        refl
+
+
+theorem definitionValue :
+    At ctx i level entry
+    -> (value : Value)
+    -> entry.defVal == Just value
+    -> listGet i ctx.envVals == Just value
+definitionValue found value bound =
+    by
+        rewrite valueAt found
+        rewrite bound
+        refl
+
+
+theorem quoteParameter :
+    At ctx i level entry -> Var (reverseIndex ctx.depth level) == Var i
+quoteParameter found =
+    by
+        rewrite indexFor found
+        refl

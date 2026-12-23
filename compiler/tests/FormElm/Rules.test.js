@@ -86,3 +86,11 @@ mutation("NormalizationProofs", "Rules.uSuccWith (Form One []) raise",
 mutation("NormalizationProofs", "Rules.uImaxWith join", "Rules.uImaxWith (\\a _ -> a)", "readProduct", universe);
 mutation("NormalizationProofs", "            applySlots slots arguments base", "            Form base slots", "substitution", universe);
 mutation("NormalizationProofs", "fits x y && covered xs ys", "covered xs ys", "collectBound", universe);
+
+const context = "src/FormElm/Kernel/Context.elm";
+mutation("ContextProofs", "NVar ctx.depth", "NVar (Term.depthUnder ctx.depth)", "extension", context);
+mutation("ContextProofs", "Just val ->\n                    val",
+  "Just _ ->\n                    VNeutral (NVar ctx.depth)", "extension", context);
+mutation("ContextProofs", "Rules.ctxExtend v ctx.envVals", "ctx.envVals", "extension", context);
+mutation("ContextProofs", "depth - position - 1", "depth - position", "reflect", context);
+mutation("ContextProofs", "Just (index - 1)", "Just index", "lookupFurther", term);

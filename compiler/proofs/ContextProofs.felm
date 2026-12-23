@@ -1,0 +1,339 @@
+module ContextProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (..)
+import FormElm.Kernel.Term exposing (..)
+import IndexProofs exposing (..)
+
+
+theorem plusOne : (n : Int) -> n + 1 == Int.next n
+plusOne n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive d ->
+            rewrite sumOne d
+            refl
+
+        case Int.Negative d ->
+            cases d
+            case Int.One -> refl
+            case Int.Even k -> refl
+            case Int.Odd k -> refl
+
+
+theorem minusOne : (n : Int) -> n - 1 == Int.previous n
+minusOne n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive d ->
+            rewrite subtractOne d
+            rewrite negateTwice (Int.decrement d)
+            refl
+
+        case Int.Negative d ->
+            rewrite sumOne d
+            refl
+
+
+theorem addAfterSubtract : (n : Int) -> (n - 1) + 1 == n
+addAfterSubtract n =
+    by
+        rewrite plusOne (n - 1)
+        rewrite minusOne n
+        exact (upDown n)
+
+
+theorem incrementLeft :
+    (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (0 <= b) == True
+    -> (a + 1) - b == Int.next (a - b)
+incrementLeft a b =
+    by
+        cases a
+        case Int.ZeroInt ->
+            intro ok
+            cases b
+            case Int.ZeroInt -> intro base; refl
+            case Int.Positive d -> intro base; refl
+            case Int.Negative d -> intro impossible; discriminate impossible
+
+        case Int.Positive x ->
+            intro ok
+            rewrite sumOne x
+            cases b
+            case Int.ZeroInt -> intro base; refl
+            case Int.Positive y -> intro base; exact (differenceStep x y)
+            case Int.Negative d -> intro impossible; discriminate impossible
+
+        case Int.Negative x ->
+            intro impossible
+            discriminate impossible
+
+
+theorem nextNonnegative :
+    (n : Int) -> (0 <= n) == True -> (0 <= n + 1) == True
+nextNonnegative n =
+    by
+        cases n
+        case Int.ZeroInt -> intro ok; refl
+        case Int.Positive d -> intro ok; refl
+        case Int.Negative d -> intro impossible; discriminate impossible
+
+
+theorem swapDifference :
+    (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (0 <= b) == True
+    -> a - b == Int.negate (b - a)
+swapDifference a b =
+    by
+        cases a
+        case Int.ZeroInt ->
+            intro ok
+            cases b
+            case Int.ZeroInt -> intro base; refl
+            case Int.Positive d -> intro base; refl
+            case Int.Negative d -> intro impossible; discriminate impossible
+
+        case Int.Positive x ->
+            intro ok
+            cases b
+            case Int.ZeroInt -> intro base; refl
+            case Int.Positive y -> intro base; exact (differenceSwap x y)
+            case Int.Negative d -> intro impossible; discriminate impossible
+
+        case Int.Negative x ->
+            intro impossible
+            discriminate impossible
+
+
+theorem stepBoth :
+    (a : Int)
+    -> (b : Int)
+    -> (0 <= a) == True
+    -> (0 <= b) == True
+    -> (a + 1) - (b + 1) == a - b
+stepBoth a b left right =
+    by
+        rewrite incrementLeft a (b + 1) left (nextNonnegative b right)
+        rewrite swapDifference a (b + 1) left (nextNonnegative b right)
+        rewrite incrementLeft b a right left
+        rewrite swapDifference b a right left
+        exact (upDown (a - b))
+
+
+theorem differenceSelf :
+    (a : Int)
+    -> (0 <= a) == True
+    -> a - a == 0
+differenceSelf a =
+    by
+        cases a
+        case Int.ZeroInt -> intro ok; refl
+        case Int.Negative d -> intro impossible; discriminate impossible
+        case Int.Positive d ->
+            intro ok
+            induction d
+            case Int.One -> refl
+            case Int.Even n ih ->
+                rewrite ih
+                refl
+
+            case Int.Odd n ih ->
+                rewrite ih
+                refl
+
+
+theorem notNegative : (x : Int) -> (0 <= x) == True -> (x < 0) == False
+notNegative x =
+    by
+        cases x
+        case Int.ZeroInt -> intro ok; refl
+        case Int.Positive d -> intro ok; refl
+        case Int.Negative d -> intro impossible; discriminate impossible
+
+
+theorem pastZero : (n : Int) -> (0 <= n) == True -> (0 < n + 1) == True
+pastZero n ok =
+    by
+        rewrite stepAbove n 0 ok
+        exact ok
+
+
+theorem lessAfter :
+    (i : Int)
+    -> (d : Int)
+    -> (0 <= d) == True
+    -> (i < d) == True
+    -> (i < d + 1) == True
+lessAfter i d ok below =
+    by
+        rewrite stepAbove d i ok
+        rewrite complement i d
+        rewrite asymmetric i d below
+        refl
+
+
+theorem lessBoth :
+    (i : Int)
+    -> (d : Int)
+    -> (0 <= i) == True
+    -> (0 <= d) == True
+    -> (i + 1 < d + 1) == (i < d)
+lessBoth i d inside depth =
+    by
+        rewrite reverseOrder (i + 1) (d + 1)
+        rewrite stepBoth d i depth inside
+        rewrite reverseOrder i d
+        refl
+
+
+theorem belowSelf : (n : Int) -> (0 <= n) == True -> (n < n + 1) == True
+belowSelf n ok =
+    by
+        rewrite stepAbove n n ok
+        rewrite differenceSelf n ok
+        refl
+
+
+theorem reflect :
+    (d : Int)
+    -> (i : Int)
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> reverseIndex d i == (d - i) - 1
+reflect d i ok below =
+    by
+        rewrite notNegative i ok
+        rewrite complement d i
+        rewrite below
+        refl
+
+
+theorem subtractZero : (n : Int) -> n - 0 == n
+subtractZero n =
+    by
+        cases n
+        case Int.ZeroInt -> refl
+        case Int.Positive d -> refl
+        case Int.Negative d -> refl
+
+
+theorem newestLevel :
+    (d : Int)
+    -> (0 <= d) == True
+    -> reverseIndex (d + 1) 0 == d
+newestLevel d ok =
+    by
+        rewrite reflect (d + 1) 0 (Refl Bool True) (pastZero d ok)
+        rewrite subtractZero (d + 1)
+        exact (stepBack d)
+
+
+theorem newestIndex :
+    (d : Int)
+    -> (0 <= d) == True
+    -> reverseIndex (d + 1) d == 0
+newestIndex d ok =
+    by
+        rewrite reflect (d + 1) d ok (belowSelf d ok)
+        rewrite incrementLeft d d ok ok
+        rewrite differenceSelf d ok
+        refl
+
+
+theorem sameLevel :
+    (d : Int)
+    -> (i : Int)
+    -> (0 <= d) == True
+    -> (0 <= i) == True
+    -> (i < d) == True
+    -> reverseIndex (d + 1) (i + 1) == reverseIndex d i
+sameLevel d i depth ok below =
+    by
+        let
+            after =
+                nextNonnegative i ok
+
+            shifted : (i + 1 < d + 1) == True
+            shifted =
+                by
+                    rewrite lessBoth i d ok depth
+                    exact below
+        in
+        rewrite reflect (d + 1) (i + 1) after shifted
+        rewrite reflect d i ok below
+        rewrite stepBoth d i depth ok
+        refl
+
+
+theorem nextIndex :
+    (d : Int)
+    -> (l : Int)
+    -> (0 <= d) == True
+    -> (0 <= l) == True
+    -> (l < d) == True
+    -> reverseIndex (d + 1) l == reverseIndex d l + 1
+nextIndex d l depth ok below =
+    by
+        rewrite reflect (d + 1) l ok (lessAfter l d depth below)
+        rewrite reflect d l ok below
+        rewrite incrementLeft d l depth ok
+        rewrite minusOne (Int.next (d - l))
+        rewrite downUp (d - l)
+        rewrite addAfterSubtract (d - l)
+        refl
+
+
+
+-- The independent rules introduce a fresh level for a parameter.
+-- A let binding stores the evaluated right hand side instead.
+
+
+stored : CtxEntry -> Int -> Value
+stored entry level =
+    case entry.defVal of
+        Just value ->
+            value
+
+        Nothing ->
+            VNeutral (NVar level)
+
+
+bind : (entry : CtxEntry) -> (ctx : Ctx) -> Ctx
+bind entry ctx =
+    Ctx (ctx.depth + 1) (entry :: ctx.entries) (stored entry ctx.depth :: ctx.envVals)
+
+
+theorem extension :
+    (name : String)
+    -> (q : Quantity)
+    -> (ty : Value)
+    -> (v : Maybe Value)
+    -> (ctx : Ctx)
+    -> (ctx.depth < 9007199254740991) == True
+    -> extendCtx name q ty v ctx == bind (CtxEntry name q ty v) ctx
+extension name q ty v ctx room =
+    by
+        rewrite room
+        refl
+
+
+theorem lookupFurther :
+    (i : Int)
+    -> (x : a)
+    -> (rest : List a)
+    -> (0 <= i) == True
+    -> listGet (i + 1) (x :: rest) == listGet i rest
+lookupFurther i x rest valid =
+    by
+        rewrite notNegative (i + 1) (nextNonnegative i valid)
+        rewrite complement (i + 1) 0
+        rewrite pastZero i valid
+        rewrite stepBack i
+        rewrite notNegative i valid
+        refl

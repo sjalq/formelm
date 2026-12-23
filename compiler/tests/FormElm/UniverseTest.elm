@@ -2,7 +2,8 @@ module FormElm.UniverseTest exposing (suite)
 
 import Expect
 import FormElm.CoreRules as Rules exposing (Nat(..), ULevel(..))
-import FormElm.Kernel as K exposing (KernelError(..), Value(..))
+import FormElm.Kernel as K exposing (KernelError(..))
+import FormElm.Kernel.Context exposing (Value(..))
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Levels as Levels
 import FormElm.Sort as Sorts

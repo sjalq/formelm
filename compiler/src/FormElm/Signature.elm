@@ -84,6 +84,14 @@ collect env scope bound expected term acc =
         gather domain expr result =
             result |> Result.andThen (collect env scope bound domain expr)
 
+        aliasArgs ty args result =
+            case ( ty, args ) of
+                ( Pi _ _ ((Sort _) as domain) more, arg :: rest ) ->
+                    aliasArgs more rest (gather domain arg result)
+
+                _ ->
+                    result
+
         family head args =
             case head of
                 SApp f x ->
@@ -120,7 +128,19 @@ collect env scope bound expected term acc =
                                     gather expected n (Ok acc)
 
                                 _ ->
-                                    Ok acc
+                                    -- An imported Elm type alias is a checked
+                                    -- definition whose parameters are types.
+                                    -- Its body may be a record or a function.
+                                    if String.contains ":type:" key then
+                                        case K.lookupDef key env of
+                                            Just def ->
+                                                aliasArgs def.ty args (Ok acc)
+
+                                            Nothing ->
+                                                Ok acc
+
+                                    else
+                                        Ok acc
 
                 _ ->
                     Ok acc

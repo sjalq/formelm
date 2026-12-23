@@ -755,7 +755,13 @@ unionMatchesErasure env (Can.Union u) ind =
 
 
 projectField : K.VerifiedEnv -> Int -> Term -> Maybe Term
-projectField env offset ty =
+projectField env offset fieldType =
+    let
+        -- Elm's canonical type expands aliases. Compare the same shape
+        -- on the indexed side, including any applied type parameters.
+        ty =
+            Elab.unfoldTypeAlias env fieldType
+    in
     case ty of
         Var i ->
             if i >= offset then

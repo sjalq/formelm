@@ -145,3 +145,38 @@ test("a v8 archive retains the direct-field replay rules", t => {
   d[5][1][1][0][1] = ["app", "List", d[1]];
   assert.throws(() => audit(proof), /nested recursion/);
 });
+
+test("retained indexed fields expand imported Elm record aliases with their arguments", async t => {
+  const app = project(t, {
+    "src/Packet.elm": `module Packet exposing (Packet, read)
+
+type alias Packet a = { name : String, payload : a }
+
+read : Packet a -> a
+read packet = packet.payload
+`,
+    "src/Delivery.felm": `module Delivery exposing (..)
+import Packet exposing (Packet)
+
+type Delivery a : Nat -> Type
+    = Arrived : (item : Packet a) -> Delivery a Zero
+
+
+payload : Delivery a n -> a
+payload delivery =
+    case delivery of
+        Arrived packet ->
+            Packet.read packet
+
+
+theorem arrived : (p : Packet a) -> payload (Arrived p) == p.payload
+arrived p =
+    by refl
+`,
+    "src/Main.felm": worker("[ payload (Arrived (Packet \"ready\" True)) ]",
+      "import Delivery exposing (..)\nimport Packet exposing (Packet)"),
+  });
+  const { proof } = app.certificate("src/Delivery.felm");
+  assert.deepEqual(proof.modules.at(-1).indexed, ["Delivery"]);
+  assert.deepEqual(await app.output("src/Main.felm"), [true]);
+});
