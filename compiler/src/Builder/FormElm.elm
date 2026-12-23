@@ -47,7 +47,12 @@ type alias Options =
     , buildDir : Maybe String
     , strict : Bool
     , proofFuel : Maybe Int
+    , searchSteps : Maybe Int
     }
+
+
+type alias Checking =
+    { strict : Bool, proofFuel : Maybe Int, searchSteps : Maybe Int }
 
 
 type alias Failure =
@@ -178,7 +183,7 @@ verify options builtins files =
                                         standalone
                             )
     in
-    resolve |> Task.andThen (\prj -> check options.strict options.proofFuel prj files) |> Task.run
+    resolve |> Task.andThen (\prj -> check (Checking options.strict options.proofFuel options.searchSteps) prj files) |> Task.run
 
 
 findProject : List String -> Task Never (Maybe FilePath)
@@ -253,7 +258,7 @@ preparePaths : FilePath -> Maybe Pkg.Name -> Details.Details -> List FilePath ->
 preparePaths root kernelPkg details paths =
     if List.any (String.endsWith ".felm") paths then
         fromDetails root kernelPkg details
-            |> Task.andThen (\prj -> check False Nothing prj paths |> Task.map .snapshot |> Task.run)
+            |> Task.andThen (\prj -> check (Checking False Nothing Nothing) prj paths |> Task.map .snapshot |> Task.run)
 
     else
         Task.succeed (Ok empty)
@@ -331,8 +336,8 @@ candidates project name =
     Task.io (Utils.filterM File.exists (List.concatMap both project.dirs))
 
 
-check : Bool -> Maybe Int -> Project -> List FilePath -> Task Failure Verified
-check strict proofFuel initial labels =
+check : Checking -> Project -> List FilePath -> Task Failure Verified
+check checking initial labels =
     let
         checkRoots roots =
             let
@@ -348,7 +353,7 @@ check strict proofFuel initial labels =
             in
             List.foldl register (Task.succeed Dict.empty) roots
                 |> Task.andThen (\known -> walk project [] roots (Walk known Set.empty []))
-                |> Task.andThen (\visited -> finish strict proofFuel project roots (List.reverse visited.order))
+                |> Task.andThen (\visited -> finish checking project roots (List.reverse visited.order))
     in
     Task.mapM (read initial) labels |> Task.andThen checkRoots
 
@@ -473,17 +478,20 @@ dependency project stack parent name state =
                         )
 
 
-finish : Bool -> Maybe Int -> Project -> List Node -> List Node -> Task Failure Verified
-finish strict proofFuel project roots nodes =
+finish : Checking -> Project -> List Node -> List Node -> Task Failure Verified
+finish checking project roots nodes =
     let
         configure input =
-            { input | proofFuel = Maybe.withDefault input.proofFuel proofFuel }
+            { input
+                | proofFuel = Maybe.withDefault input.proofFuel checking.proofFuel
+                , searchSteps = Maybe.withDefault input.searchSteps checking.searchSteps
+            }
 
         inputs =
             List.map (.input >> configure) nodes
 
         enforce =
-            if strict then
+            if checking.strict then
                 Verify.requireStrict
 
             else

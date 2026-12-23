@@ -129,6 +129,7 @@ type Tactic
     | TDestruct String (List String)
     | TContradiction
     | TOmega
+    | TAuto
     | TDecide
     | THoleTactic String
     | TAt Int Tactic

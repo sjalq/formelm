@@ -75,6 +75,7 @@ import FormElm.Refine as Refine
 import FormElm.Runtime as Runtime
 import FormElm.Schedule as Schedule
 import FormElm.Signature as Signature
+import FormElm.Search as Search
 import FormElm.Surface as S
 import FormElm.Tactic as Tactic
 import Set
@@ -423,6 +424,9 @@ withArithmetic surface env check =
 
         requests tactic =
             case tactic of
+                S.TAuto ->
+                    True
+
                 S.TOmega ->
                     True
 
@@ -483,7 +487,7 @@ verifyResolved :
     -> Dict String Contract.Spec
     -> Input
     -> Result (List String) CheckedSource
-verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType, proofFuel } =
+verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType, proofFuel, searchSteps } =
     let
         (Src.Module data) =
             modul
@@ -555,7 +559,7 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType, pro
                         context =
                             Elab.scoped (Names.scope inProof scopes data.imports self)
                     in
-                    { context | proofFuel = proofFuel, decisionBudget = proofFuel }
+                    { context | proofFuel = proofFuel, searchSteps = searchSteps, decisionBudget = proofFuel }
 
                 finish pass =
                     let
@@ -713,6 +717,7 @@ solve pkg ifaces erasedElm srcMod =
 
 type alias Input =
     { proofFuel : Int
+    , searchSteps : Int
     , projectType : ParseModule.ProjectType
     , label : String
     , source : String
@@ -744,7 +749,7 @@ parseProject projectType label source =
         |> Result.andThen
             (\parsed ->
                 parseRuntime projectType parsed.erasedElm
-                    |> Result.map (Input K.defaultFuel projectType label source parsed)
+                    |> Result.map (Input K.defaultFuel Search.defaultSteps projectType label source parsed)
             )
 
 

@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Bounded search, structural proofs and editor suggestions."
+remaining: "Structural proofs and editor suggestions."
 updated: 2026-12-23
 ---
 
@@ -221,3 +221,25 @@ checked copy of the companion before the first module needing it. The
 replayer verifies its identity and checks all 62 theorem bodies. Clients
 using only natural arithmetic do not load it. Neither the solver nor its
 proof library can relax the independent range checks on executable Elm.
+
+### Bounded search
+
+`by auto` found the same proofs as `by induction xs` for both initial
+claims. The entire declaration streams matched. Three further compiler
+laws, `map2Self`, `keepEverything` and `keepEveryResult`, went from 18
+nonblank proof lines to 3 with no new helpers or hints. Development
+through the first measured replay of the original pair took 5 min 11 s
+with one failed compilation. All three additional proofs checked on
+the first attempt.
+
+In a paired run of all 30 sequence claims the explicit version verified
+in 476 ms and replayed in 125 ms with 322,094 bytes. The version with
+two inductions and three automatic proofs took 473 ms and 127 ms with
+322,366 bytes. All statements matched and both runs had zero assumptions.
+
+Search spends one step per goal, matching application, induction, argument
+recovery or arithmetic path. Failed alternatives keep the reduced
+allowance. For `xs ++ [] == xs` it costs four steps to visit the goal,
+choose the split and check both cases. A limit of three fails. Reduction
+has a separate limit. The tests also corrupt a proof, hide a lemma,
+change the implementation, and run an ordinary Elm function named `auto`.

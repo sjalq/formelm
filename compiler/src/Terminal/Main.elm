@@ -214,6 +214,7 @@ verify =
                 |> Terminal.more (Terminal.flag "certificate" certificateParser "Write an ordered JSON proof certificate for independent replay.")
                 |> Terminal.more (Terminal.onOff "strict" "Reject uncertified declarations and quotient assumptions.")
                 |> Terminal.more (Terminal.flag "proof-fuel" fuelParser "Set the reduction budget per tactic operation. This leaves kernel checking unchanged.")
+                |> Terminal.more (Terminal.flag "search-steps" fuelParser "Set the search budget shared by the branches of an automated proof.")
                 |> Terminal.more (Terminal.flag "project" projectParser "Use this Elm project for source directories and packages.")
                 |> Terminal.more (Terminal.onOff "standalone" "Use the supplied files, their directories and built-in core interfaces offline.")
                 |> Terminal.more (Terminal.flag "builddir" Make.buildDir "Use this project cache directory.")
@@ -241,7 +242,7 @@ verify =
                     chunks
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile parseFileArg ]
                     (Chomp.pure
-                        (\eraseOut reportMode certificate strict proofFuel project standalone buildDir kernelPackage localPackages ->
+                        (\eraseOut reportMode certificate strict proofFuel searchSteps project standalone buildDir kernelPackage localPackages ->
                             Verify.Flags
                                 { eraseOutput = eraseOut
                                 , reportMode = reportMode
@@ -254,6 +255,7 @@ verify =
                                     , buildDir = buildDir
                                     , strict = strict
                                     , proofFuel = proofFuel
+                                    , searchSteps = searchSteps
                                     }
                                 }
                         )
@@ -275,6 +277,7 @@ verify =
                         |> Chomp.apply (Chomp.chompNormalFlag "certificate" certificateParser Just)
                         |> Chomp.apply (Chomp.chompOnOffFlag "strict")
                         |> Chomp.apply (Chomp.chompNormalFlag "proof-fuel" fuelParser parseFuel)
+                        |> Chomp.apply (Chomp.chompNormalFlag "search-steps" fuelParser parseFuel)
                         |> Chomp.apply (Chomp.chompNormalFlag "project" projectParser Make.parseConfig)
                         |> Chomp.apply (Chomp.chompOnOffFlag "standalone")
                         |> Chomp.apply (Chomp.chompNormalFlag "builddir" Make.buildDir Make.parseBuildDir)

@@ -153,22 +153,12 @@ theorem map2Self :
     -> (xs : List a)
     -> map2 f xs xs == map (\x -> f x x) xs
 map2Self f xs =
-    by
-        induction xs
-        case Nil -> refl
-        case Cons x rest ih ->
-            cong (Cons (f x x))
-            exact ih
+    by auto
 
 
 theorem keepEverything : (xs : List a) -> filter (always True) xs == xs
 keepEverything xs =
-    by
-        induction xs
-        case Nil -> refl
-        case Cons x rest ih ->
-            cong (Cons x)
-            exact ih
+    by auto
 
 
 theorem keepEveryResult :
@@ -176,12 +166,7 @@ theorem keepEveryResult :
     -> (xs : List a)
     -> filterMap (\x -> Just (f x)) xs == map f xs
 keepEveryResult f xs =
-    by
-        induction xs
-        case Nil -> refl
-        case Cons x rest ih ->
-            cong (Cons (f x))
-            exact ih
+    by auto
 
 
 theorem shortCircuitAll : (p : a -> Bool) -> (x : a) -> (xs : List a) -> p x == False -> all p (x :: xs) == False

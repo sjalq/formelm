@@ -22,19 +22,22 @@ Supported tactics:
   - `left`, `right`
   - `destruct <hyp> as <vars>`
   - `contradiction`
-  - `omega` (certified `Nat` inequality / arithmetic solver)
+  - `omega` (certified natural and signed arithmetic)
+  - `auto` (bounded proof search)
   - `generalize <expr> as <var>`
   - `discriminate <hyp>`, `injection <hyp> as h1 ...`, `cong <fn>`
   - `?hole` (interactive goal inspection)
 
 -}
 
+import FormElm.Auto as Auto
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Facts as Facts
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Search as Search
 import FormElm.Sort as Sorts
 import FormElm.Linear as Linear
 import FormElm.Names as Names
@@ -72,6 +75,9 @@ closesGoal tactic =
             True
 
         TOmega ->
+            True
+
+        TAuto ->
             True
 
         TDecide ->
@@ -183,6 +189,9 @@ runInCtx env ctx goalTy tactics =
 
                 TOmega ->
                     runOmega env ctx goalTy
+
+                TAuto ->
+                    runAuto env ctx goalTy
 
                 TDecide ->
                     runDecide ctx.decisionBudget env ctx goalTy
@@ -469,7 +478,7 @@ runSimp : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Res
 runSimp env ctx goalTy entries rest =
     let
         add term ty rules =
-            case extractEq (Tuple.second (peelCorePis ty)) of
+            case extractEq (Tuple.second (Eliminate.telescope ty)) of
                 Just _ ->
                     Ok { rules | equalities = ( term, ty ) :: rules.equalities }
 
@@ -700,7 +709,7 @@ instantiateEqLemmaForGoal : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> 
 instantiateEqLemmaForGoal env ctx goal proof ty =
     let
         ( binders, body ) =
-            peelCorePis ty
+            Eliminate.telescope ty
 
         count =
             List.length binders
@@ -754,20 +763,6 @@ instantiateEqLemmaForGoal env ctx goal proof ty =
 
             else
                 find carrier left right (collectSubterms CurrentScope goal)
-
-
-peelCorePis : Term -> ( List ( Quantity, String, Term ), Term )
-peelCorePis ty =
-    let
-        go t acc =
-            case t of
-                Pi q n dom cod ->
-                    go cod (( q, n, dom ) :: acc)
-
-                _ ->
-                    ( List.reverse acc, t )
-    in
-    go ty []
 
 
 type Scope
@@ -831,83 +826,8 @@ collectSubterms scope term =
 
 
 inferArguments : Int -> Term -> Term -> Maybe (List Term)
-inferArguments count pattern actual =
-    matchPatternVars count pattern actual []
-        |> Maybe.andThen
-            (\subst ->
-                List.range 0 (count - 1)
-                    |> List.map (\i -> lookupAssoc i subst)
-                    |> sequenceMaybes
-            )
-
-
-matchPatternVars : Int -> Term -> Term -> List ( Int, Term ) -> Maybe (List ( Int, Term ))
-matchPatternVars numBinders pat target acc =
-    case pat of
-        Var i ->
-            if i >= 0 && i < numBinders then
-                let
-                    k =
-                        (numBinders - 1) - i
-                in
-                case lookupAssoc k acc of
-                    Just existing ->
-                        if Eliminate.sameTerm existing target then
-                            Just acc
-
-                        else
-                            Nothing
-
-                    Nothing ->
-                        Just (( k, target ) :: acc)
-
-            else if Var (i - numBinders) == target then
-                Just acc
-
-            else
-                Nothing
-
-        Global g1 ->
-            case target of
-                Global g2 ->
-                    if g1 == g2 then
-                        Just acc
-
-                    else
-                        Nothing
-
-                _ ->
-                    Nothing
-
-        App f1 a1 ->
-            case target of
-                App f2 a2 ->
-                    matchPatternVars numBinders f1 f2 acc
-                        |> Maybe.andThen (matchPatternVars numBinders a1 a2)
-
-                _ ->
-                    Nothing
-
-        _ ->
-            if Eliminate.sameTerm pat target then
-                Just acc
-
-            else
-                Nothing
-
-
-lookupAssoc : k -> List ( k, v ) -> Maybe v
-lookupAssoc k xs =
-    case xs of
-        [] ->
-            Nothing
-
-        ( key, val ) :: rest ->
-            if key == k then
-                Just val
-
-            else
-                lookupAssoc k rest
+inferArguments =
+    Auto.inferArguments
 
 
 runSplit : K.VerifiedEnv -> ElabCtx -> Term -> List CaseArm -> Result String Term
@@ -1137,6 +1057,19 @@ term is pure `Kernel.Term` checked by `K.checkTheorem` (0 axioms).
 -}
 runOmega : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runOmega env ctx goalTy =
+    case Search.run ctx.searchSteps (Linear.solve env ctx goalTy) of
+        Ok proof ->
+            Ok proof
+
+        Err Search.Exhausted ->
+            Err (searchLimit ctx)
+
+        Err _ ->
+            natural env ctx goalTy
+
+
+natural : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+natural env ctx goalTy =
     let
         attempt locals =
             case contradictionWith env ctx goalTy locals of
@@ -1155,12 +1088,52 @@ runOmega env ctx goalTy =
                 _ ->
                     Nothing
     in
-    case Linear.solve 512 env ctx goalTy of
-        Just proof ->
+    normalizedLocals env ctx |> Result.andThen attempt
+
+
+searchLimit : ElabCtx -> String
+searchLimit ctx =
+    "Proof search exhausted its budget of " ++ String.fromInt ctx.searchSteps ++ " steps. Supply a proof step or increase --search-steps."
+
+
+runAuto : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+runAuto env ctx goal =
+    let
+        attempt tactic inner target =
+            case tactic env inner target of
+                Ok proof ->
+                    Search.succeed proof
+
+                Err message ->
+                    if message == reductionError inner OutOfFuel then
+                        Search.reductionLimit
+
+                    else
+                        Search.miss
+
+        tools =
+            { introduce = introductions
+            , minor = \inner split ctor -> prepareMinor inner split ctor Infer True |> Result.toMaybe
+            , close = attempt close
+            , natural = attempt natural
+            , contradict = attempt runContradiction
+            }
+
+        problem reason =
+            Err (reason ++ "\n\n" ++ Elab.formatGoal ctx goal)
+    in
+    case Search.run ctx.searchSteps (Auto.prove tools env ctx goal) of
+        Ok proof ->
             Ok proof
 
-        Nothing ->
-            normalizedLocals env ctx |> Result.andThen attempt
+        Err Search.Unsolved ->
+            problem "auto could not prove this goal."
+
+        Err Search.Exhausted ->
+            problem (searchLimit ctx)
+
+        Err Search.Reduction ->
+            problem (reductionError ctx OutOfFuel)
 
 
 omegaGoal : K.VerifiedEnv -> ElabCtx -> List ( Int, Term, Term ) -> Term -> Result String Term
@@ -2156,8 +2129,8 @@ congruent env ctx goal =
             Nothing
 
 
-routine : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
-routine env ctx goal =
+introductions : ElabCtx -> Term -> Auto.Branch
+introductions ctx goal =
     let
         ( binders, body ) =
             Eliminate.telescope goal
@@ -2170,33 +2143,44 @@ routine env ctx goal =
 
         inner =
             List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) ctx named
+    in
+    { context = inner, goal = body, wrap = Eliminate.wrap Lam named }
 
-        solve () =
-            case localEvidence env inner body of
-                Just proof ->
+
+close : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+close env inner body =
+    case localEvidence env inner body of
+        Just proof ->
+            Ok proof
+
+        Nothing ->
+            case runRefl env inner body of
+                Ok proof ->
                     Ok proof
 
-                Nothing ->
-                    case runRefl env inner body of
-                        Ok proof ->
+                Err _ ->
+                    case congruent env inner body of
+                        Just proof ->
                             Ok proof
 
-                        Err _ ->
-                            case congruent env inner body of
-                                Just proof ->
-                                    Ok proof
+                        Nothing ->
+                            runSimp env inner body [] []
 
-                                Nothing ->
-                                    runSimp env inner body [] []
+
+routine : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+routine env ctx goal =
+    let
+        branch =
+            introductions ctx goal
     in
-    solve ()
+    close env branch.context branch.goal
         |> Result.andThen
             (\proof ->
-                K.checkFactInCtx env inner.locals "induction" body proof
-                    |> Result.mapError (reductionError inner)
-                    |> Result.map (\() -> Eliminate.wrap Lam named proof)
+                K.checkFactInCtx env branch.context.locals "induction" branch.goal proof
+                    |> Result.mapError (reductionError branch.context)
+                    |> Result.map (\() -> branch.wrap proof)
             )
-        |> Result.mapError (\reason -> reason ++ "\n\n" ++ Elab.formatGoal inner body)
+        |> Result.mapError (\reason -> reason ++ "\n\n" ++ Elab.formatGoal branch.context branch.goal)
 
 
 buildInductionMinor :
@@ -2208,6 +2192,49 @@ buildInductionMinor :
     -> Bool
     -> Result String Term
 buildInductionMinor env ctx split ctor selected withIH =
+    let
+        solve prepared =
+            let
+                missing guards =
+                    case guards of
+                        [] ->
+                            Err ("induction/cases: missing 'case " ++ Names.local ctor.name ++ " -> ...' arm")
+
+                        ( _, n, _ ) :: rest ->
+                            case runDiscriminate env prepared.context prepared.goal n of
+                                Ok proof ->
+                                    Ok proof
+
+                                Err _ ->
+                                    missing rest
+
+                absent () =
+                    missing (Eliminate.branch split ctor).assumptions
+
+                result =
+                    case selected of
+                        Written arm ->
+                            runInCtx env prepared.context prepared.goal arm.tactics
+
+                        Infer ->
+                            case absent () of
+                                Ok proof ->
+                                    Ok proof
+
+                                Err _ ->
+                                    routine env prepared.context prepared.goal
+                                        |> Result.mapError (\reason -> "I could not finish the " ++ Names.valueSpelling ctx.names ctor.name ++ " case.\n" ++ reason)
+
+                        Omitted ->
+                            absent ()
+            in
+            Result.map prepared.wrap result
+    in
+    prepareMinor ctx split ctor selected withIH |> Result.andThen solve
+
+
+prepareMinor : ElabCtx -> Eliminate.Plan -> K.CtorDecl -> Minor -> Bool -> Result String Auto.Branch
+prepareMinor ctx split ctor selected withIH =
     let
         { fields, hypotheses, assumptions, target } =
             Eliminate.branch split ctor
@@ -2291,53 +2318,25 @@ buildInductionMinor env ctx split ctor selected withIH =
         extended =
             List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) { ctx | motives = [] } binders
 
-        missing guards =
-            case guards of
-                [] ->
-                    Err ("induction/cases: missing 'case " ++ Names.local ctor.name ++ " -> ...' arm")
-
-                ( _, n, _ ) :: rest ->
-                    case runDiscriminate env extended target n of
-                        Ok proof ->
-                            Ok proof
-
-                        Err _ ->
-                            missing rest
-
-        -- Each additional hypothesis is a checked local binding. The
-        -- enclosing recursor still has its original minor telescope.
-        introduce inner offset rest solve =
+        -- Related families supply ordinary checked local bindings.
+        -- The recursor keeps the exact telescope produced by Eliminate.
+        introduce inner offset rest wrap =
             case rest of
                 [] ->
-                    solve inner (Term.shiftAbove 0 offset target)
+                    { context = inner, goal = Term.shiftAbove 0 offset target, wrap = wrap }
 
                 ( _, Direct ) :: more ->
-                    introduce inner offset more solve
+                    introduce inner offset more wrap
 
                 ( n, Related ty proof ) :: more ->
                     let
                         domain =
                             Term.shiftAbove 0 offset ty
+
+                        bind =
+                            Let n domain (Term.shiftAbove 0 offset proof)
                     in
-                    introduce (Elab.extendElabCtx n QMany domain inner) (offset + 1) more solve
-                        |> Result.map (Let n domain (Term.shiftAbove 0 offset proof))
-
-        result =
-            case selected of
-                Written arm ->
-                    introduce extended 0 steps (\inner goal -> runInCtx env inner goal arm.tactics)
-
-                Infer ->
-                    case missing assumptions of
-                        Ok proof ->
-                            Ok proof
-
-                        Err _ ->
-                            introduce extended 0 steps (routine env)
-                                |> Result.mapError (\reason -> "I could not finish the " ++ Names.valueSpelling ctx.names ctor.name ++ " case.\n" ++ reason)
-
-                Omitted ->
-                    missing assumptions
+                    introduce (Elab.extendElabCtx n QMany domain inner) (offset + 1) more (bind >> wrap)
     in
     if List.length remaining > List.length children then
         Err ("Too many names in the " ++ Names.local ctor.name ++ " branch.")
@@ -2346,7 +2345,7 @@ buildInductionMinor env ctx split ctor selected withIH =
         Err ("Duplicate name in the " ++ Names.local ctor.name ++ " branch.")
 
     else
-        result |> Result.map (Eliminate.wrap Lam binders)
+        Ok (introduce extended 0 steps (Eliminate.wrap Lam binders))
 
 
 runDiscriminate : K.VerifiedEnv -> ElabCtx -> Term -> String -> Result String Term
@@ -2694,6 +2693,7 @@ expose env ctx term =
 normalizedLocals : K.VerifiedEnv -> ElabCtx -> Result String (List ( Int, String, Term ))
 normalizedLocals env ctx =
     ctx.locals
+        |> List.take (List.length ctx.locals - ctx.jointBinders)
         |> List.indexedMap
             (\i ( name, _, ty ) ->
                 normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty)
@@ -2795,8 +2795,3 @@ traverseResult f xs =
                             Err error
     in
     loop xs []
-
-
-sequenceMaybes : List (Maybe a) -> Maybe (List a)
-sequenceMaybes xs =
-    List.foldr (\m acc -> Maybe.map2 (::) m acc) (Just []) xs

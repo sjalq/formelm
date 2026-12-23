@@ -206,6 +206,30 @@ by `List.map`. A call on the original list in both branches would fail.
 The kernel and the independent checker each reconstruct these calls.
 Neither needs a new declaration or a termination annotation.
 
+## Automatic proofs
+
+Start with `by auto`. It tries local facts, computation and smaller
+rewrites first. It can apply constructors and earlier theorems, prove
+integer bounds, use a contradiction or induct on a variable blocking a
+recursive call.
+
+```elm
+theorem keepEverything : (xs : List a) -> filter (always True) xs == xs
+keepEverything xs =
+    by auto
+```
+
+Here the recursive call to `filter` needs to know whether `xs` is empty.
+FormElm splits the list and uses the induction hypothesis on its tail.
+The [compiler proof](../compiler/proofs/SequenceProofs.felm) imports the
+implementation. A change that drops the first matching element breaks
+the proof.
+
+Each success produces a term that the kernel checks. A failed search
+leaves the claim open. Try naming the induction variable, writing a
+single step before `auto`, or choosing a tactic such as
+[`omega`](#integer-arithmetic) directly.
+
 ## Induction
 
 Start with the value you want to take apart. This is the complete
@@ -793,6 +817,11 @@ Use `--report=evidence` to inspect coverage or `--report=json` for editor
 diagnostics. The default reduction budget is 500000. A smaller
 `--proof-fuel` limits tactics. A larger value also pays for conversion of
 the generated proof. Exhaustion fails the check.
+
+`--search-steps=512` is the default allowance for one automated proof.
+All branches, failed alternatives and arithmetic paths share it. Use a
+larger value for a search that runs out of steps. A goal that remains
+unsolved with steps left needs another idea.
 
 When building a companion, `make` checks the current sources and compiles
 that snapshot. Ordinary Elm builds keep their incremental cache.

@@ -2362,6 +2362,9 @@ parseSingleTactic lineNum line =
     else if line == "omega" then
         Ok TOmega
 
+    else if line == "auto" then
+        Ok TAuto
+
     else if line == "decide" then
         Ok TDecide
 

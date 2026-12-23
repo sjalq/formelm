@@ -43,7 +43,7 @@ run : List FilePath -> Flags -> Task Never ()
 run paths (Flags flags) =
     case paths of
         [] ->
-            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>] [--strict] [--proof-fuel=N] [--report=json|evidence] [--certificate=<path>]"
+            IO.writeLn IO.stderr "Usage: eco verify <file1.elm> <file2.felm> ... [--erase=<out.elm>] [--strict] [--proof-fuel=N] [--search-steps=N] [--report=json|evidence] [--certificate=<path>]"
                 |> Task.andThen (\_ -> Exit.exitFailure)
 
         _ ->

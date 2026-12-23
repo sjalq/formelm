@@ -50,6 +50,7 @@ import FormElm.Kernel as K
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.LevelSyntax as LevelSyntax
 import FormElm.Levels as Levels
+import FormElm.Search as Search
 import FormElm.Sort as Sorts
 import FormElm.Machine as Machine
 import FormElm.Characters as Characters
@@ -81,6 +82,7 @@ type alias ElabCtx =
     , motives : List Motive
     , jointBinders : Int
     , proofFuel : Int
+    , searchSteps : Int
     , decisionBudget : Int
     }
 
@@ -99,6 +101,7 @@ scoped names =
     , motives = []
     , jointBinders = 0
     , proofFuel = K.defaultFuel
+    , searchSteps = Search.defaultSteps
     , decisionBudget = K.defaultFuel
     }
 

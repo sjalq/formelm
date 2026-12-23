@@ -14,6 +14,7 @@ import FormElm.Integer as Integer exposing (Digits(..), Whole(..))
 import FormElm.Kernel as K
 import FormElm.Kernel.Term exposing (Term(..))
 import FormElm.Machine as Machine
+import FormElm.Search as Search exposing (Progress(..), Search)
 import FormElm.Sort as Sort
 import Set
 
@@ -542,8 +543,8 @@ type alias Path =
 it can remove an outstanding atom. Breadth-first traversal prefers short
 certificates. The number of attempts is independent of reduction fuel.
 -}
-findSum : Int -> List Premise -> Row -> Maybe Path
-findSum budget available target =
+findSum : List Premise -> Row -> Search Path
+findSum available target =
     let
         extend path premise =
             let
@@ -556,27 +557,33 @@ findSum budget available target =
             else
                 Nothing
 
-        search left seen pending next =
+        search ( seen, pending, next ) =
             case pending of
                 [] ->
-                    if List.isEmpty next then
-                        Nothing
-
-                    else
-                        search left seen (List.reverse next) []
+                    Stop Nothing
 
                 path :: rest ->
-                    if left <= 0 then
-                        Nothing
+                    let
+                        advance visited following =
+                            case rest of
+                                [] ->
+                                    if List.isEmpty following then
+                                        Stop Nothing
 
-                    else if List.isEmpty path.remaining.atoms && Integer.noGreater path.remaining.offset ZeroInt then
-                        Just path
+                                    else
+                                        Continue ( visited, List.reverse following, [] )
+
+                                _ ->
+                                    Continue ( visited, rest, following )
+                    in
+                    if List.isEmpty path.remaining.atoms && Integer.noGreater path.remaining.offset ZeroInt then
+                        Stop (Just path)
 
                     else if List.member path.remaining seen then
-                        search (left - 1) seen rest next
+                        advance seen next
 
                     else
-                        search (left - 1) (path.remaining :: seen) rest
+                        advance (path.remaining :: seen)
                             (List.foldl
                                 (\premise paths ->
                                     case extend path premise of
@@ -590,11 +597,11 @@ findSum budget available target =
                                 available
                             )
     in
-    search budget [] [ Path target [] ] []
+    Search.explore search ( [], [ Path target [] ], [] )
 
 
-deriveBound : Library -> Int -> List Premise -> Term -> Maybe Term
-deriveBound lib budget available target =
+deriveBound : Library -> List Premise -> Term -> Search Term
+deriveBound lib available target =
     let
         add premise ( total, prior ) =
             ( plus premise.expression total
@@ -611,13 +618,13 @@ deriveBound lib budget available target =
                         (law lib "compare" [ target, sum, law lib "differenceZero" [ target, sum, equality ] ])
                         proof
             in
-            proveZero lib (diff target sum) |> Maybe.map transport
+            proveZero lib (diff target sum) |> Maybe.map transport |> Search.fromMaybe
     in
-    findSum budget available (rowOf lib target) |> Maybe.andThen finish
+    findSum available (rowOf lib target) |> Search.andThen finish
 
 
-proveEquality : Library -> Int -> List Premise -> Term -> Term -> Maybe Term
-proveEquality lib budget available x y =
+proveEquality : Library -> List Premise -> Term -> Term -> Search Term
+proveEquality lib available x y =
     let
         expression =
             diff x y
@@ -627,23 +634,23 @@ proveEquality lib budget available x y =
     in
     case proveZero lib expression of
         Just proof ->
-            Just (finish proof)
+            Search.succeed (finish proof)
 
         Nothing ->
-            deriveBound lib budget available expression
-                |> Maybe.andThen
+            deriveBound lib available expression
+                |> Search.andThen
                     (\forward ->
-                        deriveBound lib budget available (neg expression)
-                            |> Maybe.map (\back -> finish (law lib "tight" [ expression, forward, back ]))
+                        deriveBound lib available (neg expression)
+                            |> Search.map (\back -> finish (law lib "tight" [ expression, forward, back ]))
                     )
 
 
-proveBool : Library -> Int -> List Premise -> Term -> Term -> Maybe Term
-proveBool lib budget available left right =
+proveBool : Library -> List Premise -> Term -> Term -> Search Term
+proveBool lib available left right =
     let
         prove test =
-            deriveBound lib budget available test.expression
-                |> Maybe.map (chain lib bool test.test (bound test.expression) true test.equivalence)
+            deriveBound lib available test.expression
+                |> Search.map (chain lib bool test.test (bound test.expression) true test.equivalence)
 
         equivalent a b =
             let
@@ -654,32 +661,32 @@ proveBool lib budget available left right =
                             (flip lib bool b.test (bound b.expression) b.equivalence)
                         )
             in
-            proveEquality lib budget available a.expression b.expression |> Maybe.map finish
+            proveEquality lib available a.expression b.expression |> Search.map finish
     in
     case ( comparison lib left, right ) of
         ( Just test, Global "True" ) ->
             prove test
 
         ( Just test, Global "False" ) ->
-            prove (oppositeTest lib test) |> Maybe.map (\p -> law lib "recoverFalse" [ left, p ])
+            prove (oppositeTest lib test) |> Search.map (\p -> law lib "recoverFalse" [ left, p ])
 
         ( Just test, _ ) ->
-            comparison lib right |> Maybe.andThen (equivalent test)
+            comparison lib right |> Search.fromMaybe |> Search.andThen (equivalent test)
 
         ( Nothing, Global "True" ) ->
             case left of
                 App (App (Global op) x) y ->
                     if op == Machine.value "equal" then
-                        proveEquality lib budget available x y |> Maybe.map (\p -> law lib "proveEqual" [ x, y, p ])
+                        proveEquality lib available x y |> Search.map (\p -> law lib "proveEqual" [ x, y, p ])
 
                     else
-                        Nothing
+                        Search.miss
 
                 _ ->
-                    Nothing
+                    Search.miss
 
         _ ->
-            Nothing
+            Search.miss
 
 
 standard : String
@@ -728,8 +735,8 @@ standardAssociate =
     standard ++ "associate"
 
 
-solve : Int -> K.VerifiedEnv -> ElabCtx -> Term -> Maybe Term
-solve budget env ctx goal =
+solve : K.VerifiedEnv -> ElabCtx -> Term -> Search Term
+solve env ctx goal =
     let
         attempt carrier left right lib =
             let
@@ -737,21 +744,21 @@ solve budget env ctx goal =
                     List.concatMap (premises lib) (Facts.locals ctx)
             in
             if carrier == int then
-                proveEquality lib budget available left right
+                proveEquality lib available left right
 
             else if left == true || left == Global "False" then
-                proveBool lib budget available right left |> Maybe.map (flip lib bool right left)
+                proveBool lib available right left |> Search.map (flip lib bool right left)
 
             else
-                proveBool lib budget available left right
+                proveBool lib available left right
     in
     case goal of
         App (App (App (Global eq) carrier) left) right ->
             if Sort.base eq == "Eq" && (carrier == int || carrier == bool) then
-                library env ctx |> Maybe.andThen (attempt carrier left right)
+                library env ctx |> Search.fromMaybe |> Search.andThen (attempt carrier left right)
 
             else
-                Nothing
+                Search.miss
 
         _ ->
-            Nothing
+            Search.miss

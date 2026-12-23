@@ -234,7 +234,7 @@
   (#any-of? @function.builtin
     "intro" "refl" "simp" "exact" "apply" "rewrite"
     "induction" "cases" "split" "left" "right" "destruct"
-    "contradiction" "omega" "decide" "generalize"
+    "contradiction" "omega" "auto" "decide" "generalize"
     "discriminate" "injection" "cong"))
 
 ((upper_case_identifier) @type.builtin
