@@ -25,6 +25,9 @@ eco verify compiler/proofs/UniverseProofs.felm \
 # Replay every derivation independently of the compiler
 node compiler/scripts/formelm-replay.js universe.json
 
+# Set the tactic reduction budget for this invocation
+eco verify compiler/proofs/UniverseProofs.felm --strict --proof-fuel=40000
+
 # Verify the Multiverse 80/20 security & MITI showcase (19 theorems, 0 axioms)
 cd examples/formelm/multiverse-verified
 eco verify src/VerifiedMultiverse.felm

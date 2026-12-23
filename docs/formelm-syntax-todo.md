@@ -314,6 +314,39 @@ A tuple such as `( Bool, True )` can mix levels. Its type is
 `( Type, Bool )`. No level annotations are needed on constructors,
 `==`, `refl`, `rewrite` or `cong`.
 
+## Name a step in a proof
+
+A local equation can name a proof you already have. Give it a signature
+when you want a new goal for `by`. Both forms use Elm's `let` and `in`.
+
+```elm
+theorem extendTwice : (n : Nat) -> Succ ((n + Zero) + Zero) == Succ n
+extendTwice n =
+    by
+        let
+            once =
+                addNatZeroRight n
+
+            twice : (n + Zero) + Zero == n
+            twice =
+                by
+                    rewrite once
+                    exact once
+        in
+        cong Succ
+        exact twice
+```
+
+Each fact can refer to earlier facts. They stay inside the theorem.
+The kernel checks even an unused fact. Put a hole like `?step` inside
+the local proof to see its goal and everything in scope on that line.
+
+Use `simp [outer]` to open just the definition `outer`. Other function
+names remain visible. Add an equality to the same list to rewrite with
+it. For example, `simp [outer, once]` can expose an addition and simplify
+it in the same step. Plain `simp` still reduces all transparent definitions.
+An unknown entry or a rewrite cycle is an error.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.

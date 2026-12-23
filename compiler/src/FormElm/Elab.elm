@@ -51,6 +51,8 @@ type alias ElabCtx =
     { locals : List ( String, Quantity, Term )
     , names : Names.Scope
     , definition : Maybe Match.Definition
+    , proofFuel : Int
+    , decisionBudget : Int
     }
 
 
@@ -61,7 +63,7 @@ emptyElabCtx =
 
 scoped : Names.Scope -> ElabCtx
 scoped names =
-    { names = names, locals = [], definition = Nothing }
+    { names = names, locals = [], definition = Nothing, proofFuel = K.defaultFuel, decisionBudget = K.defaultFuel }
 
 
 extendElabCtx : String -> Quantity -> Term -> ElabCtx -> ElabCtx

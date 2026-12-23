@@ -34,6 +34,7 @@ import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
+import Set exposing (Set)
 
 
 runTactics : K.VerifiedEnv -> Term -> List Tactic -> Result String Term
@@ -41,32 +42,82 @@ runTactics env goalTy tactics =
     runInCtx env Elab.emptyElabCtx goalTy tactics
 
 
+closesGoal : Tactic -> Bool
+closesGoal tactic =
+    case tactic of
+        TRefl ->
+            True
+
+        TExact _ ->
+            True
+
+        TInduction _ _ ->
+            True
+
+        TCases _ _ ->
+            True
+
+        TSplit _ ->
+            True
+
+        TDiscriminate _ ->
+            True
+
+        TContradiction ->
+            True
+
+        TOmega ->
+            True
+
+        TDecide ->
+            True
+
+        _ ->
+            False
+
+
 runInCtx : K.VerifiedEnv -> ElabCtx -> Term -> List Tactic -> Result String Term
 runInCtx env ctx goalTy tactics =
     case tactics of
         [] ->
-            Err ("Tactic script ended with unsolved goal:\n" ++ Elab.formatGoal ctx (normalizeTerm env ctx goalTy))
+            Err ("Tactic script ended with unsolved goal:\n" ++ Elab.formatGoal ctx goalTy)
 
         tac :: rest ->
             case tac of
                 TAt lineNum inner ->
-                    runInCtx env ctx goalTy (inner :: rest)
-                        |> Result.mapError
-                            (\err ->
-                                if String.contains "(line " err then
-                                    err
+                    let
+                        position =
+                            case rest of
+                                (TAt next _) :: _ ->
+                                    next
 
-                                else
-                                    err ++ " (line " ++ String.fromInt lineNum ++ ")"
-                            )
+                                _ ->
+                                    lineNum
+                    in
+                    if closesGoal inner && not (List.isEmpty rest) then
+                        Err ("The previous tactic closes this goal. This step is unreachable (line " ++ String.fromInt position ++ ").")
+
+                    else
+                        runInCtx env ctx goalTy (inner :: rest)
+                            |> Result.mapError
+                                (\err ->
+                                    if String.contains "(line " err then
+                                        err
+
+                                    else
+                                        err ++ " (line " ++ String.fromInt lineNum ++ ")"
+                                )
 
                 THoleTactic holeName ->
                     Err
                         ("Hole ?"
                             ++ holeName
                             ++ ":\n"
-                            ++ Elab.formatGoal ctx (normalizeTerm env ctx goalTy)
+                            ++ Elab.formatGoal ctx goalTy
                         )
+
+                TLet name signature proof ->
+                    runLocal env ctx goalTy name signature proof rest
 
                 TIntro names ->
                     runIntro env ctx goalTy names rest
@@ -75,7 +126,7 @@ runInCtx env ctx goalTy tactics =
                     runRefl env ctx goalTy
 
                 TSimp lemmas ->
-                    runSimp 16 env ctx goalTy lemmas rest
+                    runSimp env ctx goalTy lemmas rest
 
                 TExact sTerm ->
                     Elab.elabTermWithExpected env ctx (Just goalTy) sTerm
@@ -93,7 +144,11 @@ runInCtx env ctx goalTy tactics =
                                                         |> Result.map (\argProof -> App cTerm argProof)
 
                                                 _ ->
-                                                    Ok cTerm
+                                                    if List.isEmpty rest then
+                                                        Ok cTerm
+
+                                                    else
+                                                        Err "This proof takes no arguments. The next tactic is unreachable."
                                         )
                             )
 
@@ -125,31 +180,22 @@ runInCtx env ctx goalTy tactics =
                     runOmega env ctx goalTy
 
                 TDecide ->
-                    runDecide 256 env ctx goalTy
+                    runDecide ctx.decisionBudget env ctx goalTy
 
                 TGeneralize sExpr newVar ->
                     Elab.elabTerm env ctx sExpr
                         |> Result.andThen
                             (\cExpr ->
-                                Elab.inferCoreInElabCtx env ctx cExpr
-                                    |> Result.andThen
-                                        (\exprTy ->
-                                            let
-                                                normGoal =
-                                                    normalizeTerm env ctx goalTy
-
-                                                normExpr =
-                                                    normalizeTerm env ctx cExpr
-
-                                                abstractedGoal =
-                                                    abstractTerm (Elab.shiftCore 0 1 normExpr) 0 (Elab.shiftCore 0 1 normGoal)
-
-                                                genPi =
-                                                    Pi QMany newVar exprTy abstractedGoal
-                                            in
-                                            runInCtx env ctx genPi rest
-                                                |> Result.map (\genProof -> App genProof cExpr)
-                                        )
+                                Result.map3
+                                    (\exprTy normExpr normGoal ->
+                                        Pi QMany newVar exprTy
+                                            (abstractTerm (Elab.shiftCore 0 1 normExpr) 0 (Elab.shiftCore 0 1 normGoal))
+                                    )
+                                    (Elab.inferCoreInElabCtx env ctx cExpr)
+                                    (normalizeTerm env ctx cExpr)
+                                    (normalizeTerm env ctx goalTy)
+                                    |> Result.andThen (\genPi -> runInCtx env ctx genPi rest)
+                                    |> Result.map (\genProof -> App genProof cExpr)
                             )
 
                 TDiscriminate hypName ->
@@ -186,7 +232,7 @@ runInCtx env ctx goalTy tactics =
                                     Ok result
 
                                 Err _ ->
-                                    prepare False (normalizeTerm env ctx goalTy)
+                                    normalizeTerm env ctx goalTy |> Result.andThen (prepare False)
                     in
                     prepared
                         |> Result.andThen
@@ -204,6 +250,57 @@ runInCtx env ctx goalTy tactics =
                             )
 
 
+runLocal : K.VerifiedEnv -> ElabCtx -> Term -> String -> Maybe S.STerm -> S.ProofBody -> List Tactic -> Result String Term
+runLocal env ctx goal name signature body rest =
+    let
+        inferValue term =
+            Elab.elabTerm env ctx term
+                |> Result.andThen
+                    (\value ->
+                        Elab.inferCoreInElabCtx env ctx value
+                            |> Result.map (\ty -> ( ty, value ))
+                    )
+
+        prove ty =
+            case body of
+                S.TermProof term ->
+                    Elab.elabTermWithExpected env ctx (Just ty) term
+
+                S.TacticProof script ->
+                    runInCtx env ctx ty script
+
+        fact =
+            case ( signature, body ) of
+                ( Just syntax, _ ) ->
+                    Elab.elabType env ctx syntax
+                        |> Result.andThen (\ty -> prove ty |> Result.map (Tuple.pair ty))
+
+                ( Nothing, S.TermProof term ) ->
+                    inferValue term
+
+                ( Nothing, S.TacticProof _ ) ->
+                    Err "Give the local proof a signature so 'by' has a goal."
+
+        checked ( ty, value ) =
+            K.checkFactInCtx env ctx.locals name ty value
+                |> Result.mapError K.errorToString
+                |> Result.map (\() -> ( ty, value ))
+    in
+    case findInCtx name ctx of
+        Just _ ->
+            Err ("There is already a local name '" ++ name ++ "'. Choose another name for this proof.")
+
+        Nothing ->
+            fact
+                |> Result.andThen checked
+                |> Result.mapError (\why -> "Local proof '" ++ name ++ "': " ++ why)
+                |> Result.andThen
+                    (\( ty, value ) ->
+                        runInCtx env (Elab.extendElabCtx name QMany ty ctx) (Elab.shiftCore 0 1 goal) rest
+                            |> Result.map (Let name ty value)
+                    )
+
+
 runIntro : K.VerifiedEnv -> ElabCtx -> Term -> List String -> List Tactic -> Result String Term
 runIntro env ctx goalTy names rest =
     case names of
@@ -212,21 +309,21 @@ runIntro env ctx goalTy names rest =
 
         n :: moreNames ->
             let
-                normGoal =
-                    case goalTy of
-                        Pi _ _ _ _ ->
-                            goalTy
+                introduce goal =
+                    case goal of
+                        Pi q _ dom cod ->
+                            runIntro env (Elab.extendElabCtx n q dom ctx) cod moreNames rest
+                                |> Result.map (\body -> Lam q n dom body)
 
                         _ ->
-                            normalizeTerm env ctx goalTy
+                            Err ("intro '" ++ n ++ "': goal is not a Pi/function type")
             in
-            case normGoal of
-                Pi q _ dom cod ->
-                    runIntro env (Elab.extendElabCtx n q dom ctx) cod moreNames rest
-                        |> Result.map (\body -> Lam q n dom body)
+            case goalTy of
+                Pi _ _ _ _ ->
+                    introduce goalTy
 
                 _ ->
-                    Err ("intro '" ++ n ++ "': goal is not a Pi/function type")
+                    expose env ctx goalTy |> Result.andThen introduce
 
 
 runRefl : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
@@ -238,8 +335,7 @@ runRefl env ctx goalTy =
             proveReflexive env ctx goalTy
 
         Nothing ->
-            K.normalizeInCtx K.defaultFuel env ctx.locals goalTy
-                |> Result.mapError K.errorToString
+            expose env ctx goalTy
                 |> Result.andThen (proveReflexive env ctx)
 
 
@@ -258,22 +354,22 @@ proveReflexive env ctx normGoal =
                         Ok ()
 
                     else
-                        K.convertInCtx env ctx.locals lhs rhs
+                        K.compareInCtx ctx.proofFuel env ctx.locals lhs rhs
             in
             case conversion of
                 Ok () ->
                     Ok (App (App (Global witness) eqTy) lhs)
 
                 Err K.OutOfFuel ->
-                    Err (K.errorToString K.OutOfFuel)
+                    Err (reductionError ctx K.OutOfFuel)
 
                 Err _ ->
                     let
                         lhsStr =
-                            Elab.formatCoreTerm ctx (normalizeTerm env ctx lhs)
+                            Elab.formatCoreTerm ctx lhs
 
                         rhsStr =
-                            Elab.formatCoreTerm ctx (normalizeTerm env ctx rhs)
+                            Elab.formatCoreTerm ctx rhs
                     in
                     Err
                         ("refl could not prove these two sides are equal:\n\n"
@@ -291,11 +387,14 @@ proveReflexive env ctx normGoal =
                 Err "refl: goal is not an Eq proposition"
 
 
-{-| `simp [lem1, lem2, ...]`:
-Normalizes the goal, iteratively applies rewrite lemmas (including instantiating
-quantified `Eq` lemmas against subterms of the goal) with cycle prevention,
-and closes with `refl` when no further tactics follow.
+{-| A list entry is either a checked rewrite lemma or a definition
+to unfold. With no named definitions, retain the full reduction of simp.
+Elaborate each entry once. Never skip an invalid name or proof hole.
 -}
+type alias SimpRules =
+    { open : Set String, equalities : List ( Term, Term ) }
+
+
 type alias SimpStep =
     { targetTerm : Term
     , replacementTerm : Term
@@ -305,206 +404,208 @@ type alias SimpStep =
     }
 
 
-runSimp : Int -> K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
-runSimp fuel env ctx goalTy lemmas rest =
-    if fuel <= 0 || List.isEmpty lemmas then
-        let
-            normGoal =
-                normalizeTerm env ctx goalTy
-        in
-        case rest of
-            [] ->
-                runRefl env ctx normGoal
+runSimp : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
+runSimp env ctx goalTy entries rest =
+    let
+        add term ty rules =
+            case extractEq (Tuple.second (peelCorePis ty)) of
+                Just _ ->
+                    Ok { rules | equalities = ( term, ty ) :: rules.equalities }
 
-            _ ->
-                runInCtx env ctx normGoal rest
-
-    else
-        let
-            stepAttempt =
-                case tryOneSimpStep env ctx goalTy lemmas of
-                    Just step ->
-                        Just ( goalTy, step )
-
-                    Nothing ->
-                        let
-                            normGoal =
-                                normalizeTerm env ctx goalTy
-                        in
-                        tryOneSimpStep env ctx normGoal lemmas
-                            |> Maybe.map (\step -> ( normGoal, step ))
-        in
-        case stepAttempt of
-            Just ( baseGoal, step ) ->
-                if step.newGoal == baseGoal then
+                Nothing ->
                     let
-                        normGoal =
-                            normalizeTerm env ctx goalTy
+                        invalid =
+                            Err ("I expected a definition or an equality for simp. Check " ++ Elab.formatCoreTerm ctx term ++ ".")
                     in
-                    case rest of
-                        [] ->
-                            runRefl env ctx normGoal
+                    case term of
+                        Global name ->
+                            case K.lookupDef name env of
+                                Just def ->
+                                    if def.transparent then
+                                        Ok { rules | open = Set.insert name rules.open }
+
+                                    else
+                                        invalid
+
+                                Nothing ->
+                                    invalid
 
                         _ ->
-                            runInCtx env ctx normGoal rest
+                            invalid
 
-                else
-                    let
-                        motiveBodyClean =
-                            abstractTerm (Elab.shiftCore 0 2 step.targetTerm) 1 (Elab.shiftCore 0 2 baseGoal)
+        prepare expr result =
+            Elab.elabTerm env ctx expr
+                |> Result.andThen
+                    (\term ->
+                        Result.map2 (add term) (Elab.inferCoreInElabCtx env ctx term) result
+                            |> Result.andThen identity
+                    )
 
-                        motive =
-                            Lam QZero "_y" step.eqA
-                                (Lam QZero "_h"
-                                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ step.eqA ])) (Elab.shiftCore 0 1 step.eqA)) (Elab.shiftCore 0 1 step.replacementTerm)) (Var 0))
-                                    motiveBodyClean
-                                )
-                    in
-                    runSimp (fuel - 1) env ctx step.newGoal lemmas rest
-                        |> Result.map
-                            (\subProof ->
-                                Rec
-                                    { indName = Elab.instanceName env ctx "Eq" [ step.eqA ]
-                                    , motiveLevel = LProp
-                                    , params = [ step.eqA, step.replacementTerm ]
-                                    , motive = motive
-                                    , minors = [ subProof ]
-                                    , indices = [ step.targetTerm ]
-                                    , major = step.usedProof
-                                    }
-                            )
+        simplify rules =
+            let
+                reduce goal =
+                    if Set.isEmpty rules.open then
+                        normalizeTerm env ctx goal
 
-            Nothing ->
-                let
-                    normGoal =
-                        normalizeTerm env ctx goalTy
-                in
-                case rest of
-                    [] ->
-                        runRefl env ctx normGoal
+                    else
+                        K.simplifyInCtx ctx.proofFuel rules.open env ctx.locals goal
+                            |> Result.mapError (reductionError ctx)
 
-                    _ ->
-                        runInCtx env ctx normGoal rest
+                first goal remaining =
+                    case remaining of
+                        [] ->
+                            Nothing
 
+                        ( proof, ty ) :: others ->
+                            case instantiateEqLemmaForGoal env ctx goal proof ty of
+                                Just step ->
+                                    Just step
 
-tryOneSimpStep : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> Maybe SimpStep
-tryOneSimpStep env ctx normGoal lemmas =
-    case lemmas of
-        [] ->
-            Nothing
+                                Nothing ->
+                                    first goal others
 
-        sLem :: more ->
-            case Elab.elabTerm env ctx sLem |> Result.andThen (\cLem -> Elab.inferCoreInElabCtx env ctx cLem |> Result.map (\t -> ( cLem, t ))) of
-                Ok ( cLem, lemTy ) ->
-                    case instantiateEqLemmaForGoal env ctx normGoal cLem lemTy of
+                loop fuel seen goal =
+                    case first goal rules.equalities of
                         Just step ->
-                            Just step
+                            apply fuel seen goal step
 
                         Nothing ->
-                            tryOneSimpStep env ctx normGoal more
+                            reduce goal
+                                |> Result.andThen
+                                    (\normal ->
+                                        case first normal rules.equalities of
+                                            Just step ->
+                                                apply fuel seen normal step
 
-                Err _ ->
-                    tryOneSimpStep env ctx normGoal more
+                                            Nothing ->
+                                                if List.isEmpty rest then
+                                                    runRefl env ctx normal
+
+                                                else
+                                                    runInCtx env ctx normal rest
+                                    )
+
+                apply fuel seen goal step =
+                    let
+                        cost =
+                            1 + List.length (collectSubterms step.newGoal)
+                    in
+                    if cost > fuel then
+                        Err (reductionError ctx K.OutOfFuel)
+
+                    else if List.member step.newGoal seen then
+                        Err "The simp lemmas rewrite in a cycle. Pick one direction, or use rewrite for a single step."
+
+                    else
+                        loop (fuel - cost) (goal :: seen) step.newGoal
+                            |> Result.map (transport env ctx goal step)
+            in
+            loop ctx.proofFuel [] goalTy
+    in
+    List.foldr prepare (Ok (SimpRules Set.empty [])) entries
+        |> Result.andThen simplify
+
+
+transport : K.VerifiedEnv -> ElabCtx -> Term -> SimpStep -> Term -> Term
+transport env ctx goal step proof =
+    let
+        eq =
+            Elab.instanceName env ctx "Eq" [ step.eqA ]
+
+        target =
+            abstractTerm (Elab.shiftCore 0 2 step.targetTerm) 1 (Elab.shiftCore 0 2 goal)
+
+        fact =
+            App (App (App (Global eq) (Elab.shiftCore 0 1 step.eqA)) (Elab.shiftCore 0 1 step.replacementTerm)) (Var 0)
+    in
+    Rec
+        { indName = eq
+        , motiveLevel = LProp
+        , params = [ step.eqA, step.replacementTerm ]
+        , motive = Lam QZero "_y" step.eqA (Lam QZero "_h" fact target)
+        , minors = [ proof ]
+        , indices = [ step.targetTerm ]
+        , major = step.usedProof
+        }
+
+
+replaceIn : Term -> Term -> Term -> Maybe Term
+replaceIn goal from to =
+    let
+        template =
+            abstractTerm (Elab.shiftCore 0 1 from) 0 (Elab.shiftCore 0 1 goal)
+    in
+    if K.occursVar 0 template then
+        Just (Elab.substCore0 to template)
+
+    else
+        Nothing
 
 
 instantiateEqLemmaForGoal : K.VerifiedEnv -> ElabCtx -> Term -> Term -> Term -> Maybe SimpStep
-instantiateEqLemmaForGoal env ctx normGoal cLem lemTy =
+instantiateEqLemmaForGoal env ctx goal proof ty =
     let
         ( binders, body ) =
-            peelCorePis lemTy
+            peelCorePis ty
 
-        numBinders =
+        count =
             List.length binders
+
+        instantiate carrier left right args =
+            let
+                lhs =
+                    K.substitute 0 args left
+
+                rhs =
+                    K.substitute 0 args right
+
+                eqA =
+                    K.substitute 0 args carrier
+
+                applied =
+                    List.foldl (\a f -> App f a) proof args
+            in
+            if lhs == rhs then
+                Nothing
+
+            else
+                replaceIn goal lhs rhs
+                    |> Maybe.map (SimpStep lhs rhs eqA (buildSymProof env ctx eqA lhs rhs applied))
+
+        find carrier left right remaining =
+            case remaining of
+                [] ->
+                    Nothing
+
+                sub :: rest ->
+                    let
+                        arguments subst =
+                            List.range 0 (count - 1)
+                                |> List.map (\i -> lookupAssoc i subst)
+                                |> sequenceMaybes
+
+                        step =
+                            matchPatternVars count left sub []
+                                |> Maybe.andThen arguments
+                                |> Maybe.andThen (instantiate carrier left right)
+                    in
+                    case step of
+                        Just _ ->
+                            step
+
+                        Nothing ->
+                            find carrier left right rest
     in
     case extractEq body of
         Nothing ->
             Nothing
 
-        Just ( eqA, lhsTemplate, rhsTemplate ) ->
-            if numBinders == 0 then
-                let
-                    normLhs =
-                        normalizeTerm env ctx lhsTemplate
-
-                    normRhs =
-                        normalizeTerm env ctx rhsTemplate
-
-                    motiveBodyAt0 =
-                        abstractTerm (Elab.shiftCore 0 1 normLhs) 0 (Elab.shiftCore 0 1 normGoal)
-
-                    newGoal =
-                        normalizeTerm env ctx (Elab.substCore0 normRhs motiveBodyAt0)
-                in
-                if newGoal /= normGoal then
-                    Just
-                        { targetTerm = normLhs
-                        , replacementTerm = normRhs
-                        , eqA = eqA
-                        , usedProof = buildSymProof env ctx eqA normLhs normRhs cLem
-                        , newGoal = newGoal
-                        }
-
-                else
-                    Nothing
+        Just ( carrier, left, right ) ->
+            if count == 0 then
+                instantiate carrier left right []
 
             else
-                let
-                    subterms =
-                        collectSubterms normGoal
-
-                    trySubterms subs =
-                        case subs of
-                            [] ->
-                                Nothing
-
-                            sub :: restSubs ->
-                                case matchPatternVars numBinders lhsTemplate sub [] of
-                                    Just subst ->
-                                        let
-                                            args =
-                                                List.range 0 (numBinders - 1)
-                                                    |> List.map (\k -> lookupAssoc k subst)
-                                        in
-                                        case sequenceMaybes args of
-                                            Just instArgs ->
-                                                let
-                                                    appliedProof =
-                                                        List.foldl (\a f -> App f a) cLem instArgs
-
-                                                    instLhs =
-                                                        K.substitute 0 instArgs lhsTemplate
-
-                                                    instRhs =
-                                                        K.substitute 0 instArgs rhsTemplate
-
-                                                    instEqA =
-                                                        K.substitute 0 instArgs eqA
-
-                                                    motiveBodyAt0 =
-                                                        abstractTerm (Elab.shiftCore 0 1 instLhs) 0 (Elab.shiftCore 0 1 normGoal)
-
-                                                    newGoal =
-                                                        Elab.substCore0 instRhs motiveBodyAt0
-                                                in
-                                                if newGoal /= normGoal then
-                                                    Just
-                                                        { targetTerm = instLhs
-                                                        , replacementTerm = instRhs
-                                                        , eqA = instEqA
-                                                        , usedProof = buildSymProof env ctx instEqA instLhs instRhs appliedProof
-                                                        , newGoal = newGoal
-                                                        }
-
-                                                else
-                                                    trySubterms restSubs
-
-                                            Nothing ->
-                                                trySubterms restSubs
-
-                                    Nothing ->
-                                        trySubterms restSubs
-                in
-                trySubterms subterms
+                find carrier left right (collectSubterms goal)
 
 
 peelCorePis : Term -> ( List ( Quantity, String, Term ), Term )
@@ -551,7 +652,7 @@ matchPatternVars numBinders pat target acc =
                     Nothing ->
                         Just (( k, target ) :: acc)
 
-            else if pat == target then
+            else if Var (i - numBinders) == target then
                 Just acc
 
             else
@@ -602,10 +703,11 @@ lookupAssoc k xs =
 
 runSplit : K.VerifiedEnv -> ElabCtx -> Term -> List CaseArm -> Result String Term
 runSplit env ctx goalTy arms =
-    let
-        normGoal =
-            normalizeTerm env ctx goalTy
-    in
+    expose env ctx goalTy |> Result.andThen (splitGoal env ctx arms)
+
+
+splitGoal : K.VerifiedEnv -> ElabCtx -> List CaseArm -> Term -> Result String Term
+splitGoal env ctx arms normGoal =
     case normGoal of
         App (App (Global "And") p) q ->
             let
@@ -632,10 +734,11 @@ runSplit env ctx goalTy arms =
 
 runOrBranch : K.VerifiedEnv -> ElabCtx -> Term -> Bool -> List Tactic -> Result String Term
 runOrBranch env ctx goalTy isLeft rest =
-    let
-        normGoal =
-            normalizeTerm env ctx goalTy
-    in
+    expose env ctx goalTy |> Result.andThen (orGoal env ctx isLeft rest)
+
+
+orGoal : K.VerifiedEnv -> ElabCtx -> Bool -> List Tactic -> Term -> Result String Term
+orGoal env ctx isLeft rest normGoal =
     case normGoal of
         App (App (Global "Or") p) q ->
             if isLeft then
@@ -669,76 +772,79 @@ runDestruct env ctx goalTy hypName binders rest =
             Err ("destruct: hypothesis '" ++ hypName ++ "' not found")
 
         Just ( hypIdx, hypTy ) ->
-            let
-                normHypTy =
-                    normalizeTerm env ctx hypTy
+            expose env ctx hypTy
+                |> Result.andThen (destructUsing env ctx goalTy hypName binders rest hypIdx)
 
-                ( head, paramTerms ) =
-                    unrollCoreApp normHypTy
-            in
-            case head of
-                Global indName ->
-                    case K.lookupInd indName env of
-                        Just indDecl ->
-                            case indDecl.ctors of
-                                [ ctor ] ->
-                                    let
-                                        numFields =
-                                            List.length ctor.args
 
-                                        fieldNames =
-                                            List.indexedMap
-                                                (\i _ -> listGet i binders |> Maybe.withDefault ("_d" ++ String.fromInt i))
-                                                ctor.args
+destructUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Int -> Term -> Result String Term
+destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
+    let
+        ( head, paramTerms ) =
+            unrollCoreApp normHypTy
+    in
+    case head of
+        Global indName ->
+            case K.lookupInd indName env of
+                Just indDecl ->
+                    case indDecl.ctors of
+                        [ ctor ] ->
+                            let
+                                numFields =
+                                    List.length ctor.args
 
-                                        fieldTys =
-                                            List.indexedMap
-                                                (\fIdx ( q, _, rawArgTy ) ->
-                                                    ( q, K.substitute fIdx paramTerms rawArgTy )
-                                                )
-                                                ctor.args
+                                fieldNames =
+                                    List.indexedMap
+                                        (\i _ -> listGet i binders |> Maybe.withDefault ("_d" ++ String.fromInt i))
+                                        ctor.args
 
-                                        nextCtx =
-                                            List.foldl
-                                                (\( fName, ( q, fTy ) ) c -> Elab.extendElabCtx fName q fTy c)
-                                                ctx
-                                                (List.map2 Tuple.pair fieldNames fieldTys)
+                                fieldTys =
+                                    List.indexedMap
+                                        (\fIdx ( q, _, rawArgTy ) ->
+                                            ( q, K.substitute fIdx paramTerms rawArgTy )
+                                        )
+                                        ctor.args
 
-                                        shiftedGoal =
-                                            Elab.shiftCore 0 numFields goalTy
-                                    in
-                                    runInCtx env nextCtx shiftedGoal rest
-                                        |> Result.map
-                                            (\body ->
-                                                let
-                                                    minor =
-                                                        List.foldr
-                                                            (\( n, ( q, t ) ) acc -> Lam q n t acc)
-                                                            body
-                                                            (List.map2 Tuple.pair fieldNames fieldTys)
+                                nextCtx =
+                                    List.foldl
+                                        (\( fName, ( q, fTy ) ) c -> Elab.extendElabCtx fName q fTy c)
+                                        ctx
+                                        (List.map2 Tuple.pair fieldNames fieldTys)
 
-                                                    motive =
-                                                        Lam QMany ("_" ++ hypName) normHypTy (Elab.shiftCore 0 1 goalTy)
-                                                in
-                                                Rec
-                                                    { indName = indName
-                                                    , motiveLevel = LProp
-                                                    , params = paramTerms
-                                                    , motive = motive
-                                                    , minors = [ minor ]
-                                                    , indices = []
-                                                    , major = Var hypIdx
-                                                    }
-                                            )
+                                shiftedGoal =
+                                    Elab.shiftCore 0 numFields goalTy
+                            in
+                            runInCtx env nextCtx shiftedGoal rest
+                                |> Result.map
+                                    (\body ->
+                                        let
+                                            minor =
+                                                List.foldr
+                                                    (\( n, ( q, t ) ) acc -> Lam q n t acc)
+                                                    body
+                                                    (List.map2 Tuple.pair fieldNames fieldTys)
 
-                                _ ->
-                                    Err ("destruct: '" ++ indName ++ "' has multiple constructors; use 'cases " ++ hypName ++ "' instead")
+                                            motive =
+                                                Lam QMany ("_" ++ hypName) normHypTy (Elab.shiftCore 0 1 goalTy)
+                                        in
+                                        Rec
+                                            { indName = indName
+                                            , motiveLevel = LProp
+                                            , params = paramTerms
+                                            , motive = motive
+                                            , minors = [ minor ]
+                                            , indices = []
+                                            , major = Var hypIdx
+                                            }
+                                    )
 
-                        Nothing ->
-                            Err ("destruct: '" ++ indName ++ "' is not a known inductive type")
+                        _ ->
+                            Err ("destruct: '" ++ indName ++ "' has multiple constructors; use 'cases " ++ hypName ++ "' instead")
 
-                _ ->
-                    Err ("destruct: '" ++ hypName ++ "' does not have an inductive type")
+                Nothing ->
+                    Err ("destruct: '" ++ indName ++ "' is not a known inductive type")
+
+        _ ->
+            Err ("destruct: '" ++ hypName ++ "' does not have an inductive type")
 
 
 {-| `contradiction`: closes any goal from:
@@ -749,10 +855,12 @@ runDestruct env ctx goalTy hypName binders rest =
 -}
 runContradiction : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runContradiction env ctx goalTy =
-    let
-        indexedCtx =
-            List.indexedMap (\i ( n, _, ty ) -> ( i, n, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx.locals
+    normalizedLocals env ctx |> Result.andThen (contradictionWith env ctx goalTy)
 
+
+contradictionWith : K.VerifiedEnv -> ElabCtx -> Term -> List ( Int, String, Term ) -> Result String Term
+contradictionWith env ctx goalTy indexedCtx =
+    let
         mkExFalso emptyProof =
             Rec
                 { indName = "Empty"
@@ -862,40 +970,54 @@ term is pure `Kernel.Term` checked by `K.checkTheorem` (0 axioms).
 -}
 runOmega : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runOmega env ctx goalTy =
-    case runContradiction env ctx goalTy of
-        Ok contraProof ->
-            Ok contraProof
+    let
+        attempt locals =
+            case contradictionWith env ctx goalTy locals of
+                Ok proof ->
+                    Ok proof
 
-        Err _ ->
-            let
-                normGoal =
+                Err _ ->
                     normalizeTerm env ctx goalTy
-            in
-            case normGoal of
-                App (App (Global "LeNat") a) b ->
-                    solveLeNat 6 env ctx a b
+                        |> Result.andThen (omegaGoal env ctx (List.filterMap inequality locals))
 
-                App (App (Global "LtNat") a) b ->
-                    solveLeNat 6 env ctx (App (Global "Succ") a) b
-
-                Pi _ _ (App (App (Global "LeNat") (App (Global "Succ") n)) (Global "Zero")) (Global "Empty") ->
-                    Ok (App (Global "notSuccLeZero") n)
+        inequality ( i, _, ty ) =
+            case ty of
+                App (App (Global "LeNat") x) y ->
+                    Just ( i, x, y )
 
                 _ ->
-                    case extractEq normGoal of
-                        Just ( eqTy, lhs, rhs ) ->
-                            if lhs == rhs then
-                                Ok (App (App (Global (Elab.instanceName env ctx "Refl" [ eqTy ])) eqTy) lhs)
-
-                            else
-                                Err "omega: could not prove Nat equality"
-
-                        Nothing ->
-                            Err "omega: goal is not a supported Nat inequality or equality"
+                    Nothing
+    in
+    normalizedLocals env ctx |> Result.andThen attempt
 
 
-solveLeNat : Int -> K.VerifiedEnv -> ElabCtx -> Term -> Term -> Result String Term
-solveLeNat depth env ctx a b =
+omegaGoal : K.VerifiedEnv -> ElabCtx -> List ( Int, Term, Term ) -> Term -> Result String Term
+omegaGoal env ctx leHyps normGoal =
+    case normGoal of
+        App (App (Global "LeNat") a) b ->
+            solveLeNat 6 leHyps a b
+
+        App (App (Global "LtNat") a) b ->
+            solveLeNat 6 leHyps (App (Global "Succ") a) b
+
+        Pi _ _ (App (App (Global "LeNat") (App (Global "Succ") n)) (Global "Zero")) (Global "Empty") ->
+            Ok (App (Global "notSuccLeZero") n)
+
+        _ ->
+            case extractEq normGoal of
+                Just ( eqTy, lhs, rhs ) ->
+                    if lhs == rhs then
+                        Ok (App (App (Global (Elab.instanceName env ctx "Refl" [ eqTy ])) eqTy) lhs)
+
+                    else
+                        Err "omega: could not prove Nat equality"
+
+                Nothing ->
+                    Err "omega: goal is not a supported Nat inequality or equality"
+
+
+solveLeNat : Int -> List ( Int, Term, Term ) -> Term -> Term -> Result String Term
+solveLeNat depth leHyps a b =
     if depth <= 0 then
         Err "omega: search depth exceeded"
 
@@ -907,18 +1029,6 @@ solveLeNat depth env ctx a b =
 
     else
         let
-            leHyps =
-                List.indexedMap (\i ( _, _, ty ) -> ( i, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx.locals
-                    |> List.filterMap
-                        (\( i, ty ) ->
-                            case ty of
-                                App (App (Global "LeNat") x) y ->
-                                    Just ( i, x, y )
-
-                                _ ->
-                                    Nothing
-                        )
-
             directHyp =
                 leHyps
                     |> List.filterMap
@@ -941,7 +1051,7 @@ solveLeNat depth env ctx a b =
                     trySuccRight =
                         case b of
                             App (Global "Succ") bPrime ->
-                                solveLeNat (depth - 1) env ctx a bPrime
+                                solveLeNat (depth - 1) leHyps a bPrime
                                     |> Result.map (\sub -> App (App (App (Global "LeSucc") a) bPrime) sub)
 
                             _ ->
@@ -957,7 +1067,7 @@ solveLeNat depth env ctx a b =
                             tryBothSucc =
                                 case ( a, b ) of
                                     ( App (Global "Succ") aPrime, App (Global "Succ") bPrime ) ->
-                                        solveLeNat (depth - 1) env ctx aPrime bPrime
+                                        solveLeNat (depth - 1) leHyps aPrime bPrime
                                             |> Result.map (\sub -> buildLeSuccSucc aPrime bPrime sub)
 
                                     _ ->
@@ -977,7 +1087,7 @@ solveLeNat depth env ctx a b =
 
                                             ( hIdx, x, mid ) :: rest ->
                                                 if x == a && mid /= a then
-                                                    case solveLeNat (depth - 1) env ctx mid b of
+                                                    case solveLeNat (depth - 1) leHyps mid b of
                                                         Ok sub ->
                                                             Ok (buildLeTrans a mid b (Var hIdx) sub)
 
@@ -1069,69 +1179,56 @@ buildLeTrans a b c hab hbc =
 
 
 runRewrite : K.VerifiedEnv -> ElabCtx -> Term -> Bool -> S.STerm -> List Tactic -> Result String Term
-runRewrite env ctx goalTy reversed sTerm rest =
-    Elab.elabTerm env ctx sTerm
-        |> Result.andThen
-            (\rawEqProof ->
-                Elab.inferCoreInElabCtx env ctx rawEqProof
-                    |> Result.andThen
-                        (\rawEqTy ->
-                            let
-                                normEqTy =
-                                    normalizeTerm env ctx rawEqTy
-                            in
-                            case extractEq normEqTy of
-                                Nothing ->
-                                    Err "rewrite: term does not have an Eq type"
+runRewrite env ctx goal reversed syntax rest =
+    let
+        rewrite proof base ( carrier, lhs, rhs ) =
+            let
+                ( target, replacement, witness ) =
+                    if reversed then
+                        ( rhs, lhs, proof )
 
-                                Just ( eqA, eqLhs, eqRhs ) ->
-                                    let
-                                        ( targetTerm, replacementTerm, usedProof ) =
-                                            if reversed then
-                                                ( eqRhs, eqLhs, rawEqProof )
+                    else
+                        ( lhs, rhs, buildSymProof env ctx carrier lhs rhs proof )
 
-                                            else
-                                                ( eqLhs, eqRhs, buildSymProof env ctx eqA eqLhs eqRhs rawEqProof )
-
-                                        normGoal =
-                                            normalizeTerm env ctx goalTy
-
-                                        normTarget =
-                                            normalizeTerm env ctx targetTerm
-
-                                        normRepl =
-                                            normalizeTerm env ctx replacementTerm
-
-                                        motiveBodyAt0 =
-                                            abstractTerm (Elab.shiftCore 0 1 normTarget) 0 (Elab.shiftCore 0 1 normGoal)
-
-                                        motiveBodyClean =
-                                            abstractTerm (Elab.shiftCore 0 2 normTarget) 1 (Elab.shiftCore 0 2 normGoal)
-
-                                        newGoal =
-                                            Elab.substCore0 normRepl motiveBodyAt0
-
-                                        motive =
-                                            Lam QZero "_y" eqA
-                                                (Lam QZero "_h"
-                                                    (App (App (App (Global (Elab.instanceName env ctx "Eq" [ eqA ])) (Elab.shiftCore 0 1 eqA)) (Elab.shiftCore 0 1 replacementTerm)) (Var 0))
-                                                    motiveBodyClean
-                                                )
-                                    in
-                                    runInCtx env ctx newGoal rest
-                                        |> Result.map
-                                            (\subProof ->
-                                                Rec
-                                                    { indName = Elab.instanceName env ctx "Eq" [ eqA ]
-                                                    , motiveLevel = LProp
-                                                    , params = [ eqA, replacementTerm ]
-                                                    , motive = motive
-                                                    , minors = [ subProof ]
-                                                    , indices = [ targetTerm ]
-                                                    , major = usedProof
-                                                    }
-                                            )
+                step =
+                    SimpStep target replacement carrier witness
+            in
+            case replaceIn base target replacement of
+                Just next ->
+                    Just
+                        (runInCtx env ctx next rest
+                            |> Result.map (transport env ctx base (step next))
                         )
+
+                Nothing ->
+                    Nothing
+
+        normalized proof ty =
+            Result.map2 Tuple.pair (normalizeTerm env ctx goal) (normalizeTerm env ctx ty)
+                |> Result.andThen
+                    (\( base, normalTy ) ->
+                        case extractEq normalTy of
+                            Just eq ->
+                                rewrite proof base eq
+                                    |> Maybe.withDefault (Err "rewrite: the selected side of the equality does not occur in the goal")
+
+                            Nothing ->
+                                Err "rewrite: term does not have an Eq type"
+                    )
+
+        use proof ty =
+            case extractEq ty |> Maybe.andThen (rewrite proof goal) of
+                Just result ->
+                    result
+
+                Nothing ->
+                    normalized proof ty
+    in
+    Elab.elabTerm env ctx syntax
+        |> Result.andThen
+            (\proof ->
+                Elab.inferCoreInElabCtx env ctx proof
+                    |> Result.andThen (use proof)
             )
 
 
@@ -1153,115 +1250,118 @@ runCases env ctx goalTy varName withIH arms =
             Err ("induction/cases: variable '" ++ varName ++ "' not found in context")
 
         Just ( varIdx, rawVarTy ) ->
-            let
-                varTy =
-                    normalizeTerm env ctx rawVarTy
+            normalizeTerm env ctx rawVarTy
+                |> Result.andThen (casesUsing env ctx goalTy varName withIH arms varIdx)
 
-                ( head, allTypeArgs ) =
-                    unrollCoreApp varTy
-            in
-            case head of
-                Global indName ->
-                    case K.lookupInd indName env of
-                        Nothing ->
-                            Err ("induction/cases: '" ++ indName ++ "' is not a known inductive type")
 
-                        Just indDecl ->
-                            let
-                                validCtorNames =
-                                    List.map (.name >> Levels.base) indDecl.ctors
+casesUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Int -> Term -> Result String Term
+casesUsing env ctx goalTy varName withIH arms varIdx varTy =
+    let
+        ( head, allTypeArgs ) =
+            unrollCoreApp varTy
+    in
+    case head of
+        Global indName ->
+            case K.lookupInd indName env of
+                Nothing ->
+                    Err ("induction/cases: '" ++ indName ++ "' is not a known inductive type")
 
-                                armNames =
-                                    List.map .ctorName arms
+                Just indDecl ->
+                    let
+                        validCtorNames =
+                            List.map (.name >> Levels.base) indDecl.ctors
 
-                                nonWildNames =
-                                    List.filter (\n -> n /= "_") armNames
+                        armNames =
+                            List.map .ctorName arms
 
-                                wildCount =
-                                    List.length (List.filter (\n -> n == "_") armNames)
+                        nonWildNames =
+                            List.filter (\n -> n /= "_") armNames
 
-                                unknownArms =
-                                    List.filter (\n -> not (List.member n validCtorNames)) nonWildNames
-                            in
-                            if wildCount > 1 then
-                                Err "induction/cases: at most one wildcard 'case _ -> ...' arm is allowed"
+                        wildCount =
+                            List.length (List.filter (\n -> n == "_") armNames)
 
-                            else if hasDupStrings nonWildNames then
-                                Err "induction/cases: duplicate constructor case arm"
+                        unknownArms =
+                            List.filter (\n -> not (List.member n validCtorNames)) nonWildNames
+                    in
+                    if wildCount > 1 then
+                        Err "induction/cases: at most one wildcard 'case _ -> ...' arm is allowed"
 
-                            else if not (List.isEmpty unknownArms) then
-                                Err ("induction/cases: unknown constructor '" ++ (List.head unknownArms |> Maybe.withDefault "") ++ "' for type '" ++ indName ++ "'")
+                    else if hasDupStrings nonWildNames then
+                        Err "induction/cases: duplicate constructor case arm"
 
-                            else
+                    else if not (List.isEmpty unknownArms) then
+                        Err ("induction/cases: unknown constructor '" ++ (List.head unknownArms |> Maybe.withDefault "") ++ "' for type '" ++ indName ++ "'")
+
+                    else
+                        let
+                            split =
+                                Eliminate.plan env indDecl allTypeArgs (Var varIdx) LProp goalTy
+
+                            wildArm =
+                                findArm "_" arms
+
+                            buildArm reintroduce current ctor =
                                 let
-                                    split =
-                                        Eliminate.plan env indDecl allTypeArgs (Var varIdx) LProp goalTy
+                                    explicit =
+                                        findArm (Levels.base ctor.name) arms
 
-                                    wildArm =
-                                        findArm "_" arms
-
-                                    buildArm reintroduce current ctor =
-                                        let
-                                            explicit =
-                                                findArm (Levels.base ctor.name) arms
-
-                                            selected =
-                                                case explicit of
-                                                    Just arm ->
-                                                        Just arm
-
-                                                    Nothing ->
-                                                        wildArm
-
-                                            intro arm =
-                                                { arm | tactics = TIntro reintroduce :: arm.tactics }
-                                        in
-                                        buildInductionMinor env ctx current ctor (Maybe.map intro selected) withIH
-
-                                    normal =
-                                        traverseResult (buildArm [] split) indDecl.ctors
-                                            |> Result.map (Eliminate.finish split)
-
-                                    specialized reintroduce possible current ctor =
-                                        if ctor.name == possible.name then
-                                            buildArm reintroduce current ctor
-
-                                        else
-                                            let
-                                                branch =
-                                                    Eliminate.branch current ctor
-                                            in
-                                            Ok (Eliminate.wrap Lam (branch.fields ++ branch.hypotheses) (Global "Triv"))
-                                in
-                                case normal of
-                                    Ok _ ->
-                                        normal
-
-                                    Err _ ->
-                                        let
-                                            ( property, parameters ) =
-                                                abstractDependents ctx split goalTy
-
-                                            reintroduce =
-                                                List.map Tuple.second parameters
-
-                                            restore proof =
-                                                List.foldl (\( i, _ ) f -> App f (Var i)) proof parameters
-                                        in
-                                        case Eliminate.restrictProof env property split of
-                                            Just ( possible, current ) ->
-                                                if withIH || List.any ((/=) possible.name) nonWildNames then
-                                                    normal
-
-                                                else
-                                                    traverseResult (specialized reintroduce possible current) indDecl.ctors
-                                                        |> Result.map (Eliminate.finish current >> restore)
+                                    selected =
+                                        case explicit of
+                                            Just arm ->
+                                                Just arm
 
                                             Nothing ->
-                                                normal
+                                                wildArm
 
-                _ ->
-                    Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
+                                    intro arm =
+                                        { arm | tactics = TIntro reintroduce :: arm.tactics }
+                                in
+                                buildInductionMinor env ctx current ctor (Maybe.map intro selected) withIH
+
+                            normal =
+                                traverseResult (buildArm [] split) indDecl.ctors
+                                    |> Result.map (Eliminate.finish split)
+
+                            specialized reintroduce possible current ctor =
+                                if ctor.name == possible.name then
+                                    buildArm reintroduce current ctor
+
+                                else
+                                    let
+                                        branch =
+                                            Eliminate.branch current ctor
+                                    in
+                                    Ok (Eliminate.wrap Lam (branch.fields ++ branch.hypotheses) (Global "Triv"))
+                        in
+                        case normal of
+                            Ok _ ->
+                                normal
+
+                            Err _ ->
+                                let
+                                    ( property, parameters ) =
+                                        abstractDependents ctx split goalTy
+
+                                    reintroduce =
+                                        List.map Tuple.second parameters
+
+                                    restore proof =
+                                        List.foldl (\( i, _ ) f -> App f (Var i)) proof parameters
+                                in
+                                case Eliminate.restrictProof env property split of
+                                    Just ( possible, current ) ->
+                                        if withIH || List.any ((/=) possible.name) nonWildNames then
+                                            normal
+
+                                        else
+                                            traverseResult (specialized reintroduce possible current) indDecl.ctors
+                                                |> Result.map (Eliminate.finish current >> restore)
+
+                                    Nothing ->
+                                        normal
+
+        _ ->
+            Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
 
 
 {-| A variable such as i : Fin n must follow the new n inside a case
@@ -1315,72 +1415,74 @@ abstractDependents ctx split goal =
 {-| Bounded finite-domain decision procedure (`decide`):
 Automatically introduces leading finite-domain binders (Bool, finite enums,
 closed records/tuples of finite types), case-splits exhaustively within a
-strict leaf budget (`budget <= 256`), and closes every leaf with kernel-checked
+leaf budget shared by all child cases, and closes every leaf with kernel-checked
 `refl`, `contradiction`, or `Triv`.
 -}
 runDecide : Int -> K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runDecide budget env ctx goalTy =
     if budget <= 0 then
-        Err "decide: finite search budget exceeded (max 256 cases)"
+        Err ("decide: finite search exceeded the budget of " ++ String.fromInt ctx.proofFuel ++ " cases. Increase --proof-fuel or split the goal.")
 
     else
-        let
-            normGoal =
-                normalizeTerm env ctx goalTy
-        in
-        case runRefl env ctx normGoal of
-            Ok pf ->
-                Ok pf
+        Result.map2 Tuple.pair (normalizeTerm env ctx goalTy) (normalizedLocals env ctx)
+            |> Result.andThen (decideNormal budget env ctx)
 
-            Err _ ->
-                case runContradiction env ctx normGoal of
-                    Ok pf ->
-                        Ok pf
 
-                    Err _ ->
-                        case normGoal of
-                            Pi q name dom cod ->
-                                let
-                                    freshName =
-                                        if name == "_" then
-                                            "_d" ++ String.fromInt (List.length ctx.locals)
+decideNormal : Int -> K.VerifiedEnv -> ElabCtx -> ( Term, List ( Int, String, Term ) ) -> Result String Term
+decideNormal budget env ctx ( normGoal, locals ) =
+    case runRefl env ctx normGoal of
+        Ok pf ->
+            Ok pf
 
-                                        else
-                                            name
+        Err _ ->
+            case contradictionWith env ctx normGoal locals of
+                Ok pf ->
+                    Ok pf
 
-                                    nextCtx =
-                                        Elab.extendElabCtx freshName q dom ctx
-                                in
-                                runDecide budget env nextCtx cod
-                                    |> Result.map (\body -> Lam q freshName dom body)
+                Err _ ->
+                    case normGoal of
+                        Pi q name dom cod ->
+                            let
+                                freshName =
+                                    if name == "_" then
+                                        "_d" ++ String.fromInt (List.length ctx.locals)
 
-                            _ ->
-                                -- Find a finite non-recursive variable in `ctx` that occurs in `normGoal` to case-split on!
-                                case findSplittableFiniteVar env ctx normGoal of
-                                    Nothing ->
-                                        Err "decide: no finite splittable variable left and goal is not reflexively true"
+                                    else
+                                        name
 
-                                    Just cand ->
+                                nextCtx =
+                                    Elab.extendElabCtx freshName q dom ctx
+                            in
+                            runDecide budget env nextCtx cod
+                                |> Result.map (\body -> Lam q freshName dom body)
+
+                        _ ->
+                            -- Find a finite non-recursive variable in `ctx` that occurs in `normGoal` to case-split on!
+                            case findSplittableFiniteVar env locals normGoal of
+                                Nothing ->
+                                    Err "decide: no finite splittable variable left and goal is not reflexively true"
+
+                                Just cand ->
+                                    let
+                                        numCtors =
+                                            max 1 (List.length cand.indDecl.ctors)
+
+                                        subBudget =
+                                            budget // numCtors
+                                    in
+                                    if subBudget <= 0 then
+                                        Err ("decide: finite search exceeded the budget of " ++ String.fromInt ctx.proofFuel ++ " cases. Increase --proof-fuel or split the goal.")
+
+                                    else
                                         let
-                                            numCtors =
-                                                max 1 (List.length cand.indDecl.ctors)
+                                            split =
+                                                Eliminate.plan env cand.indDecl cand.paramTerms (Var cand.varIdx) LProp normGoal
 
-                                            subBudget =
-                                                budget // numCtors
+                                            buildFiniteMinor ctor =
+                                                buildInductionMinor env { ctx | decisionBudget = subBudget } split ctor (Just { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
                                         in
-                                        if subBudget <= 0 then
-                                            Err "decide: finite search budget exceeded (max 256 cases)"
-
-                                        else
-                                            let
-                                                split =
-                                                    Eliminate.plan env cand.indDecl cand.paramTerms (Var cand.varIdx) LProp normGoal
-
-                                                buildFiniteMinor ctor =
-                                                    buildInductionMinor env ctx split ctor (Just { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
-                                            in
-                                            traverseResult buildFiniteMinor cand.indDecl.ctors
-                                                |> Result.map (Eliminate.finish split)
+                                        traverseResult buildFiniteMinor cand.indDecl.ctors
+                                            |> Result.map (Eliminate.finish split)
 
 
 type alias FiniteSplitCandidate =
@@ -1392,23 +1494,20 @@ type alias FiniteSplitCandidate =
     }
 
 
-findSplittableFiniteVar : K.VerifiedEnv -> ElabCtx -> Term -> Maybe FiniteSplitCandidate
-findSplittableFiniteVar env ctx goalTerm =
+findSplittableFiniteVar : K.VerifiedEnv -> List ( Int, String, Term ) -> Term -> Maybe FiniteSplitCandidate
+findSplittableFiniteVar env locals goalTerm =
     let
-        go rem i =
+        go rem =
             case rem of
                 [] ->
                     Nothing
 
-                ( name, _, rawTy ) :: rest ->
+                ( i, name, ty ) :: rest ->
                     if not (K.occursVar i goalTerm) then
-                        go rest (i + 1)
+                        go rest
 
                     else
                         let
-                            ty =
-                                normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) rawTy)
-
                             ( head, paramTerms ) =
                                 unrollCoreApp ty
                         in
@@ -1427,15 +1526,15 @@ findSplittableFiniteVar env ctx goalTerm =
                                             Just { varIdx = i, varName = name, indDecl = indDecl, paramTerms = paramTerms, varTy = ty }
 
                                         else
-                                            go rest (i + 1)
+                                            go rest
 
                                     Nothing ->
-                                        go rest (i + 1)
+                                        go rest
 
                             _ ->
-                                go rest (i + 1)
+                                go rest
     in
-    go ctx.locals 0
+    go locals
 
 
 hasDupStrings : List String -> Bool
@@ -1552,110 +1651,116 @@ runDiscriminate env ctx goalTy hypName =
             Err ("discriminate: hypothesis '" ++ hypName ++ "' not found")
 
         Just ( hypIdx, hypTy ) ->
-            case extractEq (normalizeTerm env ctx hypTy) of
-                Nothing ->
-                    Err ("discriminate: '" ++ hypName ++ "' is not an Eq hypothesis")
+            normalizeTerm env ctx hypTy
+                |> Result.andThen (discriminateUsing env ctx goalTy hypName hypIdx)
 
-                Just ( eqTy, lhs, rhs ) ->
-                    let
-                        ( lhsHead, _ ) =
-                            unrollCoreApp lhs
 
-                        ( rhsHead, _ ) =
-                            unrollCoreApp rhs
+discriminateUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Int -> Term -> Result String Term
+discriminateUsing env ctx goalTy hypName hypIdx normHypTy =
+    case extractEq normHypTy of
+        Nothing ->
+            Err ("discriminate: '" ++ hypName ++ "' is not an Eq hypothesis")
 
-                        ( tyHead, paramTerms ) =
-                            unrollCoreApp eqTy
-                    in
-                    case ( lhsHead, rhsHead, tyHead ) of
-                        ( Global c1, Global c2, Global indName ) ->
-                            if c1 == c2 then
-                                Err ("discriminate: both sides have the same constructor '" ++ c1 ++ "'")
+        Just ( eqTy, lhs, rhs ) ->
+            let
+                ( lhsHead, _ ) =
+                    unrollCoreApp lhs
 
-                            else
-                                case K.lookupInd indName env of
-                                    Nothing ->
-                                        Err ("discriminate: unknown inductive '" ++ indName ++ "'")
+                ( rhsHead, _ ) =
+                    unrollCoreApp rhs
 
-                                    Just indDecl ->
+                ( tyHead, paramTerms ) =
+                    unrollCoreApp eqTy
+            in
+            case ( lhsHead, rhsHead, tyHead ) of
+                ( Global c1, Global c2, Global indName ) ->
+                    if c1 == c2 then
+                        Err ("discriminate: both sides have the same constructor '" ++ c1 ++ "'")
+
+                    else
+                        case K.lookupInd indName env of
+                            Nothing ->
+                                Err ("discriminate: unknown inductive '" ++ indName ++ "'")
+
+                            Just indDecl ->
+                                let
+                                    buildDiscrMinor ctor =
                                         let
-                                            buildDiscrMinor ctor =
-                                                let
-                                                    body =
-                                                        if ctor.name == c1 then
-                                                            Global "TrueProp"
+                                            body =
+                                                if ctor.name == c1 then
+                                                    Global "TrueProp"
+
+                                                else
+                                                    Global "Empty"
+
+                                            fBinders =
+                                                List.indexedMap
+                                                    (\fIdx ( q, _, rawTy ) ->
+                                                        ( q, "_d" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 2) paramTerms) rawTy )
+                                                    )
+                                                    ctor.args
+
+                                            recQtys =
+                                                List.filterMap
+                                                    (\( q, _, rt ) ->
+                                                        if isDirectRecApp indName rt then
+                                                            Just q
 
                                                         else
-                                                            Global "Empty"
-
-                                                    fBinders =
-                                                        List.indexedMap
-                                                            (\fIdx ( q, _, rawTy ) ->
-                                                                ( q, "_d" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 2) paramTerms) rawTy )
-                                                            )
-                                                            ctor.args
-
-                                                    recQtys =
-                                                        List.filterMap
-                                                            (\( q, _, rt ) ->
-                                                                if isDirectRecApp indName rt then
-                                                                    Just q
-
-                                                                else
-                                                                    Nothing
-                                                            )
-                                                            ctor.args
-
-                                                    ihBinders =
-                                                        List.map (\q -> ( q, "_dih", Sort LProp )) recQtys
-                                                in
-                                                List.foldr (\( q, n, t ) acc -> Lam q n t acc)
-                                                    (List.foldr (\( q, n, t ) acc -> Lam q n t acc) body ihBinders)
-                                                    fBinders
-
-                                            discrApp =
-                                                Rec
-                                                    { indName = indName
-                                                    , motiveLevel = LType 0
-                                                    , params = List.map (Elab.shiftCore 0 2) paramTerms
-                                                    , motive = Lam QMany "_" (Elab.shiftCore 0 2 eqTy) (Sort LProp)
-                                                    , minors = List.map buildDiscrMinor indDecl.ctors
-                                                    , indices = []
-                                                    , major = Var 1
-                                                    }
-
-                                            eqMotive =
-                                                Lam QZero "_y" eqTy
-                                                    (Lam QZero "_h"
-                                                        (App (App (App (Global (Elab.instanceName env ctx "Eq" [ eqTy ])) (Elab.shiftCore 0 1 eqTy)) (Elab.shiftCore 0 1 lhs)) (Var 0))
-                                                        discrApp
+                                                            Nothing
                                                     )
+                                                    ctor.args
 
-                                            emptyProof =
-                                                Rec
-                                                    { indName = Elab.instanceName env ctx "Eq" [ eqTy ]
-                                                    , motiveLevel = LProp
-                                                    , params = [ eqTy, lhs ]
-                                                    , motive = eqMotive
-                                                    , minors = [ Global "Triv" ]
-                                                    , indices = [ rhs ]
-                                                    , major = Var hypIdx
-                                                    }
+                                            ihBinders =
+                                                List.map (\q -> ( q, "_dih", Sort LProp )) recQtys
                                         in
-                                        Ok
-                                            (Rec
-                                                { indName = "Empty"
-                                                , motiveLevel = LProp
-                                                , params = []
-                                                , motive = Lam QZero "_" (Global "Empty") (Elab.shiftCore 0 1 goalTy)
-                                                , minors = []
-                                                , indices = []
-                                                , major = emptyProof
-                                                }
+                                        List.foldr (\( q, n, t ) acc -> Lam q n t acc)
+                                            (List.foldr (\( q, n, t ) acc -> Lam q n t acc) body ihBinders)
+                                            fBinders
+
+                                    discrApp =
+                                        Rec
+                                            { indName = indName
+                                            , motiveLevel = LType 0
+                                            , params = List.map (Elab.shiftCore 0 2) paramTerms
+                                            , motive = Lam QMany "_" (Elab.shiftCore 0 2 eqTy) (Sort LProp)
+                                            , minors = List.map buildDiscrMinor indDecl.ctors
+                                            , indices = []
+                                            , major = Var 1
+                                            }
+
+                                    eqMotive =
+                                        Lam QZero "_y" eqTy
+                                            (Lam QZero "_h"
+                                                (App (App (App (Global (Elab.instanceName env ctx "Eq" [ eqTy ])) (Elab.shiftCore 0 1 eqTy)) (Elab.shiftCore 0 1 lhs)) (Var 0))
+                                                discrApp
                                             )
 
-                        _ ->
-                            Err "discriminate: sides must be distinct constructor applications"
+                                    emptyProof =
+                                        Rec
+                                            { indName = Elab.instanceName env ctx "Eq" [ eqTy ]
+                                            , motiveLevel = LProp
+                                            , params = [ eqTy, lhs ]
+                                            , motive = eqMotive
+                                            , minors = [ Global "Triv" ]
+                                            , indices = [ rhs ]
+                                            , major = Var hypIdx
+                                            }
+                                in
+                                Ok
+                                    (Rec
+                                        { indName = "Empty"
+                                        , motiveLevel = LProp
+                                        , params = []
+                                        , motive = Lam QZero "_" (Global "Empty") (Elab.shiftCore 0 1 goalTy)
+                                        , minors = []
+                                        , indices = []
+                                        , major = emptyProof
+                                        }
+                                    )
+
+                _ ->
+                    Err "discriminate: sides must be distinct constructor applications"
 
 
 runInjection : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Result String Term
@@ -1665,88 +1770,94 @@ runInjection env ctx goalTy hypName newNames rest =
             Err ("injection: hypothesis '" ++ hypName ++ "' not found")
 
         Just ( hypIdx, hypTy ) ->
-            case extractEq (normalizeTerm env ctx hypTy) of
-                Nothing ->
-                    Err ("injection: '" ++ hypName ++ "' is not an Eq hypothesis")
+            normalizeTerm env ctx hypTy
+                |> Result.andThen (injectUsing env ctx goalTy hypName newNames rest hypIdx)
 
-                Just ( eqTy, lhs, rhs ) ->
-                    let
-                        ( lhsHead, lhsAllArgs ) =
-                            unrollCoreApp lhs
 
-                        ( rhsHead, rhsAllArgs ) =
-                            unrollCoreApp rhs
+injectUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Int -> Term -> Result String Term
+injectUsing env ctx goalTy hypName newNames rest hypIdx normHypTy =
+    case extractEq normHypTy of
+        Nothing ->
+            Err ("injection: '" ++ hypName ++ "' is not an Eq hypothesis")
 
-                        ( tyHead, paramTerms ) =
-                            unrollCoreApp eqTy
-                    in
-                    case ( lhsHead, rhsHead, tyHead ) of
-                        ( Global c1, Global c2, Global indName ) ->
-                            if c1 /= c2 then
-                                Err ("injection: constructors differ ('" ++ c1 ++ "' vs '" ++ c2 ++ "'); use discriminate")
+        Just ( eqTy, lhs, rhs ) ->
+            let
+                ( lhsHead, lhsAllArgs ) =
+                    unrollCoreApp lhs
 
-                            else
-                                case ( K.lookupInd indName env, K.lookupCtor c1 env ) of
-                                    ( Just indDecl, Just _ ) ->
-                                        let
-                                            numParams =
-                                                List.length indDecl.params
+                ( rhsHead, rhsAllArgs ) =
+                    unrollCoreApp rhs
 
-                                            uFields =
-                                                List.drop numParams lhsAllArgs
+                ( tyHead, paramTerms ) =
+                    unrollCoreApp eqTy
+            in
+            case ( lhsHead, rhsHead, tyHead ) of
+                ( Global c1, Global c2, Global indName ) ->
+                    if c1 /= c2 then
+                        Err ("injection: constructors differ ('" ++ c1 ++ "' vs '" ++ c2 ++ "'); use discriminate")
 
-                                            vFields =
-                                                List.drop numParams rhsAllArgs
+                    else
+                        case ( K.lookupInd indName env, K.lookupCtor c1 env ) of
+                            ( Just indDecl, Just _ ) ->
+                                let
+                                    numParams =
+                                        List.length indDecl.params
 
-                                            buildFieldEq fieldIdx uVal vVal =
-                                                Elab.inferCoreInElabCtx env ctx uVal
-                                                    |> Result.map
-                                                        (\fieldTy ->
-                                                            let
-                                                                projFn =
-                                                                    buildProjectionFn indDecl paramTerms eqTy c1 fieldIdx fieldTy uVal
+                                    uFields =
+                                        List.drop numParams lhsAllArgs
 
-                                                                eqProof =
-                                                                    buildCongProof env ctx eqTy fieldTy projFn lhs rhs (Var hypIdx)
+                                    vFields =
+                                        List.drop numParams rhsAllArgs
 
-                                                                eqFieldTy =
-                                                                    App (App (App (Global (Elab.instanceName env ctx "Eq" [ fieldTy ])) fieldTy) uVal) vVal
-                                                            in
-                                                            ( eqFieldTy, eqProof )
-                                                        )
-                                        in
-                                        traverseResult (\( i, ( u, v ) ) -> buildFieldEq i u v)
-                                            (List.indexedMap Tuple.pair (List.map2 Tuple.pair uFields vFields))
-                                            |> Result.andThen
-                                                (\fieldEqs ->
+                                    buildFieldEq fieldIdx uVal vVal =
+                                        Elab.inferCoreInElabCtx env ctx uVal
+                                            |> Result.map
+                                                (\fieldTy ->
                                                     let
-                                                        bindAll eqList idx curCtx curGoal =
-                                                            case eqList of
-                                                                [] ->
-                                                                    runInCtx env curCtx curGoal rest
+                                                        projFn =
+                                                            buildProjectionFn indDecl paramTerms eqTy c1 fieldIdx fieldTy uVal
 
-                                                                ( fEqTy, fEqProof ) :: moreEqs ->
-                                                                    let
-                                                                        hName =
-                                                                            listGet idx newNames |> Maybe.withDefault ("_inj" ++ String.fromInt idx)
+                                                        eqProof =
+                                                            buildCongProof env ctx eqTy fieldTy projFn lhs rhs (Var hypIdx)
 
-                                                                        shiftedProof =
-                                                                            Elab.shiftCore 0 idx fEqProof
-
-                                                                        shiftedTy =
-                                                                            Elab.shiftCore 0 idx fEqTy
-                                                                    in
-                                                                    bindAll moreEqs (idx + 1) (Elab.extendElabCtx hName QMany shiftedTy curCtx) (Elab.shiftCore 0 1 curGoal)
-                                                                        |> Result.map (\body -> Let hName shiftedTy shiftedProof body)
+                                                        eqFieldTy =
+                                                            App (App (App (Global (Elab.instanceName env ctx "Eq" [ fieldTy ])) fieldTy) uVal) vVal
                                                     in
-                                                    bindAll fieldEqs 0 ctx goalTy
+                                                    ( eqFieldTy, eqProof )
                                                 )
+                                in
+                                traverseResult (\( i, ( u, v ) ) -> buildFieldEq i u v)
+                                    (List.indexedMap Tuple.pair (List.map2 Tuple.pair uFields vFields))
+                                    |> Result.andThen
+                                        (\fieldEqs ->
+                                            let
+                                                bindAll eqList idx curCtx curGoal =
+                                                    case eqList of
+                                                        [] ->
+                                                            runInCtx env curCtx curGoal rest
 
-                                    _ ->
-                                        Err ("injection: unknown inductive/constructor '" ++ c1 ++ "'")
+                                                        ( fEqTy, fEqProof ) :: moreEqs ->
+                                                            let
+                                                                hName =
+                                                                    listGet idx newNames |> Maybe.withDefault ("_inj" ++ String.fromInt idx)
 
-                        _ ->
-                            Err "injection: sides must be constructor applications"
+                                                                shiftedProof =
+                                                                    Elab.shiftCore 0 idx fEqProof
+
+                                                                shiftedTy =
+                                                                    Elab.shiftCore 0 idx fEqTy
+                                                            in
+                                                            bindAll moreEqs (idx + 1) (Elab.extendElabCtx hName QMany shiftedTy curCtx) (Elab.shiftCore 0 1 curGoal)
+                                                                |> Result.map (\body -> Let hName shiftedTy shiftedProof body)
+                                            in
+                                            bindAll fieldEqs 0 ctx goalTy
+                                        )
+
+                            _ ->
+                                Err ("injection: unknown inductive/constructor '" ++ c1 ++ "'")
+
+                _ ->
+                    Err "injection: sides must be constructor applications"
 
 
 buildProjectionFn : K.IndDecl -> List Term -> Term -> String -> Int -> Term -> Term -> Term
@@ -1855,12 +1966,35 @@ buildCongProof env ctx tyA tyB fn x y eqProof =
 -- ====== TERM NORMALIZATION & ABSTRACTION FOR REWRITE ======
 
 
-{-| Normalization for display and tactic search. A tactic may still try
-the original syntax. Only the kernel can accept the resulting proof.
--}
-normalizeTerm : K.VerifiedEnv -> ElabCtx -> Term -> Term
+reductionError : ElabCtx -> K.KernelError -> String
+reductionError ctx error =
+    case error of
+        K.OutOfFuel ->
+            "Tactic reduction exhausted its budget of " ++ String.fromInt ctx.proofFuel ++ ". Use simp [name] to open fewer definitions or increase --proof-fuel."
+
+        _ ->
+            K.errorToString error
+
+
+normalizeTerm : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 normalizeTerm env ctx term =
-    K.normalizeInCtx K.defaultFuel env ctx.locals term |> Result.withDefault term
+    K.normalizeInCtx ctx.proofFuel env ctx.locals term |> Result.mapError (reductionError ctx)
+
+
+expose : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+expose env ctx term =
+    K.exposeInCtx ctx.proofFuel env ctx.locals term |> Result.mapError (reductionError ctx)
+
+
+normalizedLocals : K.VerifiedEnv -> ElabCtx -> Result String (List ( Int, String, Term ))
+normalizedLocals env ctx =
+    ctx.locals
+        |> List.indexedMap
+            (\i ( name, _, ty ) ->
+                normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty)
+                    |> Result.map (\norm -> ( i, name, norm ))
+            )
+        |> List.foldr (Result.map2 (::)) (Ok [])
 
 
 -- ====== HELPERS ======

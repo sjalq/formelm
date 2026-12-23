@@ -1900,7 +1900,15 @@ parseTacticsString baseLine body =
                 |> List.filter (\( _, l ) -> not (String.isEmpty (String.trim l)) && not (String.startsWith "--" (String.trim l)))
     in
     parseTacticBlock rawLines
-        |> Result.map Tuple.first
+        |> Result.andThen
+            (\( tactics, trailing ) ->
+                case trailing of
+                    [] ->
+                        Ok tactics
+
+                    ( row, _ ) :: _ ->
+                        Err { line = row, message = "This line is outside the proof. Check the indentation of the preceding tactics." }
+            )
 
 
 parseTacticBlock : List ( Int, String ) -> Result ParseError ( List Tactic, List ( Int, String ) )
@@ -1937,6 +1945,13 @@ parseTacticsAtIndent baseIndent lines acc =
             else if String.startsWith "case " trimmed then
                 Ok ( List.reverse acc, lines )
 
+            else if trimmed == "let" then
+                parseLocalProofs lineNum ind rest
+                    |> Result.andThen
+                        (\( facts, afterIn ) ->
+                            parseTacticsAtIndent baseIndent afterIn (List.reverse facts ++ acc)
+                        )
+
             else if String.startsWith "induction " trimmed then
                 let
                     varName =
@@ -1969,6 +1984,108 @@ parseTacticsAtIndent baseIndent lines acc =
             else
                 parseSingleTactic lineNum trimmed
                     |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent rest (TAt lineNum tac :: acc))
+
+
+{-| Local proof equations share the top-level grammar. Preserve blank
+lines when dedenting so a failed nested tactic points at the right row.
+-}
+parseLocalProofs : Int -> Int -> List ( Int, String ) -> Result ParseError ( List Tactic, List ( Int, String ) )
+parseLocalProofs line indent lines =
+    let
+        collect start pending previous column reversed =
+            case pending of
+                [] ->
+                    Err { line = line, message = "Close this let with an aligned 'in' and the rest of the proof." }
+
+                ( row, raw ) :: more ->
+                    if leadingSpaces raw > indent then
+                        if leadingSpaces raw < column then
+                            Err { line = row, message = "Align this equation with the first local name." }
+
+                        else
+                            collect start more row column
+                                (String.dropLeft column raw :: (List.repeat (row - previous - 1) "" ++ reversed))
+
+                    else if leadingSpaces raw == indent && String.trim raw == "in" then
+                        let
+                            blocks =
+                                splitTopLevelBlocks (String.join "\n" (List.reverse reversed))
+                                    |> Tuple.first
+                                    |> List.map (\b -> { b | startLine = b.startLine + start - 1 })
+                        in
+                        parseFacts blocks |> Result.map (\facts -> ( facts, more ))
+
+                    else
+                        Err { line = row, message = "I expected 'in' aligned with 'let'." }
+    in
+    case lines of
+        ( row, first ) :: _ ->
+            if leadingSpaces first > indent then
+                collect row lines (row - 1) (leadingSpaces first) []
+
+            else
+                Err { line = row, message = "Indent the first local proof below 'let'." }
+
+        [] ->
+            Err { line = line, message = "I expected an indented proof after 'let'." }
+
+
+parseFacts : List RawBlock -> Result ParseError (List Tactic)
+parseFacts blocks =
+    case blocks of
+        [] ->
+            Ok []
+
+        block :: rest ->
+            let
+                line =
+                    block.startLine
+
+                text =
+                    String.join "\n" block.lines
+
+                add name ty body remaining =
+                    if isValueName name then
+                        parseFacts remaining
+                            |> Result.map ((::) (TAt line (TLet name ty body)))
+
+                    else
+                        Err { line = line, message = "A local proof needs a lowercase name." }
+            in
+            case splitTopLevelEquals text of
+                Just ( lhs, value ) ->
+                    if List.head (String.words value) == Just "by" then
+                        Err { line = line, message = "Give this local proof a signature so 'by' has a goal." }
+
+                    else
+                        parseBody (line + newlineCount lhs) value
+                            |> Result.andThen (\term -> add (String.trim lhs) Nothing (TermProof term) rest)
+
+                Nothing ->
+                    case splitOnce ":" text of
+                        Just ( lhs, signature ) ->
+                            let
+                                name =
+                                    String.trim lhs
+                            in
+                            Result.map2 Tuple.pair (parseTermString line signature) (equationAfter name block rest)
+                                |> Result.andThen
+                                    (\( ty, eq ) ->
+                                        checkArguments eq.line (equationArguments ty eq.args)
+                                            |> Result.andThen (\_ -> parseEquationBody Claim name ty eq)
+                                            |> Result.andThen
+                                                (\decl ->
+                                                    case decl of
+                                                        TheoremDecl fact ->
+                                                            add name (Just ty) fact.proof eq.rest
+
+                                                        _ ->
+                                                            Err { line = line, message = "I expected a local proof." }
+                                                )
+                                    )
+
+                        Nothing ->
+                            Err { line = line, message = "I expected a local signature or an equation." }
 
 
 parseCaseArms : Int -> List ( Int, String ) -> List CaseArm -> Result ParseError ( List CaseArm, List ( Int, String ) )
@@ -2048,21 +2165,17 @@ parseSingleTactic lineNum line =
     else if line == "simp" then
         Ok (TSimp [])
 
-    else if String.startsWith "simp [" line && String.endsWith "]" line then
-        let
-            inner =
-                String.dropLeft 6 line |> String.dropRight 1 |> String.trim
-        in
-        if String.isEmpty inner then
-            Ok (TSimp [])
+    else if String.startsWith "simp [" line then
+        parseTermString lineNum (String.dropLeft 5 line)
+            |> Result.andThen
+                (\term ->
+                    case term of
+                        SList entries ->
+                            Ok (TSimp entries)
 
-        else
-            String.split "," inner
-                |> List.map String.trim
-                |> List.foldr
-                    (\s acc -> Result.map2 (::) (parseTermString lineNum s) acc)
-                    (Ok [])
-                |> Result.map TSimp
+                        _ ->
+                            Err { line = lineNum, message = "Use simp [definition, lemma] or simp on its own." }
+                )
 
     else if line == "left" then
         Ok TLeft

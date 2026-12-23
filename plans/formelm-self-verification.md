@@ -537,6 +537,29 @@ representation. They use the live successor and maximum operations.
 The interpretation assumes no global type of all types. This leaves
 the machine representation and the general typing judgment to prove.
 
+### Local proofs and controlled reduction
+
+A `let` inside `by` names intermediate proofs, with an inferred type
+for a direct term or a local signature for a nested proof. The kernel
+checks each fact in context, then checks the entire let expression.
+The certificate keeps its statement and its body. The independent
+checker rejects even a tampered, unused fact.
+
+A definition in `simp [outer, fact]` opens that definition during
+normalization. All other definitions stay folded unless named. The
+restricted environment is private to normalization and never changes
+what the kernel can accept. Rewriting tries the original application
+first. Goals and holes keep function names. Reduction failure is a
+diagnostic. The `--proof-fuel` option controls tactic reductions and
+finite case search, defaulting to 20000. Subcases share the search
+budget. The kernel still checks each generated proof at its ordinary
+limit. Fuel bounds individual reductions and quotation depth, without
+claiming a bound on total work across the proof tree.
+
+The commuting-context law in UniverseProofs uses inferred and typed
+local equations, congruence, and selected unfolding. The build now
+requires 130 independently replayed compiler theorems.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

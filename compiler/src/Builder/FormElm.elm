@@ -46,6 +46,7 @@ type alias Options =
     , kernelPackage : Maybe Pkg.Name
     , buildDir : Maybe String
     , strict : Bool
+    , proofFuel : Maybe Int
     }
 
 
@@ -177,7 +178,7 @@ verify options builtins files =
                                         standalone
                             )
     in
-    resolve |> Task.andThen (\prj -> check options.strict prj files) |> Task.run
+    resolve |> Task.andThen (\prj -> check options.strict options.proofFuel prj files) |> Task.run
 
 
 findProject : List String -> Task Never (Maybe FilePath)
@@ -252,7 +253,7 @@ preparePaths : FilePath -> Maybe Pkg.Name -> Details.Details -> List FilePath ->
 preparePaths root kernelPkg details paths =
     if List.any (String.endsWith ".felm") paths then
         fromDetails root kernelPkg details
-            |> Task.andThen (\prj -> check False prj paths |> Task.map .snapshot |> Task.run)
+            |> Task.andThen (\prj -> check False Nothing prj paths |> Task.map .snapshot |> Task.run)
 
     else
         Task.succeed (Ok empty)
@@ -330,8 +331,8 @@ candidates project name =
     Task.io (Utils.filterM File.exists (List.concatMap both project.dirs))
 
 
-check : Bool -> Project -> List FilePath -> Task Failure Verified
-check strict initial labels =
+check : Bool -> Maybe Int -> Project -> List FilePath -> Task Failure Verified
+check strict proofFuel initial labels =
     let
         checkRoots roots =
             let
@@ -347,7 +348,7 @@ check strict initial labels =
             in
             List.foldl register (Task.succeed Dict.empty) roots
                 |> Task.andThen (\known -> walk project [] roots (Walk known Set.empty []))
-                |> Task.andThen (\visited -> finish strict project roots (List.reverse visited.order))
+                |> Task.andThen (\visited -> finish strict proofFuel project roots (List.reverse visited.order))
     in
     Task.mapM (read initial) labels |> Task.andThen checkRoots
 
@@ -472,11 +473,14 @@ dependency project stack parent name state =
                         )
 
 
-finish : Bool -> Project -> List Node -> List Node -> Task Failure Verified
-finish strict project roots nodes =
+finish : Bool -> Maybe Int -> Project -> List Node -> List Node -> Task Failure Verified
+finish strict proofFuel project roots nodes =
     let
+        configure input =
+            { input | proofFuel = Maybe.withDefault input.proofFuel proofFuel }
+
         inputs =
-            List.map .input nodes
+            List.map (.input >> configure) nodes
 
         enforce =
             if strict then

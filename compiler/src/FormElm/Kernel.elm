@@ -21,6 +21,7 @@ module FormElm.Kernel exposing
     , checkOpaqueType
     , checkDef
     , checkBody
+    , checkFactInCtx
     , checkTheorem
     , lookupInd
     , recursorMotive
@@ -38,8 +39,11 @@ module FormElm.Kernel exposing
     , whnf
     , convert
     , convertInCtx
+    , compareInCtx
     , sortInCtx
     , normalizeInCtx
+    , simplifyInCtx
+    , exposeInCtx
     , occursVar
     , mapChildren
     , shiftAbove
@@ -2334,8 +2338,13 @@ sortInCtx env entries term =
 
 
 convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
-convertInCtx env elabCtx t1 t2 =
-    contextFromTerms defaultFuel env elabCtx
+convertInCtx =
+    compareInCtx defaultFuel
+
+
+compareInCtx : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
+compareInCtx fuel env elabCtx t1 t2 =
+    contextFromTerms fuel env elabCtx
         |> Result.andThen
             (\( ctx, remaining ) ->
                 evalWithFuel remaining env ctx.envVals t1
@@ -2357,6 +2366,33 @@ normalizeInCtx fuel env entries term =
             (\( ctx, remaining ) ->
                 evalWithFuel remaining env ctx.envVals term
                     |> Result.andThen (\( v, f ) -> quote UnfoldDefinitions f env ctx v)
+            )
+
+
+{-| Reduce only through these definitions. This view of the environment
+never leaves normalization. A proof produced by the caller must still
+check in the original environment. An opaque declaration stays opaque.
+-}
+simplifyInCtx : Int -> Set String -> VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Result KernelError Term
+simplifyInCtx fuel names (VerifiedEnv data) =
+    let
+        keep name def =
+            { def | transparent = def.transparent && Set.member name names }
+    in
+    normalizeInCtx fuel (VerifiedEnv { data | defs = Dict.map keep data.defs })
+
+
+{-| Expose the outer connective without expanding functions in its
+arguments. This is enough to introduce a binder or split a family.
+-}
+exposeInCtx : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Result KernelError Term
+exposeInCtx fuel env entries term =
+    contextFromTerms fuel env entries
+        |> Result.andThen
+            (\( ctx, remaining ) ->
+                evalWithFuel remaining env ctx.envVals term
+                    |> Result.andThen (\( v, f ) -> whnfIn f env ctx v)
+                    |> Result.andThen (\( v, f ) -> quote PreserveGlobals f env ctx v)
             )
 
 
@@ -4069,41 +4105,50 @@ checkBody env ty body =
         |> Result.map (always ())
 
 
+checkFactInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> String -> Term -> Term -> Result KernelError ()
+checkFactInCtx env entries name ty proof =
+    contextFromTerms defaultFuel env entries
+        |> Result.andThen (\( ctx, _ ) -> checkProposition env ctx name ty proof)
+
+
+checkProposition : VerifiedEnv -> Ctx -> String -> Term -> Term -> Result KernelError ()
+checkProposition env ctx name ty proof =
+    inferSort env ctx ty
+        |> Result.andThen
+            (\level ->
+                if level /= LProp then
+                    Err (TheoremMustBeProp name)
+
+                else
+                    eval env ctx.envVals ty
+                        |> Result.andThen (checkIn env ctx Erased proof)
+                        |> Result.map (always ())
+            )
+
+
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
     if Levels.reserved name || hasGlobal name env then
         Err (DuplicateGlobal name)
 
     else
-        inferSort env emptyCtx thmTy
-            |> Result.andThen
-                (\lvl ->
-                    if lvl /= LProp then
-                        Err (TheoremMustBeProp name)
+        checkProposition env emptyCtx name thmTy proof
+            |> Result.map
+                (\() ->
+                    let
+                        nextQUsers =
+                            if termUsesQuotient envData.quotientUsers thmTy || termUsesQuotient envData.quotientUsers proof then
+                                Set.insert name envData.quotientUsers
 
-                    else
-                        eval env [] thmTy
-                            |> Result.andThen
-                                (\tyVal ->
-                                    checkIn env emptyCtx Erased proof tyVal
-                                        |> Result.map
-                                            (\_ ->
-                                                let
-                                                    nextQUsers =
-                                                        if termUsesQuotient envData.quotientUsers thmTy || termUsesQuotient envData.quotientUsers proof then
-                                                            Set.insert name envData.quotientUsers
-
-                                                        else
-                                                            envData.quotientUsers
-                                                in
-                                                VerifiedEnv
-                                                    { envData
-                                                        | theorems = Dict.insert name thmTy envData.theorems
-                                                        , history = Theorem name thmTy proof :: envData.history
-                                                        , quotientUsers = nextQUsers
-                                                    }
-                                            )
-                                )
+                            else
+                                envData.quotientUsers
+                    in
+                    VerifiedEnv
+                        { envData
+                            | theorems = Dict.insert name thmTy envData.theorems
+                            , history = Theorem name thmTy proof :: envData.history
+                            , quotientUsers = nextQUsers
+                        }
                 )
 
 

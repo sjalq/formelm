@@ -104,6 +104,7 @@ type alias CaseArm =
 
 type Tactic
     = TIntro (List String)
+    | TLet String (Maybe STerm) ProofBody
     | TRefl
     | TExact STerm
     | TApply STerm

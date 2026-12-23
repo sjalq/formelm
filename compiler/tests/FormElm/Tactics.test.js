@@ -1,0 +1,130 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const { audit } = require("../../scripts/formelm-replay");
+const project = require("./Project");
+
+const local = `module Local exposing (..)
+
+
+theorem plusTwice : (n : Nat) -> (n + Zero) + Zero == n
+plusTwice n =
+    by
+        let
+            once =
+                addNatZeroRight n
+
+            twice : (m : Nat) -> (m + Zero) + Zero == m
+            twice m =
+                by
+                    let
+                        drop =
+                            addNatZeroRight m
+                    in
+                    rewrite drop
+                    exact drop
+
+            finish : (n + Zero) + Zero == n
+            finish =
+                twice n
+        in
+        exact finish`;
+
+const selective = `module Only exposing (..)
+
+
+helper : Bool -> Bool
+helper x =
+    not x
+
+
+outer : Bool -> Bool
+outer x =
+    helper x
+
+
+theorem unfoldOne : (b : Bool) -> outer b == helper b
+unfoldOne b =
+    by
+        simp [outer]
+        ?here`;
+
+function check(t, name, source, ...options) {
+  const file = "src/" + name + ".felm";
+  const app = project(t, { [file]: source });
+  const errors = app.verify(file, "--certificate=proof.json", ...options);
+  const proof = path.join(app.dir, "proof.json");
+  assert.equal(fs.existsSync(proof), errors.length === 0);
+  return { errors, proof };
+}
+
+test("local facts keep their own contexts, annotations, and bodies in the certificate", t => {
+  const { errors, proof } = check(t, "Local", local);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.deepEqual(cert.modules[0].theorems.map(thm => thm.name), ["plusTwice"]);
+  assert.ok(audit(cert).at(-1).dependencies.includes("addNatZeroRight"));
+  const body = cert.declarations.at(-1)[3];
+  assert.equal(body[0], "lam");
+  assert.equal(body[3][0], "let");
+  body[3][2] = "Triv";
+  assert.throws(() => audit(cert), /mismatch|wrong|expected/i);
+});
+
+test("a hole in a nested local proof keeps its original row and facts", t => {
+  const source = local.replace("exact drop", "?here");
+  const { errors } = check(t, "Local", source);
+  assert.equal(errors[0].line, source.split("\n").findIndex(row => row.includes("?here")) + 1);
+  assert.match(errors[0].message, /Local proof 'twice'/);
+  assert.match(errors[0].message, /drop : .*addNat m/);
+});
+
+test("simp leaves unrelated definitions visible even inside a neutral application", t => {
+  const { errors } = check(t, "Only", selective);
+  assert.match(errors[0].message, /Only.helper b.*==.*Only.helper b/);
+  assert.doesNotMatch(errors[0].message, /outer|\.rec\(/);
+});
+
+test("reduction budgets fail explicitly and cannot override the kernel", t => {
+  const proof = selective.replace("?here", "refl");
+  const small = check(t, "Only", proof, "--proof-fuel=1");
+  assert.match(small.errors[0].message, /exhausted.*1.*--proof-fuel/);
+  assert.equal(small.errors[0].line, proof.split("\n").findIndex(row => row.includes("simp [")) + 1);
+  const ample = check(t, "Only", proof, "--proof-fuel=40000");
+  assert.deepEqual(ample.errors, []);
+  assert.equal(audit(JSON.parse(fs.readFileSync(ample.proof, "utf8"))).at(-1).kind, "theorem");
+  const wrong = proof.replace("== helper b", "== b");
+  assert.match(check(t, "Only", wrong, "--proof-fuel=40000").errors[0].message, /refl/);
+});
+
+test("proof fuel must be a positive, exactly represented decimal number", t => {
+  const app = project(t, { "src/Local.felm": local });
+  for (const value of ["0", "-1", "15.1", "9007199254740992"]) {
+    const result = app.run("verify", "src/Local.felm", "--proof-fuel=" + value);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout + result.stderr, /positive.integer/);
+  }
+});
+
+for (const [name, source, reason] of [
+  ["a false unused fact", local.replace("once =", "once : True == False\n            once =")
+    .replace("addNatZeroRight n", "Refl Bool True"), /Local proof 'once'/],
+  ["an untyped local tactic block", local.replace("addNatZeroRight n", "by refl"), /signature/],
+  ["a shadowed name", local.replace("once =", "n ="), /already a local name/],
+  ["a missing in", local.replace("\n        in\n", "\n"), /aligned|align/i],
+  ["a non-proposition", local.replace("addNatZeroRight n", "True"), /proposition|Prop/],
+  ["a hole after a closing tactic", local + "\n        ?forgotten", /unreachable/],
+  ["a trailing case", local + "\n        case Nil -> refl", /outside the proof/],
+  ["an unknown rewrite lemma", local.replace("exact finish", "simp [missing]"), /missing/],
+  ["a hole in a simp list", local.replace("exact finish", "simp [?rule]"), /Hole/],
+  ["an irrelevant rewrite", local.replace("exact finish", "rewrite (addNatZeroRight (Succ n))\n        exact finish"), /does not occur/],
+]) {
+  test("reject " + name, t => {
+    const { errors } = check(t, "Local", source);
+    assert.ok(errors.length);
+    assert.match(errors[0].message, reason);
+  });
+}

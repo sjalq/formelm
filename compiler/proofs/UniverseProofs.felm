@@ -323,3 +323,23 @@ sameLevelRepresentation a b same =
     by
         cong ULevel
         exact same
+
+theorem interpretCommutingContext :
+    (at : Nat -> Type)
+    -> (i : Nat)
+    -> (j : Nat)
+    -> List (interpret at (uImax (UType i) (UType j)))
+    == List (interpret at (uImax (UType j) (UType i)))
+interpretCommutingContext at i j =
+    by
+        let
+            swap =
+                natMaxComm i j
+
+            same : at (natMax i j) == at (natMax j i)
+            same =
+                by
+                    cong at
+                    exact swap
+        in
+        simp [interpret, uImax, uImaxWith, same]

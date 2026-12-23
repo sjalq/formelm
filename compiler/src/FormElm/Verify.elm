@@ -331,7 +331,7 @@ verifyResolved :
     -> Dict String Contract.Spec
     -> Input
     -> Result (List String) CheckedSource
-verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
+verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType, proofFuel } =
     let
         (Src.Module data) =
             modul
@@ -399,7 +399,11 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
                     Names.fromSource canonical (Dict.keys annotations) parsed.surface exports
 
                 names inProof =
-                    Elab.scoped (Names.scope inProof scopes data.imports self)
+                    let
+                        context =
+                            Elab.scoped (Names.scope inProof scopes data.imports self)
+                    in
+                    { context | proofFuel = proofFuel, decisionBudget = proofFuel }
 
                 finish pass =
                     let
@@ -556,7 +560,8 @@ solve pkg ifaces erasedElm srcMod =
 
 
 type alias Input =
-    { projectType : ParseModule.ProjectType
+    { proofFuel : Int
+    , projectType : ParseModule.ProjectType
     , label : String
     , source : String
     , parsed : FParse.ParsedSource
@@ -587,7 +592,7 @@ parseProject projectType label source =
         |> Result.andThen
             (\parsed ->
                 parseRuntime projectType parsed.erasedElm
-                    |> Result.map (Input projectType label source parsed)
+                    |> Result.map (Input K.defaultFuel projectType label source parsed)
             )
 
 
