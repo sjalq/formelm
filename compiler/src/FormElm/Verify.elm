@@ -28,20 +28,31 @@ Pipeline:
 
 import Array
 import Compiler.Canonicalize.Effects as Effects
+import Compiler.Canonicalize.Error as CanError
 import Compiler.Canonicalize.Module as Canonicalize
+import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source as Src
+import Compiler.Nitpick.Error as PatternError
 import Compiler.Nitpick.PatternMatches as PatternMatches
+import Compiler.Parse.Error as ParseError
 import Compiler.Parse.Module as ParseModule
+import Compiler.Reporting.Doc as D
+import Compiler.Reporting.Render.Code as Code
+import Compiler.Reporting.Render.Type.Localizer as Localizer
+import Compiler.Reporting.Report as R
 import Compiler.Reporting.Result as ReportingResult
 import Compiler.Type.Constrain.Typed.Module as TypeTyped
+import Compiler.Type.Error as TypeError
 import Compiler.Type.PostSolve as PostSolve
 import Compiler.Type.Solve as TypeSolve
 import Compiler.Type.State.IO as TypeCheck
+import Data.NonEmptyList as NE
+import Data.OneOrMore as OneOrMore
 import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
 import FormElm.Elab as Elab
@@ -167,15 +178,22 @@ verifySourceIn pkg ifaces env0 refines0 source =
 
                     else
                         ParseModule.Application
+
+                codeSource =
+                    Code.toSource parsed.erasedElm
             in
             case ParseModule.fromByteString projectType parsed.erasedElm of
-                Err _ ->
-                    Err [ "Eco Elm parse error in erased source" ]
+                Err syntaxErr ->
+                    Err [ renderEcoReport (ParseError.toReport codeSource syntaxErr) ]
 
                 Ok srcMod ->
                     case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
-                        Err _ ->
-                            Err [ "Eco canonicalization error in module" ]
+                        Err canErrs ->
+                            let
+                                (NE.Nonempty firstErr restErrs) =
+                                    OneOrMore.destruct NE.Nonempty canErrs
+                            in
+                            Err (List.map (\e -> renderEcoReport (CanError.toReport codeSource e)) (firstErr :: restErrs))
 
                         Ok canMod ->
                             let
@@ -188,8 +206,15 @@ verifySourceIn pkg ifaces env0 refines0 source =
                                         |> TypeCheck.unsafePerformIO
                             in
                             case ioRes of
-                                Err _ ->
-                                    Err [ "Eco type-check error in module" ]
+                                Err typeErrs ->
+                                    let
+                                        localizer =
+                                            Localizer.fromModule srcMod
+
+                                        (NE.Nonempty firstErr restErrs) =
+                                            typeErrs
+                                    in
+                                    Err (List.map (\e -> renderEcoReport (TypeError.toReport codeSource localizer e)) (firstErr :: restErrs))
 
                                 Ok { annotations, nodeTypes } ->
                                     let
@@ -208,12 +233,25 @@ verifySourceIn pkg ifaces env0 refines0 source =
                                             I.fromModule pkg canMod solvedAnns
                                     in
                                     case PatternMatches.check canMod of
-                                        Err _ ->
-                                            Err [ "Eco pattern exhaustiveness error in module" ]
+                                        Err patErrs ->
+                                            let
+                                                (NE.Nonempty firstErr restErrs) =
+                                                    patErrs
+                                            in
+                                            Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
 
                                         Ok () ->
                                             verifyCanonicalWith env0 refines0 (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
                                                 |> Result.map (\( rep, nextRefines ) -> { report = rep, iface = iface, refines = nextRefines })
+
+
+renderEcoReport : R.Report -> String
+renderEcoReport (R.Report r) =
+    let
+        (A.Region (A.Position row _) _) =
+            r.region
+    in
+    "ELM " ++ r.title ++ " (line " ++ String.fromInt row ++ "):\n" ++ D.toString r.doc
 
 
 {-| Verifies an already-canonicalized and typed Eco module against its parsed

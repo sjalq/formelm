@@ -1,10 +1,18 @@
 id = "formelm"
 name = "FormElm"
-version = "0.1.0"
+version = "0.2.0"
 schema_version = 1
-description = "FormElm (.felm) syntax highlighting and proof-checker LSP powered by eco verify."
+description = "FormElm (.felm) syntax highlighting, green-check icon, and proof-checker LSP (go-to-definition, hover, outline, diagnostics)."
 repository = "https://github.com/sjalq/formelm"
 authors = ["FormElm Contributors"]
+themes = []
+icon_themes = ["icon_themes/formelm-icons.json"]
+languages = ["languages/felm"]
+capabilities = []
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
 
 [grammars.elm]
 repository = "https://github.com/elm-tooling/tree-sitter-elm"
@@ -13,3 +21,4 @@ rev = "09dbf221d7491dc8d8839616b27c21b9c025c457"
 [language_servers.formelm-lsp]
 name = "FormElm LSP"
 language = "FormElm"
+languages = []

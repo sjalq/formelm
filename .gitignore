@@ -28,3 +28,4 @@ elm-stuff/
 
 # Machine-specific local dev container setup (managed separately)
 local-dev/
+zed-formelm/target/

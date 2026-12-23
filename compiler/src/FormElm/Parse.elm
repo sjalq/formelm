@@ -1475,7 +1475,7 @@ parseTacticsAtIndent baseIndent lines acc =
                 parseCaseArms ind rest []
                     |> Result.andThen
                         (\( arms, afterArms ) ->
-                            parseTacticsAtIndent baseIndent afterArms (TInduction varName arms :: acc)
+                            parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TInduction varName arms) :: acc)
                         )
 
             else if String.startsWith "cases " trimmed then
@@ -1486,19 +1486,19 @@ parseTacticsAtIndent baseIndent lines acc =
                 parseCaseArms ind rest []
                     |> Result.andThen
                         (\( arms, afterArms ) ->
-                            parseTacticsAtIndent baseIndent afterArms (TCases varName arms :: acc)
+                            parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TCases varName arms) :: acc)
                         )
 
             else if trimmed == "split" then
                 parseCaseArms ind rest []
                     |> Result.andThen
                         (\( arms, afterArms ) ->
-                            parseTacticsAtIndent baseIndent afterArms (TSplit arms :: acc)
+                            parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TSplit arms) :: acc)
                         )
 
             else
                 parseSingleTactic lineNum trimmed
-                    |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent rest (tac :: acc))
+                    |> Result.andThen (\tac -> parseTacticsAtIndent baseIndent rest (TAt lineNum tac :: acc))
 
 
 parseCaseArms : Int -> List ( Int, String ) -> List CaseArm -> Result ParseError ( List CaseArm, List ( Int, String ) )
@@ -1564,7 +1564,7 @@ parseInlineTactics lineNum str =
     in
     List.foldr
         (\part accRes ->
-            Result.map2 (::) (parseSingleTactic lineNum part) accRes
+            Result.map2 (::) (parseSingleTactic lineNum part |> Result.map (TAt lineNum)) accRes
         )
         (Ok [])
         parts

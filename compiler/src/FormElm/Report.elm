@@ -46,7 +46,17 @@ classifyError path source rawMsg =
                 rawMsg
 
         ( title, severity, hint ) =
-            if String.contains "Hole ?" msg then
+            if String.startsWith "ELM " msg then
+                let
+                    elmTitle =
+                        String.dropLeft 4 msg
+                            |> String.split " (line "
+                            |> List.head
+                            |> Maybe.withDefault "ELM ERROR"
+                in
+                ( elmTitle, "error", Nothing )
+
+            else if String.contains "Hole ?" msg then
                 ( "FORMELM PROOF HOLE"
                 , "info"
                 , Just "Replace the `?hole` with a tactic (`refl`, `decide`, `omega`, `simp`, `cases <var>`, `induction <var>`) once you see the goal above."
@@ -242,6 +252,12 @@ toDoc source diag =
                     (\l ->
                         if String.startsWith "  |-" l then
                             D.cyan (D.fromChars l)
+
+                        else if String.startsWith "  Left side:" l then
+                            D.dullred (D.fromChars l)
+
+                        else if String.startsWith "  Right side:" l then
+                            D.green (D.fromChars l)
 
                         else
                             D.fromChars l

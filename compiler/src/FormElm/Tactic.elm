@@ -45,6 +45,17 @@ runInCtx env ctx goalTy tactics =
 
         tac :: rest ->
             case tac of
+                TAt lineNum inner ->
+                    runInCtx env ctx goalTy (inner :: rest)
+                        |> Result.mapError
+                            (\err ->
+                                if String.contains "(line " err then
+                                    err
+
+                                else
+                                    err ++ " (line " ++ String.fromInt lineNum ++ ")"
+                            )
+
                 THoleTactic holeName ->
                     Err
                         ("Hole ?"
@@ -205,8 +216,21 @@ runRefl env ctx goalTy =
                 Ok () ->
                     Ok (App (App (Global "Refl") eqTy) lhs)
 
-                Err err ->
-                    Err ("refl: sides are not definitionally equal (" ++ K.errorToString err ++ ")")
+                Err _ ->
+                    let
+                        lhsStr =
+                            Elab.formatCoreTerm ctx (normalizeTerm env ctx lhs)
+
+                        rhsStr =
+                            Elab.formatCoreTerm ctx (normalizeTerm env ctx rhs)
+                    in
+                    Err
+                        ("refl could not prove these two sides are equal:\n\n"
+                            ++ "  Left side:   "
+                            ++ lhsStr
+                            ++ "\n  Right side:  "
+                            ++ rhsStr
+                        )
 
         Nothing ->
             if normGoal == Global "TrueProp" then

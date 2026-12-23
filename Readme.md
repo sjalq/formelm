@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/formelm-logo.svg" alt="FormElm Logo" width="112" height="112" />
+</p>
+
 # FormElm (built on Eco)
 
 **FormElm** extends the [Eco](https://eco-lang.org/) Elm compiler with a standalone, zero-axiom dependent type-theory proof kernel (QTT `0`/`1`/`ω`, indexed GADTs, `Prop` proof irrelevance, dedicated Quotients, tactics, and refinement contracts) while keeping **ordinary `.elm` files 100% untouched**.

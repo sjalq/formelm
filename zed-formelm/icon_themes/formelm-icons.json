@@ -1,0 +1,31 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.2.0.json",
+  "name": "FormElm Icons",
+  "author": "FormElm Contributors",
+  "themes": [
+    {
+      "name": "FormElm Icons",
+      "appearance": "dark",
+      "file_suffixes": {
+        "felm": "formelm"
+      },
+      "file_icons": {
+        "formelm": {
+          "path": "./icons/felm.svg"
+        }
+      }
+    },
+    {
+      "name": "FormElm Icons (Light)",
+      "appearance": "light",
+      "file_suffixes": {
+        "felm": "formelm"
+      },
+      "file_icons": {
+        "formelm": {
+          "path": "./icons/felm.svg"
+        }
+      }
+    }
+  ]
+}

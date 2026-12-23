@@ -112,3 +112,4 @@ type Tactic
     | TOmega
     | TDecide
     | THoleTactic String
+    | TAt Int Tactic
