@@ -2,6 +2,7 @@ module DepthProofs exposing (..)
 
 import ContextProofs exposing (..)
 import IndexProofs exposing (..)
+import LinearProofs as Linear
 
 
 -- A proof of nonnegativity suitable for induction, even though the
@@ -68,65 +69,21 @@ theorem sumCommutes :
     (x : Int.Digits)
     -> (y : Int.Digits)
     -> Int.sum x y == Int.sum y x
-sumCommutes x =
-    by
-        induction x
-        case Int.One ->
-            intro y
-            rewrite sumOne y
-            refl
-
-        case Int.Even n ih ->
-            intro y
-            cases y
-            case Int.One -> refl
-            case Int.Even m -> rewrite ih m; refl
-            case Int.Odd m -> rewrite ih m; refl
-
-        case Int.Odd n ih ->
-            intro y
-            cases y
-            case Int.One -> refl
-            case Int.Even m -> rewrite ih m; refl
-            case Int.Odd m -> rewrite ih m; refl
+sumCommutes =
+    Linear.sumCommutes
 
 
 theorem sumStep :
     (x : Int.Digits)
     -> (y : Int.Digits)
     -> Int.sum (Int.increment x) y == Int.increment (Int.sum x y)
-sumStep x =
-    by
-        induction x
-        case Int.One ->
-            intro y
-            cases y
-            case Int.One -> refl
-            case Int.Even m -> refl
-            case Int.Odd m -> refl
-
-        case Int.Even n ih ->
-            intro y
-            cases y
-            case Int.One -> refl
-            case Int.Even m -> refl
-            case Int.Odd m -> refl
-
-        case Int.Odd n ih ->
-            intro y
-            cases y
-            case Int.One -> refl
-            case Int.Even m -> rewrite ih m; refl
-            case Int.Odd m -> rewrite ih m; refl
+sumStep =
+    Linear.sumStep
 
 
 theorem addZero : (n : Int) -> n + 0 == n
-addZero n =
-    by
-        cases n
-        case Int.ZeroInt -> refl
-        case Int.Positive d -> refl
-        case Int.Negative d -> refl
+addZero =
+    Linear.addZero
 
 
 theorem addCommutes :

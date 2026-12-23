@@ -174,3 +174,24 @@ Dropping the first element in the production `append` or `map` breaks
 the corresponding proof in a project. Replacing the checked cons branch
 with the empty branch also fails independent replay. The explicit case
 form remains available, including when editing a generated skeleton.
+
+### Signed integer laws
+
+[LinearProofs](../compiler/proofs/LinearProofs.felm) proves induction up
+and down from zero, the laws of addition and negation, and how Boolean
+comparisons encode bounds. The compiler still has to justify the range
+of every executable operation. The algebra concerns the mathematical
+model used in a proof.
+
+The library checks 62 laws in 473 proof lines. Of these, 21 laws (233
+lines) moved from existing proofs, leaving one-line references behind.
+There are 41 new helpers (240 lines), no custom solver hints and no
+assumptions. The original 581 statements remain unchanged. One failed
+proof round preceded the checked basis. Development through the first
+full replay took 8 min 29 s.
+
+Including the library as a normal import increased the complete context
+suite certificate from 4,041,766 to 6,821,306 bytes. Both runs solved all
+21 context claims. Verification took 1,377 and 2,624 ms respectively,
+replay 344 and 631 ms. These runs precede the automated arithmetic
+comparison. They isolate the cost of carrying the checked laws.

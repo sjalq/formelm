@@ -3,37 +3,17 @@ module ContextProofs exposing (..)
 import FormElm.Kernel.Context exposing (..)
 import FormElm.Kernel.Term exposing (..)
 import IndexProofs exposing (..)
+import LinearProofs as Linear
 
 
 theorem plusOne : (n : Int) -> n + 1 == Int.next n
-plusOne n =
-    by
-        cases n
-        case Int.ZeroInt -> refl
-        case Int.Positive d ->
-            rewrite sumOne d
-            refl
-
-        case Int.Negative d ->
-            cases d
-            case Int.One -> refl
-            case Int.Even k -> refl
-            case Int.Odd k -> refl
+plusOne =
+    Linear.plusOne
 
 
 theorem minusOne : (n : Int) -> n - 1 == Int.previous n
-minusOne n =
-    by
-        cases n
-        case Int.ZeroInt -> refl
-        case Int.Positive d ->
-            rewrite subtractOne d
-            rewrite negateTwice (Int.decrement d)
-            refl
-
-        case Int.Negative d ->
-            rewrite sumOne d
-            refl
+minusOne =
+    Linear.minusOne
 
 
 theorem addAfterSubtract : (n : Int) -> (n - 1) + 1 == n
