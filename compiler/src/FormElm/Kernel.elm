@@ -501,7 +501,17 @@ imax u v =
 
 levelSucc : Level -> Level
 levelSucc level =
-    Rules.uSuccWith 0 ((+) 1) (toRuleLevel level) |> fromRuleLevel
+    -- sortOfLevel validates the input first. Keep an invalid boundary
+    -- invalid even when called on the largest host integer.
+    let
+        successor n =
+            if n < Levels.limit then
+                n + 1
+
+            else
+                n
+    in
+    Rules.uSuccWith 0 successor (toRuleLevel level) |> fromRuleLevel
 
 
 sortOfLevel : Level -> Result KernelError Level
@@ -4637,7 +4647,7 @@ occursVar target term =
 
 previousIndex : Int -> Maybe Int
 previousIndex index =
-    if index == 0 then
+    if index <= 0 then
         Nothing
 
     else

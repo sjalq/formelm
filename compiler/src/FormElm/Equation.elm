@@ -118,31 +118,66 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                 "||" ->
                     Ok (SApp (SApp (SVar "orBool") left) right)
 
-                "+" ->
-                    Ok (SApp (SApp (SVar "addNat") left) right)
-
                 _ ->
-                    invalid ("I cannot use '" ++ op ++ "' as a computation here.")
+                    if List.member op [ "+", "-", "<", "<=", ">", ">=" ] then
+                        Ok (SArithmetic op left right)
+
+                    else
+                        invalid ("I cannot use '" ++ op ++ "' as a computation here.")
 
         chain first more last =
             let
-                op =
-                    operator first
+                -- Each level uses Elm's associativity and precedence.
+                level op =
+                    if op == "|>" || op == "<|" then
+                        0
 
-                join a b =
-                    Result.map2 Tuple.pair a b |> Result.andThen (\( x, y ) -> combine op x y)
+                    else if op == "||" then
+                        2
 
-                args =
-                    first :: more
+                    else if op == "&&" then
+                        3
+
+                    else if op == "::" then
+                        5
+
+                    else if op == "+" || op == "-" then
+                        6
+
+                    else
+                        4
+
+                reduce left stack remaining =
+                    case ( stack, remaining ) of
+                        ( [], [] ) ->
+                            Ok left
+
+                        ( ( lhs, op ) :: tail, [] ) ->
+                            combine op lhs left |> Result.andThen (\e -> reduce e tail [])
+
+                        ( _, ( next, right ) :: rest ) ->
+                            let
+                                takeRight () =
+                                    go right |> Result.andThen (\r -> reduce r (( left, next ) :: stack) rest)
+                            in
+                            case stack of
+                                ( lhs, op ) :: tail ->
+                                    if level op == level next && (level op == 4 || (level op == 0 && next /= op)) then
+                                        invalid "Use parentheses to show how these operators group."
+
+                                    else if level op > level next || (level op == level next && List.member op [ "|>", "+", "-" ]) then
+                                        combine op lhs left |> Result.andThen (\e -> reduce e tail remaining)
+
+                                    else
+                                        takeRight ()
+
+                                [] ->
+                                    takeRight ()
+
+                pairs =
+                    List.map2 Tuple.pair (List.map operator (first :: more)) (List.map Tuple.first more ++ [ last ])
             in
-            if List.any (\arg -> operator arg /= op) more then
-                invalid "Parenthesize the groups of different operators in a dependent equation."
-
-            else if op == "|>" || op == "+" then
-                List.foldl (\e acc -> join acc (go e)) (go (Tuple.first first)) (List.map Tuple.first more ++ [ last ])
-
-            else
-                List.foldr (\( e, _ ) acc -> join (go e) acc) (go last) args
+            go (Tuple.first first) |> Result.andThen (\lhs -> reduce lhs [] pairs)
     in
     case node of
         Src.Var _ "Prop" ->
@@ -160,6 +195,16 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
 
         Src.VarQual _ home name ->
             Ok (SVar (home ++ "." ++ name))
+
+        Src.Int n digits ->
+            if n >= 0 && String.fromInt n == digits then
+                Ok (SInt n)
+
+            else
+                invalid "Expected an exact integer in decimal."
+
+        Src.Negate inner ->
+            go inner |> Result.map SNegate
 
         Src.Unit ->
             Ok (SVar "TT")

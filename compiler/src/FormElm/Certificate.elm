@@ -13,6 +13,7 @@ import FormElm.Contract as Contract
 import FormElm.Fibre as Fibre
 import FormElm.Kernel as K
 import FormElm.Names as Names
+import FormElm.Portable as Portable
 import FormElm.Verify exposing (VerifyReport)
 
 
@@ -50,7 +51,8 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v4" )
+    [ ( "format", E.string "formelm-core-v5" )
+    , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]
 

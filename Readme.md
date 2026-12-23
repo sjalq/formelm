@@ -115,6 +115,46 @@ The compiler checks all calls in the local graph reached from the inputs,
 including calls in `Queue.elm`. Include other clients as inputs to check
 them too. Compiling an Elm client on its own leaves it unchanged.
 
+### Integer arithmetic
+
+Use Elm integers in ordinary implementations and companion proofs. For
+example, this function can live in `Counter.elm`.
+
+```elm
+towardZero : Int -> Int
+towardZero n =
+    if n < 0 then
+        n + 1
+
+    else if n > 0 then
+        n - 1
+
+    else
+        0
+```
+
+Import it in a companion.
+
+```elm
+module Counter.Proofs exposing (..)
+
+import Counter exposing (towardZero)
+
+
+theorem negativeStep : towardZero (-2) == -1
+negativeStep =
+    by refl
+```
+
+The proof model uses signed binary integers. Executable inputs, results
+and intermediate sums or differences must fit between -9007199254740991
+and 9007199254740991. Branches and local bindings can establish bounds.
+For example, an unrestricted `n + 1` could overflow. Strict verification
+rejects it in ordinary Elm. A dependent definition with that body
+can still be used in mathematics and appears under `proofOnly` in
+`--report=evidence`. The range check is conservative. It can reject a
+safe program when the bounds do not follow from the comparisons it sees.
+
 ## Core Architecture
 
 - **Trusted Kernel (`compiler/src/FormElm/Kernel.elm` + `compiler/src/FormElm/CoreRules.elm`)**:

@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { replay, audit, preludeSize } = require("../../scripts/formelm-replay");
+const { replay, audit, preludeSize, legacySize } = require("../../scripts/formelm-replay");
 
 const compiler = path.resolve(__dirname, "../..");
 const cache = new Map();
@@ -58,6 +58,25 @@ test("the checked dependency list includes the actual rule and proof constructor
 reject("a different prelude", (_, named) => {
   named("Eq")[5].push(["Invalid", [], [0]]);
 }, /prelude/);
+
+reject("a replaced integer operation", (_, named) => {
+  named("add")[3] = named("subtract")[3];
+}, /integer prelude/);
+
+test("plain Elm builds use the same signed arithmetic as bootstrap builds", () => {
+  const source = fs.readFileSync(path.join(compiler, "src/FormElm/Integer.elm"), "utf8");
+  const plain = fs.readFileSync(path.join(compiler, "src-version/FormElm/BuiltinSources.elm"), "utf8");
+  const template = fs.readFileSync(path.join(compiler, "cmake/FormElmBuiltinSources.elm.in"), "utf8");
+  assert.equal(plain, template.replace("@FORMELM_INTEGER@", () => source.replaceAll("\\", "\\\\")));
+});
+
+test("a version 4 archive still replays without the integer declarations", () => {
+  const cert = getProof("QttSoundnessProofs");
+  cert.format = "formelm-core-v4";
+  cert.declarations.splice(legacySize, preludeSize - legacySize);
+  for (const mod of cert.modules) mod.through -= preludeSize - legacySize;
+  assert.equal(replay(cert), cert.declarations.length);
+});
 
 reject("an unsupported version", cert => {
   cert.format = "unknown";

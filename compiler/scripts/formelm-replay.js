@@ -527,7 +527,9 @@ class Checker {
 // Fix the ordered v1 prelude independently of the producer. The fingerprint
 // checks identity only. Every declaration, including every prelude proof,
 // must still typecheck from an empty environment.
-const preludeSize = 48;
+const legacySize = 48;
+const preludeSize = legacySize + 21;
+const integerFingerprint = "6b8a4bf55929f311f95eedc9e218292dd3f477bef203621d776d24a72beaa688";
 const preludeFingerprint = "b6b73385d39460b1cb9a11a2dc407487ef9200015a6ecd61ddb40a8a8627bc90";
 
 function digest(text) {
@@ -759,20 +761,140 @@ function checkAdapters(checker, modules) {
   }
 }
 
+// Re-establish the portable interval on executable declarations. Use
+// mathematical BigInts and the replay checker's own fresh symbols. An
+// intermediate must fit even when a later expression cancels it out.
+function checkIntegerRanges(checker, modules, range) {
+  assert.deepEqual(range, [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER], "Wrong Elm integer range");
+  const hi = BigInt(range[1]), lo = -hi;
+  const full = [lo, hi];
+  const min = (x, y) => x < y ? x : y;
+  const max = (x, y) => x > y ? x : y;
+  const prefix = "formelm/standard:FormElm.Integer:value:";
+  const name = t => typeof t === "string" && t.startsWith(prefix) ? t.slice(prefix.length) : null;
+  const point = x => [x, x];
+  const checked = (x, y) => {
+    requireThat(lo <= x && y <= hi, "Integer result outside the exact Elm range");
+    return [x, y];
+  };
+  const literal = bits => {
+    if (name(bits) === "One") return 1n;
+    requireThat(is(bits, "app") && ["Even", "Odd"].includes(name(bits[1])), "Invalid integer literal");
+    return 2n * literal(bits[2]) + (name(bits[1]) === "Odd" ? 1n : 0n);
+  };
+
+  function restrict(scope, test, yes) {
+    const [op, args] = spine(test);
+    const [left, right] = args;
+    if (op === "notBool" && args.length === 1) return restrict(scope, left, !yes);
+    if (args.length !== 2) return scope;
+    if (op === (yes ? "andBool" : "orBool")) return restrict(restrict(scope, left, yes), right, yes);
+    const compare = name(op);
+    if (!["equal", "below", "noGreater"].includes(compare)) return scope;
+    const next = new Map(scope);
+    function refine(variable, other, first) {
+      if (typeof variable !== "symbol") return;
+      const [a, b] = visit(scope, other);
+      let [lower, upper] = next.get(variable) || full;
+      if (compare === "equal") {
+        if (yes) {
+          lower = max(lower, a);
+          upper = min(upper, b);
+        } else if (a === b) {
+          if (a === lower) lower++;
+          if (a === upper) upper--;
+        }
+      } else {
+        const strict = (compare === "below") === yes ? 1n : 0n;
+        if (first === yes) upper = min(upper, b - strict);
+        else lower = max(lower, a + strict);
+      }
+      if (lower <= upper) next.set(variable, [lower, upper]);
+    }
+    refine(left, right, true);
+    refine(right, left, false);
+    return next;
+  }
+
+  function visit(scope, term) {
+    if (typeof term === "symbol") return scope.get(term) || full;
+    if (typeof term === "string") {
+      if (name(term) === "ZeroInt") return point(0n);
+      requireThat(!name(term) || ["equal", "below", "noGreater", "minimum", "maximum", "negate"].includes(name(term)),
+        "Unsupported or partial integer operation");
+      return full;
+    }
+    switch (term[0]) {
+      case "lam":
+        visit(scope, term[4]);
+        return full;
+      case "let":
+        return visit(new Map(scope).set(term[3], visit(scope, term[2])), term[4]);
+      case "rec": {
+        visit(scope, term[7]);
+        if (term[1] === "Bool") {
+          const [a, b] = visit(restrict(scope, term[7], false), term[5][0]);
+          const [c, d] = visit(restrict(scope, term[7], true), term[5][1]);
+          return [min(a, c), max(b, d)];
+        }
+        for (const branch of term[5]) visit(scope, branch);
+        return full;
+      }
+      case "app": {
+        const [head, args] = spine(term);
+        const op = name(head);
+        if (op === "Positive" || op === "Negative") {
+          const n = (op === "Positive" ? 1n : -1n) * literal(args[0]);
+          return checked(n, n);
+        }
+        if (op === "negate") {
+          const [a, b] = visit(scope, args[0]);
+          return [-b, -a];
+        }
+        if (args.length === 2 && ["add", "subtract", "minimum", "maximum"].includes(op)) {
+          const [a, b] = visit(scope, args[0]);
+          const [c, d] = visit(scope, args[1]);
+          if (op === "add") return checked(a + c, b + d);
+          if (op === "subtract") return checked(a - d, b - c);
+          const combine = op === "minimum" ? min : max;
+          return [combine(a, c), combine(b, d)];
+        }
+        visit(scope, head);
+        for (const arg of args) visit(scope, arg);
+        return full;
+      }
+      default:
+        return full;
+    }
+  }
+
+  for (const mod of modules) {
+    const logical = new Set(mod.logical);
+    for (const local of mod.certified.concat(mod.definitions)) {
+      const entry = checker.globals.get(mod.identity + ":value:" + local);
+      if (entry && entry.body !== undefined && !logical.has(local)) visit(EMPTY, entry.body);
+    }
+  }
+}
+
 function audit(certificate) {
   const legacy = certificate.format === "formelm-core-v1";
-  const instances = certificate.format === "formelm-core-v4";
+  const integers = certificate.format === "formelm-core-v5";
+  const instances = integers || certificate.format === "formelm-core-v4";
   const executable = instances || certificate.format === "formelm-core-v3";
   requireThat(legacy || executable || certificate.format === "formelm-core-v2", "Unsupported certificate version");
   const declarations = list(certificate.declarations);
   const modules = list(certificate.modules);
   requireThat(modules.length > 0, "Missing modules");
-  const prefix = declarations.slice(0, preludeSize);
-  requireThat(digest(JSON.stringify(prefix)) === preludeFingerprint, "Changed or missing v1 prelude");
+  let offset = integers ? preludeSize : legacySize;
+  const prefix = declarations.slice(0, offset);
+  requireThat(digest(JSON.stringify(prefix.slice(0, legacySize))) === preludeFingerprint, "Changed or missing v1 prelude");
+  if (integers) {
+    requireThat(digest(JSON.stringify(prefix.slice(legacySize))) === integerFingerprint, "Changed or missing integer prelude");
+  }
 
   const checker = new Checker(instances ? prefix : []);
   const seen = new Set();
-  let offset = preludeSize;
   for (const module of modules) {
     requireThat(typeof module.name === "string" && module.name.length && !seen.has(module.name),
       "Duplicate or missing module");
@@ -798,6 +920,7 @@ function audit(certificate) {
   });
   checkContracts(checker, modules, declarations);
   if (executable) checkAdapters(checker, modules);
+  if (integers) checkIntegerRanges(checker, modules, certificate.integerRange);
   return checked;
 }
 
@@ -822,4 +945,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { replay, audit, digest, preludeSize };
+module.exports = { replay, audit, digest, preludeSize, legacySize };

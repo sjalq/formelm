@@ -1,4 +1,4 @@
-module FormElm.Portable exposing (fromInt, limit, toInt)
+module FormElm.Portable exposing (decimal, fromInt, limit, toInt)
 
 {-| The integers with magnitude at most 2^53 - 1 have an exact portable
 representation. Inputs, intermediate results and outputs must all fit.
@@ -11,6 +11,30 @@ import FormElm.Integer exposing (Digits(..), Whole(..))
 limit : Int
 limit =
     9007199254740991
+
+
+{-| Read an unsigned decimal token. Subtract the code of '0' before
+adding to the accumulator. Adding the raw character code first can round
+even the last digit of 9007199254740991 on a JavaScript host.
+-}
+decimal : String -> Maybe Int
+decimal token =
+    if String.isEmpty token || String.length token > 16 || (String.startsWith "0" token && token /= "0") then
+        Nothing
+
+    else if String.all Char.isDigit token then
+        let
+            n =
+                String.foldl (\c acc -> 10 * acc + (Char.toCode c - Char.toCode '0')) 0 token
+        in
+        if n <= limit then
+            Just n
+
+        else
+            Nothing
+
+    else
+        Nothing
 
 
 fromInt : Int -> Maybe Whole

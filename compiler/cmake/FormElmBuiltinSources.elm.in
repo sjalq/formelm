@@ -1,0 +1,11 @@
+module FormElm.BuiltinSources exposing (integer)
+
+{-| The build embeds the ordinary Elm source from FormElm/Integer.elm.
+For plain Elm builds refresh the baseline in src-version with the same
+file from the build tree's version directory.
+-}
+
+
+integer : String
+integer =
+    """@FORMELM_INTEGER@"""

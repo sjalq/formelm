@@ -58,10 +58,12 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
+import FormElm.BuiltinSources as Builtins
 import FormElm.Contract as Contract
 import FormElm.Elab as Elab
 import FormElm.Erase as Erase
 import FormElm.Fibre as Fibre
+import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Parse as FParse
@@ -178,9 +180,45 @@ requireStrict reports =
             Err errors
 
 
-initialize : Result (List String) K.VerifiedEnv
-initialize =
-    K.initEnv |> Result.mapError (\e -> [ "FormElm kernel initialization failed: " ++ K.errorToString e ])
+{-| Check the same Elm source as the compiler proofs in a separate
+package. Neither the caller's interfaces nor its definition of a module
+named FormElm.Integer can supply the meaning of a host operation.
+-}
+initialize : () -> Result (List String) K.VerifiedEnv
+initialize () =
+    let
+        home =
+            ( "formelm", "standard" )
+
+        install env source =
+            parseRuntime ParseModule.Application source
+                |> Result.mapError List.singleton
+                |> Result.andThen (solve home Interfaces.coreIfaces source)
+                |> Result.andThen
+                    (\solved ->
+                        let
+                            result =
+                                Bridge.liftModel env solved.canonical solved.annotations solved.nodeTypes
+
+                            problem ( name, status ) =
+                                case status of
+                                    Bridge.CertifiedTotal ->
+                                        Nothing
+
+                                    Bridge.Uncertified _ ->
+                                        Just ("The standard definition '" ++ name ++ "' failed verification. " ++ Bridge.certificationToString status)
+                        in
+                        case List.filterMap problem (Dict.toList result.certifications) of
+                            [] ->
+                                Ok result.env
+
+                            errors ->
+                                Err errors
+                    )
+    in
+    K.initEnv
+        |> Result.mapError (\e -> [ "FormElm kernel initialization failed: " ++ K.errorToString e ])
+        |> Result.andThen (\env -> install env Builtins.integer)
 
 
 {-| Verifies a standalone `.felm` or `.elm` source string against `ifaces`. -}
@@ -194,7 +232,7 @@ verifySource pkg ifaces source =
         |> Result.mapError List.singleton
         |> Result.andThen
             (\input ->
-                initialize
+                initialize ()
                     |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty input)
             )
         |> Result.andThen (\res -> checkCalls res.report.env res.refines res.source res.report)
@@ -254,7 +292,7 @@ verifyProject pkg initialIfaces modules =
                     )
     in
     List.foldl step
-        (Result.map (\env -> { ifaces = initialIfaces, scopes = Dict.map Names.fromDependency initialIfaces, env = env, refines = Dict.empty, reports = [] }) initialize)
+        (Result.map (\env -> { ifaces = initialIfaces, scopes = Dict.map Names.fromDependency initialIfaces, env = env, refines = Dict.empty, reports = [] }) (initialize ()))
         modules
         |> Result.andThen
             (\st ->
@@ -629,7 +667,7 @@ verifyCanonical modName canMod annotations nodeTypes surface =
         ctx =
             Elab.scoped (Names.scope False Dict.empty [] self)
     in
-    initialize
+    initialize ()
         |> Result.andThen (\env -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
         |> Result.andThen complete
         |> Result.andThen (\( rep, specs ) -> checkCalls rep.env specs (Refine.Source canMod annotations nodeTypes rep.verifiedDefinitions) rep)

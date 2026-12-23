@@ -19,6 +19,7 @@ import Dict exposing (Dict)
 import FormElm.Equation as Equation
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
+import FormElm.Portable as Portable
 import FormElm.Surface as S exposing (CaseArm, Decl(..), ProofBody(..), SCtor, STerm(..), Tactic(..))
 import Set exposing (Set)
 
@@ -1193,9 +1194,8 @@ type Tok
     | TOrProp
     | TAndBool
     | TOrBool
-    | TLeOp
-    | TLtOp
-    | TPlusOp
+    | TComparison String
+    | TAddition String
 
 
 tokenize : Int -> String -> Result ParseError (List Tok)
@@ -1264,13 +1264,22 @@ tokenize lineNum input =
                     go rest (TLArrow :: acc)
 
                 '<' :: '=' :: rest ->
-                    go rest (TLeOp :: acc)
+                    go rest (TComparison "<=" :: acc)
+
+                '>' :: '=' :: rest ->
+                    go rest (TComparison ">=" :: acc)
 
                 '<' :: rest ->
-                    go rest (TLtOp :: acc)
+                    go rest (TComparison "<" :: acc)
+
+                '>' :: rest ->
+                    go rest (TComparison ">" :: acc)
 
                 '+' :: rest ->
-                    go rest (TPlusOp :: acc)
+                    go rest (TAddition "+" :: acc)
+
+                '-' :: rest ->
+                    go rest (TAddition "-" :: acc)
 
                 '/' :: '=' :: rest ->
                     go rest (TNotEqual :: acc)
@@ -1314,15 +1323,11 @@ tokenize lineNum input =
                                 String.fromList digits
 
                             invalid =
-                                Err { line = lineNum, message = "Invalid universe level or quantity '" ++ token ++ "'." }
+                                Err { line = lineNum, message = "Invalid integer, universe level or quantity '" ++ token ++ "'." }
                         in
-                        case String.toInt token of
+                        case Portable.decimal token of
                             Just n ->
-                                if n < Levels.limit && String.fromInt n == token then
-                                    go after (TNumber n :: acc)
-
-                                else
-                                    invalid
+                                go after (TNumber n :: acc)
 
                             Nothing ->
                                 invalid
@@ -1652,40 +1657,22 @@ parseAndBool lineNum toks =
 
 parseEq : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseEq lineNum toks =
-    parseAdd lineNum toks
-        |> Result.andThen
-            (\( lhs, rest ) ->
-                case rest of
-                    TEqEq :: afterEq ->
-                        parseAdd lineNum afterEq
-                            |> Result.map (\( rhs, rem ) -> ( SEq lhs rhs, rem ))
-
-                    TNotEqual :: afterEq ->
-                        parseAdd lineNum afterEq
-                            |> Result.map (\( rhs, rem ) -> ( SNotEqual lhs rhs, rem ))
-
-                    TLeOp :: afterLe ->
-                        parseAdd lineNum afterLe
-                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "LeNat") lhs) rhs, rem ))
-
-                    TLtOp :: afterLt ->
-                        parseAdd lineNum afterLt
-                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "LtNat") lhs) rhs, rem ))
-
-                    _ ->
-                        Ok ( lhs, rest )
-            )
-
-
-parseAdd : Int -> List Tok -> Result ParseError ( STerm, List Tok )
-parseAdd lineNum toks =
+    let
+        finish op lhs rest =
+            parseCons lineNum rest |> Result.map (\( rhs, rem ) -> ( op lhs rhs, rem ))
+    in
     parseCons lineNum toks
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
-                    TPlusOp :: afterPlus ->
-                        parseAdd lineNum afterPlus
-                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "addNat") lhs) rhs, rem ))
+                    TEqEq :: more ->
+                        finish SEq lhs more
+
+                    TNotEqual :: more ->
+                        finish SNotEqual lhs more
+
+                    TComparison op :: more ->
+                        finish (SArithmetic op) lhs more
 
                     _ ->
                         Ok ( lhs, rest )
@@ -1694,7 +1681,7 @@ parseAdd lineNum toks =
 
 parseCons : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseCons lineNum toks =
-    parseApp lineNum toks
+    parseAdd lineNum toks
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
@@ -1705,6 +1692,21 @@ parseCons lineNum toks =
                     _ ->
                         Ok ( lhs, rest )
             )
+
+
+parseAdd : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAdd lineNum toks =
+    let
+        more ( lhs, remaining ) =
+            case remaining of
+                TAddition op :: after ->
+                    parseApp lineNum after
+                        |> Result.andThen (\( rhs, rest ) -> more ( SArithmetic op lhs rhs, rest ))
+
+                _ ->
+                    Ok ( lhs, remaining )
+    in
+    parseApp lineNum toks |> Result.andThen more
 
 
 parseApp : Int -> List Tok -> Result ParseError ( STerm, List Tok )
@@ -1730,6 +1732,9 @@ canStartAtom : List Tok -> Bool
 canStartAtom toks =
     case toks of
         TIdent _ :: _ ->
+            True
+
+        TNumber _ :: _ ->
             True
 
         THole _ :: _ ->
@@ -1774,7 +1779,17 @@ parseAtom lineNum toks =
             Ok ( SSort K.LProp, rest )
 
         TIdent "Type" :: TNumber n :: rest ->
-            Ok ( SSort (K.LType n), rest )
+            if n < Levels.limit then
+                Ok ( SSort (K.LType n), rest )
+
+            else
+                Err { line = lineNum, message = "Invalid universe level " ++ String.fromInt n ++ "." }
+
+        TNumber n :: rest ->
+            Ok ( SInt n, rest )
+
+        TAddition "-" :: rest ->
+            parsePostfix lineNum rest |> Result.map (Tuple.mapFirst SNegate)
 
         TIdent "Type" :: rest ->
             Ok ( SSort (K.LType 0), rest )

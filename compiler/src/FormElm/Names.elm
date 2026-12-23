@@ -30,6 +30,7 @@ import Compiler.IR.Source as Src
 import Dict exposing (Dict)
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
+import FormElm.Machine as Machine
 import FormElm.Surface as S
 import Set exposing (Set)
 
@@ -57,6 +58,9 @@ local name =
 display : String -> String
 display name =
     case String.split ":" name of
+        [ "formelm/standard", "FormElm.Integer", "type", "Whole" ] ->
+            "Int"
+
         [ _, modName, _, short ] ->
             modName ++ "." ++ short
 
@@ -100,7 +104,10 @@ typeName env home name =
 
 primitiveType : Bool -> Canonical -> String -> String
 primitiveType peano home name =
-    if home == Module.basics && name == "Never" then
+    if home == Module.basics && name == "Int" then
+        Machine.tipe
+
+    else if home == Module.basics && name == "Never" then
         "Empty"
 
     else if
@@ -146,6 +153,15 @@ primitiveValue peano home name =
 
             "or" ->
                 "orBool"
+
+            "max" ->
+                Machine.value "maximum"
+
+            "min" ->
+                Machine.value "minimum"
+
+            "negate" ->
+                Machine.value "negate"
 
             "identity" ->
                 "Basics.identity"

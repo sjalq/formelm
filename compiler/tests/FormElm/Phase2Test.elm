@@ -15,13 +15,14 @@ Covers:
   5. Interactive `?hole` goal inspection (prints local context + normalized goal & fails)
   6. `multiverse` `delegatedPermission` acceptance gate (multi-column tuple case,
      all 4 combinations, biconditional, and negative mutation test!)
-  7. Unsupported pattern rejection (ZERO silent fallthrough on `PInt`!)
+  7. Literal patterns preserve branch order and require a default.
 
 -}
 
 import Compiler.Elm.Interface.Basic as Basic
 import Compiler.Elm.Package as Pkg
 import Expect
+import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K exposing (KernelError(..), Level(..), Quantity(..), Term(..))
 import FormElm.Parse as FParse
 import FormElm.Verify as Verify
@@ -153,18 +154,22 @@ suite =
 
                         Ok _ ->
                             Expect.fail "Expected '$' to trigger a parse error!"
-            , test "REJECTS unsupported Int literal pattern (ZERO silent fallthrough)" <|
+            , test "Int patterns select the literal branch and the fallback" <|
                 \_ ->
-                    case Verify.verifySource Pkg.core Basic.testIfaces unsupportedPatternSource of
-                        Err errs ->
-                            let
-                                joined =
-                                    String.join "\n" errs
-                            in
-                            Expect.equal True (String.contains "Uncertified" joined)
+                    case Verify.verifySource Pkg.core Interfaces.coreIfaces literalPatternSource of
+                        Ok report ->
+                            Expect.equal [ "zero", "one" ] report.verifiedTheorems
+
+                        Err errors ->
+                            Expect.fail (String.join "\n" errors)
+            , test "a literal cannot silently fall through to the default" <|
+                \_ ->
+                    case Verify.verifySource Pkg.core Interfaces.coreIfaces (String.replace "isZeroInt 0 == True" "isZeroInt 0 == False" literalPatternSource) of
+                        Err errors ->
+                            Expect.equal True (String.contains "zero" (String.join "\n" errors))
 
                         Ok _ ->
-                            Expect.fail "Expected `total` on Int-pattern function to fail certification!"
+                            Expect.fail "The literal branch was skipped."
             ]
         , describe "Closed Records, Updates, and Accessors"
             [ test "verifies closed record alias, literal, field access, update, and record pattern" <|
@@ -278,8 +283,8 @@ theorem fake : TrueProp = ?Triv
 """
 
 
-unsupportedPatternSource : String
-unsupportedPatternSource =
+literalPatternSource : String
+literalPatternSource =
     """module BadPat exposing (..)
 
 import Basics exposing (Bool(..), Int)
@@ -292,6 +297,12 @@ isZeroInt n =
 
         _ ->
             False
+
+
+theorem zero : isZeroInt 0 == True = by refl
+
+
+theorem one : isZeroInt 1 == False = by refl
 """
 
 

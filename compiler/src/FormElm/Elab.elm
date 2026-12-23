@@ -41,6 +41,7 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
+import FormElm.Machine as Machine
 import FormElm.Match as Match
 import FormElm.Names as Names
 import FormElm.Signature as Signature
@@ -147,6 +148,28 @@ elabAs asType env ctx maybeExpected sterm =
 
         SSort lvl ->
             Ok (Sort lvl)
+
+        SInt n ->
+            Machine.encode n
+
+        SNegate (SInt n) ->
+            Machine.encode -n
+
+        SNegate inner ->
+            elabTermWithExpected env ctx (Just (Global Machine.tipe)) inner
+                |> Result.map (App (Global (Machine.value "negate")))
+
+        SArithmetic op lhs rhs ->
+            elabTerm env ctx lhs
+                |> Result.andThen
+                    (\left ->
+                        inferCoreInElabCtx env ctx left
+                            |> Result.andThen
+                                (\ty ->
+                                    elabTermWithExpected env ctx (Just ty) rhs
+                                        |> Result.andThen (arithmetic asType op ty left)
+                                )
+                    )
 
         SVar "_" ->
             Err "An underscore discards its argument. Give it a name to use it here."
@@ -1530,6 +1553,16 @@ formatGoal ctx goalTy =
 
 formatCoreTerm : ElabCtx -> Term -> String
 formatCoreTerm ctx term =
+    case Machine.literal term of
+        Just n ->
+            String.fromInt n
+
+        Nothing ->
+            formatHelp ctx term
+
+
+formatHelp : ElabCtx -> Term -> String
+formatHelp ctx term =
     case term of
         Var idx ->
             case listGet idx ctx.locals of
@@ -1593,6 +1626,14 @@ formatCoreTerm ctx term =
 
         App (App (Global "Or") p) q ->
             "(" ++ formatCoreTerm ctx p ++ " \\/ " ++ formatCoreTerm ctx q ++ ")"
+
+        App ((App (Global key) x) as fn) y ->
+            case Machine.spelling key of
+                Just op ->
+                    "(" ++ formatCoreTerm ctx x ++ " " ++ String.slice 1 -1 op ++ " " ++ formatCoreTerm ctx y ++ ")"
+
+                Nothing ->
+                    "(" ++ formatCoreTerm ctx fn ++ " " ++ formatCoreTerm ctx y ++ ")"
 
         App f a ->
             "(" ++ formatCoreTerm ctx f ++ " " ++ formatCoreTerm ctx a ++ ")"
@@ -1745,9 +1786,50 @@ isAmbiguousEmpty t =
             False
 
 
+arithmetic : Bool -> String -> Term -> Term -> Term -> Result String Term
+arithmetic asType op ty left right =
+    if ty == Global Machine.tipe then
+        Machine.binary op left right
+            |> Result.map
+                (\term ->
+                    if asType && List.member op [ "<", "<=", ">", ">=" ] then
+                        App (App (App (Global "Eq") (Global "Bool")) term) (Global "True")
+
+                    else
+                        term
+                )
+
+    else
+        let
+            natural key x y =
+                Ok (App (App (Global key) x) y)
+        in
+        case op of
+            "+" ->
+                natural "addNat" left right
+
+            "<" ->
+                natural "LtNat" left right
+
+            "<=" ->
+                natural "LeNat" left right
+
+            ">" ->
+                natural "LtNat" right left
+
+            ">=" ->
+                natural "LeNat" right left
+
+            _ ->
+                Err "Subtraction requires two values of type Int."
+
+
 mapSurfaceGlobal : K.VerifiedEnv -> String -> String
 mapSurfaceGlobal env name =
     case name of
+        "Int" ->
+            Machine.tipe
+
         "Never" ->
             "Empty"
 

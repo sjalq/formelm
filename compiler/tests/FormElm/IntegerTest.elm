@@ -14,6 +14,14 @@ suite =
         [ fuzz exact "machine and digit representations round trip" <|
             \x ->
                 Portable.fromInt x |> Maybe.andThen Portable.toInt |> Expect.equal (Just x)
+        , fuzz exact "decimal conversion retains every digit on a JS host" <|
+            \x ->
+                Portable.decimal (String.fromInt (abs x))
+                    |> Expect.equal (Just (abs x))
+        , test "reject rounded, signed, padded and overflowing tokens" <|
+            \_ ->
+                List.map Portable.decimal [ "9007199254740992", "9007199254740993", "01", "-1", "+1", "1.0", "" ]
+                    |> Expect.equal (List.repeat 7 Nothing)
         , fuzz2 exact exact "addition, subtraction and comparisons agree across all 53 bits" checkPair
         , fuzz3 exact exact exact "the signed shift agrees with the host exactly when the result fits" <|
             \cutoff delta index ->

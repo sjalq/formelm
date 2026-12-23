@@ -1,5 +1,5 @@
 {
-  "format": "formelm-core-v4",
+  "format": "formelm-core-v5",
   "prelude": ["Platform.Sub","Platform.Cmd","Platform","Tuple","Char","String","Result","Maybe","List","Debug","Basics"],
   "sources": {
     "FormElm.Integer": {

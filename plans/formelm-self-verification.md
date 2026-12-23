@@ -586,6 +586,32 @@ The laws concern the binary code. Host conversion, exact intermediate
 range and the mapping from a particular Elm arithmetic operation into
 that code require separate evidence.
 
+### Ordinary Elm integers and executable bounds
+
+The compiler embeds the exact source of `FormElm.Integer` and checks it
+under a private package identity before any user code. The build compares
+all 21 embedded declarations with the ones used in IntegerProofs. Each v5
+certificate carries both the old prelude and that checked program. Replay
+pins their identities independently and continues to read v1 through v4.
+
+Lifting uses the resolved Basics operators, solved integer types and exact
+literal representation. Comparisons, negation, min, max, sums, differences
+and ordered integer patterns lower to the signed model. Companion notation
+uses decimal numbers, unary minus and the usual precedence. Existing Nat
+operators continue to elaborate at Nat. A case that ignores its induction
+hypothesis removes that binder by weakening, avoiding recursive computation
+of every suffix when matching digits.
+
+Elm checks intermediate ranges on lifted bodies and before runtime
+projection, including unused arguments. Replay checks those ranges again
+using BigInt and fresh variables. Both use local guards and let bindings.
+Neither check assumes a particular input beyond the recorded interval.
+The projection remains conditional on portable inputs and agreement of the
+host operations with their checked models. The compiler now lifts 16 of
+135 declarations in Kernel.elm, including listGet, previousIndex, levelSucc,
+levelLeq and imax. The remaining declarations are visible in the evidence
+report and prevent strict verification of the complete kernel.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

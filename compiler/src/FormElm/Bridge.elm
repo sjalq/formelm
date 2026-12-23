@@ -3,6 +3,7 @@ module FormElm.Bridge exposing
     , UncertifiedReason(..)
     , BridgeResult
     , liftModule
+    , liftModel
     , liftWithIndexed
     , select
     , liftSelected
@@ -31,7 +32,9 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Data.Map
 import Dict exposing (Dict)
+import FormElm.Bounds as Bounds
 import FormElm.Elab as Elab
+import FormElm.Machine as Machine
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Names as Names
 import Set exposing (Set)
@@ -114,7 +117,32 @@ liftWithIndexed :
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> BridgeResult
-liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
+liftWithIndexed =
+    lift Bounds.check
+
+
+{-| Bootstrapping the unbounded model itself has no machine Int projection.
+Only Verify.initialize uses this entry point, on embedded Elm sources.
+-}
+liftModel :
+    K.VerifiedEnv
+    -> Can.Module
+    -> Dict Name (Can.Annotation Name)
+    -> Dict Int (Can.Type Name)
+    -> BridgeResult
+liftModel =
+    lift Ok []
+
+
+lift :
+    (K.DefDecl -> Result String K.DefDecl)
+    -> List Name
+    -> K.VerifiedEnv
+    -> Can.Module
+    -> Dict Name (Can.Annotation Name)
+    -> Dict Int (Can.Type Name)
+    -> BridgeResult
+lift bounds indexed env0 (Can.Module modData) annotations nodeTypes =
     let
         -- 0. Intern every closed record shape referenced in the module
         ( envWithRecords, recordIssues ) =
@@ -180,7 +208,7 @@ liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
 
         -- 2. Lift top-level decls in source/canonical order
         ( finalEnv, finalCerts ) =
-            liftDecls modData.name modData.decls annotations nodeTypes envAfterAliases typeCerts
+            liftDecls bounds modData.name modData.decls annotations nodeTypes envAfterAliases typeCerts
     in
     { env = finalEnv, certifications = finalCerts }
 
@@ -758,20 +786,21 @@ liftSelected ready modul annotations nodeTypes current =
                 select (\n -> Set.member n ready) modul
 
             ( env, certs ) =
-                liftDecls data.name data.decls annotations nodeTypes current.env current.certifications
+                liftDecls Bounds.check data.name data.decls annotations nodeTypes current.env current.certifications
         in
         BridgeResult env certs
 
 
 liftDecls :
-    ModuleName.Canonical
+    (K.DefDecl -> Result String K.DefDecl)
+    -> ModuleName.Canonical
     -> Can.Decls
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> K.VerifiedEnv
     -> Dict String Certification
     -> ( K.VerifiedEnv, Dict String Certification )
-liftDecls home decls annotations nodeTypes env certs =
+liftDecls bounds home decls annotations nodeTypes env certs =
     let
         declare recursive def rest =
             let
@@ -780,14 +809,15 @@ liftDecls home decls annotations nodeTypes env certs =
 
                 checked =
                     liftOneDef recursive env annotations nodeTypes def
+                        |> Result.andThen (bounds >> Result.mapError UnsupportedConstruct)
                         |> Result.andThen (\d -> K.checkDef env { d | name = Names.valueKey home name } |> Result.mapError KernelRejected)
             in
             case checked of
                 Ok next ->
-                    liftDecls home rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
+                    liftDecls bounds home rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
 
                 Err reason ->
-                    liftDecls home rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
+                    liftDecls bounds home rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
     in
     case decls of
         Can.SaveTheEnvironment ->
@@ -804,7 +834,7 @@ liftDecls home decls annotations nodeTypes env certs =
                 nextCerts =
                     List.foldl (\def -> Dict.insert (defName def) (Uncertified MutualRecursion)) certs (first :: others)
             in
-            liftDecls home rest annotations nodeTypes env nextCerts
+            liftDecls bounds home rest annotations nodeTypes env nextCerts
 
 
 defName : Can.Def -> Name
@@ -1345,6 +1375,19 @@ liftExpression env nodeTypes varEnv expr =
 liftExpr : LiftCtx -> Can.Expr -> Result UncertifiedReason Term
 liftExpr ctx (A.At _ info) =
     case info.node of
+        Can.Int n wide ->
+            if wide /= Nothing || n < 0 then
+                Err (UnsupportedConstruct "Integer literal exceeds the exact Elm range.")
+
+            else
+                requireInt ctx info.id
+                    |> Result.andThen (\_ -> Machine.encode n |> Result.mapError UnsupportedConstruct)
+
+        Can.Negate inner ->
+            requireInt ctx info.id
+                |> Result.andThen (\_ -> liftExpr ctx inner)
+                |> Result.map (App (Global (Machine.value "negate")))
+
         Can.VarLocal v ->
             case findIndex v ctx.varEnv of
                 Just idx ->
@@ -1534,71 +1577,34 @@ liftExpr ctx (A.At _ info) =
                 _ ->
                     Err (UnsupportedConstruct "missing nodeType for List literal")
 
-        Can.Binop op _ _ _ lExpr rExpr ->
-            case op of
-                "::" ->
-                    case Dict.get info.id ctx.nodeTypes of
-                        Just (Can.TType _ "List" [ elemCanTy ]) ->
-                            liftCanType ctx.env ctx.varEnv elemCanTy
-                                |> Result.andThen
-                                    (\cElemTy ->
-                                        Result.map2
-                                            (\ch ct -> App (App (App (Global "Cons") cElemTy) ch) ct)
-                                            (liftExpr ctx lExpr)
-                                            (liftExpr ctx rExpr)
-                                    )
+        Can.VarOperator op home operation _ ->
+            if knownOperator home op operation then
+                liftOperator ctx info.id op
 
-                        _ ->
-                            Err (UnsupportedConstruct "missing nodeType for (::)")
+            else
+                Err (UnsupportedConstruct ("Unknown operator '" ++ op ++ "'."))
 
-                "&&" ->
-                    Result.map2 (\cl cr -> App (App (Global "andBool") cl) cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+        Can.Binop op home operation _ lExpr rExpr ->
+            if not (knownOperator home op operation) then
+                Err (UnsupportedConstruct ("operator '" ++ op ++ "' not in total fragment"))
 
-                "||" ->
-                    Result.map2 (\cl cr -> App (App (Global "orBool") cl) cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
-
-                "|>" ->
-                    Result.map2 (\cl cr -> App cr cl) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
-
-                "<|" ->
-                    Result.map2 (\cl cr -> App cl cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
-
-                "<<" ->
-                    case Dict.get info.id ctx.nodeTypes of
-                        Just (Can.TLambda _ domCanTy _) ->
-                            Result.map3
-                                (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cf) (App (K.shiftAbove 0 1 cg) (Var 0))))
-                                (liftCanType ctx.env ctx.varEnv domCanTy)
-                                (liftExpr ctx lExpr)
-                                (liftExpr ctx rExpr)
-
-                        _ ->
-                            Err (UnsupportedConstruct "missing nodeType for (<<)")
-
-                ">>" ->
-                    case Dict.get info.id ctx.nodeTypes of
-                        Just (Can.TLambda _ domCanTy _) ->
-                            Result.map3
-                                (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cg) (App (K.shiftAbove 0 1 cf) (Var 0))))
-                                (liftCanType ctx.env ctx.varEnv domCanTy)
-                                (liftExpr ctx lExpr)
-                                (liftExpr ctx rExpr)
-
-                        _ ->
-                            Err (UnsupportedConstruct "missing nodeType for (>>)")
-
-                "==" ->
-                    liftStructuralEq ctx lExpr rExpr
-
-                "/=" ->
-                    liftStructuralEq ctx lExpr rExpr
-                        |> Result.map (\eqRes -> App (Global "notBool") eqRes)
-
-                _ ->
-                    Err (UnsupportedConstruct ("operator '" ++ op ++ "' not in total fragment"))
+            else
+                liftBinop ctx info.id op lExpr rExpr
 
         Can.Call (A.At _ fnInfo) args ->
             case ( fnInfo.node, ctx.recInfo ) of
+                ( Can.VarOperator op home operation _, _ ) ->
+                    case args of
+                        [ left, right ] ->
+                            if knownOperator home op operation then
+                                liftBinop ctx info.id op left right
+
+                            else
+                                Err (UnsupportedConstruct ("Unknown operator '" ++ op ++ "'."))
+
+                        _ ->
+                            liftNormalCall ctx (A.At A.zero fnInfo) args
+
                 ( Can.VarTopLevel _ fnName, Just rInfo ) ->
                     if fnName == rInfo.selfName then
                         case listGet rInfo.recArgIndex args of
@@ -1783,6 +1789,139 @@ inferLocalFnType ctx pats body =
             )
 
 
+liftOperator : LiftCtx -> Int -> String -> Result UncertifiedReason Term
+liftOperator ctx id op =
+    case Dict.get id ctx.nodeTypes of
+        Just (Can.TLambda _ left (Can.TLambda _ right _)) ->
+            Result.map2 Tuple.pair
+                (liftCanType ctx.env ctx.varEnv left)
+                (liftCanType ctx.env ctx.varEnv right)
+                |> Result.andThen
+                    (\( x, y ) ->
+                        if x == Global Machine.tipe && y == Global Machine.tipe then
+                            Machine.binary op (Var 1) (Var 0)
+                                |> Result.mapError UnsupportedConstruct
+                                |> Result.map (Lam QMany "x" x << Lam QMany "y" y)
+
+                        else
+                            Err (UnsupportedConstruct ("Unsupported operand type for '" ++ op ++ "'."))
+                    )
+
+        _ ->
+            Err (UnsupportedConstruct ("Missing solved type for '" ++ op ++ "'."))
+
+
+requireInt : LiftCtx -> Int -> Result UncertifiedReason ()
+requireInt ctx id =
+    case Dict.get id ctx.nodeTypes of
+        Just ty ->
+            liftCanType ctx.env ctx.varEnv ty
+                |> Result.andThen
+                    (\core ->
+                        if core == Global Machine.tipe then
+                            Ok ()
+
+                        else
+                            Err (UnsupportedConstruct "Expected an Int here. Add an Int annotation to fix the numeric type.")
+                    )
+
+        Nothing ->
+            Err (UnsupportedConstruct "Missing solved type for integer expression.")
+
+
+knownOperator : ModuleName.Canonical -> String -> String -> Bool
+knownOperator home op name =
+    if home == ModuleName.list then
+        op == "::" && name == "cons"
+
+    else
+        home == ModuleName.basics
+            && List.member ( op, name )
+                [ ( "&&", "and" )
+                , ( "||", "or" )
+                , ( "|>", "apR" )
+                , ( "<|", "apL" )
+                , ( "<<", "composeL" )
+                , ( ">>", "composeR" )
+                , ( "==", "eq" )
+                , ( "/=", "neq" )
+                , ( "<", "lt" )
+                , ( "<=", "le" )
+                , ( ">", "gt" )
+                , ( ">=", "ge" )
+                , ( "+", "add" )
+                , ( "-", "sub" )
+                ]
+
+
+liftBinop : LiftCtx -> Int -> String -> Can.Expr -> Can.Expr -> Result UncertifiedReason Term
+liftBinop ctx nodeId op lExpr rExpr =
+    case op of
+        "::" ->
+            case Dict.get nodeId ctx.nodeTypes of
+                Just (Can.TType _ "List" [ elemCanTy ]) ->
+                    liftCanType ctx.env ctx.varEnv elemCanTy
+                        |> Result.andThen
+                            (\cElemTy ->
+                                Result.map2
+                                    (\ch ct -> App (App (App (Global "Cons") cElemTy) ch) ct)
+                                    (liftExpr ctx lExpr)
+                                    (liftExpr ctx rExpr)
+                            )
+
+                _ ->
+                    Err (UnsupportedConstruct "missing nodeType for (::)")
+
+        "&&" ->
+            Result.map2 (\cl cr -> App (App (Global "andBool") cl) cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+        "||" ->
+            Result.map2 (\cl cr -> App (App (Global "orBool") cl) cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+        "|>" ->
+            Result.map2 (\cl cr -> App cr cl) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+        "<|" ->
+            Result.map2 (\cl cr -> App cl cr) (liftExpr ctx lExpr) (liftExpr ctx rExpr)
+
+        "<<" ->
+            case Dict.get nodeId ctx.nodeTypes of
+                Just (Can.TLambda _ domCanTy _) ->
+                    Result.map3
+                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cf) (App (K.shiftAbove 0 1 cg) (Var 0))))
+                        (liftCanType ctx.env ctx.varEnv domCanTy)
+                        (liftExpr ctx lExpr)
+                        (liftExpr ctx rExpr)
+
+                _ ->
+                    Err (UnsupportedConstruct "missing nodeType for (<<)")
+
+        ">>" ->
+            case Dict.get nodeId ctx.nodeTypes of
+                Just (Can.TLambda _ domCanTy _) ->
+                    Result.map3
+                        (\cDom cf cg -> Lam QMany "_cmp" cDom (App (K.shiftAbove 0 1 cg) (App (K.shiftAbove 0 1 cf) (Var 0))))
+                        (liftCanType ctx.env ctx.varEnv domCanTy)
+                        (liftExpr ctx lExpr)
+                        (liftExpr ctx rExpr)
+
+                _ ->
+                    Err (UnsupportedConstruct "missing nodeType for (>>)")
+
+        "==" ->
+            liftStructuralEq ctx lExpr rExpr
+
+        "/=" ->
+            liftStructuralEq ctx lExpr rExpr
+                |> Result.map (\eqRes -> App (Global "notBool") eqRes)
+
+        _ ->
+            requireInt ctx (exprId lExpr)
+                |> Result.andThen (\_ -> requireInt ctx (exprId rExpr))
+                |> Result.andThen (\_ -> Result.map2 Tuple.pair (liftExpr ctx lExpr) (liftExpr ctx rExpr))
+                |> Result.andThen (\( x, y ) -> Machine.binary op x y |> Result.mapError UnsupportedConstruct)
+
+
 liftStructuralEq : LiftCtx -> Can.Expr -> Can.Expr -> Result UncertifiedReason Term
 liftStructuralEq ctx lExpr rExpr =
     case Dict.get (exprId lExpr) ctx.nodeTypes of
@@ -1800,6 +1939,13 @@ liftStructuralEq ctx lExpr rExpr =
 buildStructuralEqTerm : K.VerifiedEnv -> List String -> Can.Type Name -> Term -> Term -> Result UncertifiedReason Term
 buildStructuralEqTerm env varEnv canTy lhs rhs =
     case canTy of
+        Can.TType home "Int" [] ->
+            if home == ModuleName.basics then
+                Machine.binary "==" lhs rhs |> Result.mapError UnsupportedConstruct
+
+            else
+                Err (UnsupportedConstruct "structural (==) not supported for custom Int")
+
         Can.TUnit ->
             Ok (Global "True")
 
@@ -2200,6 +2346,9 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                 in
                                 compileMatrix ctx freshCounter retCoreTy restCols nextRows
 
+                            else if List.any startsWithLiteral rows then
+                                literalColumn ctx freshCounter retCoreTy col0 restCols rows
+
                             else
                                 -- Split column 0 on its inductive type's constructors!
                                 case extractInductiveFromCanType ctx.env col0.canTy of
@@ -2246,6 +2395,111 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                                                             }
                                                                     )
                                                 )
+
+
+startsWithLiteral : MatrixRow -> Bool
+startsWithLiteral row =
+    let
+        literal (A.At _ pat) =
+            case pat.node of
+                Can.PAlias inner _ ->
+                    literal inner
+
+                Can.PInt _ ->
+                    True
+
+                _ ->
+                    False
+    in
+    List.head row.pats |> Maybe.map literal |> Maybe.withDefault False
+
+
+{-| An integer column has infinitely many possible values. Split on
+the literals mentioned by the program and require a default for all
+other values. Every split retains the original order of the rows,
+including wildcards, so later columns still participate in selection.
+-}
+literalColumn : LiftCtx -> Int -> Term -> MatrixCol -> List MatrixCol -> List MatrixRow -> Result UncertifiedReason Term
+literalColumn ctx fresh ret col rest rows =
+    let
+        bind name row =
+            { row | bindings = ( name, col.varName, col.coreTy ) :: row.bindings }
+
+        classify row (A.At _ pat) =
+            case pat.node of
+                Can.PAnything ->
+                    Ok ( Nothing, row )
+
+                Can.PVar name ->
+                    Ok ( Nothing, bind name row )
+
+                Can.PAlias sub name ->
+                    classify (bind name row) sub
+
+                Can.PInt n ->
+                    Machine.encode n
+                        |> Result.mapError UnsupportedConstruct
+                        |> Result.map (\v -> ( Just v, row ))
+
+                _ ->
+                    Err (UnsupportedConstruct "Expected a literal or wildcard in this pattern.")
+
+        consume row =
+            case row.pats of
+                [] ->
+                    Err (UnsupportedConstruct "malformed literal matrix row")
+
+                head :: tail ->
+                    classify { row | pats = tail } head
+
+        compile index entries =
+            let
+                branch key =
+                    entries
+                        |> List.filterMap
+                            (\( test, row ) ->
+                                if test == Nothing || test == key then
+                                    Just row
+
+                                else
+                                    Nothing
+                            )
+                        |> compileMatrix ctx fresh ret rest
+
+                choose key fallback =
+                    Result.map3
+                        (\test yes no ->
+                            Rec
+                                { indName = "Bool"
+                                , motiveLevel = LType 0
+                                , params = []
+                                , motive = Lam QMany "_" (Global "Bool") (K.shiftAbove 0 1 ret)
+                                , minors = [ no, yes ]
+                                , indices = []
+                                , major = test
+                                }
+                        )
+                        (buildStructuralEqTerm ctx.env ctx.varEnv col.canTy (Var index) key)
+                        (branch (Just key))
+                        fallback
+
+                distinct key acc =
+                    if List.member key acc then
+                        acc
+
+                    else
+                        key :: acc
+            in
+            List.filterMap Tuple.first entries
+                |> List.foldr distinct []
+                |> List.foldr choose (branch Nothing)
+    in
+    case findIndex col.varName ctx.varEnv of
+        Just index ->
+            traverseResult consume rows |> Result.andThen (compile index)
+
+        Nothing ->
+            Err (UnsupportedConstruct ("missing literal scrutinee '" ++ col.varName ++ "'"))
 
 
 compileMatrixCtorMinor :
@@ -2567,7 +2821,7 @@ specializePatForCtor ctor col0 totalShift (A.At region pInfo) =
                 Ok Nothing
 
         Can.PInt _ ->
-            Err (UnsupportedConstruct "Int literal pattern not in total fragment")
+            Err (UnsupportedConstruct "Expected Int for this literal pattern.")
 
         Can.PStr _ _ ->
             Err (UnsupportedConstruct "String literal pattern not in total fragment")
@@ -2586,9 +2840,6 @@ validateColPatterns rows =
             case row.pats of
                 (A.At _ pInfo) :: _ ->
                     case pInfo.node of
-                        Can.PInt _ ->
-                            Err (UnsupportedConstruct "Int literal pattern not in total fragment")
-
                         Can.PStr _ _ ->
                             Err (UnsupportedConstruct "String literal pattern not in total fragment")
 

@@ -90,6 +90,19 @@ configure_file(
     "${ECO_VERSION_BUILD_ELM}"
     @ONLY)
 
+# Bring the exact proof source along in standalone compiler binaries.
+# The verifier checks it in a private package before lifting user code.
+set(FORMELM_INTEGER_FILE "${COMPILER_DIR}/src/FormElm/Integer.elm")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FORMELM_INTEGER_FILE}")
+file(READ "${FORMELM_INTEGER_FILE}" FORMELM_INTEGER)
+string(REPLACE "\\" "\\\\" FORMELM_INTEGER "${FORMELM_INTEGER}")
+string(REPLACE "\"" "\\\"" FORMELM_INTEGER "${FORMELM_INTEGER}")
+set(FORMELM_BUILTIN_SOURCES "${ECO_VERSION_GEN_DIR}/FormElm/BuiltinSources.elm")
+configure_file(
+    "${COMPILER_DIR}/cmake/FormElmBuiltinSources.elm.in"
+    "${FORMELM_BUILTIN_SOURCES}"
+    @ONLY)
+
 # Build-tree shadow root for the Stage 1 XHR Elm application. We materialize
 # elm.json + src/tests symlinks here at configure time so stock Elm
 # and the bootstrap chain emit bin/, elm-stuff/, eco-stuff/ inside the CMake
@@ -120,7 +133,7 @@ set(ELM_ENTRY "${COMPILER_DIR}/src/Terminal/Main.elm")
 file(GLOB_RECURSE ELM_SOURCES CONFIGURE_DEPENDS
     "${COMPILER_DIR}/src/*.elm"
 )
-list(APPEND ELM_SOURCES "${ECO_VERSION_BUILD_ELM}")
+list(APPEND ELM_SOURCES "${ECO_VERSION_BUILD_ELM}" "${FORMELM_BUILTIN_SOURCES}")
 
 # Also track key config files
 set(COMPILER_CONFIG_FILES

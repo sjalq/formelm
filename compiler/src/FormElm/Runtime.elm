@@ -11,7 +11,9 @@ The caller parses, solves and exhaustiveness-checks the resulting module.
 
 import Compiler.Lexer.Identifier as Identifier
 import Dict exposing (Dict)
+import FormElm.Bounds as Bounds
 import FormElm.Elab as Elab
+import FormElm.Machine as Machine
 import FormElm.Fibre as Fibre
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
@@ -86,7 +88,8 @@ project env elab self imports definitions =
                     Names.valueKey self.home name
 
                 render def =
-                    Fibre.adapt env def
+                    Bounds.check def
+                        |> Result.andThen (Fibre.adapt env)
                         |> Result.andThen (\( target, adapter ) -> encode scope name target |> Result.map (Tuple.pair adapter))
             in
             case K.lookupDef key env |> Result.fromMaybe "Missing checked definition." |> Result.andThen render of
@@ -402,6 +405,16 @@ argument body n =
 
 expression : Context -> Term -> Result String Expr
 expression ctx term =
+    case Machine.literal term of
+        Just n ->
+            Ok (literal (parenthesize (n < 0) (String.fromInt n)))
+
+        Nothing ->
+            expressionHelp ctx term
+
+
+expressionHelp : Context -> Term -> Result String Expr
+expressionHelp ctx term =
     case term of
         Var i ->
             case K.listGet i ctx.bindings of
@@ -504,7 +517,12 @@ global ctx key =
             Ok (literal "(||)")
 
         _ ->
-            spelling ctx.values key |> Result.map literal
+            case Machine.spelling key of
+                Just op ->
+                    Ok (literal op)
+
+                Nothing ->
+                    spelling ctx.values key |> Result.map literal
 
 
 share : String -> Expr -> Expr -> Expr

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { audit, replay } = require("../../scripts/formelm-replay");
+const { audit, replay, preludeSize, legacySize } = require("../../scripts/formelm-replay");
 const project = require("./Project");
 
 const source = `module Big exposing (..)
@@ -179,6 +179,10 @@ test("replay derives the exact primitive instance and rejects forged names or le
   }
   assert.throws(() => replay(replace('"$u:Refl:1"', '"Refl"')), /mismatch|type|universe/i);
   assert.throws(() => replay(replace('"$u:MkTriple:1,2,0"', '"$u:MkTriple:2,1,0"')), /mismatch|type|universe/i);
+  cert.format = "formelm-core-v4";
+  cert.declarations.splice(legacySize, preludeSize - legacySize);
+  cert.modules.forEach(mod => { mod.through -= preludeSize - legacySize; });
+  assert.equal(replay(cert), cert.declarations.length);
   assert.throws(() => replay({ ...cert, format: "formelm-core-v3" }), /Invalid universe instance/);
 });
 
