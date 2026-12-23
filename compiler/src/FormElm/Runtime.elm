@@ -14,6 +14,7 @@ import Dict exposing (Dict)
 import FormElm.Bounds as Bounds
 import FormElm.Characters as Characters
 import FormElm.Elab as Elab
+import FormElm.Equality as Equality
 import FormElm.Machine as Machine
 import FormElm.Fibre as Fibre
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
@@ -416,7 +417,33 @@ expression ctx term =
                     Ok (literal raw)
 
                 Nothing ->
-                    expressionHelp ctx term
+                    case term of
+                        App (Global "notBool") inner ->
+                            comparison ctx term "/=" inner
+
+                        _ ->
+                            comparison ctx term "==" term
+
+
+comparison : Context -> Term -> String -> Term -> Result String Expr
+comparison ctx term op test =
+    case Equality.operands ctx.env test of
+        Just ( left, right ) ->
+            Result.map2
+                (\x y ->
+                    Expr Block
+                        (parenthesize (x.form == Block) x.text ++ " " ++ op ++ " " ++ parenthesize (y.form == Block) y.text)
+                        (Set.union x.uses y.uses)
+                )
+                (expression ctx left)
+                (expression ctx right)
+
+        Nothing ->
+            if Equality.isMember ctx.env term then
+                spelling ctx.values Equality.memberName |> Result.map literal
+
+            else
+                expressionHelp ctx term
 
 
 expressionHelp : Context -> Term -> Result String Expr
@@ -482,7 +509,20 @@ expressionHelp ctx term =
                     )
 
         Rec r ->
-            recursion ctx Nothing r
+            case ( r.indName, r.minors ) of
+                ( "Bool", [ no, yes ] ) ->
+                    Result.map3
+                        (\c t f ->
+                            Expr Block
+                                ("if " ++ c.text ++ " then\n" ++ indent t.text ++ "\n\nelse\n" ++ indent f.text)
+                                (Set.union c.uses (Set.union t.uses f.uses))
+                        )
+                        (expression ctx r.major)
+                        (expression ctx yes)
+                        (expression ctx no)
+
+                _ ->
+                    recursion ctx Nothing r
 
         _ ->
             Err "This expression has no ordinary Elm representation."
@@ -528,7 +568,10 @@ global ctx key =
                     Ok (literal op)
 
                 Nothing ->
-                    if key == Characters.value "splitOn" then
+                    if key == Characters.value "equal" || key == Characters.value "equalLetters" then
+                        Ok (literal "(==)")
+
+                    else if key == Characters.value "splitOn" then
                         Result.map2
                             (\split fromChar -> literal ("(\\c -> " ++ split ++ " (" ++ fromChar ++ " c))"))
                             (spelling ctx.values Characters.split)

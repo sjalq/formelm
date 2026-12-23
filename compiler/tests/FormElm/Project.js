@@ -5,6 +5,7 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { audit } = require("../../scripts/formelm-replay");
 
 const compiler = path.resolve(__dirname, "../../bin/index.js");
 const elmJson = path.resolve(__dirname, "../../../examples/formelm/verified-queue-app/elm.json");
@@ -41,5 +42,27 @@ module.exports = function project(t, files) {
     const app = require(worker).Elm.Main.init();
     return new Promise(resolve => app.ports.output.subscribe(resolve));
   }
-  return { dir, run, write, verify, output };
+  function certificate(file, ...flags) {
+    assert.deepEqual(verify(file, "--certificate=proof.json", ...flags), []);
+    const proof = JSON.parse(fs.readFileSync(path.join(dir, "proof.json"), "utf8"));
+    return { checked: audit(proof), proof };
+  }
+  return { dir, run, write, verify, output, certificate };
+};
+
+module.exports.worker = function worker(body, imports = "", type = "List Bool") {
+  return `port module Main exposing (main)
+
+${imports}
+
+port output : ${type} -> Cmd msg
+
+main : Program () () Never
+main =
+    Platform.worker
+        { init = \\_ -> ( (), output (${body}) )
+        , update = \\msg _ -> never msg
+        , subscriptions = \\_ -> Sub.none
+        }
+`;
 };

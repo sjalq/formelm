@@ -7,22 +7,7 @@ const path = require("node:path");
 const project = require("./Project");
 const { replay } = require("../../scripts/formelm-replay");
 
-function worker(body, imports = "", type = "List Bool") {
-  return `port module Main exposing (main)
-
-${imports}
-
-port output : ${type} -> Cmd msg
-
-main : Program () () Never
-main =
-    Platform.worker
-        { init = \\_ -> ( (), output (${body}) )
-        , update = \\msg _ -> never msg
-        , subscriptions = \\_ -> Sub.none
-        }
-`;
-}
+const { worker } = project;
 
 const vectors = `module Vectors exposing (Vec(..), entries, map, mapIdentity, singleton)
 

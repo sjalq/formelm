@@ -660,6 +660,29 @@ test compiler misread its escape. Changing the separator broke the imported
 claim. The evidence report now certifies 33 of 135 Kernel declarations
 directly. Termination, mutual inductives and maps still limit that count.
 
+### Local functions, patterns and structural equality
+
+Local functions use the enclosing scope. The canonical type traversal
+supplies their free type variables. Only fresh ones are generalized, and
+each use recovers the arguments from the solved Elm type. The local
+binding's level identifies its scheme. A single recursive helper uses
+the same structural recursion check as a top-level function. Tuple and
+record bindings use the ordered case compiler.
+
+For a closed data type, Boolean equality compares constructors and fields
+and follows the left value's induction hypotheses. Unknown fields, opaque
+types, functions and nested recursive occurrences without a hypothesis
+are rejected. `List.member` uses that comparison with the checked list
+traversal. An expected Boolean in an equation selects a test. A claim
+still denotes equality in Prop. The projection recovers Elm operators
+only from their exact checked expansions.
+
+All 110 Elm and 253 CLI tests passed. These include four invalid recursive
+calls, optimized workers, repeated instantiation of a captured local
+function, and a case that must keep its own branches. No existing source
+or lifted body fingerprint changed. The direct reports now cover six of
+eight Levels declarations and 34 of 135 Kernel declarations.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

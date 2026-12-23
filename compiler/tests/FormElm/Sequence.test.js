@@ -5,24 +5,8 @@ const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const project = require("./Project");
-const { audit } = require("../../scripts/formelm-replay");
 
-function worker(body, imports = "", type = "List Bool") {
-  return `port module Main exposing (main)
-
-${imports}
-
-port output : ${type} -> Cmd msg
-
-main : Program () () Never
-main =
-    Platform.worker
-        { init = \\_ -> ( (), output (${body}) )
-        , update = \\msg _ -> never msg
-        , subscriptions = \\_ -> Sub.none
-        }
-`;
-}
+const { worker } = project;
 
 const transform = `module Transform exposing (..)
 
@@ -83,13 +67,6 @@ keepError error fallback =
     by refl
 `;
 
-function verify(app, file, ...flags) {
-  assert.deepEqual(app.verify(file, "--certificate=proof.json", ...flags), []);
-  const proof = JSON.parse(fs.readFileSync(path.join(app.dir, "proof.json"), "utf8"));
-  const checked = audit(proof);
-  return { checked, proof };
-}
-
 test("the same proof checks both standalone and against the real project interfaces", async t => {
   const app = project(t, {
     "src/Transform.elm": transform,
@@ -100,8 +77,8 @@ test("the same proof checks both standalone and against the real project interfa
     ),
   });
   const file = "src/Transform/Proofs.felm";
-  const { checked, proof } = verify(app, file);
-  const same = verify(app, file, "--standalone", "src/Transform.elm");
+  const { checked, proof } = app.certificate(file);
+  const same = app.certificate(file, "--standalone", "src/Transform.elm");
   assert.deepEqual(same.checked, checked);
   assert.equal(proof.modules.at(-1).theorems.length, 4);
   const names = checked.find(d => d.name.endsWith(":value:names"));
@@ -131,7 +108,7 @@ example =
 `,
     "src/Main.felm": worker("build not [ True, True, False ]", "import Build exposing (build)"),
   });
-  const { proof } = verify(app, file, "--erase=Build.elm");
+  const { proof } = app.certificate(file, "--erase=Build.elm");
   assert.deepEqual(proof.modules[0].logical, []);
   const runtime = fs.readFileSync(path.join(app.dir, "Build.elm"), "utf8");
   assert.match(runtime, /List\.filterMap/);
@@ -154,7 +131,7 @@ rename f h =
         refl
 `;
   const app = project(t, { [file]: law });
-  verify(app, file);
+  app.certificate(file);
   app.write(file, law.replace("f other", "f True"));
   assert.match(JSON.stringify(app.verify(file)), /does not occur/);
 });

@@ -1,6 +1,6 @@
 module Compiler.Canonicalize.Type exposing
     ( CResult
-    , canonicalize, toAnnotation
+    , canonicalize, toAnnotation, addFreeVars
     )
 
 {-| Types written in source, in annotations and declarations, name other types
@@ -28,7 +28,7 @@ giving the type scheme of an annotation.
 
 # Canonicalization
 
-@docs canonicalize, toAnnotation
+@docs canonicalize, toAnnotation, addFreeVars
 
 -}
 

@@ -5,24 +5,8 @@ const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const project = require("./Project");
-const { audit } = require("../../scripts/formelm-replay");
 
-function worker(body, imports = "", type = "List Bool") {
-  return `port module Main exposing (main)
-
-${imports}
-
-port output : ${type} -> Cmd msg
-
-main : Program () () Never
-main =
-    Platform.worker
-        { init = \\_ -> ( (), output (${body}) )
-        , update = \\msg _ -> never msg
-        , subscriptions = \\_ -> Sub.none
-        }
-`;
-}
+const { worker } = project;
 
 const labels = String.raw`module Labels exposing (..)
 
@@ -117,13 +101,6 @@ comment =
     by refl
 `;
 
-function verify(app, file, ...flags) {
-  assert.deepEqual(app.verify(file, "--certificate=proof.json", ...flags), []);
-  const proof = JSON.parse(fs.readFileSync(path.join(app.dir, "proof.json"), "utf8"));
-  const checked = audit(proof);
-  return { checked, proof };
-}
-
 test("a companion checks imported text operations against the running Elm program", async t => {
   const file = "src/Labels/Proofs.felm";
   const app = project(t, {
@@ -134,8 +111,8 @@ test("a companion checks imported text operations against the running Elm progra
       "import Labels exposing (..)", "List String"
     ),
   });
-  const { checked, proof } = verify(app, file);
-  const same = verify(app, file, "--standalone", "src/Labels.elm");
+  const { checked, proof } = app.certificate(file);
+  const same = app.certificate(file, "--standalone", "src/Labels.elm");
   assert.deepEqual(same.checked, checked);
   assert.equal(proof.modules.at(-1).theorems.length, 13);
   const name = checked.find(d => d.name.endsWith(":value:suffix"));
@@ -168,7 +145,7 @@ theorem split : names "a:b" == [ "a", "b" ] = by refl
 `,
     "src/Main.felm": worker(String.raw`greet '\\' "Elm" :: names "a:b"`, "import Greet exposing (..)", "List String"),
   });
-  const { proof } = verify(app, file, "--erase=Greet.elm");
+  const { proof } = app.certificate(file, "--erase=Greet.elm");
   assert.deepEqual(proof.modules[0].logical, []);
   const runtime = fs.readFileSync(path.join(app.dir, "Greet.elm"), "utf8");
   assert.match(runtime, /String\.cons/);
@@ -187,7 +164,7 @@ text =
         exact (Refl String "?;--{-")
 `;
   const app = project(t, { [file]: source });
-  verify(app, file);
+  app.certificate(file);
   app.write(file, source.replace('exact (Refl String "?;--{-")', "?goal"));
   assert.match(JSON.stringify(app.verify(file)), /goal/);
 });

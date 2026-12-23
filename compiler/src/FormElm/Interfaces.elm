@@ -130,7 +130,11 @@ coreIfaces =
         listIface =
             I.Interface
                 { home = Pkg.core
-                , values = Dict.singleton "cons" consAnnotation
+                , values =
+                    Dict.fromList
+                        [ ( "cons", consAnnotation )
+                        , ( "member", Can.Forall (Dict.singleton "a" ()) (Can.tLambda a (Can.tLambda (listType a) boolType)) )
+                        ]
                 , unions = Dict.singleton "List" (I.ClosedUnion listUnion)
                 , aliases = Dict.empty
                 , binops =

@@ -26,6 +26,7 @@ Phase 2 upgrades:
 
 -}
 
+import Compiler.Canonicalize.Type as CanonicalType
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
@@ -36,6 +37,7 @@ import FormElm.Bounds as Bounds
 import FormElm.Characters as Characters
 import FormElm.Literal as Literal
 import FormElm.Elab as Elab
+import FormElm.Equality as Equality
 import FormElm.Interfaces as Interfaces
 import FormElm.Machine as Machine
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
@@ -917,6 +919,7 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                                             { env = env
                                             , nodeTypes = Dict.union extraNodeTypes nodeTypes
                                             , varEnv = tvarEnv
+                                            , schemes = Dict.empty
                                             , recInfo = Nothing
                                             }
                                     in
@@ -1079,6 +1082,7 @@ type alias LiftCtx =
     { env : K.VerifiedEnv
     , nodeTypes : Dict Int (Can.Type Name)
     , varEnv : List String
+    , schemes : Dict Int Term
     , recInfo : Maybe RecInfo
     }
 
@@ -1108,7 +1112,7 @@ liftSelfRecDef baseCtx selfName tvars argNames argCanTys argCoreTys retCoreTy bo
                                     Err NonStructuralRecursion
 
                                 Just ( indName, indDecl, paramCanTys ) ->
-                                    traverseResult (liftCanType baseCtx.env (List.map (\v -> "$tv_" ++ v) (List.reverse tvars))) paramCanTys
+                                    traverseResult (liftCanType baseCtx.env baseCtx.varEnv) paramCanTys
                                         |> Result.andThen
                                             (\paramCoreTys ->
                                                 let
@@ -1371,7 +1375,7 @@ implicit arguments and global identities as its implementation.
 -}
 liftExpression : K.VerifiedEnv -> Dict Int (Can.Type Name) -> List String -> Can.Expr -> Result String Term
 liftExpression env nodeTypes varEnv expr =
-    liftExpr { env = env, nodeTypes = nodeTypes, varEnv = varEnv, recInfo = Nothing } expr
+    liftExpr { env = env, nodeTypes = nodeTypes, varEnv = varEnv, schemes = Dict.empty, recInfo = Nothing } expr
         |> Result.mapError reasonToString
 
 
@@ -1400,7 +1404,12 @@ liftExpr ctx (A.At _ info) =
         Can.VarLocal v ->
             case findIndex v ctx.varEnv of
                 Just idx ->
-                    Ok (Var idx)
+                    case Dict.get (List.length ctx.varEnv - 1 - idx) ctx.schemes of
+                        Nothing ->
+                            Ok (Var idx)
+
+                        Just signature ->
+                            specialize ctx info.id v (Var idx) (K.shiftAbove 0 (idx + 1) signature) []
 
                 Nothing ->
                     Err (UnsupportedConstruct ("unbound local '" ++ v ++ "'"))
@@ -1601,6 +1610,41 @@ liftExpr ctx (A.At _ info) =
                 liftBinop ctx info.id op lExpr rExpr
 
         Can.Call (A.At _ fnInfo) args ->
+            let
+                call fnName rInfo =
+                    if fnName == rInfo.selfName then
+                        case listGet rInfo.recArgIndex args of
+                            Just (A.At _ argInfo) ->
+                                case argInfo.node of
+                                    Can.VarLocal argVar ->
+                                        case Dict.get argVar rInfo.recFieldIHs of
+                                            Just ihName ->
+                                                case findIndex ihName ctx.varEnv of
+                                                    Just ihIdx ->
+                                                        let
+                                                            otherCallArgs =
+                                                                List.indexedMap Tuple.pair args
+                                                                    |> List.filter (\( i, _ ) -> i /= rInfo.recArgIndex)
+                                                                    |> List.map Tuple.second
+                                                        in
+                                                        traverseResult (liftExpr ctx) otherCallArgs
+                                                            |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Var ihIdx) cArgs)
+
+                                                    Nothing ->
+                                                        Err NonStructuralRecursion
+
+                                            Nothing ->
+                                                Err NonStructuralRecursion
+
+                                    _ ->
+                                        Err NonStructuralRecursion
+
+                            _ ->
+                                Err NonStructuralRecursion
+
+                    else
+                        liftNormalCall ctx (A.At A.zero fnInfo) args
+            in
             case ( fnInfo.node, ctx.recInfo ) of
                 ( Can.VarForeign home "split" _, _ ) ->
                     if home == ModuleName.string then
@@ -1635,38 +1679,10 @@ liftExpr ctx (A.At _ info) =
                             liftNormalCall ctx (A.At A.zero fnInfo) args
 
                 ( Can.VarTopLevel _ fnName, Just rInfo ) ->
-                    if fnName == rInfo.selfName then
-                        case listGet rInfo.recArgIndex args of
-                            Just (A.At _ argInfo) ->
-                                case argInfo.node of
-                                    Can.VarLocal argVar ->
-                                        case Dict.get argVar rInfo.recFieldIHs of
-                                            Just ihName ->
-                                                case findIndex ihName ctx.varEnv of
-                                                    Just ihIdx ->
-                                                        let
-                                                            otherCallArgs =
-                                                                List.indexedMap Tuple.pair args
-                                                                    |> List.filter (\( i, _ ) -> i /= rInfo.recArgIndex)
-                                                                    |> List.map Tuple.second
-                                                        in
-                                                        traverseResult (liftExpr ctx) otherCallArgs
-                                                            |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Var ihIdx) cArgs)
+                    call fnName rInfo
 
-                                                    Nothing ->
-                                                        Err NonStructuralRecursion
-
-                                            Nothing ->
-                                                Err NonStructuralRecursion
-
-                                    _ ->
-                                        Err NonStructuralRecursion
-
-                            _ ->
-                                Err NonStructuralRecursion
-
-                    else
-                        liftNormalCall ctx (A.At A.zero fnInfo) args
+                ( Can.VarLocal fnName, Just rInfo ) ->
+                    call fnName rInfo
 
                 _ ->
                     liftNormalCall ctx (A.At A.zero fnInfo) args
@@ -1713,66 +1729,113 @@ liftExpr ctx (A.At _ info) =
                         Nothing ->
                             Err (UnsupportedConstruct "missing nodeType for if expression")
 
+        Can.LetDestruct pattern value body ->
+            liftCaseMatrix ctx info.id value [ Can.CaseBranch pattern body ]
+
         Can.Let def body ->
-            case def of
-                Can.Def (A.At _ vName) [] valExpr ->
-                    case Dict.get (exprId valExpr) ctx.nodeTypes of
-                        Just valCanTy ->
-                            liftCanType ctx.env ctx.varEnv valCanTy
-                                |> Result.andThen
-                                    (\cValTy ->
-                                        liftExpr ctx valExpr
-                                            |> Result.andThen
-                                                (\cVal ->
-                                                    liftExpr { ctx | varEnv = vName :: ctx.varEnv, recInfo = pruneRecInfo [ vName ] ctx.recInfo } body
-                                                        |> Result.map (\cBody -> Let vName cValTy cVal cBody)
-                                                )
-                                    )
+            liftLocal ctx False def body
 
-                        Nothing ->
-                            Err (UnsupportedConstruct "missing nodeType for let binding")
-
-                Can.Def (A.At region vName) pats valExpr ->
-                    case Dict.get (exprId valExpr) ctx.nodeTypes of
-                        Just _ ->
-                            let
-                                lamId =
-                                    -5000 - abs info.id
-
-                                lamExpr =
-                                    A.At region { id = lamId, node = Can.Lambda pats valExpr }
-                            in
-                            case inferLocalFnType ctx pats valExpr of
-                                Just fnCanTy ->
-                                    let
-                                        ctxWithLam =
-                                            { ctx | nodeTypes = Dict.insert lamId fnCanTy ctx.nodeTypes }
-                                    in
-                                    liftCanType ctx.env ctx.varEnv fnCanTy
-                                        |> Result.andThen
-                                            (\cFnTy ->
-                                                liftExpr ctxWithLam lamExpr
-                                                    |> Result.andThen
-                                                        (\cVal ->
-                                                            liftExpr { ctx | varEnv = vName :: ctx.varEnv, recInfo = pruneRecInfo [ vName ] ctx.recInfo } body
-                                                                |> Result.map (\cBody -> Let vName cFnTy cVal cBody)
-                                                        )
-                                            )
-
-                                Nothing ->
-                                    Err (UnsupportedConstruct "missing nodeTypes for local let function")
-
-                        Nothing ->
-                            Err (UnsupportedConstruct "missing nodeType for local let function")
-
-                _ ->
-                    Err (UnsupportedConstruct "complex local let not yet lifted")
+        Can.LetRec [ def ] body ->
+            liftLocal ctx True def body
 
         Can.LetRec _ _ ->
             Err MutualRecursion
 
         _ ->
             Err (UnsupportedConstruct "expression form not in total fragment")
+
+
+{-| A local definition closes over the enclosing context. Use solved
+argument types for both spellings and keep the body of a recursive
+binding out of its own scope. Only a checked recursive field can supply
+the induction hypothesis for a self call.
+-}
+liftLocal : LiftCtx -> Bool -> Can.Def -> Can.Expr -> Result UncertifiedReason Term
+liftLocal ctx recursive def body =
+    let
+        ( name, patterns, value ) =
+            case def of
+                Can.Def (A.At _ n) ps e ->
+                    ( n, ps, e )
+
+                Can.TypedDef (A.At _ n) _ typed e _ ->
+                    ( n, List.map Tuple.first typed, e )
+
+        prepare full =
+            let
+                fresh =
+                    CanonicalType.addFreeVars Dict.empty full
+                        |> Dict.keys
+                        |> List.filter (\v -> not (List.member ("$tv_" ++ v) ctx.varEnv))
+
+                quantify binder term =
+                    List.foldr (\v -> binder QZero v (Sort (LType 0))) term fresh
+
+                before =
+                    List.foldl (\v scope -> ("$tv_" ++ v) :: scope) ctx.varEnv fresh
+
+                localType =
+                    liftCanType ctx.env before
+
+                ( args, result ) =
+                    peelCanArrows (List.length patterns) full
+
+                ( names, nested, extra ) =
+                    desugarArgPatterns patterns args result value
+
+                base =
+                    { ctx
+                        | varEnv = before
+                        , nodeTypes = Dict.union extra ctx.nodeTypes
+                        , recInfo = pruneRecInfo names ctx.recInfo
+                    }
+
+                definition =
+                    if recursive then
+                        Result.map2 Tuple.pair (traverseResult localType args) (localType result)
+                            |> Result.andThen (\( tys, ret ) -> liftSelfRecDef base name [] names args tys ret nested)
+
+                    else
+                        let
+                            inner =
+                                { base | varEnv = List.reverse names ++ base.varEnv }
+
+                            binders tys =
+                                List.map2 Tuple.pair names tys
+                                    |> List.indexedMap (\i ( n, t ) -> ( QMany, n, K.shiftAbove 0 i t ))
+                        in
+                        Result.map2 (wrapLams << binders)
+                            (traverseResult localType args)
+                            (liftExpr inner nested)
+
+                bind ( ty, term ) =
+                    let
+                        signature =
+                            quantify Pi ty
+
+                        -- Store the scheme at a level, so another binder of
+                        -- the same name cannot inherit these type arguments.
+                        schemes =
+                            if List.isEmpty fresh then
+                                ctx.schemes
+
+                            else
+                                Dict.insert (List.length ctx.varEnv) signature ctx.schemes
+                    in
+                    liftExpr
+                        { ctx
+                            | varEnv = name :: ctx.varEnv
+                            , recInfo = pruneRecInfo [ name ] ctx.recInfo
+                            , schemes = schemes
+                        }
+                        body
+                        |> Result.map (Let name signature (quantify Lam term))
+            in
+            Result.map2 Tuple.pair (localType full) definition |> Result.andThen bind
+    in
+    inferLocalFnType ctx patterns value
+        |> Result.fromMaybe (UnsupportedConstruct ("Missing solved type for local binding '" ++ name ++ "'."))
+        |> Result.andThen prepare
 
 
 pruneRecInfo : List String -> Maybe RecInfo -> Maybe RecInfo
@@ -1827,7 +1890,10 @@ liftOperator ctx id op =
                 (liftCanType ctx.env ctx.varEnv right)
                 |> Result.andThen
                     (\( x, y ) ->
-                        if x == Global Machine.tipe && y == Global Machine.tipe then
+                        if x == y && op == "==" then
+                            Equality.function ctx.env x |> Result.mapError UnsupportedConstruct
+
+                        else if x == Global Machine.tipe && y == Global Machine.tipe then
                             Machine.binary op (Var 1) (Var 0)
                                 |> Result.mapError UnsupportedConstruct
                                 |> Result.map (Lam QMany "x" x << Lam QMany "y" y)
@@ -1993,110 +2059,8 @@ liftStructuralEq ctx lExpr rExpr =
 
 buildStructuralEqTerm : K.VerifiedEnv -> List String -> Can.Type Name -> Term -> Term -> Result UncertifiedReason Term
 buildStructuralEqTerm env varEnv canTy lhs rhs =
-    case canTy of
-        Can.TType home "String" [] ->
-            if home == ModuleName.string then
-                Ok (App (App (Global (Characters.value "equal")) lhs) rhs)
-
-            else
-                Err (UnsupportedConstruct "Expected the String type from elm/core.")
-
-        Can.TType home "Char" [] ->
-            if home == ModuleName.char then
-                Ok (App (App (Global (Characters.value "equalLetters")) lhs) rhs)
-
-            else
-                Err (UnsupportedConstruct "Expected the Char type from elm/core.")
-
-        Can.TType home "Int" [] ->
-            if home == ModuleName.basics then
-                Machine.binary "==" lhs rhs |> Result.mapError UnsupportedConstruct
-
-            else
-                Err (UnsupportedConstruct "structural (==) not supported for custom Int")
-
-        Can.TUnit ->
-            Ok (Global "True")
-
-        Can.TType home "Bool" [] ->
-            if home == ModuleName.basics then
-                Ok
-                    (Rec
-                        { indName = "Bool"
-                        , motiveLevel = LType 0
-                        , params = []
-                        , motive = Lam QMany "_" (Global "Bool") (Global "Bool")
-                        , minors = [ App (Global "notBool") rhs, rhs ]
-                        , indices = []
-                        , major = lhs
-                        }
-                    )
-
-            else
-                Err (UnsupportedConstruct "structural (==) not supported for custom Bool")
-
-        Can.TType home "Nat" [] ->
-            if Names.typeName env home "Nat" == "Nat" then
-                Ok (App (App (Global "eqNatBool") lhs) rhs)
-
-            else
-                Err (UsesUncertified "Nat")
-
-        Can.TAlias _ _ _ (Can.Filled inner) ->
-            buildStructuralEqTerm env varEnv inner lhs rhs
-
-        Can.TAlias _ _ args (Can.Holey inner) ->
-            buildStructuralEqTerm env varEnv (substCanType (Dict.fromList args) inner) lhs rhs
-
-        Can.TType home name [] ->
-            let
-                coreName =
-                    Names.typeName env home name
-            in
-            case K.lookupInd coreName env of
-                Just indDecl ->
-                    if List.isEmpty indDecl.params && List.isEmpty indDecl.indices && List.all (\c -> List.isEmpty c.args) indDecl.ctors then
-                        let
-                            buildOuterMinor i _ =
-                                Rec
-                                    { indName = coreName
-                                    , motiveLevel = LType 0
-                                    , params = []
-                                    , motive = Lam QMany "_" (Global coreName) (Global "Bool")
-                                    , minors =
-                                        List.indexedMap
-                                            (\j _ ->
-                                                if i == j then
-                                                    Global "True"
-
-                                                else
-                                                    Global "False"
-                                            )
-                                            indDecl.ctors
-                                    , indices = []
-                                    , major = rhs
-                                    }
-                        in
-                        Ok
-                            (Rec
-                                { indName = coreName
-                                , motiveLevel = LType 0
-                                , params = []
-                                , motive = Lam QMany "_" (Global coreName) (Global "Bool")
-                                , minors = List.indexedMap buildOuterMinor indDecl.ctors
-                                , indices = []
-                                , major = lhs
-                                }
-                            )
-
-                    else
-                        Err (UnsupportedConstruct ("structural (==) not yet supported for parameterized/recursive type '" ++ name ++ "'"))
-
-                Nothing ->
-                    Err (UnsupportedConstruct ("structural (==) forbidden on opaque or uncertified type '" ++ name ++ "'"))
-
-        _ ->
-            Err (UnsupportedConstruct "structural (==) not supported for this type (Float/function/opaque/polymorphic)")
+    liftCanType env varEnv canTy
+        |> Result.andThen (\ty -> Equality.test env ty lhs rhs |> Result.mapError UnsupportedConstruct)
 
 
 liftRecordAccess : LiftCtx -> Can.Expr -> Can.Type Name -> String -> Result UncertifiedReason Term
@@ -2291,25 +2255,37 @@ liftNormalCall ctx ((A.At _ info) as fnExpr) args =
 
 liftReference : LiftCtx -> Int -> String -> List Term -> Result UncertifiedReason Term
 liftReference ctx nodeId name args =
-    case Elab.lookupValueType ctx.env name of
-        Nothing ->
-            Err (UsesUncertified name)
+    if name == Equality.memberName then
+        case Dict.get nodeId ctx.nodeTypes of
+            Just (Can.TLambda _ ty _) ->
+                liftCanType ctx.env ctx.varEnv ty
+                    |> Result.andThen (\item -> Equality.member ctx.env item |> Result.mapError UnsupportedConstruct)
 
-        Just ((Pi QZero _ _ _) as signature) ->
-            case Dict.get nodeId ctx.nodeTypes of
-                Nothing ->
-                    Err (UnsupportedConstruct ("missing solved type for '" ++ name ++ "'"))
+            _ ->
+                Err (UnsupportedConstruct "List.member needs a known element type.")
 
-                Just actual ->
-                    liftCanType ctx.env ctx.varEnv actual
-                        |> Result.andThen
-                            (\ty ->
-                                Elab.instantiateTypes ctx.env name signature ty args
-                                    |> Result.fromMaybe (UnsupportedConstruct ("could not infer type arguments or indices for '" ++ name ++ "'"))
-                            )
+    else
+        case Elab.lookupValueType ctx.env name of
+            Nothing ->
+                Err (UsesUncertified name)
 
-        Just _ ->
-            Ok (Global name)
+            Just ((Pi QZero _ _ _) as signature) ->
+                specialize ctx nodeId name (Global name) signature args
+
+            Just _ ->
+                Ok (Global name)
+
+
+specialize : LiftCtx -> Int -> String -> Term -> Term -> List Term -> Result UncertifiedReason Term
+specialize ctx nodeId name reference signature args =
+    Dict.get nodeId ctx.nodeTypes
+        |> Result.fromMaybe (UnsupportedConstruct ("Missing solved type for '" ++ name ++ "'."))
+        |> Result.andThen (liftCanType ctx.env ctx.varEnv)
+        |> Result.andThen
+            (\ty ->
+                Elab.instantiateTypes ctx.env reference signature ty args
+                    |> Result.fromMaybe (UnsupportedConstruct ("Could not infer type arguments or indices for '" ++ name ++ "'."))
+            )
 
 
 

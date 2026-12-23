@@ -134,6 +134,16 @@ The checked library includes `List.map`, `List.filterMap`, both folds,
 [Sequence](compiler/src/FormElm/Sequence.elm). See
 [the mapping to elm/core](compiler/src/FormElm/Interfaces.elm) for their Elm names.
 
+A local `let` can destructure a tuple or record and define a recursive
+helper. A recursive call must consume a direct subterm such as the tail
+of the matched list. A helper can capture outer variables and have its
+own type parameters.
+
+Use `==`, `/=` and `List.member` to test concrete data. The checker
+derives Boolean equality from the constructors and rejects comparisons
+that could reach a function field. In a theorem, `==` still states a
+proposition. No equality instance or new declaration is required.
+
 ### Strings and characters
 
 Use Elm literals, patterns and `String` functions in both modules. To

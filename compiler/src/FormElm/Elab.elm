@@ -38,6 +38,7 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 
 -}
 
+import FormElm.Equality as Equality
 import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
@@ -139,6 +140,16 @@ elabAs asType env ctx maybeExpected sterm =
     let
         global name =
             Names.resolve ctx.names asType name |> Result.map (mapSurfaceGlobal env)
+
+        -- Elm tests return Bool. A claim or an explicit Prop still uses
+        -- the kernel's equality, including equality at higher sorts.
+        booleanTest =
+            case maybeExpected of
+                Just ty ->
+                    ty == Global "Bool"
+
+                Nothing ->
+                    not asType && ctx.definition /= Nothing
     in
     case sterm of
         SHole holeName ->
@@ -275,43 +286,23 @@ elabAs asType env ctx maybeExpected sterm =
                     )
 
         SList elems ->
-            case elems of
-                [] ->
-                    case maybeExpected of
-                        Just expTy ->
-                            case extractListElemTy expTy of
-                                Just elemTy ->
-                                    Ok (App (Global (instanceName env ctx "Nil" [ elemTy ])) elemTy)
+            case maybeExpected |> Maybe.andThen extractListElemTy of
+                Just ty ->
+                    elabListRest env ctx ty elems
 
-                                Nothing ->
-                                    Err "Cannot infer element type of empty list '[]'; provide type annotation or use 'Nil a'"
+                Nothing ->
+                    case elems of
+                        [] ->
+                            Err "Cannot infer element type of empty list '[]'. Supply a list type or use 'Nil a'."
 
-                        Nothing ->
-                            Err "Cannot infer element type of empty list '[]'"
-
-                h :: rest ->
-                    elabTerm env ctx h
-                        |> Result.andThen
-                            (\cH ->
-                                inferCoreInElabCtx env ctx cH
-                                    |> Result.andThen
-                                        (\elemTy ->
-                                            elabListRest env ctx elemTy rest
-                                                |> Result.map (\cRest -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cRest)
-                                        )
-                            )
+                        h :: rest ->
+                            elabCons env ctx Nothing h (\ty -> elabListRest env ctx ty rest)
 
         SCons h t ->
-            elabTerm env ctx h
-                |> Result.andThen
-                    (\cH ->
-                        inferCoreInElabCtx env ctx cH
-                            |> Result.andThen
-                                (\elemTy ->
-                                    elabTermWithExpected env ctx (Just (App (Global (instanceName env ctx "List" [ elemTy ])) elemTy)) t
-                                        |> Result.map (\cT -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cT)
-                                )
-                    )
+            elabCons env ctx (maybeExpected |> Maybe.andThen extractListElemTy) h
+                (\ty ->
+                    elabTermWithExpected env ctx (Just (App (Global (instanceName env ctx "List" [ ty ])) ty)) t
+                )
 
         SPair a b ->
             elabTuple env ctx asType maybeExpected "Pair" [ a, b ]
@@ -327,12 +318,30 @@ elabAs asType env ctx maybeExpected sterm =
                             |> Result.andThen
                                 (\lhsTy ->
                                     elabTermWithExpected env ctx (Just lhsTy) rhs
-                                        |> Result.map (\cRhs -> App (App (App (Global (instanceName env ctx "Eq" [ lhsTy ])) lhsTy) cLhs) cRhs)
+                                        |> Result.andThen
+                                            (\cRhs ->
+                                                if booleanTest then
+                                                    Equality.test env lhsTy cLhs cRhs
+
+                                                else
+                                                    Ok (App (App (App (Global (instanceName env ctx "Eq" [ lhsTy ])) lhsTy) cLhs) cRhs)
+                                            )
                                 )
                     )
 
         SNotEqual lhs rhs ->
-            elabTerm env ctx (SEq lhs rhs) |> Result.map (App (Global "Not"))
+            elabAs asType env ctx maybeExpected (SEq lhs rhs)
+                |> Result.map
+                    (App
+                        (Global
+                            (if booleanTest then
+                                "notBool"
+
+                             else
+                                "Not"
+                            )
+                        )
+                    )
 
         SAnd p q ->
             Result.map2
@@ -736,6 +745,29 @@ elabTuple env ctx asType expected family items =
                 )
 
 
+elabCons : K.VerifiedEnv -> ElabCtx -> Maybe Term -> STerm -> (Term -> Result String Term) -> Result String Term
+elabCons env ctx expected head tail =
+    let
+        elementType x =
+            case expected of
+                Just ty ->
+                    Ok ty
+
+                Nothing ->
+                    inferCoreInElabCtx env ctx x
+    in
+    elabTermWithExpected env ctx expected head
+        |> Result.andThen
+            (\x ->
+                elementType x
+                    |> Result.andThen
+                        (\ty ->
+                            tail ty
+                                |> Result.map (App (App (App (Global (instanceName env ctx "Cons" [ ty ])) ty) x))
+                        )
+            )
+
+
 elabListRest : K.VerifiedEnv -> ElabCtx -> Term -> List STerm -> Result String Term
 elabListRest env ctx elemTy elems =
     case elems of
@@ -743,12 +775,7 @@ elabListRest env ctx elemTy elems =
             Ok (App (Global (instanceName env ctx "Nil" [ elemTy ])) elemTy)
 
         h :: rest ->
-            elabTermWithExpected env ctx (Just elemTy) h
-                |> Result.andThen
-                    (\cH ->
-                        elabListRest env ctx elemTy rest
-                            |> Result.map (\cRest -> App (App (App (Global (instanceName env ctx "Cons" [ elemTy ])) elemTy) cH) cRest)
-                    )
+            elabCons env ctx (Just elemTy) h (\ty -> elabListRest env ctx ty rest)
 
 
 elabGlobalApp : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List STerm -> Result String Term
@@ -805,7 +832,29 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
                     )
 
         _ ->
-            if gName == Characters.split then
+            if gName == Equality.memberName then
+                case sArgs of
+                    first :: rest ->
+                        elabTerm env ctx first
+                            |> Result.andThen
+                                (\x ->
+                                    inferCoreInElabCtx env ctx x
+                                        |> Result.andThen
+                                            (\ty ->
+                                                Equality.member env ty
+                                                    |> Result.andThen
+                                                        (\fn ->
+                                                            elabArguments env ctx (App fn x)
+                                                                (Pi QMany "items" (App (Global "List") ty) (Global "Bool"))
+                                                                rest
+                                                        )
+                                            )
+                                )
+
+                    [] ->
+                        Err "List.member needs a known element type."
+
+            else if gName == Characters.split then
                 case sArgs of
                     SLiteral (Literal.Text sep) :: rest ->
                         elabNormalGlobalApp env ctx maybeExpected (Characters.value "splitOn") (SLiteral (Literal.Character sep) :: rest)
@@ -1210,9 +1259,24 @@ implicitArguments env ctx signature args expected =
                                                 |> Result.toMaybe
                                                 |> Maybe.andThen (lookupGlobalCoreType env)
                             in
-                            case Maybe.map (peelPiDomains (List.length suppliedArgs) >> Tuple.second) headTy of
-                                Just (Sort _) ->
-                                    True
+                            case Maybe.map (peelPiDomains (List.length suppliedArgs)) headTy of
+                                Just ( consumed, Sort _ ) ->
+                                    -- A record constructor shares its type's spelling.
+                                    -- Its fields are values, even when the alias has
+                                    -- exactly as many type parameters as fields.
+                                    if List.isEmpty suppliedArgs then
+                                        True
+
+                                    else if List.length consumed /= List.length suppliedArgs then
+                                        False
+
+                                    else
+                                        case elabType env ctx arg |> Result.andThen (K.sortInCtx env ctx.locals >> Result.mapError K.errorToString) of
+                                            Ok _ ->
+                                                True
+
+                                            Err _ ->
+                                                False
 
                                 _ ->
                                     False
@@ -1388,8 +1452,8 @@ that shape to infer the type arguments. The checked terms of actual
 arguments still retain their indices. Only they can fill an erased index.
 The kernel checks the resulting full application, including quantities.
 -}
-instantiateTypes : K.VerifiedEnv -> String -> Term -> Term -> List Term -> Maybe Term
-instantiateTypes env name signature actual arguments =
+instantiateTypes : K.VerifiedEnv -> Term -> Term -> Term -> List Term -> Maybe Term
+instantiateTypes env reference signature actual arguments =
     let
         leading n ty =
             case ty of
@@ -1425,7 +1489,7 @@ instantiateTypes env name signature actual arguments =
     List.range 0 (count - 1)
         |> List.map (\k -> lookupAssoc k inferred)
         |> sequenceMaybes
-        |> Maybe.map (List.foldl (\arg fn -> App fn arg) (Global name))
+        |> Maybe.map (List.foldl (\arg fn -> App fn arg) reference)
 
 
 elmShape : K.VerifiedEnv -> Term -> Term
