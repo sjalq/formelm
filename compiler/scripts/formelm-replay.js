@@ -137,7 +137,8 @@ const largeElimination = new Map([
 ]);
 
 class Checker {
-  constructor(prefix) {
+  constructor(prefix, nested) {
+    this.nested = nested;
     this.heads = new WeakMap();
     this.templates = new Map();
     this.equalities = new Set(["Eq"]);
@@ -441,7 +442,7 @@ class Checker {
 
     let usage = none;
     if (!erasedResult) {
-      if (family.ctors.some(c => c.recursive.length)) {
+      if (family.recursive) {
         branches.forEach(unrestricted);
         usage = demand;
       } else {
@@ -464,42 +465,106 @@ class Checker {
   }
 
   inductive(decl, derived = false) {
-    const [, name, rawParams, rawIndices, u, rawCtors] = tuple(decl, 6);
-    if (largeElimination.has(name)) assert.deepEqual(decl, largeElimination.get(name));
-    const parameters = this.telescope(rawParams, EMPTY);
-    const params = parameters.variables;
-    const indices = this.telescope(rawIndices, parameters.ctx).variables;
-    this.globals.set(name, { type: pi([...params, ...indices], sort(u)) });
+    const refs = this.inductives([decl], derived);
+    for (const key of refs[0]) this.references.add(key);
+  }
 
-    // Constructor names are unavailable until every field and result
-    // has been checked. A recursive occurrence must be a direct field,
-    // fully applied to the original parameters and well-typed indices.
-    const ctors = list(rawCtors).map(raw => {
-      const [ctorName, rawArgs, rawResult] = tuple(raw, 3);
-      const { ctx, variables: fields } = this.telescope(rawArgs, parameters.ctx);
-      const recursive = [];
-      fields.forEach(({ q, type, level: fieldLevel }, position) => {
-        requireThat(u === PROP || height(fieldLevel) <= height(u), "Constructor field exceeds universe");
-        if (!mentions(type, name)) return;
-        const [head, args] = spine(type);
-        requireThat(head === name && !args.some(x => mentions(x, name)), "Non-positive or nested recursion");
-        requireThat(args.length === params.length + indices.length &&
-          params.every((p, i) => p.id === args[i]), "Non-uniform recursive parameters");
-        requireThat(q !== 1, "Linear recursive field");
-        recursive.push({ position, indices: args.slice(params.length) });
-      });
-      const result = list(rawResult).map(t => this.term(t, [...ctx.keys()]));
-      requireThat(!result.some(x => mentions(x, name)), "Inductive in constructor result index");
-      this.checkArgs(ctx, indices, result);
-      const resultType = apply(name, [...params.map(p => p.id), ...result]);
-      return { name: ctorName, type: pi([...params, ...fields], resultType), fields, indices: result, recursive };
-    });
-    for (const ctor of ctors) {
-      this.fresh(ctor.name, derived);
-      this.globals.set(ctor.name, ctor);
-      this.owners.set(ctor.name, name);
+  // Only already checked containers can carry nested children. The
+  // recursive parameters of this block must be the original variables in
+  // order. A reference in a domain, an index or an unknown slot fails.
+  positive(t, occurs, self) {
+    if (!occurs(t)) return true;
+    if (is(t, "pi")) return !occurs(t[2]) && this.positive(t[4], occurs, self);
+    const [head, args] = spine(t);
+    if (occurs(head)) return self(head, args);
+    const positive = this.families.get(head)?.positive;
+    return args.every((x, i) => !occurs(x) || (positive?.[i] && this.positive(x, occurs, self)));
+  }
+
+  inductives(block, derived = false) {
+    const outside = this.references;
+    const groups = new Map();
+    // Parse every header against the previous environment.
+    for (const decl of block) {
+      const [tag, name, rawParams, rawIndices, u, rawCtors] = tuple(decl, 6);
+      this.fresh(name, derived);
+      requireThat(tag === "ind" && !groups.has(name), "Invalid family block");
+      if (largeElimination.has(name)) assert.deepEqual(decl, largeElimination.get(name));
+      this.references = new Set();
+      const parameters = this.telescope(rawParams, EMPTY);
+      const params = parameters.variables;
+      const indices = this.telescope(rawIndices, parameters.ctx).variables;
+      groups.set(name, { params, indices, level: level(u), rawCtors: list(rawCtors), ctx: parameters.ctx,
+        references: this.references, recursive: false, positive: params.map(() => true) });
     }
-    this.families.set(name, { params, indices, level: u, ctors });
+    const names = [...groups.keys()];
+    for (const [name, family] of groups) {
+      family.group = names;
+      this.globals.set(name, { type: pi([...family.params, ...family.indices], sort(family.level)) });
+    }
+
+    const occurs = t => names.some(name => mentions(t, name));
+    for (const [name, family] of groups) {
+      this.references = family.references;
+      const { params, indices, level: u } = family;
+      const uniform = (head, args) => {
+        const target = groups.get(head);
+        requireThat(target && !args.some(occurs), "Non-positive recursive occurrence");
+        requireThat(params.length === target.params.length && args.length === params.length + target.indices.length &&
+          params.every((p, i) => p.id === args[i]), "Non-uniform recursive parameters");
+        return true;
+      };
+      family.ctors = family.rawCtors.map(raw => {
+        const [ctorName, rawArgs, rawResult] = tuple(raw, 3);
+        const { ctx, variables: fields } = this.telescope(rawArgs, family.ctx);
+        const recursive = [];
+        fields.forEach(({ q, type, level: fieldLevel }, position) => {
+          requireThat(u === PROP || height(fieldLevel) <= height(u), "Constructor field exceeds universe");
+          if (!occurs(type)) return;
+          family.recursive = true;
+          requireThat(q !== 1, "Linear recursive field");
+          requireThat(this.positive(type, occurs, uniform), "Non-positive recursive occurrence");
+          const [head, args] = spine(type);
+          if (!this.nested) requireThat(head === name, "Non-positive or nested recursion");
+          if (head === name) recursive.push({ position, indices: args.slice(params.length) });
+        });
+        const result = list(rawResult).map(t => this.term(t, [...ctx.keys()]));
+        requireThat(!result.some(occurs), "Inductive in constructor result index");
+        this.checkArgs(ctx, indices, result);
+        const resultType = apply(name, [...params.map(p => p.id), ...result]);
+        return { name: ctorName, type: pi([...params, ...fields], resultType), fields, indices: result, recursive };
+      });
+    }
+    // Constructors become available only after every member has passed.
+    for (const [name, family] of groups) {
+      for (const ctor of family.ctors) {
+        this.fresh(ctor.name, derived);
+        this.globals.set(ctor.name, ctor);
+        this.owners.set(ctor.name, name);
+      }
+      this.families.set(name, family);
+    }
+    // Recompute parameter variance. A negative position can propagate
+    // through several members before it reaches the outer family.
+    let changed;
+    do {
+      changed = false;
+      for (const family of groups.values()) {
+        family.params.forEach(({ id }, k) => {
+          if (!family.positive[k]) return;
+          const uses = t => mentions(t, id);
+          const safe = t => this.positive(t, uses, (h, xs) => h === id && xs.length === 0);
+          if (!family.params.slice(k + 1).every(p => safe(p.type)) ||
+              family.indices.some(i => uses(i.type)) ||
+              family.ctors.some(c => c.indices.some(uses) || c.fields.some(f => !safe(f.type)))) {
+            family.positive[k] = false;
+            changed = true;
+          }
+        });
+      }
+    } while (changed);
+    this.references = outside;
+    return [...groups.values()].map(family => family.references);
   }
 
   declare(decl) {
@@ -959,7 +1024,7 @@ function checkIntegerRanges(checker, modules, range) {
 
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
-    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8"].indexOf(certificate.format);
+    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8", "formelm-core-v9"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;
@@ -979,7 +1044,8 @@ function audit(certificate) {
   }
   const prefix = declarations.slice(0, offset);
 
-  const checker = new Checker(instances ? prefix : []);
+  const checker = new Checker(instances ? prefix : [], version >= 9);
+  const boundaries = modules.map(m => m.through);
   const seen = new Set();
   for (const module of modules) {
     requireThat(typeof module.name === "string" && module.name.length && !seen.has(module.name),
@@ -995,17 +1061,39 @@ function audit(certificate) {
     offset = end;
   }
   requireThat(offset === declarations.length, "Trailing declarations");
-  const checked = declarations.map(decl => {
+  const checked = [];
+  for (let offset = 0; offset < declarations.length;) {
+    const decl = declarations[offset];
     try {
-      checker.declare(decl);
-      const [kind, name] = decl;
-      checker.references.delete(name);
-      const signature = kind === "theorem" || kind === "def" ? decl[2] : decl.slice(2);
-      return { kind, name, signature, dependencies: [...checker.references].sort(), assumptions: [] };
+      const [kind, name] = list(decl);
+      if (kind === "ind" && decl.length === 7) {
+        const names = list(decl[6]);
+        requireThat(version >= 9 && names.length > 1, "Invalid mutual block");
+        const block = declarations.slice(offset, offset + names.length);
+        requireThat(block.length === names.length && !boundaries.some(end => offset < end && end < offset + names.length),
+          "Mutual block crosses a declaration boundary");
+        block.forEach((d, i) => {
+          tuple(d, 7);
+          requireThat(d[0] === "ind" && d[1] === names[i], "Wrong mutual member");
+          assert.deepEqual(d[6], names, "Inconsistent mutual group");
+        });
+        const deps = checker.inductives(block.map(d => d.slice(0, 6)));
+        block.forEach((d, i) => {
+          deps[i].delete(d[1]);
+          checked.push({ kind, name: d[1], signature: d.slice(2), dependencies: [...deps[i]].sort(), assumptions: [] });
+        });
+        offset += block.length;
+      } else {
+        checker.declare(decl);
+        checker.references.delete(name);
+        const signature = kind === "theorem" || kind === "def" ? decl[2] : decl.slice(2);
+        checked.push({ kind, name, signature, dependencies: [...checker.references].sort(), assumptions: [] });
+        offset++;
+      }
     } catch (error) {
       throw new Error((decl && decl[1]) + ": " + error.message);
     }
-  });
+  }
   checkContracts(checker, modules, declarations);
   if (executable) checkAdapters(checker, modules);
   if (integers) checkIntegerRanges(checker, modules, certificate.integerRange);

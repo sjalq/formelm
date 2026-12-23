@@ -31,6 +31,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Data.Graph as Graph
 import Data.Map
 import Dict exposing (Dict)
 import FormElm.Bounds as Bounds
@@ -116,7 +117,7 @@ liftModule =
 
 
 liftWithIndexed :
-    List Name
+    List ( Name, K.IndDecl )
     -> K.VerifiedEnv
     -> Can.Module
     -> Dict Name (Can.Annotation Name)
@@ -141,7 +142,7 @@ liftModel =
 
 lift :
     (K.DefDecl -> Result String K.DefDecl)
-    -> List Name
+    -> List ( Name, K.IndDecl )
     -> K.VerifiedEnv
     -> Can.Module
     -> Dict Name (Can.Annotation Name)
@@ -153,59 +154,87 @@ lift bounds indexed env0 (Can.Module modData) annotations nodeTypes =
         ( envWithRecords, recordIssues ) =
             internModuleRecords env0 modData.unions modData.aliases annotations nodeTypes
 
-        -- 1. Lift custom types in dependency order
-        unionNames =
-            topoSortUnions modData.unions
+        -- A single component may contain both indexed and ordinary
+        -- families. The erased Elm union supplies its runtime shape,
+        -- while the indexed declaration supplies the logical fields.
+        indexedByName =
+            Dict.fromList indexed
+
+        groups =
+            unionGroups modData.name modData.unions indexed
+
+        checkFamily env members ( name, union ) =
+            let
+                key =
+                    Names.typeKey modData.name name
+            in
+            case Dict.get name indexedByName of
+                Just decl ->
+                    Ok decl
+
+                Nothing ->
+                    if name == "Empty" || name == "Nat" then
+                        Err (UnsupportedConstruct ("type '" ++ name ++ "' collides with FormElm builtin"))
+
+                    else
+                        liftUnion modData.name env members key union
+
+        validateErasure ( name, union ) result =
+            result
+                |> Result.andThen
+                    (\env ->
+                        case Dict.get name indexedByName of
+                            Just decl ->
+                                if unionMatchesErasure env union decl then
+                                    Ok env
+
+                                else
+                                    Err (UnsupportedConstruct ("erasure of '" ++ name ++ "' differs from its indexed declaration"))
+
+                            Nothing ->
+                                Ok env
+                    )
+
+        checkGroup env group =
+            let
+                members =
+                    List.map (Tuple.first >> Names.typeKey modData.name) group
+
+                checkAll () =
+                    traverseResult (checkFamily env members) group
+                        |> Result.andThen (K.checkInductives env >> Result.mapError (K.errorToString >> NonPositiveType))
+                        |> (\result -> List.foldl validateErasure result group)
+            in
+            case group of
+                [ ( "Nat", union ) ] ->
+                    if not (Dict.member "Nat" indexedByName) && Names.matchesBuiltinNat modData.name union then
+                        K.checkDef env { name = Names.typeKey modData.name "Nat", ty = Sort (LType 0), body = Global "Nat", transparent = True }
+                            |> Result.mapError KernelRejected
+
+                    else
+                        checkAll ()
+
+                _ ->
+                    checkAll ()
+
+        install group ( env, certs ) =
+            case checkGroup env group of
+                Err reason ->
+                    ( env, List.foldl (\( name, _ ) -> Dict.insert name (Uncertified reason)) certs group )
+
+                Ok next ->
+                    let
+                        certify ( name, _ ) acc =
+                            if Dict.member name indexedByName then
+                                acc
+
+                            else
+                                Dict.insert name CertifiedTotal acc
+                    in
+                    ( next, List.foldl certify certs group )
 
         ( envAfterUnions, unionCerts ) =
-            List.foldl
-                (\uName ( accEnv, accCerts ) ->
-                    case Dict.get uName modData.unions of
-                        Nothing ->
-                            ( accEnv, accCerts )
-
-                        Just union ->
-                            let
-                                key =
-                                    Names.typeKey modData.name uName
-
-                                checked =
-                                    if List.member uName indexed then
-                                        case K.lookupInd key accEnv of
-                                            Just existing ->
-                                                if unionMatchesErasure accEnv union existing then
-                                                    Ok accEnv
-
-                                                else
-                                                    Err (UnsupportedConstruct ("erasure of '" ++ uName ++ "' differs from its indexed declaration"))
-
-                                            Nothing ->
-                                                Err (UsesUncertified uName)
-
-                                    else if uName == "Nat" && Names.matchesBuiltinNat modData.name union then
-                                        K.checkDef accEnv { name = key, ty = Sort (LType 0), body = Global "Nat", transparent = True }
-                                            |> Result.mapError KernelRejected
-
-                                    else if uName == "Empty" || uName == "Nat" then
-                                        Err (UnsupportedConstruct ("type '" ++ uName ++ "' collides with FormElm builtin"))
-
-                                    else
-                                        liftUnion modData.name accEnv key union
-                                            |> Result.andThen (K.checkInductive accEnv >> Result.mapError (K.errorToString >> NonPositiveType))
-                            in
-                            case checked of
-                                Err reason ->
-                                    ( accEnv, Dict.insert uName (Uncertified reason) accCerts )
-
-                                Ok nextEnv ->
-                                    if List.member uName indexed then
-                                        ( nextEnv, accCerts )
-
-                                    else
-                                        ( nextEnv, Dict.insert uName CertifiedTotal accCerts )
-                )
-                ( envWithRecords, recordIssues )
-                unionNames
+            List.foldl install ( envWithRecords, recordIssues ) groups
 
         -- 1.5. Register closed `type alias` definitions as transparent Core type defs
         ( envAfterAliases, typeCerts ) =
@@ -366,68 +395,112 @@ buildRecordIndDecl sortedFields =
 -- ====== UNION LIFTING ======
 
 
-topoSortUnions : Dict Name Can.Union -> List Name
-topoSortUnions unions =
+{-| Recover the real dependency graph including aliases and erased
+indices. Keep independent declarations in source inventory order so an
+unrelated cycle cannot move already reviewed proof obligations.
+-}
+unionGroups : ModuleName.Canonical -> Dict Name Can.Union -> List ( Name, K.IndDecl ) -> List (List ( Name, Can.Union ))
+unionGroups home unions indexed =
     let
-        names =
-            Dict.keys unions
+        refs ty =
+            case ty of
+                Can.TLambda _ a b ->
+                    refs a ++ refs b
 
-        depsOf uName =
-            case Dict.get uName unions of
-                Nothing ->
+                Can.TVar _ ->
                     []
 
-                Just (Can.Union u) ->
-                    List.concatMap (\(Can.Ctor c) -> List.concatMap typeRefs c.args) u.alts
-                        |> List.filter (\n -> n /= uName && Dict.member n unions)
+                Can.TType owner name args ->
+                    if home == owner then
+                        name :: List.concatMap refs args
 
-        visit name ( visited, acc ) =
+                    else
+                        List.concatMap refs args
+
+                Can.TTuple a b maybeC ->
+                    refs a ++ refs b ++ (maybeC |> Maybe.map refs |> Maybe.withDefault [])
+
+                Can.TRecord fields _ ->
+                    Dict.values fields |> List.concatMap (\(Can.FieldType _ ft) -> refs ft)
+
+                Can.TAlias _ _ _ (Can.Filled t) ->
+                    refs t
+
+                Can.TAlias _ _ args (Can.Holey t) ->
+                    refs (substCanType (Dict.fromList args) t)
+
+                Can.TUnit ->
+                    []
+
+        logical =
+            Dict.fromList indexed
+
+        names =
+            List.map Tuple.first indexed ++ List.filter (\n -> not (Dict.member n logical)) (Dict.keys unions)
+
+        edges ( name, (Can.Union u) ) =
+            let
+                ordinary =
+                    List.concatMap (\(Can.Ctor c) -> List.concatMap refs c.args) u.alts
+
+                erased =
+                    case Dict.get name logical of
+                        Just decl ->
+                            List.filter (\n -> K.mentionsFamily (Names.typeKey home n) decl) names
+
+                        Nothing ->
+                            []
+            in
+            ( name, name, ordinary ++ erased )
+
+        nodes =
+            List.map edges (Dict.toList unions)
+
+        membership component =
+            case component of
+                Graph.AcyclicSCC node ->
+                    [ ( node, [ node ] ) ]
+
+                Graph.CyclicSCC root rest ->
+                    let
+                        keys =
+                            List.sort (root :: rest)
+                    in
+                    List.map (\key -> ( key, keys )) keys
+
+        groups =
+            Dict.fromList (List.concatMap membership (Graph.stronglyConnComp nodes))
+
+        deps =
+            Dict.fromList (List.map (\( n, _, ds ) -> ( n, ds )) nodes)
+
+        visit name (( visited, acc ) as state) =
             if Set.member name visited then
-                ( visited, acc )
+                state
 
             else
-                let
-                    ( v1, a1 ) =
-                        List.foldl visit ( Set.insert name visited, acc ) (depsOf name)
-                in
-                ( v1, name :: a1 )
+                case Dict.get name groups of
+                    Nothing ->
+                        state
 
-        ( _, revOrder ) =
-            List.foldl visit ( Set.empty, [] ) names
+                    Just keys ->
+                        let
+                            group =
+                                List.filterMap (\n -> Dict.get n unions |> Maybe.map (Tuple.pair n)) keys
+
+                            references =
+                                List.concatMap (\n -> Dict.get n deps |> Maybe.withDefault []) keys
+
+                            ( done, before ) =
+                                List.foldl visit ( List.foldl Set.insert visited keys, acc ) references
+                        in
+                        ( done, group :: before )
     in
-    List.reverse revOrder
+    List.foldl visit ( Set.empty, [] ) names |> Tuple.second |> List.reverse
 
 
-typeRefs : Can.Type Name -> List Name
-typeRefs ty =
-    case ty of
-        Can.TLambda _ a b ->
-            typeRefs a ++ typeRefs b
-
-        Can.TVar _ ->
-            []
-
-        Can.TType _ name args ->
-            name :: List.concatMap typeRefs args
-
-        Can.TTuple a b maybeC ->
-            typeRefs a ++ typeRefs b ++ (maybeC |> Maybe.map typeRefs |> Maybe.withDefault [])
-
-        Can.TRecord fields _ ->
-            Dict.values fields |> List.concatMap (\(Can.FieldType _ ft) -> typeRefs ft)
-
-        Can.TAlias _ _ _ (Can.Filled t) ->
-            typeRefs t
-
-        Can.TAlias _ _ _ (Can.Holey t) ->
-            typeRefs t
-
-        _ ->
-            []
-
-
-liftUnion : ModuleName.Canonical -> K.VerifiedEnv -> Name -> Can.Union -> Result UncertifiedReason K.IndDecl
-liftUnion home env uName (Can.Union u) =
+liftUnion : ModuleName.Canonical -> K.VerifiedEnv -> List Name -> Name -> Can.Union -> Result UncertifiedReason K.IndDecl
+liftUnion home env members uName (Can.Union u) =
     let
         params =
             List.map (\v -> ( QZero, v, Sort (LType 0) )) u.vars
@@ -444,7 +517,7 @@ liftUnion home env uName (Can.Union u) =
                                 varEnv =
                                     List.repeat idx "_" ++ List.map (\v -> "$tv_" ++ v) (List.reverse u.vars)
                             in
-                            liftCanTypeWithSelf env uName varEnv argTy
+                            liftCanTypeInGroup env members varEnv argTy
                                 |> Result.andThen
                                     (\coreTy ->
                                         liftArgs rest (idx + 1) (( QMany, "x" ++ String.fromInt idx, coreTy ) :: acc)
@@ -560,11 +633,11 @@ liftAliasConstructor home name tvars source result env =
 
 liftCanType : K.VerifiedEnv -> List String -> Can.Type Name -> Result UncertifiedReason Term
 liftCanType env varEnv ty =
-    liftCanTypeWithSelf env "" varEnv ty
+    liftCanTypeInGroup env [] varEnv ty
 
 
-liftCanTypeWithSelf : K.VerifiedEnv -> String -> List String -> Can.Type Name -> Result UncertifiedReason Term
-liftCanTypeWithSelf env selfInd varEnv ty =
+liftCanTypeInGroup : K.VerifiedEnv -> List Name -> List String -> Can.Type Name -> Result UncertifiedReason Term
+liftCanTypeInGroup env members varEnv ty =
     case ty of
         Can.TVar v ->
             case findIndex ("$tv_" ++ v) varEnv of
@@ -580,10 +653,10 @@ liftCanTypeWithSelf env selfInd varEnv ty =
                             Err (UnsupportedConstruct ("unbound type variable '" ++ v ++ "'"))
 
         Can.TLambda _ dom cod ->
-            liftCanTypeWithSelf env selfInd varEnv dom
+            liftCanTypeInGroup env members varEnv dom
                 |> Result.andThen
                     (\cDom ->
-                        liftCanTypeWithSelf env selfInd ("_" :: varEnv) cod
+                        liftCanTypeInGroup env members ("_" :: varEnv) cod
                             |> Result.map (\cCod -> Pi QMany "_" cDom cCod)
                     )
 
@@ -591,41 +664,41 @@ liftCanTypeWithSelf env selfInd varEnv ty =
             Ok (Global "Unit")
 
         Can.TTuple a b Nothing ->
-            liftCanTypeWithSelf env selfInd varEnv a
+            liftCanTypeInGroup env members varEnv a
                 |> Result.andThen
                     (\ca ->
-                        liftCanTypeWithSelf env selfInd varEnv b
+                        liftCanTypeInGroup env members varEnv b
                             |> Result.map (\cb -> App (App (Global "Pair") ca) cb)
                     )
 
         Can.TTuple a b (Just c) ->
             Result.map3
                 (\ca cb cc -> App (App (App (Global "Triple") ca) cb) cc)
-                (liftCanTypeWithSelf env selfInd varEnv a)
-                (liftCanTypeWithSelf env selfInd varEnv b)
-                (liftCanTypeWithSelf env selfInd varEnv c)
+                (liftCanTypeInGroup env members varEnv a)
+                (liftCanTypeInGroup env members varEnv b)
+                (liftCanTypeInGroup env members varEnv c)
 
         Can.TType home name args ->
             let
                 coreName =
                     Names.typeName env home name
             in
-            if coreName == selfInd || K.lookupInd coreName env /= Nothing || K.lookupOpaque coreName env /= Nothing then
-                traverseResult (liftCanTypeWithSelf env selfInd varEnv) args
+            if List.member coreName members || K.lookupInd coreName env /= Nothing || K.lookupOpaque coreName env /= Nothing then
+                traverseResult (liftCanTypeInGroup env members varEnv) args
                     |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global coreName) cArgs)
 
             else
                 Err (UsesUncertified name)
 
         Can.TAlias _ _ _ (Can.Filled inner) ->
-            liftCanTypeWithSelf env selfInd varEnv inner
+            liftCanTypeInGroup env members varEnv inner
 
         Can.TAlias _ _ args (Can.Holey inner) ->
             let
                 substDict =
                     Dict.fromList args
             in
-            liftCanTypeWithSelf env selfInd varEnv (substCanType substDict inner)
+            liftCanTypeInGroup env members varEnv (substCanType substDict inner)
 
         Can.TRecord fields Nothing ->
             let
@@ -636,7 +709,7 @@ liftCanTypeWithSelf env selfInd varEnv ty =
                     Elab.recordIndName (List.map Tuple.first sorted)
             in
             if K.lookupInd indName env /= Nothing then
-                traverseResult (\( _, Can.FieldType _ ft ) -> liftCanTypeWithSelf env selfInd varEnv ft) sorted
+                traverseResult (\( _, Can.FieldType _ ft ) -> liftCanTypeInGroup env members varEnv ft) sorted
                     |> Result.map (\cFieldTys -> List.foldl (\a f -> App f a) (Global indName) cFieldTys)
 
             else

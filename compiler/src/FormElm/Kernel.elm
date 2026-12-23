@@ -18,6 +18,9 @@ module FormElm.Kernel exposing
     , initEnv
     , usesQuotient
     , checkInductive
+    , checkInductives
+    , inductiveGroup
+    , mentionsFamily
     , checkOpaqueType
     , checkDef
     , checkBody
@@ -224,6 +227,7 @@ type alias OpaqueDecl =
 
 type alias CheckedInd =
     { decl : IndDecl
+    , group : List String
     , allowLargeElim : Bool
     , erasedMajor : Bool
     , isRecursive : Bool
@@ -243,6 +247,7 @@ Declaration cannot extend a VerifiedEnv. Only successful checks record one.
 -}
 type Declaration
     = Inductive IndDecl
+    | Mutual (List String) IndDecl
     | Opaque OpaqueDecl
     | Definition DefDecl
     | Theorem String Term Term
@@ -628,6 +633,16 @@ lookupChecked name ((VerifiedEnv data) as env) =
 lookupInd : String -> VerifiedEnv -> Maybe IndDecl
 lookupInd name env =
     lookupChecked name env |> Maybe.map .decl
+
+
+inductiveGroup : String -> VerifiedEnv -> List IndDecl
+inductiveGroup name env =
+    case lookupChecked name env of
+        Just entry ->
+            List.filterMap (\key -> lookupInd key env) entry.group
+
+        Nothing ->
+            []
 
 
 {-| Which parameters can safely contain a recursive occurrence? -}
@@ -3844,78 +3859,195 @@ checkOpaqueType ((VerifiedEnv envData) as env) decl =
 
 checkInductive : VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
 checkInductive env decl =
-    if Levels.reserved decl.name || List.any (.name >> Levels.reserved) decl.ctors then
-        Err (DuplicateGlobal decl.name)
+    checkInductives env [ decl ]
 
-    else
-        checkInductiveInternal False False env decl
+
+{-| All the headers are checked in the old environment. Only fields can
+refer to the new families. No constructor or partial result escapes the
+block, including when the last member fails.
+-}
+checkInductives : VerifiedEnv -> List IndDecl -> Result KernelError VerifiedEnv
+checkInductives env group =
+    let
+        reserved decl =
+            Levels.reserved decl.name || List.any (.name >> Levels.reserved) decl.ctors
+    in
+    case List.filter reserved group of
+        decl :: _ ->
+            Err (DuplicateGlobal decl.name)
+
+        [] ->
+            checkBlock False False env group
 
 
 checkInductiveInternal : Bool -> Bool -> VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
-checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) decl =
-    if hasGlobal decl.name env then
-        Err (DuplicateGlobal decl.name)
+checkInductiveInternal allowLarge erasedMajor env decl =
+    checkBlock allowLarge erasedMajor env [ decl ]
+
+
+checkBlock : Bool -> Bool -> VerifiedEnv -> List IndDecl -> Result KernelError VerifiedEnv
+checkBlock allowLarge erasedMajor ((VerifiedEnv envData) as env) group =
+    let
+        names =
+            List.map .name group
+
+        allNames =
+            names ++ List.concatMap (\decl -> List.map .name decl.ctors) group
+
+        fresh pending seen =
+            case pending of
+                [] ->
+                    Ok ()
+
+                name :: more ->
+                    if hasGlobal name env || Set.member name seen then
+                        Err (DuplicateGlobal name)
+
+                    else
+                        fresh more (Set.insert name seen)
+
+        checkHeader decl prior =
+            prior
+                |> Result.andThen
+                    (\headers ->
+                        checkInductiveHeader env decl
+                            |> Result.map
+                                (\( params, _ ) ->
+                                    let
+                                        recursive ctor =
+                                            List.any (\( _, _, ty ) -> occursInGroup group ty) ctor.args
+
+                                        entry =
+                                            { decl = decl
+                                            , group = names
+                                            , allowLargeElim = allowLarge
+                                            , erasedMajor = erasedMajor
+                                            , isRecursive = List.any recursive decl.ctors
+                                            , paramStrictlyPositive = List.map (always True) decl.params
+                                            }
+                                    in
+                                    ( entry, params ) :: headers
+                                )
+                    )
+
+        install headers =
+            let
+                withHeaders =
+                    VerifiedEnv
+                        { envData
+                            | inductives =
+                                List.foldl (\( entry, _ ) -> Dict.insert entry.decl.name entry) envData.inductives headers
+                        }
+
+                check ( entry, ctx ) result =
+                    result
+                        |> Result.andThen
+                            (\() ->
+                                List.foldl
+                                    (\ctor ok -> ok |> Result.andThen (\() -> checkOneCtor withHeaders ctx group entry.decl ctor))
+                                    (Ok ())
+                                    entry.decl.ctors
+                            )
+            in
+            List.foldl check (Ok ()) headers
+                |> Result.map (\() -> publishInductives group allNames (positiveParameters group withHeaders))
+    in
+    fresh allNames Set.empty
+        |> Result.andThen (\() -> List.foldr checkHeader (Ok []) group)
+        |> Result.andThen install
+
+
+{-| Start with all parameters positive. A negative use in one member can
+invalidate a container position in another. Each pass either removes at
+least one flag or returns the greatest fixed point.
+-}
+positiveParameters : List IndDecl -> VerifiedEnv -> VerifiedEnv
+positiveParameters group ((VerifiedEnv data) as env) =
+    let
+        refine decl ( changed, entries ) =
+            case Dict.get decl.name entries of
+                Just entry ->
+                    let
+                        flags =
+                            List.map2 (&&) entry.paramStrictlyPositive (computeParamPositivity env decl)
+                    in
+                    if entry.paramStrictlyPositive == flags then
+                        ( changed, entries )
+
+                    else
+                        ( True, Dict.insert decl.name { entry | paramStrictlyPositive = flags } entries )
+
+                Nothing ->
+                    ( changed, entries )
+
+        ( again, next ) =
+            List.foldl refine ( False, data.inductives ) group
+    in
+    if again then
+        positiveParameters group (VerifiedEnv { data | inductives = next })
 
     else
-        checkInductiveHeader env decl
-            |> Result.andThen
-                (\( ctxAfterParams, _ ) ->
-                    let
-                        isRecInd =
-                            List.any
-                                (\c -> List.any (\( _, _, argTy ) -> occursFreeGlobal decl.name argTy) c.args)
-                                decl.ctors
+        env
 
-                        provisionalInd =
-                            { decl = decl
-                            , allowLargeElim = allowLarge
-                            , erasedMajor = erasedMajor
-                            , isRecursive = isRecInd
-                            , paramStrictlyPositive = List.map (\_ -> True) decl.params
-                            }
 
-                        envWithInd =
-                            VerifiedEnv { envData | inductives = Dict.insert decl.name provisionalInd envData.inductives }
-                    in
-                    checkConstructors envWithInd ctxAfterParams decl decl.ctors Set.empty
-                        |> Result.map
-                            (\() ->
-                                let
-                                    posParams =
-                                        computeParamPositivity envWithInd decl
+publishInductives : List IndDecl -> List String -> VerifiedEnv -> VerifiedEnv
+publishInductives group allNames (VerifiedEnv data) =
+    let
+        names =
+            List.map .name group
 
-                                    finalInd =
-                                        { provisionalInd | paramStrictlyPositive = posParams }
+        record decl =
+            case group of
+                _ :: _ :: _ ->
+                    Mutual names decl
 
-                                    newCtors =
-                                        List.indexedMap
-                                            (\idx c ->
-                                                ( c.name, { indName = decl.name, ctorIndex = idx, ctor = c } )
-                                            )
-                                            decl.ctors
-                                            |> List.foldl (\( k, v ) d -> Dict.insert k v d) envData.ctors
+                _ ->
+                    Inductive decl
 
-                                    indUsesQuot =
-                                        List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) decl.params
-                                            || List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) decl.indices
-                                            || List.any (\c -> List.any (\( _, _, t ) -> termUsesQuotient envData.quotientUsers t) c.args || List.any (termUsesQuotient envData.quotientUsers) c.indexArgs) decl.ctors
+        uses =
+            termUsesQuotient data.quotientUsers
 
-                                    nextQUsers =
-                                        if indUsesQuot then
-                                            List.foldl (\c s -> Set.insert c.name s) (Set.insert decl.name envData.quotientUsers) decl.ctors
+        fields =
+            List.any (\( _, _, t ) -> uses t)
 
-                                        else
-                                            envData.quotientUsers
-                                in
-                                VerifiedEnv
-                                    { envData
-                                        | inductives = Dict.insert decl.name finalInd envData.inductives
-                                        , history = Inductive decl :: envData.history
-                                        , ctors = newCtors
-                                        , quotientUsers = nextQUsers
-                                    }
-                            )
-                )
+        depends decl =
+            fields decl.params
+                || fields decl.indices
+                || List.any (\ctor -> fields ctor.args || List.any uses ctor.indexArgs) decl.ctors
+
+        add decl ctors =
+            List.indexedMap
+                (\idx c -> ( c.name, { indName = decl.name, ctorIndex = idx, ctor = c } ))
+                decl.ctors
+                |> List.foldl (\( k, v ) -> Dict.insert k v) ctors
+    in
+    VerifiedEnv
+        { data
+            | history = List.foldl (\decl previous -> record decl :: previous) data.history group
+            , ctors = List.foldl add data.ctors group
+            , quotientUsers =
+                if List.any depends group then
+                    List.foldl Set.insert data.quotientUsers allNames
+
+                else
+                    data.quotientUsers
+        }
+
+
+mentionsFamily : String -> IndDecl -> Bool
+mentionsFamily name decl =
+    let
+        fields =
+            List.any (\( _, _, ty ) -> occursFreeGlobal name ty)
+    in
+    fields decl.params
+        || fields decl.indices
+        || List.any (\ctor -> fields ctor.args || List.any (occursFreeGlobal name) ctor.indexArgs) decl.ctors
+
+
+occursInGroup : List IndDecl -> Term -> Bool
+occursInGroup group term =
+    List.any (\decl -> occursFreeGlobal decl.name term) group
 
 
 checkInductiveHeader : VerifiedEnv -> IndDecl -> Result KernelError ( Ctx, Ctx )
@@ -3946,29 +4078,8 @@ checkInductiveHeader env decl =
             )
 
 
-checkConstructors :
-    VerifiedEnv
-    -> Ctx
-    -> IndDecl
-    -> List CtorDecl
-    -> Set String
-    -> Result KernelError ()
-checkConstructors env ctxParams decl ctors seen =
-    case ctors of
-        [] ->
-            Ok ()
-
-        ctor :: rest ->
-            if hasGlobal ctor.name env || Set.member ctor.name seen then
-                Err (DuplicateGlobal ctor.name)
-
-            else
-                checkOneCtor env ctxParams decl ctor
-                    |> Result.andThen (\() -> checkConstructors env ctxParams decl rest (Set.insert ctor.name seen))
-
-
-checkOneCtor : VerifiedEnv -> Ctx -> IndDecl -> CtorDecl -> Result KernelError ()
-checkOneCtor env ctxParams decl ctor =
+checkOneCtor : VerifiedEnv -> Ctx -> List IndDecl -> IndDecl -> CtorDecl -> Result KernelError ()
+checkOneCtor env ctxParams group decl ctor =
     let
         numParams =
             List.length decl.params
@@ -3988,11 +4099,11 @@ checkOneCtor env ctxParams decl ctor =
                                 if decl.resultLevel /= LProp && not (levelLeq argLevel decl.resultLevel) then
                                     Err (ConstructorUniverseTooLarge decl.name ctor.name)
 
-                                else if q == QOne && occursFreeGlobal decl.name argTy then
+                                else if q == QOne && occursInGroup group argTy then
                                     Err (LinearRecursiveField decl.name ctor.name)
 
                                 else
-                                    case checkOccurrences env (RecursiveFamily decl.name numParams numIndices) argIdx Rules.StrictPos argTy of
+                                    case checkOccurrences env (RecursiveGroup group numParams) argIdx Rules.StrictPos argTy of
                                         Just Rules.NonPositive ->
                                             Err (NonPositiveOccurrence decl.name ctor.name)
 
@@ -4013,7 +4124,7 @@ checkOneCtor env ctxParams decl ctor =
                 if List.length ctor.indexArgs /= numIndices then
                     Err (InvalidRecursorArity ("constructor '" ++ ctor.name ++ "' index count mismatch"))
 
-                else if List.any (occursFreeGlobal decl.name) ctor.indexArgs then
+                else if List.any (occursInGroup group) ctor.indexArgs then
                     Err (NonPositiveOccurrence decl.name ctor.name)
 
                 else
@@ -4023,7 +4134,7 @@ checkOneCtor env ctxParams decl ctor =
 
 
 type OccurrenceTarget
-    = RecursiveFamily String Int Int
+    = RecursiveGroup (List IndDecl) Int
     | Parameter
 
 
@@ -4036,8 +4147,8 @@ checkOccurrences env target depth polarity ty =
     let
         occurs =
             case target of
-                RecursiveFamily name _ _ ->
-                    occursFreeGlobal name
+                RecursiveGroup group _ ->
+                    occursInGroup group
 
                 Parameter ->
                     occursVar depth
@@ -4076,19 +4187,20 @@ checkOccurrences env target depth polarity ty =
 
             _ ->
                 case ( target, unrollApp ty ) of
-                    ( RecursiveFamily name params indices, ( Global g, args ) ) ->
-                        if name == g then
-                            let
-                                expected =
-                                    List.range 0 (params - 1) |> List.map (\k -> Var (depth + params - 1 - k))
-                            in
-                            Rules.checkRecursiveUse
-                                (List.any occurs args)
-                                (List.length args == params + indices)
-                                (List.take params args == expected)
+                    ( RecursiveGroup group params, ( Global g, args ) ) ->
+                        case List.filter (\decl -> decl.name == g) group of
+                            member :: _ ->
+                                let
+                                    expected =
+                                        List.range 0 (params - 1) |> List.map (\k -> Var (depth + params - 1 - k))
+                                in
+                                Rules.checkRecursiveUse
+                                    (List.any occurs args)
+                                    (List.length member.params == params && List.length args == params + List.length member.indices)
+                                    (List.take params args == expected)
 
-                        else
-                            argumentsOf g args
+                            [] ->
+                                argumentsOf g args
 
                     ( Parameter, ( Global g, args ) ) ->
                         argumentsOf g args

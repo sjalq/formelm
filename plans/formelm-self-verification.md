@@ -733,6 +733,32 @@ check 272 theorems with no assumptions. The ordinary source report
 covers 36 of 139 Kernel declarations. Remaining obstacles include
 maps, nested inductives and recursion across mutually dependent code.
 
+### Mutually inductive declarations
+
+Use Eco's strongly connected components for local type dependencies.
+Canonical owners distinguish an imported type from a local type of
+the same name. The graph follows expanded aliases and dependencies erased
+from an indexed family. Check all headers in the preceding environment,
+then check fields, universe bounds, uniform applications and constructor
+indices with the entire family in scope. Publish all constructors at once.
+Recompute positive parameter positions to a fixed point across the
+component. A negative use hidden in one member must still prevent a
+later type from using its neighbours as positive containers.
+
+Version 9 records each member's group. Independent replay checks its
+boundaries, derives positivity from the fields and refuses premature
+references, non-uniform parameters and untrusted variance claims. The
+older direct-field profile remains available for previous certificates.
+Cases and inductions on direct fields continue to work. Joint induction
+hypotheses and mutually recursive values are separate obligations.
+
+The two families in the guide and their indexed example run in the
+project tests. Deliberately changing a field, index, constructor or group
+invalidates replay. The direct Kernel report now covers 43 of 145
+declarations, including Value, Neutral and Closure. All 121 Elm and
+281 CLI tests passed and the JS bootstrap reached a fixed point.
+All earlier body fingerprints and reviewed claims stayed unchanged.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

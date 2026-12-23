@@ -737,48 +737,46 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
         value =
             Names.valueKey moduleData.name
 
-        -- 1. First elaborate and check any IndexedTypeDecl (GADTs) so they are in VerifiedEnv
-        --    before lifting Elm functions or theorems.
+        -- Retain indexed fields when forming the dependency groups.
+        -- Their erased projections can omit edges between families.
         indexedResult =
-            List.foldl
+            List.foldr
                 (\decl accRes ->
                     case decl of
                         S.IndexedTypeDecl indSurf ->
                             accRes
                                 |> Result.andThen
-                                    (\( env, names ) ->
-                                        Elab.elabIndexedType env ctx
+                                    (\rest ->
+                                        Elab.elabIndexedType env0 ctx
                                             { indSurf
                                                 | name = Names.typeKey moduleData.name indSurf.name
                                                 , ctors = List.map (\c -> { c | name = value c.name }) indSurf.ctors
                                             }
-                                            |> Result.andThen
-                                                (\indDecl ->
-                                                    K.checkInductive env indDecl
-                                                        |> Result.mapError K.errorToString
-                                                        |> Result.map (\nextEnv -> ( nextEnv, indSurf.name :: names ))
-                                                )
+                                            |> Result.map (\checked -> ( indSurf.name, checked ) :: rest)
                                     )
 
                         _ ->
                             accRes
                 )
-                (Ok ( env0, [] ))
+                (Ok [])
                 surface.decls
     in
     case indexedResult of
         Err err ->
             Err [ err ]
 
-        Ok ( envWithGadts, gadtNamesRev ) ->
+        Ok indexed ->
             let
+                gadtNamesRev =
+                    List.reverse (List.map Tuple.first indexed)
+
                 -- The erased projection of an indexed declaration has fewer
                 -- fields by design. Check it against that declaration once.
                 clients =
                     Set.intersect (Schedule.callers graph) (Set.fromList (Dict.keys annotations))
 
                 bridgeRes =
-                    Bridge.liftWithIndexed gadtNamesRev envWithGadts
+                    Bridge.liftWithIndexed indexed env0
                         (if Set.isEmpty clients then
                             canMod
 
@@ -943,7 +941,12 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                             Just (Bridge.certificationToString (Bridge.Uncertified problem))
 
                         _ ->
-                            Nothing
+                            case K.lookupInd (Names.typeKey moduleData.name name) bridgeRes.env of
+                                Just _ ->
+                                    Nothing
+
+                                Nothing ->
+                                    Just ("Missing Elm projection of indexed family '" ++ name ++ "'.")
 
                 declErrors =
                     if Set.isEmpty stepResult.waiting || not (List.isEmpty stepResult.errs) then

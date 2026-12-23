@@ -51,7 +51,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v8" )
+    [ ( "format", E.string "formelm-core-v9" )
     , ( "integerRange", E.array [ E.int -Portable.limit, E.int Portable.limit ] )
     , ( "modules", E.list moduleReport reports )
     ]
@@ -129,17 +129,27 @@ callProof check =
         ]
 
 
+inductive : K.IndDecl -> List E.Value -> E.Value
+inductive d suffix =
+    node "ind"
+        ([ E.string d.name
+         , telescope d.params
+         , telescope d.indices
+         , level d.resultLevel
+         , E.list (\c -> E.array [ E.string c.name, telescope c.args, E.list term c.indexArgs ]) d.ctors
+         ]
+            ++ suffix
+        )
+
+
 declaration : K.Declaration -> E.Value
 declaration decl =
     case decl of
         K.Inductive d ->
-            node "ind"
-                [ E.string d.name
-                , telescope d.params
-                , telescope d.indices
-                , level d.resultLevel
-                , E.list (\c -> E.array [ E.string c.name, telescope c.args, E.list term c.indexArgs ]) d.ctors
-                ]
+            inductive d []
+
+        K.Mutual names d ->
+            inductive d [ E.list E.string names ]
 
         K.Opaque d ->
             node "opaque" [ E.string d.name, telescope d.params, level d.resultLevel ]

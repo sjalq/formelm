@@ -120,6 +120,60 @@ A certificate records the predicate, each application and its path facts.
 Replay checks the proof under those hypotheses. Extracting those facts from
 the original program still depends on the compiler.
 
+## Mutually recursive types
+
+Write each declaration once. FormElm follows references through aliases,
+records and containers to find the types that depend on one another.
+
+```elm
+type Expr
+    = Literal Bool
+    | Block (List Statement)
+
+
+type Statement
+    = Return Expr
+    | Branch Expr (List Statement)
+
+
+unwrap : Statement -> Expr
+unwrap stmt =
+    case stmt of
+        Return e ->
+            e
+
+        Branch e _ ->
+            e
+```
+
+A `Block` contains statements and each statement contains an expression.
+The kernel checks both headers before checking either set of constructors.
+A list is safe here because its element occurs only in positive positions.
+A field of type `Expr -> Bool` in `Statement` would put `Expr` in a
+function's input and invalidate the whole group. Hiding the input behind
+an alias has the same result. Recursive references must preserve the
+type parameters in their original order.
+
+The same rule applies to indexed families. Here the number of elements
+determines which constructors are possible.
+
+```elm
+type Even a : Nat -> Type
+    = EmptyEven : Even a Zero
+    | MoreEven : (0 n : Nat) -> a -> Odd a n -> Even a (Succ n)
+
+
+type Odd a : Nat -> Type
+    = MoreOdd : (0 n : Nat) -> a -> Even a n -> Odd a (Succ n)
+
+
+theorem onlyEvenEmpty : (xs : Even a Zero) -> xs == EmptyEven
+onlyEvenEmpty xs =
+    by
+        cases xs
+        case EmptyEven -> refl
+```
+
 ## Work with indices
 
 ```elm

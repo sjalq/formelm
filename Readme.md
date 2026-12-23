@@ -97,6 +97,9 @@ can run code and import each other. An ordinary Elm module can use the
 [exported code](docs/formelm-syntax-todo.md#leave-out-an-impossible-case),
 where `head` takes a pair, and never needs to import a companion.
 
+Types may [refer to one another](docs/formelm-syntax-todo.md#mutually-recursive-types),
+even through a list. No grouping syntax is needed.
+
 Explore the [verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm)
 for preconditions and induction, or [Multiverse](examples/formelm/multiverse-verified/src/VerifiedMultiverse.felm)
 for access policies and state transitions.
