@@ -439,7 +439,7 @@ withArithmetic surface env check =
                 S.TInduction _ arms ->
                     List.isEmpty arms || List.any (.tactics >> List.any requests) arms
 
-                S.TCases _ arms ->
+                S.TCases _ _ arms ->
                     List.any (.tactics >> List.any requests) arms
 
                 S.TSplit arms ->

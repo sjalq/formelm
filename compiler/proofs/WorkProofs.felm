@@ -1,0 +1,100 @@
+module WorkProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Work exposing (Deferred, Instruction(..), Resume, Run, State(..), next)
+
+
+type Answers input : Run input -> Instruction input -> Result KernelError ( Value, Int ) -> Prop
+    = Returned :
+        (0 evaluate : Run input) -> (result : Result KernelError ( Value, Int ))
+        -> Answers input evaluate (Return result) result
+    | Entered :
+        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
+        -> Answers input evaluate (Enter fuel job) (evaluate fuel job)
+    | Continued :
+        (0 evaluate : Run input) -> (resume : Deferred input)
+        -> (result : Result KernelError ( Value, Int ))
+        -> Answers input evaluate (resume ()) result
+        -> Answers input evaluate (Continue resume) result
+    | Failed :
+        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
+        -> (resume : Resume input) -> (reason : KernelError)
+        -> (0 failure : evaluate fuel job == Err reason)
+        -> Answers input evaluate (Child fuel job resume) (Err reason)
+    | Resumed :
+        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
+        -> (resume : Resume input) -> (value : Value) -> (left : Int)
+        -> (result : Result KernelError ( Value, Int ))
+        -> (0 success : evaluate fuel job == Ok ( value, left ))
+        -> Answers input evaluate (resume value left) result
+        -> Answers input evaluate (Child fuel job resume) result
+
+
+-- The pending frames are read from the innermost parent outwards.
+-- A failed child skips the entire stack.
+
+
+type Frames input : Run input -> List (Resume input) -> Result KernelError ( Value, Int ) -> Result KernelError ( Value, Int ) -> Prop
+    = Done :
+        (0 evaluate : Run input)
+        -> (reply : Result KernelError ( Value, Int ))
+        -> Frames input evaluate [] reply reply
+    | Discard :
+        (0 evaluate : Run input)
+        -> (resume : Resume input) -> (rest : List (Resume input)) -> (reason : KernelError)
+        -> Frames input evaluate (resume :: rest) (Err reason) (Err reason)
+    | Parent :
+        (0 evaluate : Run input)
+        -> (resume : Resume input) -> (rest : List (Resume input)) -> (value : Value) -> (left : Int)
+        -> (reply : Result KernelError ( Value, Int ))
+        -> (answer : Result KernelError ( Value, Int ))
+        -> (0 plan : Answers input evaluate (resume value left) reply)
+        -> Frames input evaluate rest reply answer
+        -> Frames input evaluate (resume :: rest) (Ok ( value, left )) answer
+
+
+type Waiting input : Run input -> List (Resume input) -> Instruction input -> Result KernelError ( Value, Int ) -> Prop
+    = Then :
+        (0 evaluate : Run input) -> (0 rest : List (Resume input)) -> (0 request : Instruction input)
+        -> (0 reply : Result KernelError ( Value, Int ))
+        -> (0 answer : Result KernelError ( Value, Int ))
+        -> (0 plan : Answers input evaluate request reply)
+        -> Frames input evaluate rest reply answer
+        -> Waiting input evaluate rest request answer
+
+
+expects : (evaluate : Run input) -> (state : State input) -> (answer : Result KernelError ( Value, Int )) -> Prop
+expects evaluate state answer =
+    case state of
+        Finished outcome ->
+            outcome == answer
+
+        Pending rest request ->
+            Waiting input evaluate rest request answer
+
+
+theorem returned :
+    (dispatch : Int -> input -> Instruction input)
+    -> Frames input evaluate rest reply answer
+    -> expects evaluate (next dispatch rest (Return reply)) answer
+returned dispatch frames =
+    by
+        cases frames
+        case Done _ outcome ->
+            cases outcome
+            case Err _ -> refl
+            case Ok pair ->
+                destruct pair as value left
+                refl
+
+        case Discard _ _ _ _ -> refl
+        case Parent _ _ _ _ _ _ _ later remaining ->
+            exact (Then later remaining)
+
+
+theorem failed :
+    Frames input evaluate rest reply answer
+    -> (reason : KernelError) -> reply == Err reason -> answer == Err reason
+failed frames =
+    by induction frames

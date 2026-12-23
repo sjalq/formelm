@@ -338,3 +338,24 @@ changedLaw("FuelProofs", "less < fuel", "less <= fuel", "strong");
 changedLaw("ApplyFuelProofs", "less < fuel", "less + 1 < fuel", "earlier");
 changedLaw("MeaningProofs", "variableBody step d [ arg, value ] 1 1 value",
   "variableBody step d [ arg, value ] 0 1 value", "captured");
+
+const evaluation = "src/FormElm/Kernel/Evaluation.elm";
+mutation("GlobalMeaningProofs", "VInd name []", "VCtor name []", "registered", evaluation);
+mutation("EvaluationProofs", "tail left (value :: env) body", "tail left env body", "stepAt", evaluation);
+mutation("QuotientEvaluationProofs", "target fn proof neutral", "target proof fn neutral",
+  "neutralLift", "src/FormElm/Kernel/QuotientEvaluation.elm");
+mutation("DemandProofs", "index == List.length domains", "index /= List.length domains",
+  "complete", "src/FormElm/Kernel/Demand.elm");
+mutation("UnfoldProofs", "ready expose args rest remaining", "ready expose args rest fuel",
+  "advance", "src/FormElm/Kernel/Unfold.elm");
+mutation("GlobalHeadProofs", "if not transparent then", "if transparent then",
+  "opaque", "src/FormElm/Kernel/GlobalHead.elm");
+mutation("ApplicationHeadProofs", "head (arg :: pending)", "head pending",
+  "starts", "src/FormElm/Kernel/ApplicationHead.elm");
+
+mutation("SpineHeadProofs", "inner earlier (( arg, pending ) :: frames)", "inner earlier frames",
+  "descend", "src/FormElm/Kernel/ApplicationHead.elm");
+mutation("WorkProgressProofs", "Pending (resume :: rest)", "Pending rest",
+  "instruction", "src/FormElm/Kernel/Work.elm");
+mutation("EvaluationWorkProofs", "Enter remaining ( env, term )", "Enter remaining ( [], term )",
+  "interpret", "src/FormElm/Kernel/EvaluationWork.elm");

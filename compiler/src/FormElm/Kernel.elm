@@ -84,19 +84,23 @@ Soundness invariants enforced here:
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Application as Application
+import FormElm.Kernel.ApplicationHead as ApplicationHead
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
 import FormElm.Kernel.Direct as Direct
 import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation as Evaluation
 import FormElm.Kernel.EvaluationList as EvaluationList
+import FormElm.Kernel.EvaluationWork as EvaluationWork
+import FormElm.Kernel.GlobalHead as GlobalHead
 import FormElm.Kernel.Quotation as Quotation
 import FormElm.Kernel.Recursor as Recursor
-import FormElm.Kernel.RecursorArguments as RecursorArguments
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
 import FormElm.Kernel.Variable as Variable
+import FormElm.Kernel.Work as Work
 import FormElm.Sort as Sorts
 import Set exposing (Set)
 
@@ -1583,149 +1587,26 @@ eval env envVals term =
     evalWithFuel (reductionFuel env) env envVals term |> Result.map Tuple.first
 
 
+{-| Each trip through this loop is one WorkProgressProofs.Runs
+transition. The verified step owns every stack and error decision.
+-}
+runWork : (Int -> input -> Work.Instruction input) -> Work.State input -> Result KernelError ( Value, Int )
+runWork dispatch state =
+    case state of
+        Work.Finished result ->
+            result
+
+        Work.Pending rest request ->
+            runWork dispatch (Work.next dispatch rest request)
+
+
 evalWithFuel : Int -> VerifiedEnv -> List Value -> Term -> Result KernelError ( Value, Int )
-evalWithFuel fuel env envVals term =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case term of
-            Var idx ->
-                Variable.eval fuel envVals idx
-
-            Global name ->
-                Ok ( evalGlobal env name, fuel )
-
-            Sort l ->
-                Ok ( VSort l, fuel )
-
-            Pi q name dom cod ->
-                evalWithFuel (fuel - 1) env envVals dom
-                    |> Result.map (\( dVal, f1 ) -> ( VPi q name dVal (Closure envVals cod), f1 ))
-
-            Lam q name ty body ->
-                evalWithFuel (fuel - 1) env envVals ty
-                    |> Result.map (\( tVal, f1 ) -> ( VLam q name tVal (Closure envVals body), f1 ))
-
-            App fn arg ->
-                evalWithFuel (fuel - 1) env envVals fn
-                    |> Result.andThen
-                        (\( fnVal, f1 ) ->
-                            evalWithFuel f1 env envVals arg
-                                |> Result.andThen (\( argVal, f2 ) -> vApp f2 env fnVal argVal)
-                        )
-
-            Let _ _ val body ->
-                evalWithFuel (fuel - 1) env envVals val
-                    |> Result.andThen (\( v, f1 ) -> evalWithFuel f1 env (v :: envVals) body)
-
-            Rec r ->
-                RecursorArguments.evaluate
-                    (\next -> evalWithFuel next env)
-                    (\next -> evalRec next env)
-                    (fuel - 1)
-                    envVals
-                    r
-
-            QuotType a r ->
-                evalWithFuel (fuel - 1) env envVals a
-                    |> Result.andThen
-                        (\( aVal, f1 ) ->
-                            evalWithFuel f1 env envVals r
-                                |> Result.map (\( rVal, f2 ) -> ( VQuotType aVal rVal, f2 ))
-                        )
-
-            QuotMk a r x ->
-                evalWithFuel (fuel - 1) env envVals a
-                    |> Result.andThen
-                        (\( aVal, f1 ) ->
-                            evalWithFuel f1 env envVals r
-                                |> Result.andThen
-                                    (\( rVal, f2 ) ->
-                                        evalWithFuel f2 env envVals x
-                                            |> Result.map (\( xVal, f3 ) -> ( VQuotMk aVal rVal xVal, f3 ))
-                                    )
-                        )
-
-            QuotLift a r b f h q ->
-                evalWithFuel (fuel - 1) env envVals a
-                    |> Result.andThen
-                        (\( aVal, f1 ) ->
-                            evalWithFuel f1 env envVals r
-                                |> Result.andThen
-                                    (\( rVal, f2 ) ->
-                                        evalWithFuel f2 env envVals b
-                                            |> Result.andThen
-                                                (\( bVal, f3 ) ->
-                                                    evalWithFuel f3 env envVals f
-                                                        |> Result.andThen
-                                                            (\( fVal, f4 ) ->
-                                                                evalWithFuel f4 env envVals h
-                                                                    |> Result.andThen
-                                                                        (\( hVal, f5 ) ->
-                                                                            evalWithFuel f5 env envVals q
-                                                                                |> Result.andThen
-                                                                                    (\( qVal, f6 ) ->
-                                                                                        case qVal of
-                                                                                            VQuotMk _ _ xVal ->
-                                                                                                vApp f6 env fVal xVal
-
-                                                                                            VNeutral qNeu ->
-                                                                                                Ok
-                                                                                                    ( VNeutral
-                                                                                                        (NQuotLift
-                                                                                                            { a = aVal
-                                                                                                            , r = rVal
-                                                                                                            , b = bVal
-                                                                                                            , f = fVal
-                                                                                                            , h = hVal
-                                                                                                            , q = qNeu
-                                                                                                            }
-                                                                                                        )
-                                                                                                    , f6
-                                                                                                    )
-
-                                                                                            _ ->
-                                                                                                Err (TypeMismatch "Quot.lift target is not a Quot value")
-                                                                                    )
-                                                                        )
-                                                            )
-                                                )
-                                    )
-                        )
-
-            QuotSound a r x y rxy ->
-                evalWithFuel (fuel - 1) env envVals a
-                    |> Result.andThen
-                        (\( aVal, f1 ) ->
-                            evalWithFuel f1 env envVals r
-                                |> Result.andThen
-                                    (\( rVal, f2 ) ->
-                                        evalWithFuel f2 env envVals x
-                                            |> Result.andThen
-                                                (\( xVal, f3 ) ->
-                                                    evalWithFuel f3 env envVals y
-                                                        |> Result.andThen
-                                                            (\( yVal, f4 ) ->
-                                                                evalWithFuel f4 env envVals rxy
-                                                                    |> Result.map
-                                                                        (\( rxyVal, f5 ) ->
-                                                                            ( VNeutral
-                                                                                (NQuotSound
-                                                                                    { a = aVal
-                                                                                    , r = rVal
-                                                                                    , x = xVal
-                                                                                    , y = yVal
-                                                                                    , rxy = rxyVal
-                                                                                    }
-                                                                                )
-                                                                            , f5
-                                                                            )
-                                                                        )
-                                                            )
-                                                )
-                                    )
-                        )
+evalWithFuel fuel env values term =
+    let
+        dispatch =
+            EvaluationWork.issue (evalGlobal env) (\next -> evalWithFuel next env) (\next -> evalRec next env)
+    in
+    runWork dispatch (Work.Pending [] (dispatch fuel ( values, term )))
 
 
 evalListWithFuel : Int -> VerifiedEnv -> List Value -> List Term -> Result KernelError ( List Value, Int )
@@ -1734,18 +1615,8 @@ evalListWithFuel fuel env =
 
 
 evalGlobal : VerifiedEnv -> String -> Value
-evalGlobal env name =
-    case lookupChecked name env of
-        Just _ ->
-            VInd name []
-
-        Nothing ->
-            case lookupCtor name env of
-                Just _ ->
-                    VCtor name []
-
-                Nothing ->
-                    VNeutral (NGlobal name)
+evalGlobal env =
+    Evaluation.lookup (\name -> lookupChecked name env) (\name -> lookupCtor name env)
 
 
 vApp : Int -> VerifiedEnv -> Value -> Value -> Result KernelError ( Value, Int )
@@ -1796,71 +1667,9 @@ whnfWith pending fuel env ctx val =
                 Ok ( val, fuel )
 
 
-{-| A case on the argument forces its constructor. Share that head with
-the branch, including when the case compiler first names the scrutinee.
-Walk past a lambda only if its argument is already in the application.
-Do not force an ignored argument or one used only inside another branch.
--}
-matchesArgument : List Value -> List Term -> Term -> Bool
-matchesArgument pending domains term =
-    case term of
-        Rec r ->
-            case r.major of
-                Var index ->
-                    index == List.length domains
-
-                _ ->
-                    False
-
-        Lam _ _ ty body ->
-            case pending of
-                [] ->
-                    False
-
-                _ :: rest ->
-                    matchesArgument rest (ty :: domains) body
-
-        Let _ _ (Var index) body ->
-            index == List.length domains && matchesArgument pending [] body
-
-        App fn _ ->
-            matchesArgument pending domains fn
-
-        _ ->
-            False
-
-
 whnfNeutralIn : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
 whnfNeutralIn =
     whnfNeutralWith []
-
-
-{-| Keep recursive calls neutral until the structural arguments expose
-constructors. In particular, quoting a partially applied function or an
-open term cannot unfold the same recursive equations indefinitely.
--}
-readyToUnfold : VerifiedEnv -> Ctx -> List Value -> List Int -> Int -> Result KernelError ( Bool, Int )
-readyToUnfold env ctx args positions fuel =
-    case positions of
-        [] ->
-            Ok ( True, fuel )
-
-        i :: rest ->
-            case listGet i args of
-                Nothing ->
-                    Ok ( False, fuel )
-
-                Just arg ->
-                    whnfIn fuel env ctx arg
-                        |> Result.andThen
-                            (\( value, remaining ) ->
-                                case value of
-                                    VCtor _ _ ->
-                                        readyToUnfold env ctx args rest remaining
-
-                                    _ ->
-                                        Ok ( False, remaining )
-                            )
 
 
 whnfNeutralWith : List Value -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
@@ -1871,69 +1680,27 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
     else
         case neu of
             NGlobal name ->
-                case lookupDef name env of
-                    Just def ->
-                        let
-                            unfold budget =
-                                evalWithFuel (budget - 1) env [] def.body
-                                    |> Result.andThen (\( v, f1 ) -> whnfWith pending f1 env ctx v)
-                        in
-                        if not def.transparent then
-                            Ok ( VNeutral neu, fuel )
-
-                        else
-                            case Dict.get name envData.guards of
-                                Nothing ->
-                                    unfold fuel
-
-                                Just positions ->
-                                    readyToUnfold env ctx pending positions fuel
-                                        |> Result.andThen
-                                            (\( ready, budget ) ->
-                                                if ready then
-                                                    unfold budget
-
-                                                else
-                                                    Ok ( VNeutral neu, budget )
-                                            )
-
-                    Nothing ->
-                        Ok ( VNeutral neu, fuel )
+                GlobalHead.head
+                    (\next -> whnfIn next env ctx)
+                    (\next -> evalWithFuel next env)
+                    (\next -> whnfWith pending next env ctx)
+                    pending
+                    fuel
+                    name
+                    (Maybe.map (\def -> ( def.transparent, def.body )) (lookupDef name env))
+                    (\key -> Dict.get key envData.guards)
 
             NApp fn arg ->
-                whnfNeutralWith (arg :: pending) (fuel - 1) env ctx fn
-                    |> Result.andThen
-                        (\( fnVal, f1 ) ->
-                            case fnVal of
-                                VLam q _ ty ((Closure _ body) as cl) ->
-                                    let
-                                        use ( v, f ) =
-                                            evalClosure f env cl v
-                                                |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
-                                    in
-                                    case ( q, ty, arg ) of
-                                        ( QMany, VInd _ _, VNeutral _ ) ->
-                                            if matchesArgument pending [] body then
-                                                whnfIn f1 env ctx arg |> Result.andThen use
-
-                                            else
-                                                use ( arg, f1 )
-
-                                        _ ->
-                                            use ( arg, f1 )
-
-                                VInd name args ->
-                                    Ok ( VInd name (args ++ [ arg ]), f1 )
-
-                                VCtor name args ->
-                                    Ok ( VCtor name (args ++ [ arg ]), f1 )
-
-                                VNeutral fnNeu ->
-                                    Ok ( VNeutral (NApp fnNeu arg), f1 )
-
-                                _ ->
-                                    Err (ExpectedPi "cannot apply non-function in WHNF")
-                        )
+                ApplicationHead.spine
+                    (\args next -> whnfNeutralWith args next env ctx)
+                    (\next -> whnfIn next env ctx)
+                    (\next -> evalClosure next env)
+                    (\args next -> whnfWith args next env ctx)
+                    pending
+                    fuel
+                    fn
+                    arg
+                    []
 
             NRec r ->
                 whnfNeutralIn (fuel - 1) env ctx r.major

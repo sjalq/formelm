@@ -1,0 +1,516 @@
+module UnfoldProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Term exposing (listGet)
+import FormElm.Kernel.Unfold exposing (Expose, ready)
+import LinearProofs as Linear
+
+
+theorem empty :
+    (expose : Expose) -> (args : List Value) -> (fuel : Int)
+    -> ready expose args [] fuel == Ok ( True, fuel )
+empty expose args fuel =
+    by auto
+
+
+theorem missing :
+    (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+    -> listGet i args == Nothing
+    -> ready expose args (i :: rest) fuel == Ok ( False, fuel )
+missing expose args i rest fuel absent =
+    by simp [ready, absent]
+
+
+theorem failed :
+    (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+    -> (arg : Value) -> (reason : KernelError)
+    -> listGet i args == Just arg
+    -> expose fuel arg == Err reason
+    -> ready expose args (i :: rest) fuel == Err reason
+failed expose args i rest fuel arg reason found error =
+    by simp [ready, found, error]
+
+
+theorem advance :
+    (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+    -> (arg : Value) -> (name : String) -> (fields : List Value) -> (remaining : Int)
+    -> listGet i args == Just arg
+    -> expose fuel arg == Ok ( VCtor name fields, remaining )
+    -> ready expose args (i :: rest) fuel == ready expose args rest remaining
+advance expose args i rest fuel arg name fields remaining found head =
+    by simp [ready, found, head]
+
+
+theorem stop :
+    (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+    -> (arg : Value) -> (value : Value) -> (remaining : Int)
+    -> listGet i args == Just arg
+    -> expose fuel arg == Ok ( value, remaining )
+    -> ((name : String) -> (fields : List Value) -> value == VCtor name fields -> Empty)
+    -> ready expose args (i :: rest) fuel == Ok ( False, remaining )
+stop expose args i rest fuel arg value remaining found head =
+    by
+        simp [ready, found, head]
+        cases value
+        case VCtor name fields ->
+            intro blocked
+            let
+                impossible =
+                    blocked name fields (Refl Value (VCtor name fields))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+-- The trace records each actual lookup and head computation in order.
+-- Only a constructor permits another inspection.
+
+
+type Trace :
+    Expose -> List Value -> List Int -> Int -> Result KernelError ( Bool, Int ) -> Prop
+    = Finished :
+        (expose : Expose) -> (args : List Value) -> (fuel : Int)
+        -> Trace expose args [] fuel (Ok ( True, fuel ))
+
+    | Absent :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (0 absent : listGet i args == Nothing)
+        -> Trace expose args (i :: rest) fuel (Ok ( False, fuel ))
+
+    | Failed :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (arg : Value) -> (reason : KernelError)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 error : expose fuel arg == Err reason)
+        -> Trace expose args (i :: rest) fuel (Err reason)
+
+    | Stopped :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : expose fuel arg == Ok ( value, left ))
+        -> (0 other : (name : String) -> (fields : List Value) -> value == VCtor name fields -> Empty)
+        -> Trace expose args (i :: rest) fuel (Ok ( False, left ))
+
+    | Continued :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (arg : Value) -> (name : String) -> (fields : List Value) -> (remaining : Int)
+        -> (result : Result KernelError ( Bool, Int ))
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : expose fuel arg == Ok ( VCtor name fields, remaining ))
+        -> Trace expose args rest remaining result
+        -> Trace expose args (i :: rest) fuel result
+
+
+theorem replay :
+    Trace expose args positions fuel result
+    -> ready expose args positions fuel == result
+replay trace =
+    by
+        induction trace
+        case Finished run values start -> auto
+        case Absent run values index rest start absent ->
+            exact (missing run values index rest start absent)
+
+        case Failed run values index rest start arg reason found error ->
+            exact (failed run values index rest start arg reason found error)
+
+        case Stopped run values index rest start arg value left found head other ->
+            exact (stop run values index rest start arg value left found head other)
+
+        case Continued run values index rest start arg name fields left outcome found head _ ih ->
+            rewrite advance run values index rest start arg name fields left found head
+            exact ih
+
+
+theorem refused :
+    (0 args : List Value) -> (0 i : Int)
+    -> (0 arg : Value) -> (0 value : Value) -> (0 left : Int)
+    -> (expose : Expose) -> (fuel : Int) -> (rest : List Int)
+    -> listGet i args == Just arg
+    -> expose fuel arg == Ok ( value, left )
+    -> ((name : String) -> (fields : List Value) -> value == VCtor name fields -> Empty)
+    -> Trace expose args (i :: rest) fuel (ready expose args (i :: rest) fuel)
+refused expose fuel rest found head other =
+    by
+        rewrite stop expose args i rest fuel arg value left found head other
+        exact (Stopped expose args i rest fuel arg value left found head other)
+
+
+theorem inspect :
+    (x : a) -> (0 claim : Prop)
+    -> ((y : a) -> x == y -> claim)
+    -> claim
+inspect x claim finish =
+    finish x (Refl a x)
+
+
+theorem observe :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> Trace expose args positions fuel (ready expose args positions fuel)
+observe expose args positions =
+    by
+        induction positions
+        case Nil -> auto
+        case Cons i rest ih ->
+            intro fuel
+            apply
+                inspect (listGet i args)
+                    (Trace expose args (i :: rest) fuel (ready expose args (i :: rest) fuel))
+            intro lookup
+            cases lookup
+            case Nothing ->
+                intro absent
+                rewrite missing expose args i rest fuel absent
+                exact (Absent expose args i rest fuel absent)
+
+            case Just arg ->
+                intro found
+                apply
+                    inspect (expose fuel arg)
+                        (Trace expose args (i :: rest) fuel (ready expose args (i :: rest) fuel))
+                intro result
+                cases result
+                case Err reason ->
+                    intro error
+                    rewrite failed expose args i rest fuel arg reason found error
+                    exact (Failed expose args i rest fuel arg reason found error)
+
+                case Ok pair ->
+                    destruct pair as value left
+                    cases value
+                    case VCtor name fields ->
+                        intro head
+                        rewrite advance expose args i rest fuel arg name fields left found head
+                        exact
+                            Continued expose args i rest fuel arg name fields left
+                                (ready expose args rest left) found head (ih left)
+
+                    case _ ->
+                        intro head
+                        apply refused expose fuel rest found head
+                        intro name fields impossible
+                        discriminate impossible
+
+
+-- The meaning of the guard is independent of fuel and of the
+-- implementation that exposes a head. A negative answer records the
+-- entire constructor prefix and the first position that blocked it.
+
+
+type All :
+    (Value -> Value -> Prop) -> List Value -> List Int -> Prop
+    = NoGuards :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value)
+        -> All heads args []
+
+    | Constructor :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value)
+        -> (i : Int) -> (rest : List Int) -> (arg : Value)
+        -> (name : String) -> (fields : List Value)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : heads arg (VCtor name fields))
+        -> All heads args rest
+        -> All heads args (i :: rest)
+
+
+type Blocked :
+    (Value -> Value -> Prop) -> List Value -> List Int -> Prop
+    = Missing :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value)
+        -> (i : Int) -> (rest : List Int)
+        -> (0 absent : listGet i args == Nothing)
+        -> Blocked heads args (i :: rest)
+
+    | Other :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value)
+        -> (i : Int) -> (rest : List Int) -> (arg : Value) -> (value : Value)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : heads arg value)
+        -> (0 other : (name : String) -> (fields : List Value) -> value == VCtor name fields -> Empty)
+        -> Blocked heads args (i :: rest)
+
+    | Later :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value)
+        -> (i : Int) -> (rest : List Int) -> (arg : Value)
+        -> (name : String) -> (fields : List Value)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : heads arg (VCtor name fields))
+        -> Blocked heads args rest
+        -> Blocked heads args (i :: rest)
+
+
+type Decision :
+    (Value -> Value -> Prop) -> List Value -> List Int -> Bool -> Prop
+    = Allowed :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value) -> (positions : List Int)
+        -> All heads args positions
+        -> Decision heads args positions True
+
+    | Denied :
+        (0 heads : Value -> Value -> Prop) -> (args : List Value) -> (positions : List Int)
+        -> Blocked heads args positions
+        -> Decision heads args positions False
+
+
+theorem prepend :
+    Decision heads args rest answer
+    -> (i : Int) -> (arg : Value) -> (name : String) -> (fields : List Value)
+    -> listGet i args == Just arg
+    -> heads arg (VCtor name fields)
+    -> Decision heads args (i :: rest) answer
+prepend later =
+    by
+        cases later
+        case Allowed relates values positions all ->
+            intro i arg name fields found head
+            exact
+                Allowed relates values (i :: positions)
+                    (Constructor relates values i positions arg name fields found head all)
+
+        case Denied relates values positions blocked ->
+            intro i arg name fields found head
+            exact
+                Denied relates values (i :: positions)
+                    (Later relates values i positions arg name fields found head blocked)
+
+
+theorem allowed :
+    Decision heads args positions answer
+    -> answer == True -> All heads args positions
+allowed decision =
+    by induction decision
+
+
+theorem denied :
+    Decision heads args positions answer
+    -> answer == False -> Blocked heads args positions
+denied decision =
+    by induction decision
+
+
+theorem within :
+    (0 left : Int) -> (0 available : Int) -> (0 limit : Int)
+    -> (left <= available) == True
+    -> (available <= limit) == True
+    -> (left <= limit) == True
+within spent bounded =
+    by omega
+
+
+theorem reflexive :
+    (fuel : Int) -> (fuel <= fuel) == True
+reflexive fuel =
+    by omega
+
+
+theorem traceSound :
+    Trace expose args positions fuel result
+    -> (0 heads : Value -> Value -> Prop) -> (0 limit : Int)
+    -> (0 sound :
+            (available : Int) -> (available <= limit) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads arg value /\ (remaining <= available) == True
+       )
+    -> (fuel <= limit) == True
+    -> (answer : Bool) -> (left : Int)
+    -> result == Ok ( answer, left )
+    -> Decision heads args positions answer /\ (left <= fuel) == True
+traceSound trace =
+    by
+        induction trace
+        case Finished run values start ->
+            intro relates limit sound bounded answer left success
+            injection success as pair
+            injection pair as correct kept
+            rewrite <- correct
+            rewrite <- kept
+            auto
+
+        case Absent run values index rest start absent ->
+            intro relates limit sound bounded answer left success
+            injection success as pair
+            injection pair as correct kept
+            rewrite <- correct
+            rewrite <- kept
+            auto
+
+        case Failed run values index rest start arg reason found error ->
+            intro relates limit sound bounded answer left impossible
+            discriminate impossible
+
+        case Stopped run values index rest start arg value remaining found observed other ->
+            intro relates limit sound bounded answer left success
+            injection success as pair
+            injection pair as correct kept
+            rewrite <- correct
+            rewrite <- kept
+            destruct sound start bounded arg value remaining observed as meaning spent
+            split
+            case Left ->
+                exact
+                    Denied relates values (index :: rest)
+                        (Other relates values index rest arg value found meaning other)
+
+            case Right -> exact spent
+
+        case Continued run values index rest start arg name fields remaining outcome found observed _ ih ->
+            intro relates limit sound bounded answer left success
+            destruct
+                sound start bounded arg (VCtor name fields) remaining observed
+                as meaning spent
+            destruct
+                ih relates limit sound (within spent bounded) answer left success
+                as later tail
+            split
+            case Left -> exact (prepend later index arg name fields found meaning)
+            case Right -> omega
+
+
+theorem readySound :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 sound :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads arg value /\ (remaining <= available) == True
+       )
+    -> (answer : Bool) -> (left : Int)
+    -> ready expose args positions fuel == Ok ( answer, left )
+    -> Decision heads args positions answer /\ (left <= fuel) == True
+readySound expose args positions fuel heads sound =
+    traceSound (observe expose args positions fuel) heads fuel sound (reflexive fuel)
+
+
+theorem readyTrue :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 sound :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads arg value /\ (remaining <= available) == True
+       )
+    -> (left : Int)
+    -> ready expose args positions fuel == Ok ( True, left )
+    -> All heads args positions /\ (left <= fuel) == True
+readyTrue expose args positions fuel heads sound left success =
+    by
+        destruct
+            readySound expose args positions fuel heads sound True left success
+            as decision spent
+        exact (MkAnd (allowed decision (Refl Bool True)) spent)
+
+
+theorem readyFalse :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 sound :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads arg value /\ (remaining <= available) == True
+       )
+    -> (left : Int)
+    -> ready expose args positions fuel == Ok ( False, left )
+    -> Blocked heads args positions /\ (left <= fuel) == True
+readyFalse expose args positions fuel heads sound left success =
+    by
+        destruct
+            readySound expose args positions fuel heads sound False left success
+            as decision spent
+        exact (MkAnd (denied decision (Refl Bool False)) spent)
+
+
+theorem noGrowth :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> (0 sound :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (answer : Bool) -> (left : Int)
+    -> ready expose args positions fuel == Ok ( answer, left )
+    -> (left <= fuel) == True
+noGrowth expose args positions fuel sound answer left success =
+    by
+        destruct
+            readySound expose args positions fuel (\_ _ -> TrueProp)
+                (\available bounded arg value remaining head ->
+                    MkAnd Triv (sound available bounded arg value remaining head)
+                )
+                answer left success
+            as _ spent
+        exact spent
+
+
+-- A reported error belongs to the first failing head. Every earlier
+-- selected argument was inspected successfully and yielded a constructor.
+
+
+type Stops : Expose -> List Value -> List Int -> Int -> KernelError -> Prop
+    = AtHead :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (arg : Value) -> (reason : KernelError)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 error : expose fuel arg == Err reason)
+        -> Stops expose args (i :: rest) fuel reason
+
+    | AfterConstructor :
+        (expose : Expose) -> (args : List Value) -> (i : Int) -> (rest : List Int) -> (fuel : Int)
+        -> (arg : Value) -> (name : String) -> (fields : List Value) -> (remaining : Int)
+        -> (reason : KernelError)
+        -> (0 found : listGet i args == Just arg)
+        -> (0 head : expose fuel arg == Ok ( VCtor name fields, remaining ))
+        -> Stops expose args rest remaining reason
+        -> Stops expose args (i :: rest) fuel reason
+
+
+theorem firstError :
+    Stops expose args positions fuel reason
+    -> ready expose args positions fuel == Err reason
+firstError stopped =
+    by
+        induction stopped
+        case AtHead run values index rest start arg error found failure ->
+            exact (failed run values index rest start arg error found failure)
+
+        case AfterConstructor run values index rest start arg name fields left error found head _ ih ->
+            rewrite advance run values index rest start arg name fields left found head
+            exact ih
+
+
+theorem traceError :
+    Trace expose args positions fuel result
+    -> (reason : KernelError) -> result == Err reason
+    -> Stops expose args positions fuel reason
+traceError trace =
+    by
+        induction trace
+        case Failed run values index rest start arg error found failure ->
+            intro reason result
+            injection result as same
+            rewrite <- same
+            exact (AtHead run values index rest start arg error found failure)
+
+        case Continued run values index rest start arg name fields left outcome found head _ ih ->
+            intro reason result
+            exact
+                AfterConstructor run values index rest start arg name fields left reason
+                    found head (ih reason result)
+
+        case _ -> auto
+
+
+theorem errorSource :
+    (expose : Expose) -> (args : List Value) -> (positions : List Int) -> (fuel : Int)
+    -> (reason : KernelError)
+    -> ready expose args positions fuel == Err reason
+    -> Stops expose args positions fuel reason
+errorSource expose args positions fuel reason =
+    traceError (observe expose args positions fuel) reason

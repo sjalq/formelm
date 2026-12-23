@@ -1,0 +1,533 @@
+module ApplicationHeadProofs exposing (..)
+
+import DemandProofs as Demand exposing (Forces)
+import FormElm.Kernel.ApplicationHead exposing (apply, finish, needsArgument, use)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Term exposing (Quantity(..), Term)
+
+
+-- Exactly one shape of application permits evaluating the argument
+-- before opening a lambda. The body must match the same binder.
+
+
+type Needed : List Value -> Quantity -> Value -> Closure -> Value -> Prop
+    = Match :
+        (0 pending : List Value) -> (0 body : Term)
+        -> (ind : String) -> (params : List Value)
+        -> (captured : List Value) -> (neu : Neutral)
+        -> Forces pending [] body
+        -> Needed pending QMany (VInd ind params) (Closure captured body) (VNeutral neu)
+
+
+theorem needed :
+    Needed pending q domain closure arg
+    -> needsArgument pending q domain closure arg == True
+needed demand =
+    by
+        cases demand
+        case Match _ _ _ _ _ _ forced -> exact (Demand.complete forced)
+
+
+theorem needs :
+    (pending : List Value) -> (q : Quantity) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> needsArgument pending q domain closure arg == True
+    -> Needed pending q domain closure arg
+needs pending q domain closure arg =
+    by
+        destruct closure as captured body
+        cases q
+        case QMany ->
+            cases domain
+            case VInd ind params ->
+                cases arg
+                case VNeutral neu ->
+                    intro hit
+                    exact (Match ind params captured neu (Demand.sound body pending [] hit))
+
+                case _ -> auto
+
+            case _ -> auto
+
+        case _ -> auto
+
+
+theorem ignores :
+    (pending : List Value) -> (q : Quantity) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> needsArgument pending q domain closure arg == False
+    -> Not (Needed pending q domain closure arg)
+ignores pending q domain closure arg miss demand =
+    by
+        exact
+            Demand.impossible (needsArgument pending q domain closure arg)
+                miss (needed demand)
+
+
+-- These equations also preserve failures. In particular, a skipped
+-- argument never reaches its forcing callback, even if it would fail.
+
+
+theorem starts :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int) -> (0 < fuel) == True
+    -> (fn : Neutral) -> (arg : Value)
+    -> apply head force enter resume pending fuel fn arg
+        == Result.andThen (finish force enter resume pending arg)
+            (head (arg :: pending) (fuel - 1) fn)
+starts head force enter resume pending fuel =
+    by induction fuel
+
+
+theorem ignored :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> Not (Needed pending q domain closure arg)
+    -> finish force enter resume pending arg ( VLam q name domain closure, fuel )
+        == use enter resume closure ( arg, fuel )
+ignored force enter resume pending fuel q name domain closure arg skip =
+    by
+        let
+            skipped =
+                Demand.mustMiss (needsArgument pending q domain closure arg)
+                    (Needed pending q domain closure arg)
+                    (needs pending q domain closure arg) skip
+        in
+        rewrite skipped
+        refl
+
+
+theorem shared :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> Needed pending q domain closure arg
+    -> finish force enter resume pending arg ( VLam q name domain closure, fuel )
+        == Result.andThen (use enter resume closure) (force fuel arg)
+shared force enter resume pending fuel q name domain closure arg demand =
+    by
+        rewrite needed demand
+        refl
+
+
+theorem resumes :
+    (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (closure : Closure) -> (arg : Value) -> (fuel : Int)
+    -> (body : Value) -> (remaining : Int)
+    -> enter fuel closure arg == Ok ( body, remaining )
+    -> use enter resume closure ( arg, fuel ) == resume remaining body
+resumes enter resume closure arg fuel body remaining first =
+    by
+        rewrite first
+        refl
+
+
+theorem closureFailed :
+    (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (closure : Closure) -> (arg : Value) -> (fuel : Int) -> (error : KernelError)
+    -> enter fuel closure arg == Err error
+    -> use enter resume closure ( arg, fuel ) == Err error
+closureFailed enter resume closure arg fuel error failure =
+    by
+        rewrite failure
+        refl
+
+
+-- The argument gets a fresh spine only when the case demands it.
+-- The same relation normalizes the body on the caller's spine.
+
+
+type Argument :
+    (List Value -> Value -> Value -> Prop)
+    -> List Value -> Quantity -> Value -> Closure -> Value -> Value -> Prop
+    = Kept :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 pending : List Value) -> (0 q : Quantity) -> (0 domain : Value)
+        -> (0 closure : Closure) -> (arg : Value)
+        -> (0 ignored : Not (Needed pending q domain closure arg))
+        -> Argument normal pending q domain closure arg arg
+    | Shared :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 pending : List Value) -> (0 q : Quantity) -> (0 domain : Value)
+        -> (0 closure : Closure) -> (arg : Value) -> (ready : Value)
+        -> Needed pending q domain closure arg
+        -> (0 forced : normal [] arg ready)
+        -> Argument normal pending q domain closure arg ready
+
+
+type Applied :
+    (List Value -> Value -> Value -> Prop)
+    -> (Closure -> Value -> Value -> Prop)
+    -> List Value -> Value -> Value -> Value -> Prop
+    = Lambda :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 pending : List Value)
+        -> (q : Quantity) -> (name : String) -> (domain : Value)
+        -> (closure : Closure) -> (arg : Value) -> (ready : Value)
+        -> (body : Value) -> (result : Value)
+        -> Argument normal pending q domain closure arg ready
+        -> (0 entered : opens closure ready body)
+        -> (0 resumed : normal pending body result)
+        -> Applied normal opens pending (VLam q name domain closure) arg result
+    | Inductive :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 pending : List Value)
+        -> (name : String) -> (args : List Value) -> (arg : Value)
+        -> Applied normal opens pending (VInd name args) arg (VInd name (args ++ [ arg ]))
+    | Constructor :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 pending : List Value)
+        -> (name : String) -> (args : List Value) -> (arg : Value)
+        -> Applied normal opens pending (VCtor name args) arg (VCtor name (args ++ [ arg ]))
+    | Stuck :
+        (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 pending : List Value)
+        -> (neu : Neutral) -> (arg : Value)
+        -> Applied normal opens pending (VNeutral neu) arg (VNeutral (NApp neu arg))
+
+
+type Step :
+    (List Value -> Neutral -> Value -> Prop)
+    -> (List Value -> Value -> Value -> Prop)
+    -> (Closure -> Value -> Value -> Prop)
+    -> List Value -> Neutral -> Value -> Prop
+    = Application :
+        (0 heads : List Value -> Neutral -> Value -> Prop)
+        -> (0 normal : List Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (fn : Neutral) -> (arg : Value)
+        -> (head : Value) -> (result : Value)
+        -> (0 reduced : heads (arg :: pending) fn head)
+        -> Applied normal opens pending head arg result
+        -> Step heads normal opens pending (NApp fn arg) result
+
+
+theorem inspect :
+    (x : a)
+    -> (0 goal : Prop)
+    -> ((v : a) -> x == v -> goal)
+    -> goal
+inspect x goal inspectValue =
+    by exact (inspectValue x (Refl a x))
+
+
+theorem unchanged :
+    Applied normal opens pending fn arg answer
+    -> (fuel : Int) -> (result : Value) -> (left : Int)
+    -> Ok KernelError (Pair Value Int) ( answer, fuel ) == Ok ( result, left )
+    -> Applied normal opens pending fn arg result /\ (left <= fuel) == True
+unchanged applied fuel result left success =
+    by
+        injection success as pair
+        injection pair as value kept
+        rewrite <- value
+        rewrite <- kept
+        auto
+
+
+theorem bounded :
+    (left : Int) -> (middle : Int) -> (fuel : Int)
+    -> (left <= middle) == True -> (middle <= fuel) == True
+    -> (left <= fuel) == True
+bounded left middle fuel first second =
+    by omega
+
+
+-- Every later callback receives the remaining budget of the
+-- preceding one. Only strictly smaller calls need a premise.
+
+
+theorem useSound :
+    (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (0 normal : List Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (pending : List Value) -> (initial : Int)
+    -> ((f : Int) -> (f < initial) == True
+        -> (closure : Closure) -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> enter f closure arg == Ok ( value, left )
+        -> opens closure arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (body : Value) -> (value : Value) -> (left : Int)
+        -> resume f body == Ok ( value, left )
+        -> normal pending body value /\ (left <= f) == True
+       )
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value) -> (ready : Value)
+    -> Argument normal pending q domain closure arg ready
+    -> (fuel : Int) -> (fuel < initial) == True
+    -> (result : Value) -> (left : Int)
+    -> use enter resume closure ( ready, fuel ) == Ok ( result, left )
+    -> Applied normal opens pending (VLam q name domain closure) arg result
+        /\ (left <= fuel) == True
+useSound enter resume normal opens pending initial enters returns q name domain closure arg ready argument fuel smaller result left =
+    by
+        apply
+            inspect (enter fuel closure ready)
+                (use enter resume closure ( ready, fuel ) == Ok ( result, left )
+                    -> Applied normal opens pending (VLam q name domain closure) arg result
+                        /\ (left <= fuel) == True
+                )
+        intro call
+        cases call
+        case Err _ ->
+            intro failed
+            rewrite failed
+            auto
+
+        case Ok pair ->
+            destruct pair as body remaining
+            intro evaluated
+            rewrite evaluated
+            intro resumed
+            destruct enters fuel smaller closure ready body remaining evaluated as opened spent
+            let
+                within : (remaining < initial) == True
+                within =
+                    by omega
+            in
+            destruct returns remaining within body result left resumed as finished bound
+            split
+            case Left ->
+                exact
+                    Lambda q name domain closure arg ready body result argument opened finished
+
+            case Right -> exact (bounded left remaining fuel bound spent)
+
+
+theorem lambdaSound :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (0 normal : List Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (pending : List Value) -> (initial : Int)
+    -> ((f : Int) -> (f < initial) == True
+        -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> force f arg == Ok ( value, left )
+        -> normal [] arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (closure : Closure) -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> enter f closure arg == Ok ( value, left )
+        -> opens closure arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (body : Value) -> (value : Value) -> (left : Int)
+        -> resume f body == Ok ( value, left )
+        -> normal pending body value /\ (left <= f) == True
+       )
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (closure : Closure) -> (arg : Value)
+    -> (fuel : Int) -> (fuel < initial) == True
+    -> (result : Value) -> (left : Int)
+    -> (test : Bool) -> needsArgument pending q domain closure arg == test
+    -> finish force enter resume pending arg ( VLam q name domain closure, fuel ) == Ok ( result, left )
+    -> Applied normal opens pending (VLam q name domain closure) arg result
+        /\ (left <= fuel) == True
+lambdaSound force enter resume normal opens pending initial forces enters returns q name domain closure arg fuel smaller result left test =
+    by
+        let
+            openBody =
+                useSound enter resume normal opens pending initial enters returns
+                    q name domain closure arg
+        in
+        cases test
+        case False ->
+            intro skipped
+            rewrite skipped
+            exact
+                openBody arg (Kept arg (ignores pending q domain closure arg skipped))
+                    fuel smaller result left
+
+        case True ->
+            intro neededNow
+            apply
+                inspect (force fuel arg)
+                    (finish force enter resume pending arg ( VLam q name domain closure, fuel )
+                        == Ok ( result, left )
+                        -> Applied normal opens pending (VLam q name domain closure) arg result
+                            /\ (left <= fuel) == True
+                    )
+            intro call
+            cases call
+            case Err _ ->
+                intro failed
+                rewrite neededNow
+                rewrite failed
+                auto
+
+            case Ok pair ->
+                destruct pair as ready remaining
+                intro reduced
+                rewrite neededNow
+                rewrite reduced
+                intro success
+                destruct forces fuel smaller arg ready remaining reduced as forced spent
+                let
+                    demand =
+                        needs pending q domain closure arg neededNow
+
+                    within : (remaining < initial) == True
+                    within =
+                        by omega
+
+                    checked =
+                        openBody ready (Shared arg ready demand forced)
+                            remaining within result left success
+                in
+                destruct checked as applied bound
+                split
+                case Left -> exact applied
+                case Right -> exact (bounded left remaining fuel bound spent)
+
+
+theorem finishSound :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (0 normal : List Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (pending : List Value) -> (initial : Int)
+    -> ((f : Int) -> (f < initial) == True
+        -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> force f arg == Ok ( value, left )
+        -> normal [] arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (closure : Closure) -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> enter f closure arg == Ok ( value, left )
+        -> opens closure arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (body : Value) -> (value : Value) -> (left : Int)
+        -> resume f body == Ok ( value, left )
+        -> normal pending body value /\ (left <= f) == True
+       )
+    -> (fn : Value) -> (arg : Value)
+    -> (fuel : Int) -> (fuel < initial) == True
+    -> (result : Value) -> (left : Int)
+    -> finish force enter resume pending arg ( fn, fuel ) == Ok ( result, left )
+    -> Applied normal opens pending fn arg result /\ (left <= fuel) == True
+finishSound force enter resume normal opens pending initial forces enters returns fn arg fuel smaller result left =
+    by
+        cases fn
+        case VLam q name domain closure ->
+            exact
+                lambdaSound force enter resume normal opens pending initial forces enters returns
+                    q name domain closure arg fuel smaller result left
+                    (needsArgument pending q domain closure arg)
+                    (Refl Bool (needsArgument pending q domain closure arg))
+
+        case VInd name args ->
+            exact (unchanged (Inductive normal opens pending name args arg) fuel result left)
+
+        case VCtor name args ->
+            exact (unchanged (Constructor normal opens pending name args arg) fuel result left)
+
+        case VNeutral neu ->
+            exact (unchanged (Stuck normal opens pending neu arg) fuel result left)
+
+        case _ -> auto
+
+
+-- The caller has already rejected nonpositive fuel. The head gets
+-- one less unit and sees the new argument first on its spine.
+
+
+theorem applySound :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (0 heads : List Value -> Neutral -> Value -> Prop)
+    -> (0 normal : List Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (pending : List Value) -> (initial : Int)
+    -> ((f : Int) -> (f < initial) == True
+        -> (spine : List Value) -> (fn : Neutral) -> (value : Value) -> (left : Int)
+        -> head spine f fn == Ok ( value, left )
+        -> heads spine fn value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> force f arg == Ok ( value, left )
+        -> normal [] arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (closure : Closure) -> (arg : Value) -> (value : Value) -> (left : Int)
+        -> enter f closure arg == Ok ( value, left )
+        -> opens closure arg value /\ (left <= f) == True
+       )
+    -> ((f : Int) -> (f < initial) == True
+        -> (body : Value) -> (value : Value) -> (left : Int)
+        -> resume f body == Ok ( value, left )
+        -> normal pending body value /\ (left <= f) == True
+       )
+    -> (0 < initial) == True
+    -> (fn : Neutral) -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> apply head force enter resume pending initial fn arg == Ok ( result, left )
+    -> Step heads normal opens pending (NApp fn arg) result /\ (left < initial) == True
+applySound head force enter resume heads normal opens pending initial reduces forces enters returns positive fn arg result left =
+    by
+        apply
+            inspect (head (arg :: pending) (initial - 1) fn)
+                (apply head force enter resume pending initial fn arg == Ok ( result, left )
+                    -> Step heads normal opens pending (NApp fn arg) result /\ (left < initial) == True
+                )
+        intro call
+        cases call
+        case Err _ ->
+            intro failed
+            rewrite starts head force enter resume pending initial positive fn arg
+            rewrite failed
+            auto
+
+        case Ok pair ->
+            destruct pair as value remaining
+            intro reduced
+            rewrite starts head force enter resume pending initial positive fn arg
+            rewrite reduced
+            intro success
+            let
+                smaller : (initial - 1 < initial) == True
+                smaller =
+                    by omega
+
+                checked =
+                    reduces (initial - 1) smaller (arg :: pending) fn value remaining reduced
+            in
+            destruct checked as found spent
+            let
+                within : (remaining < initial) == True
+                within =
+                    by omega
+
+                later =
+                    finishSound force enter resume normal opens pending initial forces enters returns
+                        value arg remaining within result left success
+            in
+            destruct later as applied bound
+            split
+            case Left ->
+                exact (Application pending fn arg value result found applied)
+
+            case Right -> omega

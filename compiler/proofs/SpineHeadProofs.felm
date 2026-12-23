@@ -1,0 +1,344 @@
+module SpineHeadProofs exposing (..)
+
+import ApplicationHeadProofs exposing (starts)
+import FormElm.Kernel.ApplicationHead exposing (apply, finish, spine, unwind)
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FuelProofs exposing (strong)
+
+
+-- Only the equation for applications is needed. A variable, global,
+-- recursor, or quotient can be handled by any neutral evaluator.
+
+
+direct :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> Result KernelError ( Value, Int )
+direct head force enter resume pending fuel fn arg =
+    if fuel <= 0 then
+        Err OutOfFuel
+
+    else
+        apply head force enter (resume pending) pending fuel fn arg
+
+
+theorem unwindFailed :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (frames : List ( Value, List Value )) -> (reason : KernelError)
+    -> unwind force enter resume frames (Err reason) == Err reason
+unwindFailed force enter resume frames reason =
+    by
+        cases frames
+        case Nil -> refl
+        case Cons pair more ->
+            destruct pair as arg pending
+            refl
+
+
+-- A frame restores the caller's pending arguments. An error skips
+-- every remaining frame.
+
+
+theorem frame :
+    (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (arg : Value)
+    -> (frames : List ( Value, List Value ))
+    -> (result : Result KernelError ( Value, Int ))
+    -> unwind force enter resume (( arg, pending ) :: frames) result
+        == unwind force enter resume frames
+            (Result.andThen (finish force enter (resume pending) pending arg) result)
+frame force enter resume pending arg frames result =
+    by
+        cases result
+        case Ok pair -> refl
+        case Err reason ->
+            rewrite unwindFailed force enter resume frames reason
+            refl
+
+
+theorem exhausted :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> (frames : List ( Value, List Value ))
+    -> (fuel <= 0) == True
+    -> spine head force enter resume pending fuel fn arg frames == Err OutOfFuel
+exhausted head force enter resume pending fuel fn arg frames stopped =
+    by
+        cases fn
+        case _ -> simp [spine, stopped]
+
+
+theorem active :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> (0 < fuel) == True
+    -> direct head force enter resume pending fuel fn arg
+        == apply head force enter (resume pending) pending fuel fn arg
+active head force enter resume pending fuel fn arg positive =
+    by
+        let
+            available : (fuel <= 0) == False
+            available =
+                by omega
+        in
+        rewrite available
+        refl
+
+
+theorem descend :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> (next : Value) -> (frames : List ( Value, List Value ))
+    -> (fuel <= 0) == False
+    -> spine head force enter resume pending fuel (NApp fn arg) next frames
+        == spine head force enter resume (next :: pending) (fuel - 1) fn arg (( next, pending ) :: frames)
+descend head force enter resume pending fuel fn arg next frames available =
+    by
+        rewrite available
+        refl
+
+
+-- At each application we need the head equation only at smaller
+-- budgets. This also supports induction in the enclosing evaluator.
+
+
+earlier :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (reference : List Value -> Int -> Neutral -> Value -> Result KernelError ( Value, Int ))
+    -> (limit : Int) -> Prop
+earlier head reference limit =
+    (pending : List Value) -> (fuel : Int) -> (fuel < limit) == True
+    -> (fn : Neutral) -> (arg : Value)
+    -> head pending fuel (NApp fn arg) == reference pending fuel fn arg
+
+
+theorem transitive :
+    (a : Int) -> (b : Int) -> (c : Int)
+    -> (a < b) == True -> (b < c) == True -> (a < c) == True
+transitive a b c first second =
+    by omega
+
+
+correct :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> Prop
+correct head force enter resume fuel =
+    ((ps : List Value) -> (k : Int) -> (k < fuel) == True -> (fn : Neutral) -> (arg : Value)
+        -> head ps k (NApp fn arg) == direct head force enter resume ps k fn arg
+    )
+    -> (pending : List Value) -> (fn : Neutral) -> (arg : Value)
+    -> (frames : List ( Value, List Value ))
+    -> spine head force enter resume pending fuel fn arg frames
+        == unwind force enter resume frames (direct head force enter resume pending fuel fn arg)
+
+
+theorem stopped :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> (fuel <= 0) == True -> correct head force enter resume fuel
+stopped head force enter resume fuel empty =
+    by
+        intro _ pending fn arg frames
+        rewrite exhausted head force enter resume pending fuel fn arg frames empty
+        rewrite empty
+        rewrite unwindFailed force enter resume frames OutOfFuel
+        refl
+
+
+theorem framed :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> correct head force enter resume fuel
+framed head force enter resume =
+    by
+        apply strong (correct head force enter resume) (stopped head force enter resume)
+        intro fuel positive previous model pending fn arg frames
+        let
+            available : (fuel <= 0) == False
+            available =
+                by omega
+
+            smaller : (fuel - 1 < fuel) == True
+            smaller =
+                by omega
+        in
+        rewrite active head force enter resume pending fuel fn arg positive
+        cases fn
+        case NApp inner first ->
+            rewrite descend head force enter resume pending fuel inner first arg frames available
+            let
+                earlierCalls : earlier head (direct head force enter resume) (fuel - 1)
+                earlierCalls =
+                    by
+                        intro ps k below
+                        exact (model ps k (transitive k (fuel - 1) fuel below smaller))
+
+                child :
+                    spine head force enter resume (arg :: pending) (fuel - 1) inner first (( arg, pending ) :: frames)
+                    == unwind force enter resume (( arg, pending ) :: frames)
+                        (direct head force enter resume (arg :: pending) (fuel - 1) inner first)
+                child =
+                    previous (fuel - 1) smaller earlierCalls
+                        (arg :: pending) inner first (( arg, pending ) :: frames)
+            in
+            rewrite child
+            rewrite <- model (arg :: pending) (fuel - 1) smaller inner first
+            rewrite starts head force enter (resume pending) pending fuel positive (NApp inner first) arg
+            exact
+                frame force enter resume pending arg frames (head (arg :: pending) (fuel - 1) (NApp inner first))
+
+        case _ -> simp [spine, available]
+
+
+theorem withFrames :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> earlier head (direct head force enter resume) fuel
+    -> (pending : List Value) -> (fn : Neutral) -> (arg : Value)
+    -> (frames : List ( Value, List Value ))
+    -> spine head force enter resume pending fuel fn arg frames
+        == unwind force enter resume frames (direct head force enter resume pending fuel fn arg)
+withFrames head force enter resume fuel model =
+    by
+        exact (framed head force enter resume fuel model)
+
+
+theorem failed :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> earlier head (direct head force enter resume) fuel
+    -> (pending : List Value) -> (fn : Neutral) -> (arg : Value)
+    -> (frames : List ( Value, List Value )) -> (reason : KernelError)
+    -> (0 < fuel) == True
+    -> apply head force enter (resume pending) pending fuel fn arg == Err reason
+    -> spine head force enter resume pending fuel fn arg frames == Err reason
+failed head force enter resume fuel model pending fn arg frames reason positive failure =
+    by
+        rewrite withFrames head force enter resume fuel model pending fn arg frames
+        rewrite active head force enter resume pending fuel fn arg positive
+        rewrite failure
+        exact (unwindFailed force enter resume frames reason)
+
+
+theorem equivalentBelow :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> earlier head (direct head force enter resume) fuel
+    -> (pending : List Value) -> (fn : Neutral) -> (arg : Value)
+    -> (0 < fuel) == True
+    -> spine head force enter resume pending fuel fn arg []
+        == apply head force enter (resume pending) pending fuel fn arg
+equivalentBelow head force enter resume fuel model pending fn arg positive =
+    by
+        rewrite withFrames head force enter resume fuel model pending fn arg []
+        exact (active head force enter resume pending fuel fn arg positive)
+
+
+theorem equivalent :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> ((pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+        -> head pending fuel (NApp fn arg) == direct head force enter resume pending fuel fn arg
+       )
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> (0 < fuel) == True
+    -> spine head force enter resume pending fuel fn arg []
+        == apply head force enter (resume pending) pending fuel fn arg
+equivalent head force enter resume original pending fuel fn arg =
+    by
+        let
+            model : earlier head (direct head force enter resume) fuel
+            model =
+                by
+                    intro ps k _
+                    exact (original ps k)
+        in
+        exact (equivalentBelow head force enter resume fuel model pending fn arg)
+
+
+-- A dispatcher using the iterative implementation satisfies the
+-- original equation too. A call at the current budget may rely only
+-- on the result already proved for smaller budgets.
+
+
+theorem fromSpineBelow :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> ((pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+        -> head pending fuel (NApp fn arg) == spine head force enter resume pending fuel fn arg []
+       )
+    -> (limit : Int) -> earlier head (direct head force enter resume) limit
+fromSpineBelow head force enter resume call =
+    by
+        let
+            base :
+                (limit : Int) -> (limit <= 0) == True
+                -> earlier head (direct head force enter resume) limit
+            base limit empty =
+                by
+                    intro pending fuel below fn arg
+                    let
+                        stopped : (fuel <= 0) == True
+                        stopped =
+                            by omega
+                    in
+                    rewrite call pending fuel fn arg
+                    rewrite exhausted head force enter resume pending fuel fn arg [] stopped
+                    rewrite stopped
+                    refl
+        in
+        apply strong (\n -> earlier head (direct head force enter resume) n) base
+        intro limit positive previous
+        intro pending fuel below fn arg
+        rewrite call pending fuel fn arg
+        exact (withFrames head force enter resume fuel (previous fuel below) pending fn arg [])
+
+
+theorem fromSpine :
+    (head : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Int -> Value -> Result KernelError ( Value, Int ))
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> Int -> Value -> Result KernelError ( Value, Int ))
+    -> ((pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+        -> head pending fuel (NApp fn arg) == spine head force enter resume pending fuel fn arg []
+       )
+    -> (pending : List Value) -> (fuel : Int) -> (fn : Neutral) -> (arg : Value)
+    -> head pending fuel (NApp fn arg) == direct head force enter resume pending fuel fn arg
+fromSpine head force enter resume call pending fuel fn arg =
+    by
+        rewrite call pending fuel fn arg
+        exact (withFrames head force enter resume fuel (fromSpineBelow head force enter resume call fuel) pending fn arg [])

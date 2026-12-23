@@ -1,7 +1,7 @@
 ---
 status: partial
 remaining: "Recursors and conversion in typing, evaluation, kernel acceptance, erasure and compilation semantics."
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Verify the FormElm compiler in FormElm
@@ -1261,7 +1261,7 @@ speed on new paired exercises with attempts, replay and faults included.
 ### Direct recursive fields
 
 The first batch in the [kernel integration plan](formelm-kernel-integration.md)
-adds 24 [claims](../compiler/proofs/DirectProofs.felm) about the imported
+landed at `0f1eeb11e` with 24 [claims](../compiler/proofs/DirectProofs.felm) about the imported
 [implementation](../compiler/src/FormElm/Kernel/Direct.elm). Gathering and
 reapplying the arguments reconstructs the term. The head is never an
 application. Matching the family and dropping a full parameter prefix
@@ -1291,6 +1291,57 @@ and all 54 closures. Ninja recorded 537.853, 752.114, 438.381 and 171.056
 seconds under concurrent load, plus 0.054 seconds for the byte comparison.
 The final two outputs matched. All 137 Elm and 472 CLI tests passed.
 Queue checked 11 claims and Multiverse checked 19 with zero assumptions.
+
+### Evaluation and unfolding
+
+The 143 additional statements in 11 suites cover the production
+[dispatcher](../compiler/src/FormElm/Kernel/Evaluation.elm), all four
+quotient syntax forms, [global lookup](../compiler/proofs/GlobalMeaningProofs.felm),
+guarded unfolding and application spines. The strict profile still excludes
+proofs that use quotient principles. All 906 earlier statements and their
+reviewed bodies are unchanged.
+
+`Kernel.evalWithFuel` packs the saved environment and term into a job.
+`EvaluationWork.issue` instantiates the same `Evaluation.dispatch` that
+defines the direct step. `Kernel.runWork` returns a finished result or
+loops on [`Work.next`](../compiler/src/FormElm/Kernel/Work.elm).
+[Finite runs](../compiler/proofs/WorkProgressProofs.felm) have a unique
+answer. A child run can execute under any pending stack, including when
+it fails. [`executes`](../compiler/proofs/EvaluationWorkProofs.felm)
+derives the direct step equation from the graph of those runs. Termination
+and correspondence of the host loop with that graph remain obligations.
+[`stepSound`](../compiler/proofs/EvaluationProofs.felm) requires correct
+global lookup, evaluation and recursor reduction at smaller budgets.
+The next batch connects both recursive paths to the meaning of saved
+values and minor selection.
+
+`whnfNeutralWith` uses `GlobalHead.head` for globals and
+`ApplicationHead.spine` for applications. [`fromSpine`](../compiler/proofs/SpineHeadProofs.felm)
+recovers the direct equation from delegation at every budget.
+The global proof distinguishes a missing, opaque or blocked definition
+from a failed guard, failed body and failed resumption. It assumes the
+specified behavior of the callbacks supplied by the kernel.
+
+The Elm bridge now follows function aliases for each supplied parameter
+and rejects missing binders. With `type alias Check = Bool -> Bool` and
+`ignore : Bool -> (Bool -> Bool) -> Check`, the definition `ignore _ f x = x`
+previously lost its last lambda. A false source claim then replayed against
+the wrong translation. [Regression tests](../compiler/tests/FormElm/Bridge.test.js)
+check the optimized Elm result, the translated lambdas and rejection of the
+false law. Recheck affected source with the fixed compiler. The 27 reviewed
+Elm sources produced byte-identical certificates across the bridge fix.
+
+All ten evaluator mutations failed at the named theorems independently of
+the inventory. Optimized Elm agreed with the preceding kernel on 118,440
+evaluations and 2,800 head reductions including errors and fuel. Seven
+depth probes reached 32,768 levels each. These checks exercise the wiring
+outside the formal boundary.
+
+All four bootstrap compilers checked 1,049 theorems in 65 suites with
+zero assumptions. Independent replay accepted all 66 certificates at each
+stage. The last two compilers matched byte for byte (65,310,429 bytes).
+All 140 Elm and 489 CLI tests passed, including the focused README and
+alias checks. Queue and Multiverse checked 11 and 19 claims respectively.
 
 ## Review decisions
 

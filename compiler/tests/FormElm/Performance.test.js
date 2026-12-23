@@ -54,6 +54,9 @@ test("observe work spent across attempts, independently of the allowance and cer
   assert.equal(enough.goalsVisited, 3);
   assert.equal(enough.searchSteps, 4);
   assert.equal(enough.searchRuns, 1);
+  for (const name of ["Evaluation$dispatch", "ApplicationHead$spine", "ApplicationHead$apply", "GlobalHead$unfold"]) {
+    assert.ok(Object.hasOwn(enough.reductionByFunction, "Kernel$" + name), name);
+  }
   const tight = check("--search-steps=3", /search exhausted.*3.*--search-steps/);
   assert.equal(tight.searchSteps, 3 * tight.searchRuns);
   const little = check("--proof-fuel=1", /reduction exhausted.*1.*--proof-fuel/);

@@ -63,7 +63,7 @@ closesGoal tactic =
         TInduction _ _ ->
             True
 
-        TCases _ _ ->
+        TCases _ _ _ ->
             True
 
         TSplit _ ->
@@ -170,8 +170,8 @@ runInCtx env ctx goalTy tactics =
                 TInduction varName arms ->
                     runInduction env ctx goalTy varName True arms
 
-                TCases varName arms ->
-                    runInduction env ctx goalTy varName False arms
+                TCases expression equation arms ->
+                    inspectCases env ctx goalTy expression equation arms
 
                 TSplit arms ->
                     runSplit env ctx goalTy arms
@@ -1537,6 +1537,60 @@ runRewrite env ctx goal reversed syntax rest =
             )
 
 
+{-| For a named equation, split a fresh value x with the extra premise
+expression == x. Applying the result to the expression and reflexivity
+recovers the original goal, even when the expression only occurs inside
+the implementation of a definition.
+-}
+inspectCases : K.VerifiedEnv -> ElabCtx -> Term -> S.STerm -> Maybe String -> List CaseArm -> Result String Term
+inspectCases env ctx goal syntax equation arms =
+    let
+        inspect value ty =
+            let
+                name =
+                    "$case"
+
+                inner =
+                    Elab.extendElabCtx name QMany ty ctx
+
+                split property branches =
+                    runInduction env inner property name False branches
+                        |> Result.map (\proof -> App (Lam QMany name ty proof) value)
+            in
+            case equation of
+                Nothing ->
+                    split (abstractOver value goal) arms
+
+                Just label ->
+                    let
+                        eq =
+                            Global (Elab.instanceName env ctx "Eq" [ ty ])
+
+                        refl =
+                            Global (Elab.instanceName env ctx "Refl" [ ty ])
+
+                        premise =
+                            App (Elab.shiftCore 0 1 (App (App eq ty) value)) (Var 0)
+
+                        introduce arm =
+                            { arm | tactics = TIntro [ label ] :: arm.tactics }
+                    in
+                    split (Pi QMany label premise (Elab.shiftCore 0 2 goal)) (List.map introduce arms)
+                        |> Result.map (\proof -> App proof (App (App refl ty) value))
+    in
+    case ( syntax, equation ) of
+        ( S.SVar name, Nothing ) ->
+            runInduction env ctx goal name False arms
+
+        _ ->
+            Elab.elabTerm env ctx syntax
+                |> Result.andThen
+                    (\value ->
+                        Elab.inferCoreInElabCtx env ctx value
+                            |> Result.andThen (inspect value)
+                    )
+
+
 runInduction : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Result String Term
 runInduction env ctx goalTy varName withIH arms =
     let
@@ -1718,33 +1772,55 @@ casesUsing env ctx goalTy varName withIH arms major varTy =
                                             Eliminate.branch current ctor
                                     in
                                     Ok (Eliminate.wrap Lam (branch.fields ++ branch.hypotheses) (Global "Triv"))
-                        in
-                        case normal of
-                            Ok _ ->
-                                normal
 
-                            Err _ ->
+                            ( property, parameters ) =
+                                abstractDependents ctx split goalTy
+
+                            namesToIntro =
+                                List.map Tuple.second parameters
+
+                            restore proof =
+                                List.foldl (\( i, _ ) f -> App f (Var i)) proof parameters
+
+                            -- A dependent local must follow its subject into the
+                            -- motive. Keep existing proofs that already check.
+                            dependent () =
                                 let
-                                    ( property, parameters ) =
-                                        abstractDependents ctx split goalTy
-
-                                    reintroduce =
-                                        List.map Tuple.second parameters
-
-                                    restore proof =
-                                        List.foldl (\( i, _ ) f -> App f (Var i)) proof parameters
+                                    current =
+                                        Eliminate.plan env indDecl allTypeArgs major LProp property
                                 in
-                                case Eliminate.restrictProof env property split of
-                                    Just ( possible, current ) ->
-                                        if withIH || List.any ((/=) possible.name) nonWildNames then
-                                            normal
-
-                                        else
-                                            traverseResult (specialized reintroduce possible current) indDecl.ctors
-                                                |> Result.map (Eliminate.finish current >> restore)
-
-                                    Nothing ->
+                                traverseResult (buildArm namesToIntro current) indDecl.ctors
+                                    |> Result.map (Eliminate.finish current >> restore)
+                        in
+                        if not withIH && List.isEmpty split.indices && not (List.isEmpty parameters) then
+                            case normal of
+                                Ok proof ->
+                                    if K.checkFactInCtx env ctx.locals "$case" goalTy proof == Ok () then
                                         normal
+
+                                    else
+                                        dependent ()
+
+                                Err _ ->
+                                    dependent ()
+
+                        else
+                            case normal of
+                                Ok _ ->
+                                    normal
+
+                                Err _ ->
+                                    case Eliminate.restrictProof env property split of
+                                        Just ( possible, current ) ->
+                                            if withIH || List.any ((/=) possible.name) nonWildNames then
+                                                normal
+
+                                            else
+                                                traverseResult (specialized namesToIntro possible current) indDecl.ctors
+                                                    |> Result.map (Eliminate.finish current >> restore)
+
+                                        Nothing ->
+                                            normal
 
         _ ->
             Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
@@ -1780,9 +1856,8 @@ abstractDependents ctx split goal =
 
             else
                 previous
-    in
-    case ( split.indices, split.major ) of
-        ( [ App (Global "Succ") (Var index) ], Var subject ) ->
+
+        quantify index subject =
             let
                 previous =
                     List.take index ctx.locals |> List.indexedMap Tuple.pair |> List.foldr (collect index subject) []
@@ -1793,6 +1868,13 @@ abstractDependents ctx split goal =
             ( Eliminate.wrap Pi (List.map Tuple.second ordered) (bind previous goal)
             , List.map (\( i, ( _, name, _ ) ) -> ( i, name )) ordered
             )
+    in
+    case ( split.indices, split.major ) of
+        ( [], Var subject ) ->
+            quantify subject subject
+
+        ( [ App (Global "Succ") (Var index) ], Var subject ) ->
+            quantify index subject
 
         _ ->
             ( goal, [] )

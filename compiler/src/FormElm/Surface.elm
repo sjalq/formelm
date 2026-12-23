@@ -117,7 +117,7 @@ type Tactic
     | TApply STerm
     | TRewrite Bool STerm
     | TInduction String (List CaseArm)
-    | TCases String (List CaseArm)
+    | TCases STerm (Maybe String) (List CaseArm)
     | TGeneralize STerm String
     | TDiscriminate String
     | TInjection String (List String)

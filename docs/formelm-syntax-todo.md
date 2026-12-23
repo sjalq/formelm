@@ -410,9 +410,11 @@ whose domains follow from the family declaration, including imported
 families. In [`Derives sig ctx a (Sort u)`](../compiler/proofs/TypedBindingProofs.felm),
 the family supplies `List Binding`, `List Term` and `Term` for the first
 three arguments. The `Sort` constructor tells us that `u` is a `Level`.
-A function can be an index too. Give the index an explicit binder if
-its type depends on an earlier parameter. Bind ordinary values and
-hypotheses explicitly.
+A function can be an index too. In a theorem, `Bag a xs` can infer
+both `a` and `xs : List a` from `type Bag a : List a -> Prop`. The
+earlier arguments must already be free names. If `a` is introduced
+inside the theorem, bind `xs` there too. Ordinary values and hypotheses
+still need explicit binders.
 
 ## Leave out an impossible case
 
@@ -637,6 +639,21 @@ When an argument gets long, start it on the next line and indent it
 under `exact`, `apply`, `destruct`, `cong`, `rewrite` or `rewrite <-`. The
 [weakening proof](../compiler/proofs/WeakeningProofs.felm) uses this layout
 to line up the evidence for each step.
+
+Split a call directly with `cases`. Give the equation a name when
+you need to use it in a branch. The [evaluator proof](../compiler/proofs/EvaluationWorkProofs.felm)
+keeps the original call and its answer together.
+
+```elm
+cases evaluate fuel env term as outcome
+case Err reason ->
+    rewrite outcome
+    exact (Failed Job (run evaluate) fuel ( env, term ) resume reason outcome)
+```
+
+In the `Ok pair` branch, `destruct pair as value left` also updates
+`outcome` to mention `Ok ( value, left )`. The equation is local to
+each branch. Leave out `as outcome` to split the expression in the goal.
 
 Use `destruct` when a proof gives you two facts at once. You can put
 the call directly where a local name would go. For example, the

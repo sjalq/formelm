@@ -1,0 +1,56 @@
+module GlobalMeaningProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Evaluation exposing (lookup)
+import FormElm.Kernel.Term exposing (Term(..))
+import MeaningProofs exposing (Means(..), Meanings(..), NeutralMeans(..))
+
+
+-- The representation remembers the source name in all three cases.
+-- The exact equations also fix which namespace wins a collision.
+
+
+theorem registered :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (name : String) -> (entry : a)
+    -> family name == Just entry
+    -> lookup family constructor name == VInd name []
+registered family constructor name entry found =
+    by simp [lookup, found]
+
+
+theorem constructed :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (name : String) -> (entry : b)
+    -> family name == Nothing -> constructor name == Just entry
+    -> lookup family constructor name == VCtor name []
+constructed family constructor name entry missing found =
+    by simp [lookup, missing, found]
+
+
+theorem suspended :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (name : String)
+    -> family name == Nothing -> constructor name == Nothing
+    -> lookup family constructor name == VNeutral (NGlobal name)
+suspended family constructor name absent missing =
+    by simp [lookup, absent, missing]
+
+
+theorem known :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (d : Int) -> (name : String)
+    -> Means d (lookup family constructor name) (Global name)
+known family constructor d name =
+    by
+        simp [lookup]
+        generalize (family name) as declaration
+        intro declaration
+        cases declaration
+        case Just _ -> exact (Family d name [] [] (End d))
+        case Nothing ->
+            generalize (constructor name) as entry
+            intro entry
+            cases entry
+            case Just _ -> exact (Construct d name [] [] (End d))
+            case Nothing -> exact (Stuck d (NGlobal name) (Global name) (Named d name))

@@ -1,0 +1,475 @@
+module QuotientEvaluationProofs exposing (..)
+
+import ApplicationProofs exposing (Applied, SoundBelow(..), applySound)
+import FormElm.Kernel.Application exposing (apply)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.QuotientEvaluation as Q exposing (LiftFields, SoundFields, advance, construct, lift, quotient, resolve, sound)
+import FormElm.Kernel.Term exposing (Term)
+import LinearProofs as Linear
+
+
+theorem failed :
+    (step : Evaluator) -> (env : List Value) -> (fuel : Int) -> (term : Term)
+    -> (next : Value -> Int -> Result KernelError ( Value, Int ))
+    -> (reason : KernelError)
+    -> step fuel env term == Err reason
+    -> advance step env fuel term next == Err reason
+failed step env fuel term next reason failure =
+    by simp [failure]
+
+
+theorem continued :
+    (step : Evaluator) -> (env : List Value) -> (fuel : Int) -> (term : Term)
+    -> (next : Value -> Int -> Result KernelError ( Value, Int ))
+    -> (value : Value) -> (left : Int)
+    -> step fuel env term == Ok ( value, left )
+    -> advance step env fuel term next == next value left
+continued step env fuel term next value left success =
+    by simp [success]
+
+
+-- Only successful child evaluations at or below the starting budget
+-- need a derivation. A lambda may run in a different environment.
+
+
+type SoundThrough : Evaluator -> (List Value -> Term -> Value -> Prop) -> Int -> Prop
+    = Through :
+        (0 step : Evaluator)
+        -> (0 relates : List Value -> Term -> Value -> Prop)
+        -> (0 fuel : Int)
+        -> (0 child :
+            (available : Int) -> (available <= fuel) == True -> (env : List Value)
+            -> (term : Term) -> (value : Value) -> (left : Int)
+            -> step available env term == Ok ( value, left )
+            -> relates env term value /\ (left <= available) == True
+           )
+        -> SoundThrough step relates fuel
+
+
+theorem reflexive :
+    (fuel : Int) -> (fuel <= fuel) == True
+reflexive fuel =
+    by omega
+
+
+theorem within :
+    (0 first : Int) -> (0 next : Int) -> (0 fuel : Int)
+    -> (first <= next) == True -> (next <= fuel) == True -> (first <= fuel) == True
+within smaller bounded =
+    by omega
+
+
+theorem below :
+    (0 first : Int) -> (0 next : Int) -> (0 fuel : Int)
+    -> (first < next) == True -> (next <= fuel) == True -> (first <= fuel) == True
+below smaller bounded =
+    by omega
+
+
+theorem forApplication :
+    SoundThrough step relates fuel
+    -> (available : Int)
+    -> (available <= fuel) == True
+    -> SoundBelow step relates available
+forApplication checked =
+    by
+        destruct checked as run describes start child
+        intro available bounded
+        exact
+            Smaller run describes available
+                (\i smaller -> child i (below smaller bounded))
+
+
+-- A successful continuation exposes the child's independent meaning
+-- and the exact amount of fuel left for the next field.
+
+
+theorem withField :
+    (0 env : List Value) -> (0 available : Int) -> (0 term : Term)
+    -> (0 next : Value -> Int -> Result KernelError ( Value, Int ))
+    -> (0 answer : Value) -> (0 left : Int)
+    -> SoundThrough step relates fuel
+    -> (available <= fuel) == True
+    -> advance step env available term next == Ok ( answer, left )
+    -> (0 claim : Prop)
+    -> ((value : Value) -> (remaining : Int)
+        -> relates env term value -> (remaining <= fuel) == True
+        -> next value remaining == Ok ( answer, left )
+        -> claim)
+    -> claim
+withField env available term next answer left checked =
+    by
+        destruct checked as run describes start child
+        intro bounded success claim finish
+        let
+            result :
+                (outcome : Result KernelError ( Value, Int ))
+                -> run available env term == outcome -> claim
+            result =
+                by
+                    intro outcome
+                    cases outcome
+                    case Err reason ->
+                        intro failure
+                        let
+                            impossible : Err KernelError (Pair Value Int) reason == Ok ( answer, left )
+                            impossible =
+                                by
+                                    rewrite <- failed run env available term next reason failure
+                                    exact success
+                        in
+                        discriminate impossible
+
+                    case Ok pair ->
+                        destruct pair as value remaining
+                        intro first
+                        destruct
+                            child available bounded env term value remaining first
+                            as meaning spent
+                        apply finish value remaining meaning (within spent bounded)
+                        rewrite <- continued run env available term next value remaining first
+                        exact success
+        in
+        exact
+            result (run available env term)
+                (Refl (Result KernelError (Pair Value Int)) (run available env term))
+
+
+theorem returned :
+    (0 actual : Value) -> (0 remaining : Int) -> (0 value : Value)
+    -> (0 left : Int) -> (0 fuel : Int)
+    -> (0 meaning : (0 v : Value) -> Prop)
+    -> (remaining <= fuel) == True
+    -> Ok KernelError (Pair Value Int) ( actual, remaining ) == Ok ( value, left )
+    -> meaning actual
+    -> meaning value /\ (left <= fuel) == True
+returned actual remaining value left fuel meaning spent success =
+    by
+        injection success as pair
+        injection pair as output kept
+        rewrite <- output
+        rewrite <- kept
+        auto
+
+
+-- Name the statement being proved once for an entire chain of fields.
+
+
+theorem using :
+    (0 statement : Prop)
+    -> ((0 claim : Prop) -> (statement -> claim) -> claim)
+    -> statement
+using statement proof =
+    proof statement (\fact -> fact)
+
+
+type EvaluatedType :
+    (List Value -> Term -> Value -> Prop)
+    -> List Value -> Term -> Term -> Value -> Prop
+    = Formed :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term)
+        -> (domain : Value) -> (relation : Value)
+        -> (0 first : relates env a domain)
+        -> (0 second : relates env r relation)
+        -> EvaluatedType relates env a r (VQuotType domain relation)
+
+
+theorem quotientSound :
+    SoundThrough step relates fuel
+    -> (env : List Value) -> (a : Term) -> (r : Term)
+    -> (value : Value) -> (left : Int)
+    -> quotient step fuel env a r == Ok ( value, left )
+    -> EvaluatedType relates env a r value /\ (left <= fuel) == True
+quotientSound checked env a r value left =
+    by
+        simp [quotient, Q.quotientWith]
+        intro success
+        apply using (EvaluatedType relates env a r value /\ (left <= fuel) == True)
+        intro claim finish
+        apply withField checked (reflexive fuel) success claim
+        intro domain f1 first enough
+        simp [quotient, Q.quotientWith]
+        intro rest
+        apply withField checked enough rest claim
+        intro relation f2 second spent
+        simp [quotient, Q.quotientWith]
+        intro result
+        apply finish
+        apply returned (EvaluatedType relates env a r) spent result
+        auto
+
+
+type EvaluatedMk :
+    (List Value -> Term -> Value -> Prop)
+    -> List Value -> Term -> Term -> Term -> Value -> Prop
+    = Constructed :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term) -> (x : Term)
+        -> (domain : Value) -> (relation : Value) -> (representative : Value)
+        -> (0 first : relates env a domain)
+        -> (0 second : relates env r relation)
+        -> (0 third : relates env x representative)
+        -> EvaluatedMk relates env a r x (VQuotMk domain relation representative)
+
+
+theorem constructSound :
+    SoundThrough step relates fuel
+    -> (env : List Value) -> (a : Term) -> (r : Term) -> (x : Term)
+    -> (value : Value) -> (left : Int)
+    -> construct step fuel env a r x == Ok ( value, left )
+    -> EvaluatedMk relates env a r x value /\ (left <= fuel) == True
+constructSound checked env a r x value left =
+    by
+        simp [construct, Q.constructWith]
+        intro success
+        apply using (EvaluatedMk relates env a r x value /\ (left <= fuel) == True)
+        intro claim finish
+        apply withField checked (reflexive fuel) success claim
+        intro domain f1 first afterA
+        simp [construct, Q.constructWith]
+        intro next
+        apply withField checked afterA next claim
+        intro relation f2 second afterR
+        simp [construct, Q.constructWith]
+        intro rest
+        apply withField checked afterR rest claim
+        intro representative f3 third spent
+        simp [construct, Q.constructWith]
+        intro result
+        apply finish
+        apply returned (EvaluatedMk relates env a r x) spent result
+        auto
+
+
+-- A lift computes by ordinary application to a representative, or
+-- stays neutral with all six fields. No equality axiom is needed.
+
+
+type Resolved :
+    (List Value -> Term -> Value -> Prop)
+    -> Value -> Value -> Value -> Value -> Value -> Value -> Value -> Prop
+    = Reduced :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (domain : Value) -> (relation : Value) -> (target : Value)
+        -> (fn : Value) -> (proof : Value)
+        -> (source : Value) -> (equivalence : Value) -> (representative : Value)
+        -> (result : Value)
+        -> Applied relates fn representative result
+        -> Resolved relates domain relation target fn proof (VQuotMk source equivalence representative) result
+
+    | Stuck :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (domain : Value) -> (relation : Value) -> (target : Value)
+        -> (fn : Value) -> (proof : Value) -> (neutral : Neutral)
+        -> Resolved relates domain relation target fn proof (VNeutral neutral)
+            (VNeutral (NQuotLift (LiftFields domain relation target fn proof neutral)))
+
+
+theorem representative :
+    (step : Evaluator) -> (fuel : Int)
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value)
+    -> (source : Value) -> (equivalence : Value) -> (x : Value)
+    -> resolve step fuel a r b f h (VQuotMk source equivalence x) == apply step fuel f x
+representative step fuel a r b f h source equivalence x =
+    by refl
+
+
+theorem neutralLift :
+    (step : Evaluator) -> (fuel : Int)
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value)
+    -> (q : Neutral)
+    -> resolve step fuel a r b f h (VNeutral q)
+        == Ok ( VNeutral (NQuotLift (LiftFields a r b f h q)), fuel )
+neutralLift step fuel a r b f h q =
+    by refl
+
+
+theorem invalidTarget :
+    (step : Evaluator) -> (fuel : Int)
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Value)
+    -> ((source : Value) -> (relation : Value) -> (x : Value)
+        -> q == VQuotMk source relation x -> Empty)
+    -> ((neutral : Neutral) -> q == VNeutral neutral -> Empty)
+    -> resolve step fuel a r b f h q == Err (TypeMismatch "Quot.lift target is not a Quot value")
+invalidTarget step fuel a r b f h q =
+    by
+        cases q
+        case VQuotMk source relation x ->
+            intro notConstructed _
+            let
+                impossible =
+                    notConstructed source relation x (Refl Value (VQuotMk source relation x))
+            in
+            contradiction
+
+        case VNeutral neutral ->
+            intro _ notNeutral
+            let
+                impossible =
+                    notNeutral neutral (Refl Value (VNeutral neutral))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+theorem resolveSound :
+    SoundThrough step relates fuel
+    -> (available : Int) -> (available <= fuel) == True
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Value)
+    -> (value : Value) -> (left : Int)
+    -> resolve step available a r b f h q == Ok ( value, left )
+    -> Resolved relates a r b f h q value /\ (left <= fuel) == True
+resolveSound checked available bounded a r b f h q value left =
+    by
+        cases q
+        case VQuotMk source equivalence x ->
+            rewrite representative step available a r b f h source equivalence x
+            intro success
+            destruct
+                applySound (forApplication checked available bounded) f x value left success
+                as applied spent
+            split
+            case Left -> exact (Reduced relates a r b f h source equivalence x value applied)
+            case Right -> exact (within spent bounded)
+
+        case VNeutral neutral ->
+            rewrite neutralLift step available a r b f h neutral
+            intro success
+            apply returned (Resolved relates a r b f h (VNeutral neutral)) bounded success
+            auto
+
+        case _ ->
+            intro impossible
+            discriminate impossible
+
+
+type EvaluatedLift :
+    (List Value -> Term -> Value -> Prop)
+    -> List Value -> Term -> Term -> Term -> Term -> Term -> Term -> Value -> Prop
+    = Lifted :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term)
+        -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+        -> (domain : Value) -> (relation : Value)
+        -> (target : Value) -> (fn : Value) -> (proof : Value) -> (argument : Value)
+        -> (result : Value)
+        -> (0 typeValue : relates env a domain)
+        -> (0 relValue : relates env r relation)
+        -> (0 targetValue : relates env b target)
+        -> (0 function : relates env f fn)
+        -> (0 evidence : relates env h proof)
+        -> (0 input : relates env q argument)
+        -> Resolved relates domain relation target fn proof argument result
+        -> EvaluatedLift relates env a r b f h q result
+
+
+theorem liftSound :
+    SoundThrough step relates fuel
+    -> (env : List Value) -> (a : Term) -> (r : Term)
+    -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+    -> (value : Value) -> (left : Int)
+    -> lift step fuel env a r b f h q == Ok ( value, left )
+    -> EvaluatedLift relates env a r b f h q value /\ (left <= fuel) == True
+liftSound checked env a r b f h q value left =
+    by
+        simp [lift, Q.liftWith]
+        intro success
+        apply using (EvaluatedLift relates env a r b f h q value /\ (left <= fuel) == True)
+        intro claim finish
+        apply withField checked (reflexive fuel) success claim
+        intro domain f1 typeValue afterA
+        simp [lift, Q.liftWith]
+        intro fromR
+        apply withField checked afterA fromR claim
+        intro relation f2 relValue afterR
+        simp [lift, Q.liftWith]
+        intro fromB
+        apply withField checked afterR fromB claim
+        intro target f3 targetValue afterB
+        simp [lift, Q.liftWith]
+        intro fromF
+        apply withField checked afterB fromF claim
+        intro fn f4 function afterF
+        simp [lift, Q.liftWith]
+        intro fromH
+        apply withField checked afterF fromH claim
+        intro proof f5 evidence afterH
+        simp [lift, Q.liftWith]
+        intro fromQ
+        apply withField checked afterH fromQ claim
+        intro argument f6 input afterQ result
+        destruct
+            resolveSound checked f6 afterQ domain relation target fn proof argument value left result
+            as resolved spent
+        apply finish
+        split
+        case Left ->
+            exact
+                Lifted relates env a r b f h q domain relation target fn proof argument value
+                    typeValue relValue targetValue function evidence input resolved
+
+        case Right -> exact spent
+
+
+-- QuotSound is an inert neutral carrying the evaluated witness.
+-- This operational rule makes no claim about equality of quotients.
+
+
+type EvaluatedSound :
+    (List Value -> Term -> Value -> Prop)
+    -> List Value -> Term -> Term -> Term -> Term -> Term -> Value -> Prop
+    = Witness :
+        (0 relates : List Value -> Term -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term)
+        -> (x : Term) -> (y : Term) -> (rxy : Term)
+        -> (domain : Value) -> (relation : Value)
+        -> (first : Value) -> (second : Value) -> (proof : Value)
+        -> (0 typeValue : relates env a domain)
+        -> (0 relValue : relates env r relation)
+        -> (0 xValue : relates env x first)
+        -> (0 yValue : relates env y second)
+        -> (0 evidence : relates env rxy proof)
+        -> EvaluatedSound relates env a r x y rxy
+            (VNeutral (NQuotSound (SoundFields domain relation first second proof)))
+
+
+theorem soundEvaluates :
+    SoundThrough step relates fuel
+    -> (env : List Value) -> (a : Term) -> (r : Term)
+    -> (x : Term) -> (y : Term) -> (rxy : Term)
+    -> (value : Value) -> (left : Int)
+    -> sound step fuel env a r x y rxy == Ok ( value, left )
+    -> EvaluatedSound relates env a r x y rxy value /\ (left <= fuel) == True
+soundEvaluates checked env a r x y rxy value left =
+    by
+        simp [sound, Q.soundWith]
+        intro success
+        apply using (EvaluatedSound relates env a r x y rxy value /\ (left <= fuel) == True)
+        intro claim finish
+        apply withField checked (reflexive fuel) success claim
+        intro domain f1 typeValue afterA
+        simp [sound, Q.soundWith]
+        intro next
+        apply withField checked afterA next claim
+        intro relation f2 relValue afterR
+        simp [sound, Q.soundWith]
+        intro pair
+        apply withField checked afterR pair claim
+        intro first f3 xValue afterX
+        simp [sound, Q.soundWith]
+        intro rest
+        apply withField checked afterX rest claim
+        intro second f4 yValue afterY
+        simp [sound, Q.soundWith]
+        intro witness
+        apply withField checked afterY witness claim
+        intro proof f5 evidence spent
+        simp [sound, Q.soundWith]
+        intro result
+        apply finish
+        apply returned (EvaluatedSound relates env a r x y rxy) spent result
+        auto

@@ -1,0 +1,414 @@
+module EvaluationProofs exposing (..)
+
+import ApplicationProofs exposing (Applied, applySound)
+import FormElm.Kernel.Context exposing (Closure(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation exposing (dispatch, step)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (Level, Quantity, RecApp, Term(..), listGet)
+import FormElm.Kernel.Variable as Variable
+import LinearProofs as Linear
+import QuotientEvaluationProofs as Quotient exposing (SoundThrough(..), forApplication, reflexive, returned, using, withField, within)
+import RecursorArgumentsProofs as Arguments
+
+
+-- One derivation describes one layer of evaluation. Its premises are
+-- the meanings of children, globals and recursor calls. The rules do
+-- not mention a budget, the evaluator or its error handling.
+
+
+type Evaluated :
+    (List Value -> Term -> Value -> Prop)
+    -> (String -> Value -> Prop)
+    -> (Call -> Value -> Prop)
+    -> List Value -> Term -> Value -> Prop
+    = VariableAt :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (index : Int) -> (value : Value)
+        -> (0 found : listGet index env == Just value)
+        -> Evaluated evaluates globals reduces env (Var index) value
+
+    | GlobalAt :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (name : String) -> (value : Value)
+        -> (0 known : globals name value)
+        -> Evaluated evaluates globals reduces env (Global name) value
+
+    | UniverseAt :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (level : Level)
+        -> Evaluated evaluates globals reduces env (Sort level) (VSort level)
+
+    | Product :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (qty : Quantity) -> (name : String)
+        -> (domain : Term) -> (codomain : Term) -> (value : Value)
+        -> (0 first : evaluates env domain value)
+        -> Evaluated evaluates globals reduces env (Pi qty name domain codomain)
+            (VPi qty name value (Closure env codomain))
+
+    | Lambda :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (qty : Quantity) -> (name : String)
+        -> (ty : Term) -> (body : Term) -> (value : Value)
+        -> (0 annotation : evaluates env ty value)
+        -> Evaluated evaluates globals reduces env (Lam qty name ty body)
+            (VLam qty name value (Closure env body))
+
+    | Application :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (fn : Term) -> (arg : Term)
+        -> (function : Value) -> (argument : Value) -> (result : Value)
+        -> (0 first : evaluates env fn function)
+        -> (0 second : evaluates env arg argument)
+        -> Applied evaluates function argument result
+        -> Evaluated evaluates globals reduces env (App fn arg) result
+
+    | Binding :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (name : String) -> (ty : Term)
+        -> (binding : Term) -> (body : Term)
+        -> (value : Value) -> (result : Value)
+        -> (0 first : evaluates env binding value)
+        -> (0 second : evaluates (value :: env) body result)
+        -> Evaluated evaluates globals reduces env (Let name ty binding body) result
+
+    | Recursion :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (rec : RecApp) -> (value : Value)
+        -> Arguments.Evaluated evaluates reduces env rec value
+        -> Evaluated evaluates globals reduces env (Rec rec) value
+
+    | QuotientType :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term) -> (value : Value)
+        -> Quotient.EvaluatedType evaluates env a r value
+        -> Evaluated evaluates globals reduces env (QuotType a r) value
+
+    | QuotientMk :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term) -> (x : Term) -> (value : Value)
+        -> Quotient.EvaluatedMk evaluates env a r x value
+        -> Evaluated evaluates globals reduces env (QuotMk a r x) value
+
+    | QuotientLift :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term)
+        -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term) -> (value : Value)
+        -> Quotient.EvaluatedLift evaluates env a r b f h q value
+        -> Evaluated evaluates globals reduces env (QuotLift a r b f h q) value
+
+    | QuotientSound :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 globals : String -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (env : List Value) -> (a : Term) -> (r : Term)
+        -> (x : Term) -> (y : Term) -> (rxy : Term) -> (value : Value)
+        -> Quotient.EvaluatedSound evaluates env a r x y rxy value
+        -> Evaluated evaluates globals reduces env (QuotSound a r x y rxy) value
+
+
+theorem exhausted :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> (fuel <= 0) == True
+    -> step global evaluate reduce fuel env term == Err OutOfFuel
+exhausted global evaluate reduce fuel env term empty =
+    by simp [step, dispatch, empty]
+
+
+theorem found :
+    (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (fuel : Int) -> (env : List Value) -> (index : Int)
+    -> (value : Value) -> (left : Int)
+    -> (fuel <= 0) == False
+    -> (entry : Maybe Value) -> listGet index env == entry
+    -> Variable.eval fuel env index == Ok ( value, left )
+    -> Evaluated evaluates globals reduces env (Var index) value /\ (left <= fuel) == True
+found evaluates globals reduces fuel env index value left ready entry =
+    by
+        cases entry
+        case Nothing ->
+            intro missing
+            simp [Variable.eval, ready, missing]
+            auto
+
+        case Just item ->
+            intro present
+            simp [Variable.eval, ready, present]
+            intro success
+            apply returned (Evaluated evaluates globals reduces env (Var index)) (reflexive fuel) success
+            auto
+
+
+theorem smaller :
+    (0 available : Int) -> (0 fuel : Int)
+    -> (available <= fuel - 1) == True
+    -> (available < fuel) == True
+smaller bounded =
+    by omega
+
+
+theorem paid :
+    (0 left : Int) -> (0 fuel : Int)
+    -> (left <= fuel - 1) == True
+    -> (left <= fuel) == True
+paid spent =
+    by omega
+
+
+-- Every child and recursor call is made strictly below the parent
+-- budget. The two callback hypotheses may therefore be discharged
+-- together by induction on fuel.
+
+
+theorem stepAt :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (fuel <= 0) == False
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (0 known : (name : String) -> globals name (global name))
+    -> (0 child :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+            -> evaluate available env term == Ok ( value, left )
+            -> evaluates env term value /\ (left <= available) == True
+       )
+    -> (0 rule :
+            (available : Int) -> (available < fuel) == True
+            -> (call : Call) -> (value : Value) -> (left : Int)
+            -> reduce available call == Ok ( value, left )
+            -> reduces call value /\ (left <= available) == True
+       )
+    -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> step global evaluate reduce fuel env term == Ok ( value, left )
+    -> Evaluated evaluates globals reduces env term value /\ (left <= fuel) == True
+stepAt global evaluate reduce fuel ready evaluates globals reduces known child rule env term value left =
+    by
+        let
+            checked =
+                Through evaluate evaluates (fuel - 1)
+                    (\available bounded -> child available (smaller bounded))
+        in
+        cases term
+        case Var index ->
+            simp [step, dispatch, ready]
+            exact
+                found evaluates globals reduces fuel env index value left ready
+                    (listGet index env) (Refl (Maybe Value) (listGet index env))
+
+        case Global name ->
+            simp [step, dispatch, ready]
+            intro success
+            apply returned (Evaluated evaluates globals reduces env (Global name)) (reflexive fuel) success
+            exact (GlobalAt evaluates globals reduces env name (global name) (known name))
+
+        case Sort level ->
+            simp [step, dispatch, ready]
+            intro success
+            apply returned (Evaluated evaluates globals reduces env (Sort level)) (reflexive fuel) success
+            auto
+
+        case Pi qty name domain codomain ->
+            simp [step, dispatch, ready]
+            intro success
+            apply
+                withField checked (reflexive (fuel - 1)) success
+                    (Evaluated evaluates globals reduces env (Pi qty name domain codomain) value
+                        /\ (left <= fuel) == True)
+            intro first remaining domainValue spent
+            simp [step, dispatch]
+            intro result
+            apply
+                returned (Evaluated evaluates globals reduces env (Pi qty name domain codomain))
+                    (paid spent) result
+            auto
+
+        case Lam qty name ty body ->
+            simp [step, dispatch, ready]
+            intro success
+            apply
+                withField checked (reflexive (fuel - 1)) success
+                    (Evaluated evaluates globals reduces env (Lam qty name ty body) value
+                        /\ (left <= fuel) == True)
+            intro first remaining annotation spent
+            simp [step, dispatch]
+            intro result
+            apply
+                returned (Evaluated evaluates globals reduces env (Lam qty name ty body))
+                    (paid spent) result
+            auto
+
+        case App fn arg ->
+            simp [step, dispatch, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (App fn arg) value /\ (left <= fuel) == True)
+            intro claim finish
+            apply withField checked (reflexive (fuel - 1)) success claim
+            intro function afterFn first belowFn
+            simp [step, dispatch]
+            intro next
+            apply withField checked belowFn next claim
+            intro argument afterArg second belowArg result
+            destruct
+                applySound (forApplication checked afterArg belowArg) function argument value left result
+                as applied spent
+            apply finish
+            split
+            case Left ->
+                exact
+                    Application evaluates globals reduces env fn arg function argument value
+                        first second applied
+
+            case Right -> exact (within spent (paid belowArg))
+
+        case Let name ty binding body ->
+            simp [step, dispatch, ready]
+            intro success
+            apply
+                withField checked (reflexive (fuel - 1)) success
+                    (Evaluated evaluates globals reduces env (Let name ty binding body) value
+                        /\ (left <= fuel) == True)
+            intro bound remaining first enough result
+            destruct
+                child remaining (smaller enough) (bound :: env) body value left result
+                as second spent
+            split
+            case Left ->
+                exact
+                    Binding evaluates globals reduces env name ty binding body bound value first second
+
+            case Right -> exact (within spent (paid enough))
+
+        case Rec rec ->
+            simp [step, dispatch, ready]
+            intro success
+            destruct
+                Arguments.evaluateSound evaluate reduce (fuel - 1) env rec evaluates reduces
+                    (\available syntax item rest bounded ->
+                        child available (smaller bounded) env syntax item rest
+                    )
+                    (\available call item rest bounded ->
+                        rule available (smaller bounded) call item rest
+                    )
+                    value left success
+                as result spent
+            auto
+
+        case QuotType a r ->
+            simp [step, dispatch, ready]
+            intro success
+            destruct Quotient.quotientSound checked env a r value left success as result spent
+            auto
+
+        case QuotMk a r x ->
+            simp [step, dispatch, ready]
+            intro success
+            destruct Quotient.constructSound checked env a r x value left success as result spent
+            auto
+
+        case QuotLift a r b f h q ->
+            simp [step, dispatch, ready]
+            intro success
+            destruct Quotient.liftSound checked env a r b f h q value left success as result spent
+            auto
+
+        case QuotSound a r x y rxy ->
+            simp [step, dispatch, ready]
+            intro success
+            destruct Quotient.soundEvaluates checked env a r x y rxy value left success as result spent
+            auto
+
+
+theorem stepSound :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (0 known : (name : String) -> globals name (global name))
+    -> (0 child :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+            -> evaluate available env term == Ok ( value, left )
+            -> evaluates env term value /\ (left <= available) == True
+       )
+    -> (0 rule :
+            (available : Int) -> (available < fuel) == True
+            -> (call : Call) -> (value : Value) -> (left : Int)
+            -> reduce available call == Ok ( value, left )
+            -> reduces call value /\ (left <= available) == True
+       )
+    -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> step global evaluate reduce fuel env term == Ok ( value, left )
+    -> Evaluated evaluates globals reduces env term value /\ (left <= fuel) == True
+stepSound global evaluate reduce fuel =
+    by
+        cases fuel
+        case Int.Positive n ->
+            exact (stepAt global evaluate reduce (Int.Positive n) (Refl Bool False))
+
+        case _ ->
+            intro evaluates globals reduces known child rule env term value left impossible
+            discriminate impossible
+
+
+theorem noGrowth :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int)
+    -> (0 child :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+            -> evaluate available env term == Ok ( value, left )
+            -> (left <= available) == True
+       )
+    -> (0 rule :
+            (available : Int) -> (available < fuel) == True
+            -> (call : Call) -> (value : Value) -> (left : Int)
+            -> reduce available call == Ok ( value, left )
+            -> (left <= available) == True
+       )
+    -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> step global evaluate reduce fuel env term == Ok ( value, left )
+    -> (left <= fuel) == True
+noGrowth global evaluate reduce fuel child rule env term value left success =
+    by
+        destruct
+            stepSound global evaluate reduce fuel
+                (\_ _ _ -> TrueProp) (\_ _ -> TrueProp) (\_ _ -> TrueProp) (\_ -> Triv)
+                (\available lower scope syntax item rest result ->
+                    MkAnd Triv (child available lower scope syntax item rest result)
+                )
+                (\available lower call item rest result ->
+                    MkAnd Triv (rule available lower call item rest result)
+                )
+                env term value left success
+            as _ spent
+        exact spent

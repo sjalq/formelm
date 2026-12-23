@@ -1,0 +1,160 @@
+module EvaluationWorkProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.EvaluationWork exposing (Job, begin, issue, run)
+import FormElm.Kernel.QuotientEvaluation exposing (advance)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (Term(..))
+import FormElm.Kernel.Work exposing (Instruction(..), State(..), Resume)
+import WorkProofs exposing (Answers(..))
+import WorkProgressProofs exposing (Runs, equation)
+
+
+theorem child :
+    (0 evaluate : Evaluator) -> (0 env : List Value) -> (0 fuel : Int)
+    -> (0 term : Term) -> (0 resume : Resume Job)
+    -> (0 continue : Value -> Int -> Result KernelError ( Value, Int ))
+    -> ((value : Value) -> (left : Int) -> Answers Job (run evaluate) (resume value left) (continue value left))
+    -> Answers Job (run evaluate) (Child fuel ( env, term ) resume) (advance evaluate env fuel term continue)
+child evaluate env fuel term resume continue next =
+    by
+        cases evaluate fuel env term as outcome
+        case Err reason ->
+            rewrite outcome
+            exact (Failed Job (run evaluate) fuel ( env, term ) resume reason outcome)
+
+        case Ok pair ->
+            destruct pair as value left
+            rewrite outcome
+            exact
+                Resumed Job (run evaluate) fuel ( env, term ) resume value left (continue value left)
+                    outcome (next value left)
+
+
+-- Run the same polymorphic dispatch at an indexed pair. Each pair
+-- contains the instruction, its direct result and a proof linking them.
+
+
+type Both : Evaluator -> Type
+    = Paired :
+        (0 evaluate : Evaluator) -> (instruction : Instruction Job) -> (result : Result KernelError ( Value, Int ))
+        -> (0 proof : Answers Job (run evaluate) instruction result)
+        -> Both evaluate
+
+
+work : (0 evaluate : Evaluator) -> (both : Both evaluate) -> Instruction Job
+work evaluate both =
+    case both of
+        Paired _ instruction _ _ ->
+            instruction
+
+
+answer : (0 evaluate : Evaluator) -> (both : Both evaluate) -> Result KernelError ( Value, Int )
+answer evaluate both =
+    case both of
+        Paired _ _ result _ ->
+            result
+
+
+theorem together :
+    (evaluate : Evaluator) -> (both : Both evaluate)
+    -> Answers Job (run evaluate) (work evaluate both) (answer evaluate both)
+together evaluate both =
+    by
+        cases both
+        case Paired _ _ _ proof -> exact proof
+
+
+returned :
+    (evaluate : Evaluator) -> (result : Result KernelError ( Value, Int )) -> Both evaluate
+returned evaluate result =
+    Paired evaluate (Return result) result (Returned Job (run evaluate) result)
+
+
+entered :
+    (evaluate : Evaluator) -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> Both evaluate
+entered evaluate fuel env term =
+    Paired evaluate (Enter fuel ( env, term )) (evaluate fuel env term) (Entered Job (run evaluate) fuel ( env, term ))
+
+
+paired :
+    (evaluate : Evaluator) -> (env : List Value) -> (fuel : Int) -> (term : Term)
+    -> (next : Value -> Int -> Both evaluate)
+    -> Both evaluate
+paired evaluate env fuel term next =
+    Paired evaluate
+        (Child fuel ( env, term ) (\v left -> work evaluate (next v left)))
+        (advance evaluate env fuel term (\v left -> answer evaluate (next v left)))
+        (child evaluate env fuel term
+            (\v left -> work evaluate (next v left))
+            (\v left -> answer evaluate (next v left))
+            (\v left -> together evaluate (next v left))
+        )
+
+
+-- Taking either projection commutes with dispatch. The two sides
+-- coincide by computation in every syntax case, including quotients.
+
+
+theorem interpret :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> Answers Job (run evaluate)
+        (work evaluate
+            (Evaluation.dispatch (paired evaluate) (entered evaluate) (returned evaluate)
+                global evaluate reduce fuel env term))
+        (answer evaluate
+            (Evaluation.dispatch (paired evaluate) (entered evaluate) (returned evaluate)
+                global evaluate reduce fuel env term))
+    -> Answers Job (run evaluate) (begin global evaluate reduce fuel env term)
+        (Evaluation.step global evaluate reduce fuel env term)
+interpret global evaluate reduce fuel env term =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            simp [begin, Evaluation.step, Evaluation.dispatch, empty]
+            intro proof
+            exact proof
+        case False ->
+            simp [begin, Evaluation.step, Evaluation.dispatch, empty]
+            cases term
+            case _ ->
+                intro proof
+                exact proof
+
+
+theorem answers :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> Answers Job (run evaluate) (begin global evaluate reduce fuel env term)
+        (Evaluation.step global evaluate reduce fuel env term)
+answers global evaluate reduce fuel env term =
+    interpret global evaluate reduce fuel env term
+        (together evaluate
+            (Evaluation.dispatch (paired evaluate) (entered evaluate) (returned evaluate)
+                global evaluate reduce fuel env term)
+        )
+
+
+-- The operational premise is just the graph of the production loop.
+-- The equation for the direct evaluator follows from it.
+
+
+theorem executes :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> ((fuel : Int) -> (job : Job)
+        -> Runs Job (issue global evaluate reduce)
+            (Pending [] (issue global evaluate reduce fuel job)) (run evaluate fuel job)
+       )
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> evaluate fuel env term == Evaluation.step global evaluate reduce fuel env term
+executes global evaluate reduce trace fuel env term =
+    by
+        exact
+            equation (issue global evaluate reduce) (run evaluate) trace
+                fuel ( env, term ) (Evaluation.step global evaluate reduce fuel env term)
+                (answers global evaluate reduce fuel env term)

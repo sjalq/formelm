@@ -9,7 +9,7 @@ a missing parameter.
 import Dict exposing (Dict)
 import FormElm.Eliminate exposing (Binder)
 import FormElm.Kernel as K
-import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..), shiftAbove, substitute)
 import FormElm.Names as Names
 import FormElm.Surface exposing (STerm(..))
 import Set exposing (Set)
@@ -22,7 +22,48 @@ type Kind
 
 
 type alias Candidates =
-    { order : List String, types : Dict String Term }
+    { order : List String, types : Dict String Term, dependent : Bool }
+
+
+indexOf : String -> Candidates -> Maybe Int
+indexOf name candidates =
+    let
+        find i order =
+            case order of
+                [] ->
+                    Nothing
+
+                n :: rest ->
+                    if name == n then
+                        Just i
+
+                    else
+                        find (i + 1) rest
+    in
+    find 0 candidates.order
+
+
+{-| A dependent index can move to the front of a theorem only when
+its parameters are already there. Translate the family telescope to
+the inferred telescope, in the order the arguments were supplied.
+-}
+specialize : Set String -> Candidates -> List STerm -> Term -> Maybe Term
+specialize bound candidates args domain =
+    let
+        parameter arg =
+            case arg of
+                SVar name ->
+                    if Set.member name bound then
+                        Nothing
+
+                    else
+                        indexOf name candidates |> Maybe.map Var
+
+                _ ->
+                    Nothing
+    in
+    List.foldr (\arg -> Maybe.map2 (::) (parameter arg)) (Just []) args
+        |> Maybe.map (\values -> substitute 0 values domain)
 
 
 infer : K.VerifiedEnv -> Names.Scope -> Kind -> STerm -> Result String (List Binder)
@@ -53,7 +94,7 @@ infer env scope kind ty =
             in
             List.filterMap (\n -> Dict.get n candidates.types |> Maybe.map (\t -> ( QZero, n, t ))) order
     in
-    signature Set.empty ty (Candidates [] Dict.empty) |> Result.map bind
+    signature Set.empty ty (Candidates [] Dict.empty (kind == Theorem)) |> Result.map bind
 
 
 collect : K.VerifiedEnv -> Names.Scope -> Set String -> Term -> STerm -> Candidates -> Result String Candidates
@@ -102,13 +143,23 @@ collect env scope bound expected term acc =
                         key =
                             Names.resolve scope True name |> Result.toMaybe |> Maybe.withDefault name
 
-                        -- A closed domain such as List Term or Int -> Term
-                        -- can be moved to the front of a signature. Never
-                        -- move a reference to an earlier family argument
-                        -- out of its telescope.
                         add ( ( prior, ( _, _, domain ) ), value ) result =
                             if List.any (\i -> K.occursVar i domain) (List.range 0 (prior - 1)) then
-                                result
+                                let
+                                    inferIndex candidates =
+                                        case specialize bound candidates (List.take prior args) domain of
+                                            Just ty ->
+                                                collect env scope bound ty value candidates
+
+                                            Nothing ->
+                                                Ok candidates
+                                in
+                                case ( acc.dependent, value ) of
+                                    ( True, SVar _ ) ->
+                                        Result.andThen inferIndex result
+
+                                    _ ->
+                                        result
 
                             else
                                 gather domain value result
@@ -165,10 +216,11 @@ collect env scope bound expected term acc =
             else
                 case Dict.get name acc.types of
                     Nothing ->
-                        Ok { order = name :: acc.order, types = Dict.insert name expected acc.types }
+                        Ok { acc | order = name :: acc.order, types = Dict.insert name expected acc.types }
 
                     Just earlier ->
-                        if earlier == expected then
+                        -- The stored domain precedes the binder itself.
+                        if Maybe.map (\i -> shiftAbove 0 (i + 1) earlier) (indexOf name acc) == Just expected then
                             Ok acc
 
                         else

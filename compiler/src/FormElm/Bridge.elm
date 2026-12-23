@@ -31,6 +31,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Canonical.Alias as Alias
 import Data.Graph as Graph
 import Data.Map
 import Dict exposing (Dict)
@@ -1028,7 +1029,7 @@ liftOneDef isSelfRec group env annotations nodeTypes def =
                     (\coreTy ->
                         let
                             argCoreTysResult =
-                                traverseResult (liftCanType env tvarEnv) argCanTys
+                                liftBinderTypes (liftCanType env tvarEnv) argNames argCanTys
 
                             retCoreTyResult =
                                 liftCanType env tvarEnv retCanTy
@@ -1121,13 +1122,16 @@ resultWithIndices env solved body =
         solved
 
 
+{-| Follow aliases at each source parameter, as canonicalization does.
+Stop at the last pattern so a partial application stays partial.
+-}
 peelCanArrows : Int -> Can.Type Name -> ( List (Can.Type Name), Can.Type Name )
 peelCanArrows n ty =
     if n <= 0 then
         ( [], ty )
 
     else
-        case ty of
+        case Alias.iteratedDealias ty of
             Can.TLambda _ dom cod ->
                 let
                     ( restArgs, ret ) =
@@ -1137,6 +1141,18 @@ peelCanArrows n ty =
 
             _ ->
                 ( [], ty )
+
+
+{-| The body sees every pattern in scope. A shorter list of types would
+make List.map2 drop binders, changing what the body's indices refer to.
+-}
+liftBinderTypes : (Can.Type Name -> Result UncertifiedReason Term) -> List String -> List (Can.Type Name) -> Result UncertifiedReason (List Term)
+liftBinderTypes liftType names types =
+    if List.length names == List.length types then
+        traverseResult liftType types
+
+    else
+        Err (UnsupportedConstruct "The solved type has fewer arrows than the source has parameters.")
 
 
 desugarArgPatterns : List Can.Pattern -> List (Can.Type Name) -> Can.Type Name -> Can.Expr -> ( List String, Can.Expr, Dict Int (Can.Type Name) )
@@ -1603,7 +1619,7 @@ liftExpr ctx (A.At _ info) =
                         ( argNames, desugaredBody, extraNodeTypes ) =
                             desugarArgPatterns rawPats argCanTys retCanTy bodyExpr
                     in
-                    traverseResult (liftCanType ctx.env ctx.varEnv) argCanTys
+                    liftBinderTypes (liftCanType ctx.env ctx.varEnv) argNames argCanTys
                         |> Result.andThen
                             (\argCoreTys ->
                                 let
@@ -1908,6 +1924,9 @@ liftLocal ctx recursive def body =
                 ( names, nested, extra ) =
                     desugarArgPatterns patterns args result value
 
+                binderTypes =
+                    liftBinderTypes localType names args
+
                 base =
                     { ctx
                         | varEnv = before
@@ -1917,7 +1936,7 @@ liftLocal ctx recursive def body =
 
                 definition =
                     if recursive then
-                        Result.map2 Tuple.pair (traverseResult localType args) (localType result)
+                        Result.map2 Tuple.pair binderTypes (localType result)
                             |> Result.andThen (\( tys, ret ) -> liftSelfRecDef base name [] names args tys ret nested)
 
                     else
@@ -1929,9 +1948,7 @@ liftLocal ctx recursive def body =
                                 List.map2 Tuple.pair names tys
                                     |> List.indexedMap (\i ( n, t ) -> ( QMany, n, Term.shiftAbove 0 i t ))
                         in
-                        Result.map2 (wrapLams << binders)
-                            (traverseResult localType args)
-                            (liftExpr inner nested)
+                        Result.map2 (wrapLams << binders) binderTypes (liftExpr inner nested)
 
                 bind ( ty, term ) =
                     let

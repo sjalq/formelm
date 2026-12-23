@@ -1,7 +1,7 @@
 ---
 status: partial
-remaining: "Evaluator, recursor, readback and conversion batches, then their use in typing and registration."
-updated: 2026-12-23
+remaining: "Recursor, readback and conversion batches, then their use in typing and registration."
+updated: 2026-12-24
 ---
 
 # Integrate the parallel proofs into the production kernel
@@ -56,7 +56,10 @@ at the first handoff. The snapshot included 678 distinct theorem entries
 outside the published inventory, including drafts. The existing callback
 aliases in `Application`, `Spine` and `Recursor` remain the shared interface.
 The [direct field batch](formelm-self-verification.md#direct-recursive-fields)
-uses the implementation from the closures tree. Its 24 claims count once.
+at `0f1eeb11e` uses the implementation from the closures tree. Its 24
+claims count once. The [evaluator batch](formelm-self-verification.md#evaluation-and-unfolding)
+adds 143 claims. The direct dispatch and the explicit stack share the
+same code for all twelve term forms.
 
 ## Follow the dependency graph
 

@@ -2169,14 +2169,26 @@ parseTacticsAtIndent baseIndent lines acc =
                         )
 
             else if String.startsWith "cases " trimmed then
-                let
-                    varName =
-                        String.dropLeft (String.length "cases ") trimmed |> String.trim
-                in
-                parseCaseArms ind rest []
+                parseBinding lineNum (String.dropLeft (String.length "cases ") trimmed)
                     |> Result.andThen
-                        (\( arms, afterArms ) ->
-                            parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TCases varName arms) :: acc)
+                        (\( expression, names ) ->
+                            let
+                                branches equality =
+                                    parseCaseArms ind rest []
+                                        |> Result.andThen
+                                            (\( arms, afterArms ) ->
+                                                parseTacticsAtIndent baseIndent afterArms (TAt lineNum (TCases expression equality arms) :: acc)
+                                            )
+                            in
+                            case names of
+                                [] ->
+                                    branches Nothing
+
+                                [ name ] ->
+                                    branches (Just name)
+
+                                _ ->
+                                    Err { line = lineNum, message = "Give the equation one name after 'as'." }
                         )
 
             else if trimmed == "split" then
@@ -2459,7 +2471,7 @@ parseSingleTactic lineNum line =
         parseTermString lineNum (String.dropLeft 5 line) |> Result.map TCong
 
     else if String.startsWith "destruct " line then
-        parseDestruct lineNum (String.dropLeft 9 line)
+        parseBinding lineNum (String.dropLeft 9 line) |> Result.map (\( term, names ) -> TDestruct term names)
 
     else if String.startsWith "injection " line then
         let
@@ -2528,8 +2540,8 @@ isWhitespaceChar s =
 
 {-| Split on the token so a string literal containing " as " remains intact.
 -}
-parseDestruct : Int -> String -> Result ParseError Tactic
-parseDestruct row input =
+parseBinding : Int -> String -> Result ParseError ( STerm, List String )
+parseBinding row input =
     let
         names tokens reversed =
             case tokens of
@@ -2547,7 +2559,7 @@ parseDestruct row input =
                 |> Result.andThen
                     (\( term, extra ) ->
                         if List.isEmpty extra then
-                            Result.map (TDestruct term) (names fields [])
+                            Result.map (Tuple.pair term) (names fields [])
 
                         else
                             Err { line = row, message = "I expected a single expression before 'as'." }
@@ -2557,6 +2569,9 @@ parseDestruct row input =
             case tokens of
                 [] ->
                     finish reversed []
+
+                [ TIdent "as" ] ->
+                    Err { line = row, message = "Give a name after 'as'." }
 
                 TIdent "as" :: fields ->
                     finish reversed fields

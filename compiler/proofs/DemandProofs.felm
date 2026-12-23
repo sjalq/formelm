@@ -1,0 +1,325 @@
+module DemandProofs exposing (..)
+
+import ContextProofs exposing (lookupFurther)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Demand exposing (matchesArgument)
+import FormElm.Kernel.Term exposing (..)
+import LinearProofs as Linear
+
+
+-- Each crossed binder moves the distinguished argument one index
+-- away. No assumption about distinct names or domain types is needed.
+
+
+type Selects : List Term -> Int -> Prop
+    = Here : Selects [] 0
+    | Under :
+        (0 rest : List Term) -> (0 i : Int) -> (ty : Term)
+        -> Selects rest i
+        -> Selects (ty :: rest) (i + 1)
+
+
+theorem selected : (domains : List Term) -> Selects domains (List.length domains)
+selected domains =
+    by
+        induction domains
+        case Nil -> exact Here
+        case Cons ty rest ih ->
+            simp [List.length]
+            rewrite <- Linear.plusOne (List.length rest)
+            exact (Under ty ih)
+
+
+theorem depth : Selects domains i -> i == List.length domains
+depth chosen =
+    by
+        induction chosen
+        case Here -> refl
+        case Under rest j ty _ ih -> simp [List.length, Linear.plusOne, ih]
+
+
+theorem nonnegative : Selects domains i -> (0 <= i) == True
+nonnegative chosen =
+    by
+        induction chosen
+        case Here -> refl
+        case Under _ _ _ _ ih -> omega
+
+
+theorem selectedLookup :
+    Selects domains i
+    -> (argument : Term) -> (outer : List Term)
+    -> listGet i (domains ++ (argument :: outer)) == Just argument
+selectedLookup chosen =
+    by
+        induction chosen
+        case Here -> auto
+        case Under rest j ty previous ih ->
+            intro argument outer
+            rewrite lookupFurther j ty (rest ++ (argument :: outer)) (nonnegative previous)
+            exact (ih argument outer)
+
+
+theorem choose :
+    (domains : List Term) -> (i : Int)
+    -> Int.equal i (List.length domains) == True
+    -> Selects domains i
+choose domains i same =
+    by
+        rewrite Linear.reflectEqual i (List.length domains) same
+        exact (selected domains)
+
+
+theorem compare :
+    Selects domains i -> Int.equal i (List.length domains) == True
+compare chosen =
+    by exact (Linear.proveEqual i (List.length domains) (depth chosen))
+
+
+theorem majorLookup :
+    (pending : List Value) -> (domains : List Term)
+    -> (r : RecApp) -> (i : Int) -> r.major == Var i
+    -> matchesArgument pending domains (Rec r) == True
+    -> (argument : Term) -> (outer : List Term)
+    -> listGet i (domains ++ (argument :: outer)) == Just argument
+majorLookup pending domains r i major =
+    by
+        rewrite major
+        intro matched
+        exact (selectedLookup (choose domains i matched))
+
+
+-- Only a case at the head forces the argument. A supplied lambda
+-- crosses one binder. A let must name the argument itself, so its
+-- body searches from the new alias. An application follows its head.
+
+
+type Forces : List Value -> List Term -> Term -> Prop
+    = CaseOn :
+        (0 pending : List Value) -> (0 domains : List Term)
+        -> (r : RecApp) -> (i : Int)
+        -> (0 major : r.major == Var i)
+        -> Selects domains i
+        -> Forces pending domains (Rec r)
+    | Supplied :
+        (0 rest : List Value) -> (0 domains : List Term) -> (0 body : Term)
+        -> (arg : Value) -> (q : Quantity) -> (name : String) -> (ty : Term)
+        -> Forces rest (ty :: domains) body
+        -> Forces (arg :: rest) domains (Lam q name ty body)
+    | Alias :
+        (0 pending : List Value) -> (0 domains : List Term)
+        -> (0 i : Int) -> (0 body : Term) -> (name : String) -> (ty : Term)
+        -> Selects domains i -> Forces pending (Nil Term) body
+        -> Forces pending domains (Let name ty (Var i) body)
+    | Head :
+        (0 pending : List Value) -> (0 domains : List Term) -> (0 fn : Term)
+        -> (arg : Term) -> Forces pending domains fn
+        -> Forces pending domains (App fn arg)
+
+
+theorem complete :
+    Forces pending domains term -> matchesArgument pending domains term == True
+complete forced =
+    by
+        induction forced
+        case CaseOn _ _ r i major chosen ->
+            simp [matchesArgument, major]
+            exact (compare chosen)
+
+        case Supplied _ _ _ _ _ _ _ _ ih -> exact ih
+        case Alias _ _ _ _ _ _ chosen _ ih -> simp [matchesArgument, compare chosen, ih]
+        case Head _ _ _ _ _ ih -> exact ih
+
+
+theorem both :
+    (a : Bool) -> (b : Bool)
+    -> (a && b) == True -> (a == True) /\ (b == True)
+both a =
+    by induction a
+
+
+theorem caseSound :
+    (pending : List Value) -> (domains : List Term)
+    -> (r : RecApp) -> (major : Term) -> r.major == major
+    -> matchesArgument pending domains (Rec r) == True
+    -> Forces pending domains (Rec r)
+caseSound pending domains r major =
+    by
+        cases major
+        case Var i ->
+            intro same
+            rewrite same
+            intro equal
+            exact (CaseOn r i same (choose domains i equal))
+
+        case _ ->
+            intro same
+            rewrite same
+            auto
+
+
+theorem sound :
+    (term : Term) -> (pending : List Value) -> (domains : List Term)
+    -> matchesArgument pending domains term == True
+    -> Forces pending domains term
+sound term =
+    by
+        induction term
+        case Rec r ->
+            intro pending domains
+            exact (caseSound pending domains r r.major (Refl Term r.major))
+
+        case Lam q name ty body _ child ->
+            intro pending domains
+            cases pending
+            case Nil -> auto
+            case Cons arg rest ->
+                intro matched
+                exact (Supplied arg q name ty (child rest (ty :: domains) matched))
+
+        case Let name ty value body _ _ child ->
+            intro ps ds
+            cases value
+            case Var i ->
+                intro hit
+                destruct both (Int.equal i (List.length ds)) (matchesArgument ps [] body) hit as same later
+                exact (Alias name ty (choose ds i same) (child ps [] later))
+
+            case _ -> auto
+
+        case App fn arg head _ ->
+            intro pending domains matched
+            exact (Head arg (head pending domains matched))
+
+        case _ -> auto
+
+
+-- A negative answer rules out this head traversal. It says nothing
+-- about what a later branch might do with the argument.
+
+
+theorem impossible : (b : Bool) -> b == False -> b == True -> Empty
+impossible b =
+    by induction b
+
+
+theorem rejected :
+    (term : Term) -> (pending : List Value) -> (domains : List Term)
+    -> matchesArgument pending domains term == False
+    -> Not (Forces pending domains term)
+rejected term pending domains miss forced =
+    by exact (impossible (matchesArgument pending domains term) miss (complete forced))
+
+
+theorem mustMiss :
+    (b : Bool) -> (0 claim : Prop)
+    -> (b == True -> claim) -> Not claim -> b == False
+mustMiss b claim =
+    by
+        cases b
+        case False -> auto
+        case True ->
+            intro yes no
+            let
+                witness =
+                    yes (Refl Bool True)
+            in
+            contradiction
+
+
+theorem absent :
+    (term : Term) -> (pending : List Value) -> (domains : List Term)
+    -> Not (Forces pending domains term)
+    -> matchesArgument pending domains term == False
+absent term pending domains =
+    by
+        exact
+            mustMiss (matchesArgument pending domains term)
+                (Forces pending domains term) (sound term pending domains)
+
+
+-- At runtime the same argument must be looked up at every alias
+-- and at the final case. Record the actual values bound by lambdas.
+-- Values may coincide, so lookup alone cannot identify a binder.
+
+
+type Scrutinizes : List Value -> List Value -> Term -> Value -> Prop
+    = Major :
+        (0 pending : List Value) -> (0 env : List Value) -> (0 argument : Value)
+        -> (r : RecApp) -> (i : Int)
+        -> (0 major : r.major == Var i)
+        -> (0 found : listGet i env == Just argument)
+        -> Scrutinizes pending env (Rec r) argument
+    | Enter :
+        (0 rest : List Value) -> (0 env : List Value)
+        -> (0 argument : Value) -> (0 body : Term)
+        -> (arg : Value) -> (q : Quantity) -> (name : String) -> (ty : Term)
+        -> Scrutinizes rest (arg :: env) body argument
+        -> Scrutinizes (arg :: rest) env (Lam q name ty body) argument
+    | Name :
+        (0 pending : List Value) -> (0 env : List Value)
+        -> (0 argument : Value) -> (0 body : Term)
+        -> (name : String) -> (ty : Term) -> (i : Int)
+        -> (0 alias : listGet i env == Just argument)
+        -> Scrutinizes pending (argument :: env) body argument
+        -> Scrutinizes pending env (Let name ty (Var i) body) argument
+    | Function :
+        (0 pending : List Value) -> (0 env : List Value)
+        -> (0 argument : Value) -> (0 fn : Term)
+        -> (arg : Term) -> Scrutinizes pending env fn argument
+        -> Scrutinizes pending env (App fn arg) argument
+
+
+theorem past :
+    (domains : List Term) -> (env : List Value) -> (argument : Value)
+    -> (ty : Term) -> (arg : Value)
+    -> listGet (List.length domains) env == Just argument
+    -> listGet (List.length (ty :: domains)) (arg :: env) == Just argument
+past domains env argument ty arg hit =
+    by
+        simp [List.length]
+        rewrite <- Linear.plusOne (List.length domains)
+        rewrite lookupFurther (List.length domains) arg env (nonnegative (selected domains))
+        exact hit
+
+
+theorem track :
+    Forces pending domains term
+    -> (env : List Value) -> (argument : Value)
+    -> listGet (List.length domains) env == Just argument
+    -> Scrutinizes pending env term argument
+track forced =
+    by
+        induction forced
+        case CaseOn _ _ r i major chosen ->
+            rewrite <- depth chosen
+            intro env argument hit
+            exact (Major r i major hit)
+
+        case Supplied rest ds body arg q name ty _ ih ->
+            intro env argument hit
+            exact
+                Enter arg q name ty
+                    (ih (arg :: env) argument (past ds env argument ty arg hit))
+
+        case Alias waiting ds i body name ty chosen _ ih ->
+            rewrite <- depth chosen
+            intro env argument hit
+            exact
+                Name name ty i hit
+                    (ih (argument :: env) argument (Refl (Maybe Value) (Just argument)))
+
+        case Head _ _ _ arg _ ih ->
+            intro env argument hit
+            exact (Function arg (ih env argument hit))
+
+
+theorem argumentLookup :
+    (pending : List Value) -> (body : Term)
+    -> matchesArgument pending [] body == True
+    -> (argument : Value) -> (outer : List Value)
+    -> Scrutinizes pending (argument :: outer) body argument
+argumentLookup pending body matched argument outer =
+    by
+        apply track (sound body pending [] matched) (argument :: outer) argument
+        refl

@@ -17,6 +17,7 @@ Verifies:
 
 import Expect
 import FormElm.Kernel as K
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import Fuzz
@@ -64,6 +65,85 @@ positiveTests =
                 Expect.equal
                     ( ( Global family.name, args ), Just (List.drop (List.length names) args), [ Nothing, Nothing ] )
                     ( K.unrollApp field, classify field, [ classify (apply (Global "Other")), classify (apply (Var 0)) ] )
+        , fuzz2 (Fuzz.intRange 0 9) Fuzz.bool "only transparent definitions consume fuel for unfolding" <|
+            \fuel transparent ->
+                let
+                    name =
+                        "identityNat"
+
+                    nat =
+                        Global "Nat"
+
+                    definition =
+                        { name = name
+                        , ty = Pi QMany "x" nat nat
+                        , body = Lam QMany "x" nat (Var 0)
+                        , transparent = transparent
+                        }
+
+                    zero =
+                        VCtor "Zero" []
+
+                    expected =
+                        if fuel <= 1 then
+                            Err OutOfFuel
+
+                        else if not transparent then
+                            Ok ( VNeutral (NApp (NGlobal name) zero), fuel - 1 )
+
+                        else if fuel <= 4 then
+                            Err OutOfFuel
+
+                        else
+                            Ok ( zero, fuel - 4 )
+                in
+                K.checkDef K.emptyEnv definition
+                    |> Result.andThen
+                        (\env ->
+                            K.eval env [] (App (Global name) (Global "Zero"))
+                                |> Result.andThen (K.whnf fuel env)
+                        )
+                    |> Expect.equal expected
+        , test "evaluation opens the saved environment and reports the first failed child" <|
+            \_ ->
+                let
+                    nat =
+                        Global "Nat"
+
+                    saved =
+                        Let "kept" nat (App (Global "Succ") (Global "Zero"))
+                            (App (Lam QMany "x" nat (Var 1)) (Global "Zero"))
+                in
+                [ nat, saved, App (Var 1) (Var 2), QuotLift nat (Var 3) nat (Var 4) (Var 5) (Var 6) ]
+                    |> List.map (K.eval K.emptyEnv [])
+                    |> Expect.equal
+                        [ Ok (VInd "Nat" [])
+                        , Ok (VCtor "Succ" [ VCtor "Zero" [] ])
+                        , Err (UnboundVar 1)
+                        , Err (UnboundVar 3)
+                        ]
+        , test "deep requests and neutral spines use explicit stacks and keep their budgets" <|
+            \_ ->
+                let
+                    depth =
+                        12000
+
+                    nested =
+                        List.foldl (\_ body -> Let "x" (Global "Nat") (Global "Zero") body)
+                            (Var 0)
+                            (List.range 1 depth)
+
+                    neutral =
+                        List.foldl (\_ fn -> NApp fn (VCtor "Zero" []))
+                            (NGlobal "unknown")
+                            (List.range 1 depth)
+
+                    remaining fuel =
+                        K.whnf fuel K.emptyEnv (VNeutral neutral) |> Result.map Tuple.second
+                in
+                Expect.equal
+                    ( Ok (VCtor "Zero" []), Ok 1, Err OutOfFuel )
+                    ( K.eval K.emptyEnv [] nested, remaining (depth + 1), remaining depth )
         , test "Vec GADT passes checkInductive" <|
             \_ ->
                 K.checkInductive K.emptyEnv vecDecl

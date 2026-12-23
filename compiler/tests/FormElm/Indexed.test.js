@@ -385,3 +385,28 @@ test("an inferred list index cannot capture a bound type from another telescope"
   checked(t, family +
     "theorem good : (a : Type) -> (0 xs : List a) -> Box a xs -> Box a xs\ngood a xs box = box\n");
 });
+
+const container = `type Bag a : List a -> Prop
+    = Filled : (0 xs : List a) -> Bag a xs
+
+
+`;
+
+test("dependent free indices retain their earlier type across intervening binders", t => {
+  const ty = "Bag a xs -> Bag b ys -> Bag a xs -> Bag a xs";
+  const inferred = checked(t, container +
+    "theorem keep : " + ty + "\nkeep first second third = first\n");
+  const explicit = checked(t, container +
+    "theorem keep : (0 a : Type) -> (0 xs : List a) -> (0 b : Type) -> (0 ys : List b) -> " + ty +
+    "\nkeep a xs b ys first second third = first\n");
+  assert.deepEqual(inferred.declarations, explicit.declarations);
+});
+
+test("dependent index inference rejects conflicting element types and local capture", t => {
+  const conflict = verify(t, container +
+    "theorem bad : Bag a xs -> Bag b xs -> Bag a xs\nbad first second = first\n");
+  assert.match(conflict.errors[0].message, /disagree.*xs/);
+  const capture = verify(t, container +
+    "theorem bad : ((a : Type) -> Bag a xs) -> True == True\nbad make = by refl\n");
+  assert.match(capture.errors[0].message, /xs/);
+});

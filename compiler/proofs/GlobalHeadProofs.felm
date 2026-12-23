@@ -1,0 +1,765 @@
+module GlobalHeadProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.GlobalHead exposing (head, unfold)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.Unfold as Unfold exposing (Expose)
+import LinearProofs as Linear
+import UnfoldProofs as Guards
+
+
+theorem absent :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (guards : String -> Maybe (List Int))
+    -> head expose evaluate resume pending fuel name Nothing guards
+        == Ok ( VNeutral (NGlobal name), fuel )
+absent expose evaluate resume pending fuel name guards =
+    by refl
+
+
+theorem opaque :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int))
+    -> head expose evaluate resume pending fuel name (Just ( False, body )) guards
+        == Ok ( VNeutral (NGlobal name), fuel )
+opaque expose evaluate resume pending fuel name body guards =
+    by refl
+
+
+theorem unguarded :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int))
+    -> guards name == Nothing
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards
+        == unfold evaluate resume fuel body
+unguarded expose evaluate resume pending fuel name body guards none =
+    by simp [head, none]
+
+
+theorem guardError :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int)
+    -> (reason : KernelError)
+    -> guards name == Just positions
+    -> Unfold.ready expose pending positions fuel == Err reason
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards == Err reason
+guardError expose evaluate resume pending fuel name body guards positions reason selected failed =
+    by simp [head, Result.andThen, selected, failed]
+
+
+theorem blocked :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int)
+    -> (left : Int)
+    -> guards name == Just positions
+    -> Unfold.ready expose pending positions fuel == Ok ( False, left )
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards
+        == Ok ( VNeutral (NGlobal name), left )
+blocked expose evaluate resume pending fuel name body guards positions left selected stopped =
+    by simp [head, Result.andThen, selected, stopped]
+
+
+theorem allowed :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int)
+    -> (budget : Int)
+    -> guards name == Just positions
+    -> Unfold.ready expose pending positions fuel == Ok ( True, budget )
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards
+        == unfold evaluate resume budget body
+allowed expose evaluate resume pending fuel name body guards positions budget selected passed =
+    by simp [head, Result.andThen, selected, passed]
+
+
+-- A guard can leave less fuel than it received. Check the remaining
+-- budget before subtracting one. The kernel evaluator would itself
+-- reject any nonpositive input.
+
+
+theorem exhausted :
+    (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+    -> (budget <= 0) == True
+    -> unfold evaluate resume budget body == Err OutOfFuel
+exhausted evaluate resume budget body empty =
+    by simp [unfold, empty]
+
+
+theorem exhaustedEquivalent :
+    (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+    -> ((f : Int) -> (f <= 0) == True -> evaluate f [] body == Err OutOfFuel)
+    -> (budget <= 0) == True
+    -> unfold evaluate resume budget body == evaluate (budget - 1) [] body
+exhaustedEquivalent evaluate resume budget body rejects empty =
+    by
+        rewrite exhausted evaluate resume budget body empty
+        let
+            lower : (budget - 1 <= 0) == True
+            lower =
+                by omega
+        in
+        rewrite rejects (budget - 1) lower
+        refl
+
+
+theorem bodyError :
+    (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+    -> (reason : KernelError)
+    -> (budget <= 0) == False
+    -> evaluate (budget - 1) [] body == Err reason
+    -> unfold evaluate resume budget body == Err reason
+bodyError evaluate resume budget body reason positive failed =
+    by simp [unfold, Result.andThen, positive, failed]
+
+
+theorem evaluated :
+    (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+    -> (value : Value) -> (remaining : Int)
+    -> (budget <= 0) == False
+    -> evaluate (budget - 1) [] body == Ok ( value, remaining )
+    -> unfold evaluate resume budget body == resume remaining value
+evaluated evaluate resume budget body value remaining positive success =
+    by simp [unfold, Result.andThen, positive, success]
+
+
+type BodyTrace :
+    Evaluator -> Expose -> Int -> Term -> Result KernelError ( Value, Int ) -> Prop
+    = Depleted :
+        (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+        -> (0 empty : (budget <= 0) == True)
+        -> BodyTrace evaluate resume budget body (Err OutOfFuel)
+
+    | EvaluationFailed :
+        (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+        -> (reason : KernelError)
+        -> (0 positive : (budget <= 0) == False)
+        -> (0 failed : evaluate (budget - 1) [] body == Err reason)
+        -> BodyTrace evaluate resume budget body (Err reason)
+
+    | Resumed :
+        (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+        -> (value : Value) -> (remaining : Int)
+        -> (0 positive : (budget <= 0) == False)
+        -> (0 success : evaluate (budget - 1) [] body == Ok ( value, remaining ))
+        -> BodyTrace evaluate resume budget body (resume remaining value)
+
+
+theorem bodyTrace :
+    (evaluate : Evaluator) -> (resume : Expose) -> (budget : Int) -> (body : Term)
+    -> BodyTrace evaluate resume budget body (unfold evaluate resume budget body)
+bodyTrace evaluate resume budget body =
+    by
+        apply
+            Guards.inspect (budget <= 0)
+                (BodyTrace evaluate resume budget body (unfold evaluate resume budget body))
+        intro empty
+        cases empty
+        case True ->
+            intro none
+            rewrite exhausted evaluate resume budget body none
+            auto
+
+        case False ->
+            intro positive
+            apply
+                Guards.inspect (evaluate (budget - 1) [] body)
+                    (BodyTrace evaluate resume budget body (unfold evaluate resume budget body))
+            intro output
+            cases output
+            case Err reason ->
+                intro failure
+                rewrite bodyError evaluate resume budget body reason positive failure
+                auto
+
+            case Ok pair ->
+                destruct pair as value remaining
+                intro success
+                rewrite evaluated evaluate resume budget body value remaining positive success
+                exact (Resumed evaluate resume budget body value remaining positive success)
+
+
+-- An unfolding attempt starts either with the entire budget or
+-- with exactly the amount returned by a successful guard.
+
+
+type Gate :
+    Expose -> List Value -> Int -> String -> (String -> Maybe (List Int)) -> Int -> Prop
+    = Unrestricted :
+        (expose : Expose) -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (guards : String -> Maybe (List Int))
+        -> (0 none : guards name == Nothing)
+        -> Gate expose pending fuel name guards fuel
+
+    | Passed :
+        (expose : Expose) -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (guards : String -> Maybe (List Int)) -> (positions : List Int) -> (budget : Int)
+        -> (0 selected : guards name == Just positions)
+        -> (0 ready : Unfold.ready expose pending positions fuel == Ok ( True, budget ))
+        -> Gate expose pending fuel name guards budget
+
+
+theorem opened :
+    Gate expose pending fuel name guards budget
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (body : Term)
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards
+        == unfold evaluate resume budget body
+opened gate =
+    by
+        cases gate
+        case Unrestricted inspect args start key lookup none ->
+            intro run finish body
+            exact (unguarded inspect run finish args start key body lookup none)
+
+        case Passed inspect args start key lookup positions left selected ready ->
+            intro run finish body
+            exact (allowed inspect run finish args start key body lookup positions left selected ready)
+
+
+type Trace :
+    Expose -> Evaluator -> Expose -> List Value -> Int -> String
+    -> Maybe ( Bool, Term ) -> (String -> Maybe (List Int))
+    -> Result KernelError ( Value, Int ) -> Prop
+    = Absent :
+        (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+        -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (guards : String -> Maybe (List Int))
+        -> Trace expose evaluate resume pending fuel name Nothing guards
+            (Ok ( VNeutral (NGlobal name), fuel ))
+
+    | Opaque :
+        (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+        -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (body : Term) -> (guards : String -> Maybe (List Int))
+        -> Trace expose evaluate resume pending fuel name (Just ( False, body )) guards
+            (Ok ( VNeutral (NGlobal name), fuel ))
+
+    | GuardFailed :
+        (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+        -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int) -> (reason : KernelError)
+        -> (0 selected : guards name == Just positions)
+        -> Guards.Stops expose pending positions fuel reason
+        -> Trace expose evaluate resume pending fuel name (Just ( True, body )) guards (Err reason)
+
+    | Suspended :
+        (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+        -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int) -> (left : Int)
+        -> (0 selected : guards name == Just positions)
+        -> (0 stopped : Unfold.ready expose pending positions fuel == Ok ( False, left ))
+        -> Trace expose evaluate resume pending fuel name (Just ( True, body )) guards
+            (Ok ( VNeutral (NGlobal name), left ))
+
+    | Attempted :
+        (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+        -> (pending : List Value) -> (fuel : Int) -> (name : String)
+        -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (budget : Int)
+        -> (result : Result KernelError ( Value, Int ))
+        -> Gate expose pending fuel name guards budget
+        -> BodyTrace evaluate resume budget body result
+        -> Trace expose evaluate resume pending fuel name (Just ( True, body )) guards result
+
+
+theorem observe :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (definition : Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> Trace expose evaluate resume pending fuel name definition guards
+        (head expose evaluate resume pending fuel name definition guards)
+observe expose evaluate resume pending fuel name definition guards =
+    by
+        cases definition
+        case Nothing -> exact (Absent expose evaluate resume pending fuel name guards)
+        case Just pair ->
+            destruct pair as transparent body
+            cases transparent
+            case False -> exact (Opaque expose evaluate resume pending fuel name body guards)
+            case True ->
+                apply
+                    Guards.inspect (guards name)
+                        (Trace expose evaluate resume pending fuel name (Just ( True, body )) guards
+                            (head expose evaluate resume pending fuel name (Just ( True, body )) guards))
+                intro selected
+                cases selected
+                case Nothing ->
+                    intro none
+                    rewrite unguarded expose evaluate resume pending fuel name body guards none
+                    exact
+                        Attempted expose evaluate resume pending fuel name body guards fuel
+                            (unfold evaluate resume fuel body)
+                            (Unrestricted expose pending fuel name guards none)
+                            (bodyTrace evaluate resume fuel body)
+
+                case Just positions ->
+                    intro guarded
+                    apply
+                        Guards.inspect (Unfold.ready expose pending positions fuel)
+                            (Trace expose evaluate resume pending fuel name (Just ( True, body )) guards
+                                (head expose evaluate resume pending fuel name (Just ( True, body )) guards))
+                    intro result
+                    cases result
+                    case Err reason ->
+                        intro failed
+                        rewrite guardError expose evaluate resume pending fuel name body guards positions reason guarded failed
+                        exact
+                            GuardFailed expose evaluate resume pending fuel name body guards positions
+                                reason guarded (Guards.errorSource expose pending positions fuel reason failed)
+
+                    case Ok answer ->
+                        destruct answer as permit budget
+                        cases permit
+                        case False ->
+                            intro stopped
+                            rewrite blocked expose evaluate resume pending fuel name body guards positions budget guarded stopped
+                            exact
+                                Suspended expose evaluate resume pending fuel name body guards
+                                    positions budget guarded stopped
+
+                        case True ->
+                            intro pass
+                            rewrite allowed expose evaluate resume pending fuel name body guards positions budget guarded pass
+                            exact
+                                Attempted expose evaluate resume pending fuel name body guards budget
+                                    (unfold evaluate resume budget body)
+                                    (Passed expose pending fuel name guards positions budget guarded pass)
+                                    (bodyTrace evaluate resume budget body)
+
+
+theorem bodyReplay :
+    BodyTrace evaluate resume budget body result
+    -> unfold evaluate resume budget body == result
+bodyReplay path =
+    by
+        cases path
+        case Depleted run finish fuel term empty ->
+            exact (exhausted run finish fuel term empty)
+
+        case EvaluationFailed run finish fuel term reason positive failed ->
+            exact (bodyError run finish fuel term reason positive failed)
+
+        case Resumed run finish fuel term value left positive success ->
+            exact (evaluated run finish fuel term value left positive success)
+
+
+theorem replay :
+    Trace expose evaluate resume pending fuel name definition guards result
+    -> head expose evaluate resume pending fuel name definition guards == result
+replay trace =
+    by
+        cases trace
+        case Absent inspect run finish args start key lookup -> auto
+        case Opaque inspect run finish args start key body lookup -> auto
+        case GuardFailed inspect run finish args start key body lookup positions reason selected stopped ->
+            exact
+                guardError inspect run finish args start key body lookup positions reason
+                    selected (Guards.firstError stopped)
+
+        case Suspended inspect run finish args start key body lookup positions left selected stopped ->
+            exact (blocked inspect run finish args start key body lookup positions left selected stopped)
+
+        case Attempted inspect run finish args start key body lookup budget result gate path ->
+            rewrite opened gate run finish body
+            exact (bodyReplay path)
+
+
+-- The guard inspects arguments with an empty pending list. After
+-- evaluating the closed body, head reduction resumes with the caller's
+-- original pending arguments.
+
+
+type Permission :
+    (List Value -> Value -> Value -> Prop) -> List Value -> Maybe (List Int) -> Prop
+    = Free :
+        (0 heads : List Value -> Value -> Value -> Prop) -> (pending : List Value)
+        -> Permission heads pending Nothing
+
+    | Structural :
+        (0 heads : List Value -> Value -> Value -> Prop) -> (pending : List Value)
+        -> (positions : List Int)
+        -> (0 all : Guards.All (heads []) pending positions)
+        -> Permission heads pending (Just positions)
+
+
+theorem gateSound :
+    Gate expose pending fuel name guards budget
+    -> (0 heads : List Value -> Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads [] arg value /\ (remaining <= available) == True
+       )
+    -> Permission heads pending (guards name) /\ (budget <= fuel) == True
+gateSound gate =
+    by
+        cases gate
+        case Unrestricted inspect args start key lookup none ->
+            intro describes reveal
+            rewrite none
+            auto
+
+        case Passed inspect args start key lookup positions left selected ready ->
+            intro describes reveal
+            rewrite selected
+            destruct
+                Guards.readyTrue inspect args positions start (describes []) reveal left ready
+                as all spent
+            auto
+
+
+type BodyMeaning :
+    (List Value -> Term -> Value -> Prop) -> (List Value -> Value -> Value -> Prop)
+    -> List Value -> Term -> Value -> Prop
+    = Computed :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 heads : List Value -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (body : Term) -> (initial : Value) -> (value : Value)
+        -> (0 first : evaluates [] body initial)
+        -> (0 later : heads pending initial value)
+        -> BodyMeaning evaluates heads pending body value
+
+
+type Reduced :
+    (List Value -> Term -> Value -> Prop) -> (List Value -> Value -> Value -> Prop)
+    -> List Value -> String -> Maybe ( Bool, Term ) -> Maybe (List Int) -> Value -> Prop
+    = Unknown :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 heads : List Value -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (name : String) -> (positions : Maybe (List Int))
+        -> Reduced evaluates heads pending name Nothing positions (VNeutral (NGlobal name))
+
+    | Hidden :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 heads : List Value -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (name : String) -> (body : Term)
+        -> (positions : Maybe (List Int))
+        -> Reduced evaluates heads pending name (Just ( False, body )) positions (VNeutral (NGlobal name))
+
+    | Waiting :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 heads : List Value -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (name : String) -> (body : Term) -> (positions : List Int)
+        -> (0 blocked : Guards.Blocked (heads []) pending positions)
+        -> Reduced evaluates heads pending name (Just ( True, body )) (Just positions)
+            (VNeutral (NGlobal name))
+
+    | Unfolded :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 heads : List Value -> Value -> Value -> Prop)
+        -> (pending : List Value) -> (name : String) -> (body : Term)
+        -> (positions : Maybe (List Int)) -> (value : Value)
+        -> Permission heads pending positions
+        -> BodyMeaning evaluates heads pending body value
+        -> Reduced evaluates heads pending name (Just ( True, body )) positions value
+
+
+-- The guard may inspect at the original budget. Both subsequent
+-- callbacks run strictly below it, even when neither consumes fuel.
+
+
+theorem costsOne :
+    (0 budget : Int) -> (0 fuel : Int)
+    -> (budget <= fuel) == True
+    -> (budget - 1 < fuel) == True
+costsOne bounded =
+    by omega
+
+
+theorem resumeBelow :
+    (0 remaining : Int) -> (0 budget : Int) -> (0 fuel : Int)
+    -> (remaining <= budget - 1) == True
+    -> (budget <= fuel) == True
+    -> (remaining < fuel) == True
+resumeBelow spent bounded =
+    by omega
+
+
+theorem bodySound :
+    BodyTrace evaluate resume budget body result
+    -> (pending : List Value) -> (fuel : Int)
+    -> (budget <= fuel) == True
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 heads : List Value -> Value -> Value -> Prop)
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> evaluate available env term == Ok ( value, remaining )
+            -> evaluates env term value /\ (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> heads pending arg value /\ (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> result == Ok ( value, left )
+    -> BodyMeaning evaluates heads pending body value /\ (left < budget) == True
+bodySound path =
+    by
+        cases path
+        case Resumed eval next start term initial remaining positive success ->
+            intro pending fuel bounded describes weak run finish value left resumed
+            destruct
+                run (start - 1) (costsOne bounded) [] term initial remaining success
+                as first spent
+            destruct
+                finish remaining (resumeBelow spent bounded) initial value left resumed
+                as later final
+            split
+            case Left -> exact (Computed describes weak pending term initial value first later)
+            case Right -> omega
+
+        case _ ->
+            intro pending fuel bounded describes weak run finish value left impossible
+            discriminate impossible
+
+
+theorem traceSound :
+    Trace expose evaluate resume pending fuel name definition guards result
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 heads : List Value -> Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads [] arg value /\ (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> evaluate available env term == Ok ( value, remaining )
+            -> evaluates env term value /\ (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> heads pending arg value /\ (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> result == Ok ( value, left )
+    -> Reduced evaluates heads pending name definition (guards name) value /\ (left <= fuel) == True
+traceSound trace =
+    by
+        cases trace
+        case Absent inspect eval next args start key lookup ->
+            intro describes weak reveal run finish value left success
+            injection success as pair
+            injection pair as neutral kept
+            rewrite <- neutral
+            rewrite <- kept
+            auto
+
+        case Opaque inspect eval next args start key body lookup ->
+            intro describes weak reveal run finish value left success
+            injection success as pair
+            injection pair as neutral kept
+            rewrite <- neutral
+            rewrite <- kept
+            auto
+
+        case GuardFailed inspect eval next args start key body lookup positions reason selected failure ->
+            intro describes weak reveal run finish value left impossible
+            discriminate impossible
+
+        case Suspended inspect eval next args start key body lookup positions remaining selected stopped ->
+            intro describes weak reveal run finish value left success
+            injection success as pair
+            injection pair as neutral kept
+            rewrite <- neutral
+            rewrite <- kept
+            rewrite selected
+            destruct
+                Guards.readyFalse inspect args positions start (weak []) reveal remaining stopped
+                as waiting spent
+            auto
+
+        case Attempted inspect eval next args start key body lookup budget output gate path ->
+            intro describes weak reveal run finish value left success
+            destruct gateSound gate weak reveal as permit bounded
+            destruct
+                bodySound path args start bounded describes weak run finish value left success
+                as meaning spent
+            split
+            case Left ->
+                exact (Unfolded describes weak args key body (lookup key) value permit meaning)
+
+            case Right -> omega
+
+
+theorem headSound :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (definition : Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 heads : List Value -> Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> heads [] arg value /\ (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> evaluate available env term == Ok ( value, remaining )
+            -> evaluates env term value /\ (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> heads pending arg value /\ (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> head expose evaluate resume pending fuel name definition guards == Ok ( value, left )
+    -> Reduced evaluates heads pending name definition (guards name) value /\ (left <= fuel) == True
+headSound expose evaluate resume pending fuel name definition guards =
+    traceSound (observe expose evaluate resume pending fuel name definition guards)
+
+
+theorem unchanged :
+    (0 v : Value) -> v /= v -> (0 claim : Prop) -> claim
+unchanged different claim =
+    by
+        let
+            identical =
+                Refl Value v
+        in
+        contradiction
+
+
+-- Any observable change from the neutral global identifies its
+-- transparent body, proves permission, and accounts for the result.
+
+
+theorem changed :
+    Reduced evaluates heads pending name definition positions value
+    -> value /= VNeutral (NGlobal name)
+    -> (0 claim : Prop)
+    -> ((body : Term) -> definition == Just ( True, body )
+        -> Permission heads pending positions
+        -> BodyMeaning evaluates heads pending body value
+        -> claim)
+    -> claim
+changed reduced =
+    by
+        cases reduced
+        case Unfolded describes weak args key body guards result permit meaning ->
+            intro _ claim finish
+            exact
+                finish body (Refl (Maybe ( Bool, Term )) (Just ( True, body ))) permit meaning
+
+        case _ ->
+            intro different claim finish
+            exact (unchanged different claim)
+
+
+theorem noGrowth :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (definition : Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> expose available arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (env : List Value) -> (term : Term) -> (value : Value) -> (remaining : Int)
+            -> evaluate available env term == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> head expose evaluate resume pending fuel name definition guards == Ok ( value, left )
+    -> (left <= fuel) == True
+noGrowth expose evaluate resume pending fuel name definition guards reveal run finish value left success =
+    by
+        destruct
+            headSound expose evaluate resume pending fuel name definition guards
+                (\_ _ _ -> TrueProp) (\_ _ _ -> TrueProp)
+                (\available bounded arg v remaining observed ->
+                    MkAnd Triv (reveal available bounded arg v remaining observed)
+                )
+                (\available lower env term v remaining evaluatedBody ->
+                    MkAnd Triv (run available lower env term v remaining evaluatedBody)
+                )
+                (\available lower arg v remaining resumed ->
+                    MkAnd Triv (finish available lower arg v remaining resumed)
+                )
+                value left success
+            as _ spent
+        exact spent
+
+
+-- Errors follow the same path as successful calls. Each equation
+-- preserves the actual reason, including a failed structural guard.
+
+
+theorem failedGuard :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (body : Term) -> (guards : String -> Maybe (List Int)) -> (positions : List Int)
+    -> (reason : KernelError)
+    -> guards name == Just positions
+    -> Guards.Stops expose pending positions fuel reason
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards == Err reason
+failedGuard expose evaluate resume pending fuel name body guards positions reason selected failure =
+    guardError expose evaluate resume pending fuel name body guards positions reason
+        selected (Guards.firstError failure)
+
+
+theorem failedBody :
+    Gate expose pending fuel name guards budget
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (body : Term)
+    -> (reason : KernelError)
+    -> (budget <= 0) == False
+    -> evaluate (budget - 1) [] body == Err reason
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards == Err reason
+failedBody gate evaluate resume body reason positive failure =
+    by
+        rewrite opened gate evaluate resume body
+        exact (bodyError evaluate resume budget body reason positive failure)
+
+
+theorem failedResume :
+    Gate expose pending fuel name guards budget
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (body : Term)
+    -> (value : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> (budget <= 0) == False
+    -> evaluate (budget - 1) [] body == Ok ( value, remaining )
+    -> resume remaining value == Err reason
+    -> head expose evaluate resume pending fuel name (Just ( True, body )) guards == Err reason
+failedResume gate evaluate resume body value remaining reason positive success failure =
+    by
+        rewrite opened gate evaluate resume body
+        rewrite evaluated evaluate resume budget body value remaining positive success
+        exact failure
+
+
+theorem errorSource :
+    (expose : Expose) -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (pending : List Value) -> (fuel : Int) -> (name : String)
+    -> (definition : Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (reason : KernelError)
+    -> head expose evaluate resume pending fuel name definition guards == Err reason
+    -> Trace expose evaluate resume pending fuel name definition guards (Err reason)
+errorSource expose evaluate resume pending fuel name definition guards reason failed =
+    by
+        rewrite <- failed
+        exact (observe expose evaluate resume pending fuel name definition guards)

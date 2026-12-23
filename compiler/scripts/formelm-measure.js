@@ -120,14 +120,20 @@ function countWork(source, functions) {
   let fuelSites = 0;
   for (const [name, { start, body }] of definitions) {
     if (!name.startsWith("Kernel$")) continue;
-    const sites = [...body.matchAll(/\b(?:fuel|budget|remaining|f\d*) - 1\b/g)];
+    // Some stand-alone helpers use Term.addIndex for a total decrement.
+    // Count only its fuel arguments, never the adjustments to binder indices.
+    const sites = [
+      ...body.matchAll(/\b(?:fuel|budget|remaining|f\d*) - 1\b/g),
+      ...body.matchAll(/\$Kernel\$Term\$addIndex, (?:fuel|available), -1\b/g),
+    ];
     if (sites.length) {
       reductionByFunction[name] = sites.reduce((sum, site) => sum + visits(start + site.index), 0);
       fuelSites += sites.length;
     }
   }
   assert.ok(Object.hasOwn(reductionByFunction, "Kernel$evalWithFuel") ||
-    Object.hasOwn(reductionByFunction, "Kernel$Evaluation$step"), "Missing kernel fuel counters");
+    Object.hasOwn(reductionByFunction, "Kernel$Evaluation$step") ||
+    Object.hasOwn(reductionByFunction, "Kernel$Evaluation$dispatch"), "Missing kernel fuel counters");
   return {
     searchRuns: runs, goalsVisited: goals, failedAlternatives: misses, searchSteps: steps + worklist,
     worklistSteps: worklist, fuelSites,

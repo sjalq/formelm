@@ -362,3 +362,44 @@ test("destruct reports ill-typed arguments and rejects an invalid field", t => {
   const wrong = unpacking.replace("as _ second", "as second _");
   assert.match(check(t, "Unpack", wrong).errors[0].message, /nested kernel rejected: .*type mismatch/);
 });
+
+const inspect = `module Inspect exposing (..)
+
+
+type Seen : Maybe ( Bool, Bool ) -> Prop
+    = Absent : (0 x : Maybe ( Bool, Bool )) -> (0 missing : x == Nothing) -> Seen x
+    | Present :
+        (0 x : Maybe ( Bool, Bool )) -> (a : Bool) -> (b : Bool)
+        -> (0 hit : x == Just ( a, b )) -> Seen x
+
+
+theorem observe :
+    (find : String -> Maybe ( Bool, Bool ))
+    -> Seen (find "saved as pair")
+observe find =
+    by
+        cases find "saved as pair" as found
+        case Nothing ->
+            exact (Absent (find "saved as pair") found)
+        case Just pair ->
+            destruct pair as a b
+            exact (Present (find "saved as pair") a b found)
+`;
+
+test("cases on a call can name its equation through a dependent pair split", t => {
+  const { errors, proof } = check(t, "Inspect", inspect);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.equal(audit(cert).length, cert.declarations.length);
+  assert.ok(check(t, "Inspect", inspect.replace("a b found)", "b a found)")).errors.length);
+});
+
+test("a case equation needs exactly one name and cannot escape a branch", t => {
+  for (const invalid of ["as", "as first second"]) {
+    const { errors } = check(t, "Inspect", inspect.replace("as found", invalid));
+    assert.match(errors[0].message, /name/i);
+  }
+  const { errors } = check(t, "Inspect", inspect +
+    "\n\ntheorem escaped : True == False\nescaped = by exact found\n");
+  assert.match(errors.at(-1).message, /found/);
+});
