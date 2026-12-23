@@ -65,9 +65,12 @@ import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Parse as FParse
 import FormElm.Refine as Refine
+import FormElm.Runtime as Runtime
+import FormElm.Schedule as Schedule
 import FormElm.Signature as Signature
 import FormElm.Surface as S
 import FormElm.Tactic as Tactic
+import Set
 
 
 type alias VerifyReport =
@@ -79,6 +82,7 @@ type alias VerifyReport =
     , uncertifiedDefs : List ( String, String )
     , imports : List String
     , verifiedDefinitions : List String
+    , logicalDefinitions : List ( String, String )
     , verifiedTheorems : List String
     , verifiedInductives : List String
     , checkedRefinements : List String
@@ -127,7 +131,16 @@ formatReport rep =
                 ]
 
         depLines =
-            List.map (\n -> "  [OK] def " ++ n ++ "  (kernel verified)") rep.verifiedDefinitions
+            List.map
+                (\name ->
+                    case List.filter (Tuple.first >> (==) name) rep.logicalDefinitions |> List.head of
+                        Just ( _, reason ) ->
+                            "  [OK] def " ++ name ++ "  (proof only) " ++ reason
+
+                        Nothing ->
+                            "  [OK] def " ++ name ++ "  (kernel verified)"
+                )
+                rep.verifiedDefinitions
 
         thmLines =
             List.map (\t -> "  [OK] theorem " ++ t ++ "  (kernel verified)") rep.verifiedTheorems
@@ -321,102 +334,222 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
         (Src.Module data) =
             modul
 
-        runtime =
-            Erase.header scopes parsed.surface modul parsed.erasedElm
+        imports =
+            List.map Src.getImportName data.imports
+
+        (A.At _ exports) =
+            data.exports
+
+        definitions =
+            Schedule.names parsed.surface
+
+        parse emitted extra =
+            Erase.header scopes emitted parsed.surface modul parsed.erasedElm
                 |> Result.andThen
-                    (\text ->
+                    (\header ->
+                        let
+                            text =
+                                header ++ extra
+                        in
                         if text == parsed.erasedElm then
                             Ok ( text, modul )
 
                         else
                             parseRuntime projectType text |> Result.map (Tuple.pair text)
                     )
-    in
-    case runtime of
-        Err err ->
-            Err [ err ]
+                |> Result.mapError List.singleton
 
-        Ok ( erasedElm, srcMod ) ->
-            let
-                codeSource =
-                    Code.toSource erasedElm
-
-                imports =
-                    List.map Src.getImportName data.imports
-
-                missing =
-                    List.filter (\name -> not (Dict.member name ifaces)) imports
-            in
-            if not (List.isEmpty missing) then
-                Err [ "Unresolved imports for " ++ Src.getName srcMod ++ ": " ++ String.join ", " missing ]
+        discover ( text, src ) =
+            if List.isEmpty definitions || List.isEmpty data.values then
+                Ok Schedule.empty
 
             else
-                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
-                    Err canErrs ->
-                        let
-                            (NE.Nonempty firstErr restErrs) =
-                                OneOrMore.destruct NE.Nonempty canErrs
-                        in
-                        Err (List.map (\e -> renderEcoReport (CanError.toReport codeSource e)) (firstErr :: restErrs))
+                ReportingResult.run (Canonicalize.references pkg ifaces definitions src)
+                    |> Result.mapError (canonicalErrors (Code.toSource text))
+                    |> Result.map (Schedule.fromReferences definitions)
 
-                    Ok canMod ->
-                        let
-                            ioRes =
-                                TypeTyped.constrainWithIds canMod
-                                    |> TypeCheck.andThen
-                                        (\( constraint, nodeVars, _ ) ->
-                                            TypeSolve.runWithIds constraint nodeVars
-                                        )
-                                    |> TypeCheck.unsafePerformIO
-                        in
-                        case ioRes of
-                            Err typeErrs ->
-                                let
-                                    localizer =
-                                        Localizer.fromModule srcMod
+        -- A pass that omits callers can only produce checked definitions
+        -- for the next pass. Only a solved, complete module can escape.
+        check graph emitted ( text, src ) =
+            let
+                delayed =
+                    Schedule.pending graph emitted
+            in
+            solve pkg ifaces text (Schedule.defer delayed src)
+                |> Result.andThen (verifyPass graph emitted delayed)
 
-                                    (NE.Nonempty firstErr restErrs) =
-                                        typeErrs
-                                in
-                                Err (List.map (\e -> renderEcoReport (TypeError.toReport codeSource localizer e)) (firstErr :: restErrs))
+        verifyPass graph emitted delayed base =
+            let
+                projected =
+                    Set.fromList emitted
 
-                            Ok { annotations, nodeTypes } ->
-                                let
-                                    solvedAnns =
-                                        Dict.map (\_ e -> e.annotation) annotations
+                canonical =
+                    if Set.isEmpty projected then
+                        base.canonical
 
-                                    postSolved =
-                                        PostSolve.postSolve solvedAnns canMod nodeTypes
+                    else
+                        Bridge.select (\n -> not (Set.member n projected)) base.canonical
 
-                                    nodeTypesDict =
-                                        Array.toIndexedList postSolved.nodeTypes
-                                            |> List.filterMap (\( i, maybeT ) -> Maybe.map (\t -> ( i, t )) maybeT)
-                                            |> Dict.fromList
+                annotations =
+                    Set.foldl Dict.remove base.annotations projected
 
-                                    iface =
-                                        I.fromModule pkg canMod solvedAnns
-                                in
-                                case PatternMatches.check canMod of
-                                    Err patErrs ->
-                                        let
-                                            (NE.Nonempty firstErr restErrs) =
-                                                patErrs
-                                        in
-                                        Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
+                self =
+                    Names.fromSource canonical (Dict.keys annotations) parsed.surface exports
 
-                                    Ok () ->
-                                        let
-                                            (A.At _ exports) =
-                                                data.exports
+                names inProof =
+                    Elab.scoped (Names.scope inProof scopes data.imports self)
 
-                                            self =
-                                                Names.fromSource canMod (Dict.keys solvedAnns) parsed.surface exports
+                finish pass =
+                    let
+                        projection =
+                            if List.isEmpty pass.report.verifiedDefinitions then
+                                Runtime.Projection [] [] ""
 
-                                            names inProof =
-                                                Elab.scoped (Names.scope inProof scopes data.imports self)
-                                        in
-                                        verifyCanonicalWith env0 refines0 (names False) (names True) (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
-                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports, erasedElm = erasedElm }, source = Refine.Source canMod solvedAnns nodeTypesDict rep.verifiedDefinitions, iface = iface, scope = self, refines = nextRefines })
+                            else
+                                Runtime.project pass.report.env (names False) self scopes pass.report.verifiedDefinitions
+
+                        more =
+                            List.filter (\n -> not (Set.member n projected)) projection.emitted
+
+                        next =
+                            parse projection.emitted projection.source
+
+                        commit output ( report, nextRefines ) =
+                            { report =
+                                { report
+                                    | imports = imports
+                                    , erasedElm = output.text
+                                    , logicalDefinitions = projection.logical
+                                }
+                            , source = Refine.Source canonical annotations base.nodeTypes report.verifiedDefinitions
+                            , iface = output.iface
+                            , scope = { self | proofOnly = Set.diff self.proofOnly (Set.fromList projection.emitted) }
+                            , refines = nextRefines
+                            }
+                    in
+                    if not (List.isEmpty more) && not (Set.isEmpty (Schedule.callers graph)) then
+                        if List.all (\n -> List.member n projection.emitted) emitted then
+                            next |> Result.andThen (check graph projection.emitted)
+
+                        else
+                            Err [ "The executable dependencies changed while checking this module." ]
+
+                    else if not (List.isEmpty pass.errors) then
+                        Err pass.errors
+
+                    else if not (Set.isEmpty delayed) then
+                        Err
+                            [ "Cannot compile " ++ String.join ", " (Set.toList delayed)
+                                ++ ". A required definition is proof only. "
+                                ++ String.join " " (List.map (\( n, reason ) -> n ++ ": " ++ reason) projection.logical)
+                            ]
+
+                    else if List.isEmpty emitted && List.isEmpty more then
+                        complete pass |> Result.map (commit base)
+
+                    else if List.isEmpty more then
+                        next
+                            |> Result.andThen
+                                (\( actual, _ ) ->
+                                    if actual == base.text then
+                                        complete pass |> Result.map (commit base)
+
+                                    else
+                                        Err [ "The checked equations and their runtime projection disagree." ]
+                                )
+
+                    else
+                        next
+                            |> Result.andThen (\( actual, runtime ) -> solve pkg ifaces actual runtime)
+                            |> Result.andThen (\output -> complete pass |> Result.map (commit output))
+            in
+            verifyCanonicalWith graph env0 refines0 (names False) (names True) (Src.getName modul)
+                canonical annotations base.nodeTypes parsed.surface
+                |> Result.andThen finish
+    in
+    case List.filter (\name -> not (Dict.member name ifaces)) imports of
+        [] ->
+            parse [] "" |> Result.andThen (\base -> discover base |> Result.andThen (\graph -> check graph [] base))
+
+        missing ->
+            Err [ "Unresolved imports for " ++ Src.getName modul ++ ": " ++ String.join ", " missing ]
+
+
+type alias Solved =
+    { text : String
+    , canonical : Can.Module
+    , annotations : Dict Name (Can.Annotation Name)
+    , nodeTypes : Dict Int (Can.Type Name)
+    , iface : I.Interface
+    }
+
+
+canonicalErrors : Code.Source -> OneOrMore.OneOrMore CanError.Error -> List String
+canonicalErrors codeSource canErrs =
+    let
+        (NE.Nonempty firstErr restErrs) =
+            OneOrMore.destruct NE.Nonempty canErrs
+    in
+    List.map (\e -> renderEcoReport (CanError.toReport codeSource e)) (firstErr :: restErrs)
+
+
+solve : Pkg.Name -> Dict ModuleName.Raw I.Interface -> String -> Src.Module -> Result (List String) Solved
+solve pkg ifaces erasedElm srcMod =
+    let
+        codeSource =
+            Code.toSource erasedElm
+    in
+    case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
+        Err canErrs ->
+            Err (canonicalErrors codeSource canErrs)
+
+        Ok canMod ->
+            let
+                ioRes =
+                    TypeTyped.constrainWithIds canMod
+                        |> TypeCheck.andThen
+                            (\( constraint, nodeVars, _ ) ->
+                                TypeSolve.runWithIds constraint nodeVars
+                            )
+                        |> TypeCheck.unsafePerformIO
+            in
+            case ioRes of
+                Err typeErrs ->
+                    let
+                        localizer =
+                            Localizer.fromModule srcMod
+
+                        (NE.Nonempty firstErr restErrs) =
+                            typeErrs
+                    in
+                    Err (List.map (\e -> renderEcoReport (TypeError.toReport codeSource localizer e)) (firstErr :: restErrs))
+
+                Ok { annotations, nodeTypes } ->
+                    let
+                        solvedAnns =
+                            Dict.map (\_ e -> e.annotation) annotations
+
+                        postSolved =
+                            PostSolve.postSolve solvedAnns canMod nodeTypes
+
+                        nodeTypesDict =
+                            Array.toIndexedList postSolved.nodeTypes
+                                |> List.filterMap (\( i, maybeT ) -> Maybe.map (\t -> ( i, t )) maybeT)
+                                |> Dict.fromList
+
+                        iface =
+                            I.fromModule pkg canMod solvedAnns
+                    in
+                    case PatternMatches.check canMod of
+                        Err patErrs ->
+                            let
+                                (NE.Nonempty firstErr restErrs) =
+                                    patErrs
+                            in
+                            Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
+
+                        Ok () ->
+                            Ok (Solved erasedElm canMod solvedAnns nodeTypesDict iface)
 
 
 type alias Input =
@@ -489,12 +622,30 @@ verifyCanonical modName canMod annotations nodeTypes surface =
             Elab.scoped (Names.scope False Dict.empty [] self)
     in
     initialize
-        |> Result.andThen (\env -> verifyCanonicalWith env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
+        |> Result.andThen (\env -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
+        |> Result.andThen complete
         |> Result.andThen (\( rep, specs ) -> checkCalls rep.env specs (Refine.Source canMod annotations nodeTypes rep.verifiedDefinitions) rep)
 
 
+type alias Pass =
+    { report : VerifyReport
+    , refines : Dict String Contract.Spec
+    , errors : List String
+    }
+
+
+complete : Pass -> Result (List String) ( VerifyReport, Dict String Contract.Spec )
+complete result =
+    if List.isEmpty result.errors then
+        Ok ( result.report, result.refines )
+
+    else
+        Err result.errors
+
+
 verifyCanonicalWith :
-    K.VerifiedEnv
+    Schedule.Graph
+    -> K.VerifiedEnv
     -> Dict String Contract.Spec
     -> Elab.ElabCtx
     -> Elab.ElabCtx
@@ -503,8 +654,8 @@ verifyCanonicalWith :
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> S.Module
-    -> Result (List String) ( VerifyReport, Dict String Contract.Spec )
-verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
+    -> Result (List String) Pass
+verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
     let
         value =
             Names.valueKey moduleData.name
@@ -546,14 +697,42 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
             let
                 -- The erased projection of an indexed declaration has fewer
                 -- fields by design. Check it against that declaration once.
+                clients =
+                    Set.intersect (Schedule.callers graph) (Set.fromList (Dict.keys annotations))
+
                 bridgeRes =
-                    Bridge.liftWithIndexed gadtNamesRev envWithGadts canMod annotations nodeTypes
+                    Bridge.liftWithIndexed gadtNamesRev envWithGadts
+                        (if Set.isEmpty clients then
+                            canMod
+
+                         else
+                            Bridge.select (\n -> not (Set.member n clients)) canMod
+                        )
+                        annotations nodeTypes
+
+                register name env st =
+                    let
+                        available =
+                            name :: st.defs
+
+                        ready =
+                            Set.diff st.waiting (Schedule.pending graph available)
+
+                        next =
+                            Bridge.liftSelected ready canMod annotations nodeTypes (Bridge.BridgeResult env st.certs)
+                    in
+                    { st
+                        | env = next.env
+                        , certs = next.certifications
+                        , waiting = Set.diff st.waiting ready
+                        , defs = available
+                    }
 
                 -- 3. Check `total` enforcement assertions, `refine` specs, and `theorem` proofs
                 stepDecl decl st =
                     case decl of
                         S.TotalDecl { name } ->
-                            case Dict.get name bridgeRes.certifications of
+                            case Dict.get name st.certs of
                                 Just Bridge.CertifiedTotal ->
                                     st
 
@@ -638,7 +817,7 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                                         Ok coreBody ->
                                             case K.checkDef st.env { name = value name, ty = coreTy, body = coreBody, transparent = True } of
                                                 Ok nextEnv ->
-                                                    { st | env = nextEnv, defs = name :: st.defs }
+                                                    register name nextEnv st
 
                                                 Err kErr ->
                                                     { st | errs = ("def " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
@@ -646,10 +825,31 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                         _ ->
                             st
 
+                assertion decl =
+                    case decl of
+                        S.TotalDecl _ ->
+                            True
+
+                        S.RefineDecl _ ->
+                            True
+
+                        _ ->
+                            False
+
+                ( assertions, definitions ) =
+                    List.partition assertion surface.decls
+
                 stepResult =
                     List.foldl stepDecl
-                        { env = bridgeRes.env, refines = refines0, thms = [], defs = [], errs = [] }
-                        surface.decls
+                        { env = bridgeRes.env
+                        , certs = bridgeRes.certifications
+                        , waiting = clients
+                        , refines = refines0
+                        , thms = []
+                        , defs = []
+                        , errs = []
+                        }
+                        (definitions ++ assertions)
 
                 finalEnv =
                     stepResult.env
@@ -660,72 +860,80 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                 verifiedThmsRev =
                     stepResult.thms
 
+                projectionError name =
+                    case Dict.get name bridgeRes.certifications of
+                        Just (Bridge.Uncertified problem) ->
+                            Just (Bridge.certificationToString (Bridge.Uncertified problem))
+
+                        _ ->
+                            Nothing
+
                 declErrors =
-                    stepResult.errs
+                    if Set.isEmpty stepResult.waiting || not (List.isEmpty stepResult.errs) then
+                        stepResult.errs ++ List.filterMap projectionError gadtNamesRev
+
+                    else
+                        [ "Unresolved dependencies for " ++ String.join ", " (Set.toList stepResult.waiting) ]
 
                 localSpecs =
                     Dict.diff refineSpecs refines0 |> Dict.values
 
                 allErrors =
                     List.reverse declErrors
+                certified =
+                    Dict.toList stepResult.certs
+                        |> List.filterMap
+                            (\( n, c ) ->
+                                case c of
+                                    Bridge.CertifiedTotal ->
+                                        Just n
+
+                                    _ ->
+                                        Nothing
+                            )
+
+                effectIssues =
+                    case moduleData.effects of
+                        Can.NoEffects ->
+                            []
+
+                        Can.Ports ports ->
+                            List.map (\n -> ( n, "external port" )) (Dict.keys ports)
+
+                        Can.Manager _ _ _ _ ->
+                            [ ( modName, "effect manager" ) ]
+
+                uncertified =
+                    Dict.toList stepResult.certs
+                        |> List.filterMap
+                            (\( n, c ) ->
+                                case c of
+                                    Bridge.Uncertified r ->
+                                        Just ( n, Bridge.certificationToString (Bridge.Uncertified r) )
+
+                                    _ ->
+                                        Nothing
+                            )
             in
-            if not (List.isEmpty allErrors) then
-                Err allErrors
-
-            else
-                let
-                    certified =
-                        Dict.toList bridgeRes.certifications
-                            |> List.filterMap
-                                (\( n, c ) ->
-                                    case c of
-                                        Bridge.CertifiedTotal ->
-                                            Just n
-
-                                        _ ->
-                                            Nothing
-                                )
-
-                    effectIssues =
-                        case moduleData.effects of
-                            Can.NoEffects ->
-                                []
-
-                            Can.Ports ports ->
-                                List.map (\n -> ( n, "external port" )) (Dict.keys ports)
-
-                            Can.Manager _ _ _ _ ->
-                                [ ( modName, "effect manager" ) ]
-
-                    uncertified =
-                        Dict.toList bridgeRes.certifications
-                            |> List.filterMap
-                                (\( n, c ) ->
-                                    case c of
-                                        Bridge.Uncertified r ->
-                                            Just ( n, Bridge.certificationToString (Bridge.Uncertified r) )
-
-                                        _ ->
-                                            Nothing
-                                )
-                in
-                Ok
-                    ( { moduleName = modName
-                      , home = moduleData.name
-                      , erasedElm = ""
-                      , recordConstructors =
-                            Dict.keys moduleData.aliases
-                                |> List.filter (\n -> K.lookupDef (value n) bridgeRes.env /= Nothing)
-                      , certifiedDefs = certified
-                      , imports = []
-                      , verifiedDefinitions = List.reverse stepResult.defs
-                      , uncertifiedDefs = uncertified ++ effectIssues
-                      , verifiedTheorems = List.reverse verifiedThmsRev
-                      , verifiedInductives = List.reverse gadtNamesRev
-                      , checkedRefinements = List.map .name localSpecs
-                      , contracts = localSpecs
-                      , checks = []
-                      , env = finalEnv
-                      }
-                    , refineSpecs
-                    )
+            Ok
+                (Pass { moduleName = modName
+                  , home = moduleData.name
+                  , erasedElm = ""
+                  , recordConstructors =
+                        Dict.keys moduleData.aliases
+                            |> List.filter (\n -> K.lookupDef (value n) bridgeRes.env /= Nothing)
+                  , certifiedDefs = certified
+                  , imports = []
+                  , verifiedDefinitions = List.reverse stepResult.defs
+                  , logicalDefinitions = []
+                  , uncertifiedDefs = uncertified ++ effectIssues
+                  , verifiedTheorems = List.reverse verifiedThmsRev
+                  , verifiedInductives = List.reverse gadtNamesRev
+                  , checkedRefinements = List.map .name localSpecs
+                  , contracts = localSpecs
+                  , checks = []
+                  , env = finalEnv
+                  }
+                refineSpecs
+                allErrors
+                )

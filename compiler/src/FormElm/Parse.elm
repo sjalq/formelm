@@ -490,7 +490,7 @@ processBlocks families blocks declsAcc erasedAcc thmNames =
                 processEquation families Equation block rest declsAcc erasedAcc thmNames
 
             else if isIndexedTypeHeader firstLine then
-                parseIndexedTypeBlock block
+                parseIndexedTypeBlock families block
                     |> Result.andThen
                         (\( decl, erasedBlock ) ->
                             processBlocks families rest
@@ -907,8 +907,8 @@ And lowers it to line-count-preserving plain Elm:
         = VNil
         | VCons a (Vec a)
 -}
-parseIndexedTypeBlock : RawBlock -> Result ParseError ( Decl, String )
-parseIndexedTypeBlock block =
+parseIndexedTypeBlock : Dict String Int -> RawBlock -> Result ParseError ( Decl, String )
+parseIndexedTypeBlock families block =
     let
         -- Keep every continuation, including the return family. A
         -- discarded suffix could change the proposition being checked.
@@ -988,7 +988,7 @@ parseIndexedTypeBlock block =
                                                                 runtimeArgs =
                                                                     c.args
                                                                         |> List.filter (\( q, _, _ ) -> q /= K.QZero)
-                                                                        |> List.map (\( _, _, t ) -> eraseTypeToElm typeName paramNames t)
+                                                                        |> List.map (\( _, _, t ) -> eraseTypeToElm families t)
                                                             in
                                                             prefix ++ String.join " " (c.name :: runtimeArgs)
                                                         )
@@ -1093,47 +1093,49 @@ parseCtorLines typeName paramNames lines acc =
                             )
 
 
-eraseTypeToElm : String -> List String -> STerm -> String
-eraseTypeToElm typeName paramNames term =
+eraseTypeToElm : Dict String Int -> STerm -> String
+eraseTypeToElm families term =
     let
-        ( head, args ) =
-            unrollSApp term
+        project =
+            eraseTypeToElm families
 
-        isKeptArg a =
-            case a of
-                SVar v ->
-                    List.member v paramNames || not (isLowerIdent v)
+        application name args =
+            case ( name, args ) of
+                ( "Unit", [] ) ->
+                    "()"
+
+                ( "Pair", [ a, b ] ) ->
+                    "( " ++ a ++ ", " ++ b ++ " )"
+
+                ( "Triple", [ a, b, c ] ) ->
+                    "( " ++ String.join ", " [ a, b, c ] ++ " )"
+
+                ( _, [] ) ->
+                    name
 
                 _ ->
-                    True
+                    "(" ++ String.join " " (name :: args) ++ ")"
     in
-    case head of
-        SVar h ->
-            if h == typeName then
-                let
-                    keptParams =
-                        List.take (List.length paramNames) args
-                            |> List.map (eraseTypeToElm typeName paramNames)
-                in
-                if List.isEmpty keptParams then
-                    h
+    case unrollSApp term of
+        ( SVar h, args ) ->
+            -- Drop only known indices, including compound expressions
+            -- such as (Succ n) and closed values such as Zero.
+            case Dict.get h families of
+                Just count ->
+                    application h (List.map project (List.take count args))
 
-                else
-                    "(" ++ String.join " " (h :: keptParams) ++ ")"
+                Nothing ->
+                    application h (List.map project args)
 
-            else
-                let
-                    keptArgs =
-                        List.filter isKeptArg args
-                            |> List.map (eraseTypeToElm typeName paramNames)
-                in
-                if List.isEmpty keptArgs then
-                    h
+        ( SPi K.QZero _ _ cod, [] ) ->
+            project cod
 
-                else
-                    "(" ++ String.join " " (h :: keptArgs) ++ ")"
+        ( SPi _ _ dom cod, [] ) ->
+            "(" ++ project dom ++ " -> " ++ project cod ++ ")"
 
         _ ->
+            -- The preliminary header pass needs a parseable field. The
+            -- canonical field must subsequently match the checked type.
             "()"
 
 

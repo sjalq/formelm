@@ -149,25 +149,9 @@ enter depth split branch def =
         outer =
             depth - size
 
-        spine t args =
-            case t of
-                App f a ->
-                    spine f (a :: args)
-
-                _ ->
-                    ( t, args )
-
         recursive i ( _, _, ty ) =
-            case spine (K.shiftAbove 0 (size - i) ty) [] of
-                ( Global family, args ) ->
-                    if family == split.family.name then
-                        Just ( i, List.drop (List.length split.params) args )
-
-                    else
-                        Nothing
-
-                _ ->
-                    Nothing
+            K.isDirectRecArgWithParams split.family (K.shiftAbove 0 (size - i) ty)
+                |> Maybe.map (Tuple.pair i)
 
         use j ( field, indices ) =
             let

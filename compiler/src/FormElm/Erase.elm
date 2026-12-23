@@ -17,11 +17,14 @@ type alias Change =
     { start : A.Position, end : A.Position, text : String }
 
 
-header : Dict String Names.Interface -> S.Module -> Src.Module -> String -> Result String String
-header dependencies surface (Src.Module data) source =
+header : Dict String Names.Interface -> List String -> S.Module -> Src.Module -> String -> Result String String
+header dependencies emitted surface (Src.Module data) source =
     let
-        proofs =
+        reserved =
             Set.fromList (Names.proofNames surface)
+
+        proofs =
+            Set.diff reserved (Set.fromList emitted)
 
         values =
             List.map (\(A.At _ (Src.Value v)) -> Src.c1Value v.name |> (\(A.At _ n) -> n)) data.values |> Set.fromList
@@ -36,7 +39,7 @@ header dependencies surface (Src.Module data) source =
                     -- implementation must stay private in the erased file.
                     let
                         fresh name =
-                            if Set.member name values || Set.member name proofs then
+                            if Set.member name values || Set.member name reserved then
                                 fresh (name ++ "_")
 
                             else
@@ -71,7 +74,7 @@ header dependencies surface (Src.Module data) source =
         changes =
             exportChange ++ List.filterMap changeImport data.imports
     in
-    case Set.toList (Set.intersect values proofs) of
+    case Set.toList (Set.intersect values reserved) of
         n :: _ ->
             Err ("Duplicate declaration '" ++ n ++ "' in Elm and FormElm")
 

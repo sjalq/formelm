@@ -184,6 +184,41 @@ remaining field. The compiler generalizes free type variables and indices
 whose domains follow from the family declaration, including imported
 families. Bind ordinary values and hypotheses explicitly.
 
+## Run an equation
+
+A computational equation with an Elm representation can be used by
+ordinary definitions in the same companion or by another `.felm` module.
+For example, add this to the module containing `map` and `singleton`.
+
+```elm
+entries : Vec a n -> List a
+entries xs =
+    case xs of
+        VNil ->
+            []
+
+        VCons x rest ->
+            x :: entries rest
+
+
+example : List Bool
+example =
+    entries (map not (VCons True (singleton False)))
+```
+
+The result is `[ False, True ]`. The exported Elm signature of `map` is
+`(a -> b) -> Vec a -> Vec b`. Use `verify Vectors.felm --erase=Vectors.elm`
+to read that code or compile it with ordinary Elm tools. Put the output
+outside the original source tree to keep module names unique.
+
+The compiler checks the source equation in the kernel, projects the checked
+term, then type checks the generated module and checks pattern coverage.
+Use `--report=evidence` to see which definitions are available only in
+proofs and why. An unsupported type remains usable in proofs. Attempting
+to run such a definition fails. A theorem about a computational equation
+describes the checked term. The projection and the backend still require
+separate validation.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.

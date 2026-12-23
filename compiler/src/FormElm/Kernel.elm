@@ -24,6 +24,8 @@ module FormElm.Kernel exposing
     , lookupInd
     , recursorMotive
     , buildMinorType
+    , isDirectRecArgWithParams
+    , unrollApp
     , parameterPositivity
     , lookupOpaque
     , lookupCtor

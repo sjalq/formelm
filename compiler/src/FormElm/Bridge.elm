@@ -4,6 +4,8 @@ module FormElm.Bridge exposing
     , BridgeResult
     , liftModule
     , liftWithIndexed
+    , select
+    , liftSelected
     , liftCanType
     , liftExpression
     , certificationToString
@@ -138,7 +140,7 @@ liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
                                     if List.member uName indexed then
                                         case K.lookupInd key accEnv of
                                             Just existing ->
-                                                if unionMatchesErasure union existing then
+                                                if unionMatchesErasure accEnv union existing then
                                                     Ok accEnv
 
                                                 else
@@ -611,16 +613,72 @@ liftCanTypeWithSelf env selfInd varEnv ty =
             Err (UnsupportedConstruct "extensible records not yet lifted")
 
 
-unionMatchesErasure : Can.Union -> K.IndDecl -> Bool
-unionMatchesErasure (Can.Union u) ind =
+{-| Compare every retained constructor field in the parameter context.
+The ordinary Elm solver cannot detect a wrong type produced by erasure
+when no consumer inspects that field.
+-}
+unionMatchesErasure : K.VerifiedEnv -> Can.Union -> K.IndDecl -> Bool
+unionMatchesErasure env (Can.Union u) ind =
     let
+        params =
+            List.map ((++) "$tv_") (List.reverse u.vars)
+
+        field i ( q, _, ty ) =
+            if q == QZero then
+                Nothing
+
+            else
+                Just (projectField env i ty)
+
         matches (Can.Ctor c) ctor =
+            let
+                expected =
+                    List.indexedMap field ctor.args |> List.filterMap identity
+
+                actual =
+                    List.map (liftCanType env params >> Result.toMaybe) c.args
+            in
             c.name == Names.local ctor.name
-                && List.length c.args == List.length (List.filter (\( q, _, _ ) -> q /= QZero) ctor.args)
+                && List.all ((/=) Nothing) expected
+                && actual == expected
     in
     List.length u.vars == List.length ind.params
         && List.length u.alts == List.length ind.ctors
         && List.all identity (List.map2 matches u.alts ind.ctors)
+
+
+projectField : K.VerifiedEnv -> Int -> Term -> Maybe Term
+projectField env offset ty =
+    case ty of
+        Var i ->
+            if i >= offset then
+                Just (Var (i - offset))
+
+            else
+                Nothing
+
+        Pi QZero _ _ result ->
+            projectField env (offset + 1) result
+
+        Pi _ _ arg result ->
+            Maybe.map2 (Pi QMany "_")
+                (projectField env offset arg)
+                (projectField env (offset + 1) result |> Maybe.map (K.shiftAbove 0 1))
+
+        _ ->
+            case K.unrollApp ty of
+                ( Global name, args ) ->
+                    K.lookupInd name env
+                        |> Maybe.andThen
+                            (\family ->
+                                List.take (List.length family.params) args
+                                    |> List.foldl
+                                        (\arg fn -> Maybe.map2 App fn (projectField env offset arg))
+                                        (Just (Global name))
+                            )
+
+                _ ->
+                    Nothing
 
 
 substCanType : Dict Name (Can.Type Name) -> Can.Type Name -> Can.Type Name
@@ -655,6 +713,54 @@ substCanType subst ty =
 
 
 -- ====== TOP-LEVEL DEFINITION LIFTING ======
+
+
+{-| Keep a whole recursive component together. Projected definitions
+already have a checked core body, so never lift their generated Elm as
+an independent claim about the source.
+-}
+select : (Name -> Bool) -> Can.Module -> Can.Module
+select include (Can.Module data) =
+    let
+        keep def =
+            include (defName def)
+
+        go decls =
+            case decls of
+                Can.SaveTheEnvironment ->
+                    Can.SaveTheEnvironment
+
+                Can.Declare def rest ->
+                    if keep def then
+                        Can.Declare def (go rest)
+
+                    else
+                        go rest
+
+                Can.DeclareRec def others rest ->
+                    if List.any keep (def :: others) then
+                        Can.DeclareRec def others (go rest)
+
+                    else
+                        go rest
+    in
+    Can.Module { data | decls = go data.decls }
+
+
+liftSelected : Set Name -> Can.Module -> Dict Name (Can.Annotation Name) -> Dict Int (Can.Type Name) -> BridgeResult -> BridgeResult
+liftSelected ready modul annotations nodeTypes current =
+    if Set.isEmpty ready then
+        current
+
+    else
+        let
+            (Can.Module data) =
+                select (\n -> Set.member n ready) modul
+
+            ( env, certs ) =
+                liftDecls data.name data.decls annotations nodeTypes current.env current.certifications
+        in
+        BridgeResult env certs
 
 
 liftDecls :

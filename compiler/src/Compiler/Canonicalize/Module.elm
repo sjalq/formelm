@@ -1,6 +1,6 @@
 module Compiler.Canonicalize.Module exposing
     ( MResult
-    , canonicalize, canonicalizeWith
+    , canonicalize, canonicalizeWith, references
     )
 
 {-| Canonicalization is the step that turns a parsed module into one in which
@@ -46,7 +46,7 @@ another directly is an error.
 
 # Canonicalization
 
-@docs canonicalize, canonicalizeWith
+@docs canonicalize, canonicalizeWith, references
 
 -}
 
@@ -87,6 +87,33 @@ type alias MResult i w a =
 
 
 -- ====== MODULES ======
+
+
+{-| Find the top-level variables used by each value, including delayed
+references. A caller can supply additional declarations whose bodies will
+be checked separately. This only discovers edges. It does not provide any
+types, definitions or exports to the compiler.
+-}
+references : Pkg.Name -> Dict ModuleName.Raw I.Interface -> List Name -> Src.Module -> MResult i w (Dict Name (List Name))
+references pkg ifaces additional ((Src.Module src) as modul) =
+    let
+        home =
+            ModuleName.Canonical pkg (Src.getName modul)
+
+        (A.At region _) =
+            src.exports
+
+        extend ( env, _, _ ) =
+            let
+                vars =
+                    List.foldl (\n -> Dict.insert n (Env.TopLevel region)) env.vars additional
+            in
+            traverseValuesWithState { env | vars = vars } Ids.initialIdState src.values
+    in
+    Foreign.createInitialEnv home ifaces src.imports
+        |> ReportingResult.andThen (Local.add modul)
+        |> ReportingResult.andThen extend
+        |> ReportingResult.map (\( nodes, _ ) -> Dict.fromList (List.map (\( _, n, deps ) -> ( n, deps )) nodes))
 
 
 {-| Returns the canonical form of `modul` for the JavaScript back end, as

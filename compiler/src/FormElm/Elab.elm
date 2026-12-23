@@ -984,8 +984,19 @@ instantiateTypes name signature actual =
         count =
             List.length parameters
 
+        -- Solved ordinary Elm arrows cannot carry linear annotations.
+        -- Match their shape for inference only. The application below
+        -- still names the original global with its exact quantities.
+        elmArrows t =
+            case t of
+                Pi QOne n d c ->
+                    Pi QMany n (elmArrows d) (elmArrows c)
+
+                _ ->
+                    K.mapChildren elmArrows elmArrows t
+
         inferred =
-            unifyTypeArgs count 0 template actual []
+            unifyTypeArgs count 0 (elmArrows template) actual []
     in
     List.range 0 (count - 1)
         |> List.map (\k -> lookupAssoc k inferred)

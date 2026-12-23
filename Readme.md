@@ -57,8 +57,11 @@ Use `--project=../app` for a companion outside its project.
 For an offline proof with no project, `--standalone` searches beside
 the named inputs and uses a small built-in set of core interfaces.
 A `.felm` module can import another companion and expose its theorems.
-Ordinary Elm imports only Elm. Keep shared executable code in a `.elm`
-module. A local `Foo.Proofs` companion importing `Foo` can refer to
+Computational equations with Elm representations can run in that same
+module or in another companion. Ordinary Elm imports only Elm. Use
+`--erase=out/Vectors.elm` to export an ordinary Elm module, or keep
+shared implementations in a `.elm` file and import them in a companion.
+A local `Foo.Proofs` companion importing `Foo` can refer to
 `Foo.privateHelper` in its theorems.
 
 `make` rechecks the local implementations each time it builds a companion

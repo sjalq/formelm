@@ -463,6 +463,27 @@ theorems replayed in each JS stage. The two final artifacts matched,
 94 Elm and 158 CLI tests passed. Equations are checked in the core here.
 The next step is to expose computational definitions to ordinary callers.
 
+Computational equations with an ordinary representation now survive
+erasure. The projection reads quantities and recursive fields from the
+checked terms. The compiler compares each constructor field type against
+its indexed declaration, then parses, solves and checks coverage on the
+actual target module. Mixed modules use the canonicalizer's reference
+graph. A pass with deferred callers cannot publish output. Projections
+are excluded from lifting to avoid proving the emitted program in place
+of the source. A declaration without an Elm representation remains
+available in the logic. The evidence report identifies those declarations.
+
+An optimized worker mapped over a vector and sent its elements to a port.
+The exported Elm file produced the same values without the companion.
+Another worker covered ordinary helpers, a linear definition, an ordinary
+caller, a second checked definition and its consumer. Changing the helper
+invalidated both the theorem and the build. The two original examples
+still produced identical JS. All 94 Elm and 164 CLI tests passed. The
+four JS stages replayed 119 compiler theorems and the final two matched
+byte for byte. Reconstructing erased indices at ordinary calls, eliminating
+unreachable cases in computations and proving projection correctness are
+separate obligations.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

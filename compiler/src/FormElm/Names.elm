@@ -307,7 +307,8 @@ type alias Scope =
 
 empty : Scope
 empty =
-    Scope Dict.empty Dict.empty
+    -- Elm makes List available directly in the initial type environment.
+    Scope (Dict.singleton "List" (Ok "List")) Dict.empty
 
 
 importedFamilies : K.VerifiedEnv -> Canonical -> Dict String Interface -> List Src.Import -> Dict String Int

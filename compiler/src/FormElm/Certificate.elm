@@ -17,7 +17,19 @@ import FormElm.Verify exposing (VerifyReport)
 
 evidence : List VerifyReport -> String
 evidence reports =
-    E.encodeUgly (E.object (header reports))
+    let
+        logical report =
+            E.object
+                [ ( "module", E.string report.moduleName )
+                , ( "definitions", E.list (\( n, reason ) -> E.array [ E.string n, E.string reason ]) report.logicalDefinitions )
+                ]
+    in
+    E.encodeUgly
+        (E.object
+            (( "proofOnly", E.list logical (List.filter (.logicalDefinitions >> List.isEmpty >> not) reports) )
+                :: header reports
+            )
+        )
 
 
 export : List VerifyReport -> String
