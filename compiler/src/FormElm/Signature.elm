@@ -61,6 +61,25 @@ collect env scope bound expected term acc =
         tipe =
             Sort (LType 0)
 
+        -- In an Elm type, a lower-case variable may have the same
+        -- spelling as an imported value (notably Basics.e). Retain a
+        -- checked type-valued definition or an actual index constant.
+        declared name =
+            case ( expected, Dict.get name scope.values ) of
+                ( Sort _, Just (Ok global) ) ->
+                    case Maybe.map .ty (K.lookupDef global env) of
+                        Just (Sort _) ->
+                            True
+
+                        _ ->
+                            False
+
+                ( _, Just _ ) ->
+                    True
+
+                _ ->
+                    K.lookupDef name env /= Nothing
+
         gather domain expr result =
             result |> Result.andThen (collect env scope bound domain expr)
 
@@ -107,7 +126,7 @@ collect env scope bound expected term acc =
     in
     case term of
         SVar name ->
-            if Set.member name bound || Dict.member name scope.values || not (startsLower name) || K.lookupDef name env /= Nothing then
+            if Set.member name bound || not (startsLower name) || declared name then
                 Ok acc
 
             else

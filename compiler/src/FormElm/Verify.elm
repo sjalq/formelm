@@ -184,16 +184,16 @@ requireStrict reports =
 package. Neither the caller's interfaces nor its definition of a module
 named FormElm.Integer can supply the meaning of a host operation.
 -}
-initialize : () -> Result (List String) K.VerifiedEnv
-initialize () =
+initialize : List ModuleName.Canonical -> Dict String I.Interface -> Result (List String) ( K.VerifiedEnv, Dict String I.Interface )
+initialize local requested =
     let
         home =
             ( "formelm", "standard" )
 
-        install env source =
+        install source ( env, library ) =
             parseRuntime ParseModule.Application source
                 |> Result.mapError List.singleton
-                |> Result.andThen (solve home Interfaces.coreIfaces source)
+                |> Result.andThen (solve home (Dict.union library Interfaces.coreIfaces) source)
                 |> Result.andThen
                     (\solved ->
                         let
@@ -210,15 +210,46 @@ initialize () =
                         in
                         case List.filterMap problem (Dict.toList result.certifications) of
                             [] ->
-                                Ok result.env
+                                let
+                                    (Can.Module data) =
+                                        solved.canonical
+
+                                    (ModuleName.Canonical _ name) =
+                                        data.name
+                                in
+                                Ok ( result.env, Dict.insert name solved.iface library )
 
                             errors ->
                                 Err errors
                     )
+
+        start =
+            K.initEnv
+                |> Result.mapError (\e -> [ "FormElm kernel initialization failed: " ++ K.errorToString e ])
+                |> Result.map (\env -> ( env, Dict.empty ))
+
+        finish ( env, library ) =
+            let
+                conflicts (ModuleName.Canonical package name) =
+                    package == home && Dict.member name library
+
+                dependency name (I.Interface iface) =
+                    conflicts (ModuleName.Canonical iface.home name)
+            in
+            if List.any conflicts local then
+                Err [ "A local module named formelm/standard shadows a checked library module." ]
+
+            else if requested == Interfaces.coreIfaces then
+                Ok ( env, Interfaces.standalone library )
+
+            else if Dict.isEmpty (Dict.filter dependency requested) then
+                Ok ( env, requested )
+
+            else
+                Err [ "A dependency named formelm/standard shadows a checked library module." ]
     in
-    K.initEnv
-        |> Result.mapError (\e -> [ "FormElm kernel initialization failed: " ++ K.errorToString e ])
-        |> Result.andThen (\env -> install env Builtins.integer)
+    List.foldl (\source acc -> Result.andThen (install source) acc) start Builtins.all
+        |> Result.andThen finish
 
 
 {-| Verifies a standalone `.felm` or `.elm` source string against `ifaces`. -}
@@ -232,8 +263,8 @@ verifySource pkg ifaces source =
         |> Result.mapError List.singleton
         |> Result.andThen
             (\input ->
-                initialize ()
-                    |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty input)
+                initialize [ ModuleName.Canonical pkg (Src.getName input.modul) ] ifaces
+                    |> Result.andThen (\( env, available ) -> verifySourceIn pkg available (Dict.map Names.fromDependency available) env Dict.empty input)
             )
         |> Result.andThen (\res -> checkCalls res.report.env res.refines res.source res.report)
 
@@ -292,7 +323,7 @@ verifyProject pkg initialIfaces modules =
                     )
     in
     List.foldl step
-        (Result.map (\env -> { ifaces = initialIfaces, scopes = Dict.map Names.fromDependency initialIfaces, env = env, refines = Dict.empty, reports = [] }) (initialize ()))
+        (Result.map (\( env, available ) -> { ifaces = available, scopes = Dict.map Names.fromDependency available, env = env, refines = Dict.empty, reports = [] }) (initialize (List.map (.modul >> Src.getName >> ModuleName.Canonical pkg) modules) initialIfaces))
         modules
         |> Result.andThen
             (\st ->
@@ -667,8 +698,8 @@ verifyCanonical modName canMod annotations nodeTypes surface =
         ctx =
             Elab.scoped (Names.scope False Dict.empty [] self)
     in
-    initialize ()
-        |> Result.andThen (\env -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
+    initialize [ self.home ] Dict.empty
+        |> Result.andThen (\( env, _ ) -> verifyCanonicalWith Schedule.empty env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
         |> Result.andThen complete
         |> Result.andThen (\( rep, specs ) -> checkCalls rep.env specs (Refine.Source canMod annotations nodeTypes rep.verifiedDefinitions) rep)
 

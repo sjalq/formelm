@@ -92,11 +92,13 @@ configure_file(
 
 # Bring the exact proof source along in standalone compiler binaries.
 # The verifier checks it in a private package before lifting user code.
-set(FORMELM_INTEGER_FILE "${COMPILER_DIR}/src/FormElm/Integer.elm")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FORMELM_INTEGER_FILE}")
-file(READ "${FORMELM_INTEGER_FILE}" FORMELM_INTEGER)
-string(REPLACE "\\" "\\\\" FORMELM_INTEGER "${FORMELM_INTEGER}")
-string(REPLACE "\"" "\\\"" FORMELM_INTEGER "${FORMELM_INTEGER}")
+foreach(model IN ITEMS Integer Sequence)
+    set(model_source "${COMPILER_DIR}/src/FormElm/${model}.elm")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
+    file(READ "${model_source}" text)
+    string(REPLACE "\\" "\\\\" text "${text}")
+    string(REPLACE "\"" "\\\"" FORMELM_${model} "${text}")
+endforeach()
 set(FORMELM_BUILTIN_SOURCES "${ECO_VERSION_GEN_DIR}/FormElm/BuiltinSources.elm")
 configure_file(
     "${COMPILER_DIR}/cmake/FormElmBuiltinSources.elm.in"

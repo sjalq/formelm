@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { replay, digest, preludeSize, legacySize } = require("./formelm-replay");
+const { replay, digest, preludeSize, embedded, standard } = require("./formelm-replay");
 const { spawnSync } = require("node:child_process");
 
 function proofFiles(dir, prefix = "") {
@@ -91,13 +91,14 @@ function checkProofs(compilerDir, args) {
       assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
       const declarations = report.declarations.slice(offset, module.through);
       assert.equal(digest(JSON.stringify(declarations)), source.coreSha256, source.name + " lifted code changed");
-      if (source.name === "FormElm.Integer") {
-        // Check the embedded arithmetic against the same ordinary Elm
-        // declarations the companion proved, up to the private package.
+      const model = embedded(report.declarations, source.name);
+      if (model) {
+        // Check the embedded library against the very declarations the
+        // companion proved. Imports between models move packages too.
         const normalize = JSON.stringify(declarations)
-          .replaceAll("author/project:FormElm.Integer:", "formelm/standard:FormElm.Integer:");
-        assert.deepEqual(JSON.parse(normalize), report.declarations.slice(legacySize, preludeSize),
-          "Embedded Int implementation differs from the proved program");
+          .replaceAll("author/project:FormElm.", "formelm/standard:FormElm.");
+        assert.deepEqual(JSON.parse(normalize), model,
+          "Embedded " + source.name + " differs from the proved program");
       }
       offset = module.through;
     });
@@ -114,6 +115,9 @@ function checkProofs(compilerDir, args) {
     }
   }
   assert.deepEqual([...covered].sort(), Object.keys(inventory.sources).sort(), "Missing source coverage");
+  for (const model of standard) {
+    assert.ok(covered.has(model.module), "Missing library source " + model.module);
+  }
   return counts;
 }
 

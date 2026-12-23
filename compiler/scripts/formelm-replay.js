@@ -528,8 +528,21 @@ class Checker {
 // checks identity only. Every declaration, including every prelude proof,
 // must still typecheck from an empty environment.
 const legacySize = 48;
-const preludeSize = legacySize + 21;
-const integerFingerprint = "6b8a4bf55929f311f95eedc9e218292dd3f477bef203621d776d24a72beaa688";
+const standard = [
+  { module: "FormElm.Integer", version: 5, size: 21, hash: "6b8a4bf55929f311f95eedc9e218292dd3f477bef203621d776d24a72beaa688" },
+  { module: "FormElm.Sequence", version: 6, size: 27, hash: "579a760a40efb05e02b5f8a70b358927e00ab29931ee78ddc0a845c84d3dead3" },
+];
+const preludeSize = standard.reduce((start, model) => start + model.size, legacySize);
+
+function embedded(declarations, name) {
+  let start = legacySize;
+  for (const model of standard) {
+    if (model.module === name) return declarations.slice(start, start + model.size);
+    start += model.size;
+  }
+  return null;
+}
+
 const preludeFingerprint = "b6b73385d39460b1cb9a11a2dc407487ef9200015a6ecd61ddb40a8a8627bc90";
 
 function digest(text) {
@@ -878,20 +891,26 @@ function checkIntegerRanges(checker, modules, range) {
 }
 
 function audit(certificate) {
-  const legacy = certificate.format === "formelm-core-v1";
-  const integers = certificate.format === "formelm-core-v5";
-  const instances = integers || certificate.format === "formelm-core-v4";
-  const executable = instances || certificate.format === "formelm-core-v3";
-  requireThat(legacy || executable || certificate.format === "formelm-core-v2", "Unsupported certificate version");
+  const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
+    "formelm-core-v5", "formelm-core-v6"].indexOf(certificate.format);
+  requireThat(version >= 1, "Unsupported certificate version");
+  const legacy = version === 1;
+  const executable = version >= 3;
+  const instances = version >= 4;
+  const integers = version >= 5;
   const declarations = list(certificate.declarations);
   const modules = list(certificate.modules);
   requireThat(modules.length > 0, "Missing modules");
-  let offset = integers ? preludeSize : legacySize;
-  const prefix = declarations.slice(0, offset);
-  requireThat(digest(JSON.stringify(prefix.slice(0, legacySize))) === preludeFingerprint, "Changed or missing v1 prelude");
-  if (integers) {
-    requireThat(digest(JSON.stringify(prefix.slice(legacySize))) === integerFingerprint, "Changed or missing integer prelude");
+  let offset = legacySize;
+  requireThat(digest(JSON.stringify(declarations.slice(0, offset))) === preludeFingerprint, "Changed or missing v1 prelude");
+  for (const model of standard) {
+    if (model.version <= version) {
+      requireThat(digest(JSON.stringify(embedded(declarations, model.module))) === model.hash,
+        "Changed or missing " + model.module + " prelude");
+      offset += model.size;
+    }
   }
+  const prefix = declarations.slice(0, offset);
 
   const checker = new Checker(instances ? prefix : []);
   const seen = new Set();
@@ -899,6 +918,8 @@ function audit(certificate) {
     requireThat(typeof module.name === "string" && module.name.length && !seen.has(module.name),
       "Duplicate or missing module");
     seen.add(module.name);
+    requireThat(!standard.some(lib => lib.version <= version && module.identity === "formelm/standard:" + lib.module),
+      "Cannot redeclare a checked library module");
     const end = module.through;
     requireThat(Number.isInteger(end) && offset <= end && end <= declarations.length,
       "Invalid declaration boundary");
@@ -945,4 +966,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { replay, audit, digest, preludeSize, legacySize };
+module.exports = { replay, audit, digest, preludeSize, legacySize, embedded, standard };

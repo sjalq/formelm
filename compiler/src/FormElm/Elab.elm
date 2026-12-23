@@ -42,6 +42,7 @@ import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
 import FormElm.Machine as Machine
+import FormElm.Interfaces as Interfaces
 import FormElm.Match as Match
 import FormElm.Names as Names
 import FormElm.Signature as Signature
@@ -159,7 +160,10 @@ elabAs asType env ctx maybeExpected sterm =
             elabTermWithExpected env ctx (Just (Global Machine.tipe)) inner
                 |> Result.map (App (Global (Machine.value "negate")))
 
-        SArithmetic op lhs rhs ->
+        SInfix "++" lhs rhs ->
+            elabNormalGlobalApp env ctx maybeExpected (Interfaces.sequenceName "append") [ lhs, rhs ]
+
+        SInfix op lhs rhs ->
             elabTerm env ctx lhs
                 |> Result.andThen
                     (\left ->
@@ -1068,9 +1072,19 @@ implicitArguments env ctx signature args expected =
                         known
 
                     else
-                        case template of
-                            Pi _ _ _ _ ->
+                        case ( arg, template ) of
+                            ( SFunction names body, Pi _ _ _ _ ) ->
+                                lambdaType env ctx (n + prior) names body (partialType n prior known template)
+                                    |> Maybe.map (\actual -> unifyTypeArgs n prior template actual known)
+                                    |> Maybe.withDefault known
+
+                            ( _, Pi _ _ _ _ ) ->
                                 higherOrder arg prior template known
+
+                            ( SApp _ _, _ ) ->
+                                inferNested env ctx infer arg
+                                    |> Maybe.map (\( depth, shape ) -> unifyOpenArgs n prior depth template shape known)
+                                    |> Maybe.withDefault known
 
                             _ ->
                                 known
@@ -1085,13 +1099,8 @@ implicitArguments env ctx signature args expected =
                                 count =
                                     List.length vs
 
-                                fill i =
-                                    lookupAssoc i known
-                                        |> Maybe.map (shiftCore 0 n)
-                                        |> Maybe.withDefault (Var (n - 1 - i))
-
                                 partial =
-                                    K.substitute prior (List.map fill (List.range 0 (n - 1))) template
+                                    partialType n prior known template
 
                                 inferred =
                                     unifyOpenArgs count 0 (n + prior) body partial []
@@ -1106,8 +1115,19 @@ implicitArguments env ctx signature args expected =
                         _ ->
                             known
 
+                complete known =
+                    let
+                        refined =
+                            List.foldl improve known candidates
+                    in
+                    if List.length refined > List.length known && List.length refined < n then
+                        complete refined
+
+                    else
+                        refined
+
                 knownAll =
-                    List.foldl improve first candidates
+                    complete first
 
                 resolution k =
                     case ( lookupAssoc k knownAll, signature ) of
@@ -1202,6 +1222,105 @@ implicitArguments env ctx signature args expected =
 
     else
         try maxHidden
+
+
+{-| Keep unresolved slots bound under a temporary telescope. Only a
+type independent of all these slots may escape the inference step.
+-}
+partialType : Int -> Int -> List ( Int, Term ) -> Term -> Term
+partialType count prior known ty =
+    let
+        fill i =
+            lookupAssoc i known
+                |> Maybe.map (shiftCore 0 count)
+                |> Maybe.withDefault (Var (count - 1 - i))
+    in
+    K.substitute prior (List.map fill (List.range 0 (count - 1))) ty
+
+
+{-| When xs fixes the input to filterMap, infer the output of
+(\x -> Just (f x)) by checking its body in the extended context.
+-}
+lambdaType : K.VerifiedEnv -> ElabCtx -> Int -> List String -> STerm -> Term -> Maybe Term
+lambdaType env ctx hidden names body template =
+    let
+        go scope depth args ty =
+            case ( args, ty ) of
+                ( [], _ ) ->
+                    elabTerm env scope body |> Result.andThen (inferCoreInElabCtx env scope) |> Result.toMaybe
+
+                ( name :: rest, Pi q _ domain result ) ->
+                    if List.any (\i -> K.occursVar i domain) (List.range depth (depth + hidden - 1)) then
+                        Nothing
+
+                    else
+                        let
+                            actual =
+                                shiftCore depth -hidden domain
+                        in
+                        go (extendElabCtx name q actual scope) (depth + 1) rest result
+                            |> Maybe.map (Pi q name actual)
+
+                _ ->
+                    Nothing
+    in
+    go ctx 0 names template
+
+
+{-| In mapError f (Ok x), Ok x gives the success type while f supplies
+the error types. Keep the missing error type abstract for this pass.
+-}
+inferNested : K.VerifiedEnv -> ElabCtx -> (STerm -> Maybe Term) -> STerm -> Maybe ( Int, Term )
+inferNested env ctx infer arg =
+    case unrollSApp arg of
+        ( SVar name, inputs ) ->
+            let
+                shape signature =
+                    let
+                        ( params, fn ) =
+                            peelLeadingTypeImplicits signature
+
+                        count =
+                            List.length params
+
+                        supplied =
+                            List.length inputs
+
+                        ( domains, result ) =
+                            peelPiDomains supplied fn
+
+                        learn ( input, ( prior, domain ) ) known =
+                            case inferNested env ctx infer input of
+                                Just ( extra, nested ) ->
+                                    unifyOpenArgs count prior extra domain nested known
+
+                                Nothing ->
+                                    case infer input of
+                                        Just ty ->
+                                            unifyTypeArgs count prior domain ty known
+
+                                        Nothing ->
+                                            known
+                    in
+                    if count > 0 && countPis fn == supplied then
+                        List.map2 Tuple.pair inputs domains
+                            |> List.foldl learn []
+                            |> (\known -> Just ( count + supplied, partialType count supplied known result ))
+
+                    else
+                        Nothing
+            in
+            if findLocal name ctx /= Nothing then
+                Nothing
+
+            else
+                Names.resolve ctx.names False name
+                    |> Result.toMaybe
+                    |> Maybe.andThen (lookupGlobalCoreType env)
+                    |> Maybe.andThen shape
+
+        _ ->
+            Nothing
 
 
 {-| Use each checked argument to specialize the remaining signature. This

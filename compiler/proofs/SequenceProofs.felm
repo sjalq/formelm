@@ -1,0 +1,338 @@
+module SequenceProofs exposing (..)
+
+import FormElm.Sequence exposing (..)
+
+
+theorem appendEmpty : (xs : List a) -> append xs [] == xs
+appendEmpty xs =
+    by
+        induction xs
+        case Nil ->
+            refl
+
+        case Cons x rest ih ->
+            cong (Cons x)
+            exact ih
+
+
+theorem appendAssociative :
+    (xs : List a)
+    -> (ys : List a)
+    -> (zs : List a)
+    -> append (append xs ys) zs == append xs (append ys zs)
+appendAssociative xs ys zs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons x)
+            exact ih
+
+
+theorem mapIdentity : (xs : List a) -> map identity xs == xs
+mapIdentity xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons x)
+            exact ih
+
+
+theorem mapAppend :
+    (f : a -> b)
+    -> (xs : List a)
+    -> (ys : List a)
+    -> map f (append xs ys) == append (map f xs) (map f ys)
+mapAppend f xs ys =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons (f x))
+            exact ih
+
+
+theorem mapComposition :
+    (f : b -> c)
+    -> (g : a -> b)
+    -> (xs : List a)
+    -> map f (map g xs) == map (\x -> f (g x)) xs
+mapComposition f g xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons (f (g x)))
+            exact ih
+
+
+theorem foldRightAppend :
+    (f : a -> b -> b)
+    -> (z : b)
+    -> (xs : List a)
+    -> (ys : List a)
+    -> foldr f z (append xs ys) == foldr f (foldr f z ys) xs
+foldRightAppend f z xs ys =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (f x)
+            exact ih
+
+
+theorem foldLeftAppend :
+    (f : a -> b -> b)
+    -> (xs : List a)
+    -> (ys : List a)
+    -> (z : b)
+    -> foldl f z (append xs ys) == foldl f (foldl f z xs) ys
+foldLeftAppend f xs ys z =
+    by
+        generalize z as acc
+        induction xs
+        case Nil ->
+            intro initial
+            refl
+
+        case Cons x rest ih ->
+            intro initial
+            exact (ih (f x initial))
+
+
+theorem reverseOnto :
+    (xs : List a)
+    -> (ys : List a)
+    -> foldl (\x rest -> x :: rest) ys xs == append (reverse xs) ys
+reverseOnto xs ys =
+    by
+        generalize ys as acc
+        induction xs
+        case Nil ->
+            intro initial
+            refl
+
+        case Cons x rest ih ->
+            intro initial
+            rewrite (ih (x :: initial))
+            rewrite (ih [ x ])
+            rewrite (appendAssociative (reverse rest) [ x ] initial)
+            refl
+
+
+theorem reverseCons :
+    (x : a)
+    -> (xs : List a)
+    -> reverse (x :: xs) == append (reverse xs) [ x ]
+reverseCons x xs =
+    by exact (reverseOnto xs [ x ])
+
+
+theorem reverseAppend :
+    (xs : List a)
+    -> (ys : List a)
+    -> reverse (append xs ys) == append (reverse ys) (reverse xs)
+reverseAppend xs ys =
+    by
+        induction xs
+        case Nil ->
+            rewrite (appendEmpty (reverse ys))
+            refl
+
+        case Cons x rest ih ->
+            rewrite (reverseCons x (append rest ys))
+            rewrite (reverseCons x rest)
+            rewrite ih
+            rewrite (appendAssociative (reverse ys) (reverse rest) [ x ])
+            refl
+
+
+theorem reverseTwice : (xs : List a) -> reverse (reverse xs) == xs
+reverseTwice xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            rewrite (reverseCons x rest)
+            rewrite (reverseAppend (reverse rest) [ x ])
+            rewrite ih
+            refl
+
+
+theorem map2Self :
+    (f : a -> a -> b)
+    -> (xs : List a)
+    -> map2 f xs xs == map (\x -> f x x) xs
+map2Self f xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons (f x x))
+            exact ih
+
+
+theorem keepEverything : (xs : List a) -> filter (always True) xs == xs
+keepEverything xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons x)
+            exact ih
+
+
+theorem keepEveryResult :
+    (f : a -> b)
+    -> (xs : List a)
+    -> filterMap (\x -> Just (f x)) xs == map f xs
+keepEveryResult f xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong (Cons (f x))
+            exact ih
+
+
+theorem shortCircuitAll : (p : a -> Bool) -> (x : a) -> (xs : List a) -> p x == False -> all p (x :: xs) == False
+shortCircuitAll p x xs failed =
+    by
+        rewrite failed
+        refl
+
+
+theorem shortCircuitAny : (p : a -> Bool) -> (x : a) -> (xs : List a) -> p x == True -> any p (x :: xs) == True
+shortCircuitAny p x xs found =
+    by
+        rewrite found
+        refl
+
+
+theorem maybeIdentity : (item : Maybe a) -> maybeMap identity item == item
+maybeIdentity item =
+    by
+        cases item
+        case Nothing -> refl
+        case Just x -> refl
+
+
+theorem maybeComposition :
+    (f : b -> Maybe c)
+    -> (g : a -> Maybe b)
+    -> (item : Maybe a)
+    -> maybeThen f (maybeThen g item) == maybeThen (\x -> maybeThen f (g x)) item
+maybeComposition f g item =
+    by
+        cases item
+        case Nothing -> refl
+        case Just x -> refl
+
+
+theorem conversionRoundTrip :
+    (error : e)
+    -> (item : Maybe a)
+    -> toMaybe (fromMaybe error item) == item
+conversionRoundTrip error item =
+    by
+        cases item
+        case Nothing -> refl
+        case Just x -> refl
+
+
+theorem resultIdentity : (item : Result e a) -> resultMap identity item == item
+resultIdentity item =
+    by
+        cases item
+        case Err reason -> refl
+        case Ok value -> refl
+
+
+theorem resultComposition :
+    (f : b -> Result e c)
+    -> (g : a -> Result e b)
+    -> (item : Result e a)
+    -> resultThen f (resultThen g item) == resultThen (\x -> resultThen f (g x)) item
+resultComposition f g item =
+    by
+        cases item
+        case Err reason -> refl
+        case Ok value -> refl
+
+
+theorem firstFailure :
+    (f : a -> b -> c)
+    -> (error : e)
+    -> (other : Result e b)
+    -> resultMap2 f (Err error) other == Err error
+firstFailure f error other =
+    by refl
+
+
+theorem secondFailure :
+    (f : a -> b -> c -> d)
+    -> (x : a)
+    -> (error : e)
+    -> (other : Result e c)
+    -> resultMap3 f (Ok x) (Err error) other == Err error
+secondFailure f x error other =
+    by refl
+
+
+theorem preserveSuccess :
+    (f : e -> g)
+    -> (x : a)
+    -> resultMapError f (Ok x) == Ok x
+preserveSuccess f x =
+    by refl
+
+
+-- Pin the spelling an Elm program uses to the checked model.
+
+
+theorem elmPipeline :
+    (f : a -> b)
+    -> (xs : List a)
+    -> (xs |> List.map f |> List.reverse) == reverse (map f xs)
+elmPipeline f xs =
+    by refl
+
+
+theorem elmAppend :
+    (xs : List a)
+    -> (ys : List a)
+    -> xs ++ ys == append xs ys
+elmAppend xs ys =
+    by refl
+
+
+theorem elmRoundTrip :
+    (xs : List a)
+    -> (xs |> List.reverse |> List.reverse) == xs
+elmRoundTrip xs =
+    by exact (reverseTwice xs)
+
+
+theorem elmKeepResults :
+    (f : a -> b)
+    -> (xs : List a)
+    -> List.filterMap (\x -> Just (f x)) xs == List.map f xs
+elmKeepResults f xs =
+    by exact (keepEveryResult f xs)
+
+
+theorem elmMaybe :
+    (item : Maybe a)
+    -> (item |> Maybe.map identity) == item
+elmMaybe item =
+    by exact (maybeIdentity item)
+
+
+theorem elmThen :
+    (f : b -> Result e c)
+    -> (g : a -> Result e b)
+    -> (item : Result e a)
+    -> (item |> Result.andThen g |> Result.andThen f) == Result.andThen (\x -> Result.andThen f (g x)) item
+elmThen f g item =
+    by exact (resultComposition f g item)

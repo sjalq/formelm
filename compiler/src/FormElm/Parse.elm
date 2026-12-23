@@ -1187,6 +1187,9 @@ type Tok
     | TNotEqual
     | TEq
     | TConsOp
+    | TAppend
+    | TForward
+    | TBackward
     | TBackslash
     | TNumber Int
     | TSemi
@@ -1229,6 +1232,15 @@ tokenize lineNum input =
 
                 '}' :: rest ->
                     go rest (TRBrace :: acc)
+
+                '|' :: '>' :: rest ->
+                    go rest (TForward :: acc)
+
+                '<' :: '|' :: rest ->
+                    go rest (TBackward :: acc)
+
+                '+' :: '+' :: rest ->
+                    go rest (TAppend :: acc)
 
                 '|' :: '|' :: rest ->
                     go rest (TOrBool :: acc)
@@ -1582,7 +1594,7 @@ parseOneParenBinder lineNum toks =
 
 parseArrow : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseArrow lineNum toks =
-    parseOrProp lineNum toks
+    parsePipeline lineNum toks
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
@@ -1592,6 +1604,47 @@ parseArrow lineNum toks =
 
                     _ ->
                         Ok ( lhs, rest )
+            )
+
+
+parsePipeline : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parsePipeline lineNum toks =
+    let
+        mixed =
+            Err { line = lineNum, message = "Use parentheses when combining |> and <|." }
+
+        forward value remaining =
+            case remaining of
+                TForward :: more ->
+                    parseOrProp lineNum more
+                        |> Result.andThen (\( fn, rest ) -> forward (SApp fn value) rest)
+
+                TBackward :: _ ->
+                    mixed
+
+                _ ->
+                    Ok ( value, remaining )
+
+        backward ( fn, remaining ) =
+            case remaining of
+                TBackward :: more ->
+                    parseOrProp lineNum more |> Result.andThen backward |> Result.map (Tuple.mapFirst (SApp fn))
+
+                TForward :: _ ->
+                    mixed
+
+                _ ->
+                    Ok ( fn, remaining )
+    in
+    parseOrProp lineNum toks
+        |> Result.andThen
+            (\( first, remaining ) ->
+                case remaining of
+                    TBackward :: _ ->
+                        backward ( first, remaining )
+
+                    _ ->
+                        forward first remaining
             )
 
 
@@ -1672,7 +1725,7 @@ parseEq lineNum toks =
                         finish SNotEqual lhs more
 
                     TComparison op :: more ->
-                        finish (SArithmetic op) lhs more
+                        finish (SInfix op) lhs more
 
                     _ ->
                         Ok ( lhs, rest )
@@ -1685,6 +1738,10 @@ parseCons lineNum toks =
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
+                    TAppend :: more ->
+                        parseCons lineNum more
+                            |> Result.map (\( rhs, restTokens ) -> ( SInfix "++" lhs rhs, restTokens ))
+
                     TConsOp :: afterCons ->
                         parseCons lineNum afterCons
                             |> Result.map (\( rhs, rem ) -> ( SCons lhs rhs, rem ))
@@ -1701,7 +1758,7 @@ parseAdd lineNum toks =
             case remaining of
                 TAddition op :: after ->
                     parseApp lineNum after
-                        |> Result.andThen (\( rhs, rest ) -> more ( SArithmetic op lhs rhs, rest ))
+                        |> Result.andThen (\( rhs, rest ) -> more ( SInfix op lhs rhs, rest ))
 
                 _ ->
                     Ok ( lhs, remaining )

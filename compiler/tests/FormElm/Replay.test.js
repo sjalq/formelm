@@ -61,13 +61,24 @@ reject("a different prelude", (_, named) => {
 
 reject("a replaced integer operation", (_, named) => {
   named("add")[3] = named("subtract")[3];
-}, /integer prelude/);
+}, /FormElm\.Integer prelude/);
 
-test("plain Elm builds use the same signed arithmetic as bootstrap builds", () => {
-  const source = fs.readFileSync(path.join(compiler, "src/FormElm/Integer.elm"), "utf8");
+test("plain Elm builds embed the same library as bootstrap builds", () => {
   const plain = fs.readFileSync(path.join(compiler, "src-version/FormElm/BuiltinSources.elm"), "utf8");
   const template = fs.readFileSync(path.join(compiler, "cmake/FormElmBuiltinSources.elm.in"), "utf8");
-  assert.equal(plain, template.replace("@FORMELM_INTEGER@", () => source.replaceAll("\\", "\\\\")));
+  const expanded = template.replace(/@FORMELM_(\w+)@/g, (_, name) =>
+    fs.readFileSync(path.join(compiler, "src/FormElm", name + ".elm"), "utf8")
+      .replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
+  assert.equal(plain, expanded);
+});
+
+test("a version 5 archive still replays with only the integer model", () => {
+  const cert = getProof("QttSoundnessProofs");
+  const end = legacySize + 21;
+  cert.format = "formelm-core-v5";
+  cert.declarations.splice(end, preludeSize - end);
+  for (const mod of cert.modules) mod.through -= preludeSize - end;
+  assert.equal(replay(cert), cert.declarations.length);
 });
 
 test("a version 4 archive still replays without the integer declarations", () => {

@@ -119,8 +119,8 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                     Ok (SApp (SApp (SVar "orBool") left) right)
 
                 _ ->
-                    if List.member op [ "+", "-", "<", "<=", ">", ">=" ] then
-                        Ok (SArithmetic op left right)
+                    if List.member op [ "++", "+", "-", "<", "<=", ">", ">=" ] then
+                        Ok (SInfix op left right)
 
                     else
                         invalid ("I cannot use '" ++ op ++ "' as a computation here.")
@@ -138,7 +138,7 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                     else if op == "&&" then
                         3
 
-                    else if op == "::" then
+                    else if op == "::" || op == "++" then
                         5
 
                     else if op == "+" || op == "-" then

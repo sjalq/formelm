@@ -1,11 +1,13 @@
-module FormElm.BuiltinSources exposing (integer)
+module FormElm.BuiltinSources exposing (all)
 
-{-| The build embeds the ordinary Elm source from FormElm/Integer.elm.
+{-| The build embeds these ordinary Elm modules in dependency order.
 For plain Elm builds refresh the baseline in src-version with the same
 file from the build tree's version directory.
 -}
 
 
-integer : String
-integer =
-    """@FORMELM_INTEGER@"""
+all : List String
+all =
+    [ """@FORMELM_Integer@"""
+    , """@FORMELM_Sequence@"""
+    ]

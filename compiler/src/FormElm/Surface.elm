@@ -71,7 +71,7 @@ type STerm
     = SVar String
     | SInt Int
     | SNegate STerm
-    | SArithmetic String STerm STerm
+    | SInfix String STerm STerm
     | SSort K.Level
     | SPi K.Quantity String STerm STerm
     | SLam K.Quantity String STerm STerm

@@ -154,6 +154,18 @@ suite =
 
                         Ok _ ->
                             Expect.fail "Expected '$' to trigger a parse error!"
+            , test "a local package cannot occupy a private library identity" <|
+                \_ ->
+                    let
+                        source =
+                            "module FormElm.Sequence exposing (..)\n\nexample = False\n"
+                    in
+                    case Verify.verifySource ( "formelm", "standard" ) Interfaces.coreIfaces source of
+                        Err errors ->
+                            Expect.equal True (String.contains "shadows a checked library" (String.join "\n" errors))
+
+                        Ok _ ->
+                            Expect.fail "Expected a private package name conflict."
             , test "Int patterns select the literal branch and the fallback" <|
                 \_ ->
                     case Verify.verifySource Pkg.core Interfaces.coreIfaces literalPatternSource of

@@ -28,6 +28,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source as Src
 import Dict exposing (Dict)
+import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
 import FormElm.Machine as Machine
@@ -187,7 +188,7 @@ primitiveValue peano home name =
                 valueKey home name
 
     else
-        valueKey home name
+        Interfaces.modelValue home name |> Maybe.withDefault (valueKey home name)
 
 
 type Role

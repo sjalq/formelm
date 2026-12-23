@@ -565,7 +565,7 @@ instantiateEqLemmaForGoal env ctx goal proof ty =
                 applied =
                     List.foldl (\a f -> App f a) proof args
             in
-            if lhs == rhs then
+            if Eliminate.sameTerm lhs rhs then
                 Nothing
 
             else
@@ -628,6 +628,9 @@ collectSubterms term =
         App f a ->
             term :: collectSubterms f ++ collectSubterms a
 
+        Rec r ->
+            term :: List.concatMap collectSubterms (r.major :: r.motive :: r.params ++ r.indices ++ r.minors)
+
         _ ->
             [ term ]
 
@@ -643,7 +646,7 @@ matchPatternVars numBinders pat target acc =
                 in
                 case lookupAssoc k acc of
                     Just existing ->
-                        if existing == target then
+                        if Eliminate.sameTerm existing target then
                             Just acc
 
                         else
@@ -680,7 +683,7 @@ matchPatternVars numBinders pat target acc =
                     Nothing
 
         _ ->
-            if pat == target then
+            if Eliminate.sameTerm pat target then
                 Just acc
 
             else

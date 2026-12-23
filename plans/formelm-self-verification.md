@@ -612,6 +612,30 @@ host operations with their checked models. The compiler now lifts 16 of
 levelLeq and imax. The remaining declarations are visible in the evidence
 report and prevent strict verification of the complete kernel.
 
+### Collection operations and Elm notation
+
+The v6 library loads `FormElm.Sequence` from ordinary Elm in the same
+isolated package. Its 27 operations cover list traversal and folds,
+Maybe, and Result. The offline interfaces obtain the signatures of these
+operations from the checked source. Real projects keep the interfaces
+resolved from their dependency graph. A user module or package cannot
+take over the private identity. The build requires the library bodies
+to match the reviewed sources and replays 197 theorems in six suites.
+
+SequenceProofs checks 30 laws, including append associativity, reversal
+twice, composition, early failure, and six connections to public Elm
+spellings. Inference uses a lambda's known inputs and the parts of a
+nested result determined by a constructor. An unresolved type may not
+escape a temporary telescope. The kernel checks the completed application.
+A type variable such as `e` can coexist with the default import Basics.e.
+Rewrite matching ignores binder names while retaining binding positions,
+domains, quantities, and indices.
+
+The same companion produced identical checked declarations with standalone
+and project interfaces. A generated equation and an ordinary Elm worker
+ran through optimization. Three isolated changes to append, reverse and
+filterMap broke their general laws.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

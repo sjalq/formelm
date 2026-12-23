@@ -34,6 +34,7 @@ import Data.Map
 import Dict exposing (Dict)
 import FormElm.Bounds as Bounds
 import FormElm.Elab as Elab
+import FormElm.Interfaces as Interfaces
 import FormElm.Machine as Machine
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Names as Names
@@ -1849,6 +1850,7 @@ knownOperator home op name =
                 , ( "<=", "le" )
                 , ( ">", "gt" )
                 , ( ">=", "ge" )
+                , ( "++", "append" )
                 , ( "+", "add" )
                 , ( "-", "sub" )
                 ]
@@ -1907,6 +1909,22 @@ liftBinop ctx nodeId op lExpr rExpr =
 
                 _ ->
                     Err (UnsupportedConstruct "missing nodeType for (>>)")
+
+        "++" ->
+            Dict.get nodeId ctx.nodeTypes
+                |> Result.fromMaybe (UnsupportedConstruct "Missing solved type for (++).")
+                |> Result.andThen (liftCanType ctx.env ctx.varEnv)
+                |> Result.andThen
+                    (\ty ->
+                        case ty of
+                            App (Global "List") item ->
+                                Result.map2 (App << App (App (Global (Interfaces.sequenceName "append")) item))
+                                    (liftExpr ctx lExpr)
+                                    (liftExpr ctx rExpr)
+
+                            _ ->
+                                Err (UnsupportedConstruct "The append operation needs a concrete list type.")
+                    )
 
         "==" ->
             liftStructuralEq ctx lExpr rExpr

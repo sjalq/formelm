@@ -115,6 +115,25 @@ The compiler checks all calls in the local graph reached from the inputs,
 including calls in `Queue.elm`. Include other clients as inputs to check
 them too. Compiling an Elm client on its own leaves it unchanged.
 
+### Lists and results
+
+Use pipelines, lambdas, and `++` in companion proofs. This is a checked
+law from [SequenceProofs](compiler/proofs/SequenceProofs.felm), where
+`reverseTwice` proves the general case by induction over a list.
+
+```elm
+theorem elmRoundTrip :
+    (xs : List a)
+    -> (xs |> List.reverse |> List.reverse) == xs
+elmRoundTrip xs =
+    by exact (reverseTwice xs)
+```
+
+The checked library includes `List.map`, `List.filterMap`, both folds,
+`Maybe.map`, `Result.andThen`, and the other operations in
+[Sequence](compiler/src/FormElm/Sequence.elm). See
+[the mapping to elm/core](compiler/src/FormElm/Interfaces.elm) for their Elm names.
+
 ### Integer arithmetic
 
 Use Elm integers in ordinary implementations and companion proofs. For

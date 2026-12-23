@@ -1,4 +1,4 @@
-module FormElm.Interfaces exposing (coreIfaces)
+module FormElm.Interfaces exposing (coreIfaces, modelValue, sequenceName, standalone)
 
 import Compiler.Core.Index as Index
 import Compiler.Elm.ModuleName as ModuleName
@@ -67,6 +67,16 @@ coreIfaces =
         arithmetic op name =
             ( op, I.Binop { name = name, annotation = both "number" numeric, associativity = Binop.Left, precedence = 6 } )
 
+        pipeline op name assoc first second =
+            ( op
+            , I.Binop
+                { name = name
+                , annotation = Can.Forall binaryVars (Can.tLambda first (Can.tLambda second b))
+                , associativity = assoc
+                , precedence = 0
+                }
+            )
+
         basicsIface =
             I.Interface
                 { home = Pkg.core
@@ -85,7 +95,10 @@ coreIfaces =
                 , aliases = Dict.empty
                 , binops =
                     Dict.fromList
-                        [ arithmetic "+" "add"
+                        [ pipeline "|>" "apR" Binop.Left a (Can.tLambda a b)
+                        , pipeline "<|" "apL" Binop.Right (Can.tLambda a b) a
+                        , ( "++", I.Binop { name = "append", annotation = both "appendable" (Can.TVar "appendable"), associativity = Binop.Right, precedence = 5 } )
+                        , arithmetic "+" "add"
                         , arithmetic "-" "sub"
                         , comparison "==" "eq" "a"
                         , comparison "/=" "neq" "a"
@@ -305,3 +318,88 @@ coreIfaces =
         , ( "Platform.Cmd", cmdIface )
         , ( "Platform.Sub", subIface )
         ]
+
+
+{-| These names are the correspondence between the elm/core API and
+the checked library. Read the standalone types from the same verified
+source the bridge uses. Keep the project's own interfaces intact.
+-}
+sequence : List ( ModuleName.Canonical, List ( String, String ) )
+sequence =
+    [ ( ModuleName.list
+      , List.map (\name -> ( name, name ))
+            [ "all", "any", "append", "concat", "concatMap", "filter", "filterMap", "foldl", "foldr", "head", "isEmpty", "map", "map2", "reverse", "tail" ]
+      )
+    , ( ModuleName.maybe
+      , [ ( "map", "maybeMap" )
+        , ( "map2", "maybeMap2" )
+        , ( "andThen", "maybeThen" )
+        , ( "withDefault", "maybeDefault" )
+        ]
+      )
+    , ( ModuleName.result
+      , [ ( "map", "resultMap" )
+        , ( "map2", "resultMap2" )
+        , ( "map3", "resultMap3" )
+        , ( "mapError", "resultMapError" )
+        , ( "andThen", "resultThen" )
+        , ( "fromMaybe", "fromMaybe" )
+        , ( "toMaybe", "toMaybe" )
+        , ( "withDefault", "resultDefault" )
+        ]
+      )
+    ]
+
+
+sequenceName : String -> String
+sequenceName name =
+    "formelm/standard:FormElm.Sequence:value:" ++ name
+
+
+modelValue : ModuleName.Canonical -> String -> Maybe String
+modelValue home name =
+    let
+        find ( pkg, functions ) =
+            if home == pkg then
+                List.filterMap
+                    (\( elm, checked ) ->
+                        if name == elm then
+                            Just (sequenceName checked)
+
+                        else
+                            Nothing
+                    )
+                    functions
+
+            else
+                []
+    in
+    List.concatMap find sequence |> List.head
+
+
+standalone : Dict ModuleName.Raw I.Interface -> Dict ModuleName.Raw I.Interface
+standalone library =
+    case Dict.get "FormElm.Sequence" library of
+        Nothing ->
+            coreIfaces
+
+        Just (I.Interface model) ->
+            let
+                include ( elm, checked ) values =
+                    case Dict.get checked model.values of
+                        Just annotation ->
+                            Dict.insert elm annotation values
+
+                        Nothing ->
+                            values
+
+                install ( ModuleName.Canonical _ name, functions ) ifaces =
+                    Dict.update name
+                        (Maybe.map
+                            (\(I.Interface iface) ->
+                                I.Interface { iface | values = List.foldl include iface.values functions }
+                            )
+                        )
+                        ifaces
+            in
+            List.foldl install coreIfaces sequence

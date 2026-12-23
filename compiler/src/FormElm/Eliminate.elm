@@ -1,4 +1,4 @@
-module FormElm.Eliminate exposing (Binder, Branch, Plan, abstractTerm, branch, finish, forced, plan, restrict, restrictProof, telescope, wrap)
+module FormElm.Eliminate exposing (Binder, Branch, Plan, abstractTerm, sameTerm, branch, finish, forced, plan, restrict, restrictProof, telescope, wrap)
 
 {-| Build a recursor from its checked family telescope. A branch is
 specialized at its constructor's result indices. Each recursive hypothesis
@@ -50,9 +50,57 @@ telescope term =
     go term []
 
 
+{-| Names on binders are hints for printing. Variables already identify
+their binder by position. A rewrite must still distinguish quantities,
+types, recursor indices and free variables.
+-}
+sameTerm : Term -> Term -> Bool
+sameTerm left right =
+    let
+        sameList xs ys =
+            List.length xs == List.length ys && List.all identity (List.map2 sameTerm xs ys)
+    in
+    case ( left, right ) of
+        ( Pi q _ a b, Pi r _ c d ) ->
+            q == r && sameTerm a c && sameTerm b d
+
+        ( Lam q _ a b, Lam r _ c d ) ->
+            q == r && sameTerm a c && sameTerm b d
+
+        ( Let _ ty x body, Let _ other y rest ) ->
+            sameTerm ty other && sameTerm x y && sameTerm body rest
+
+        ( App f x, App g y ) ->
+            sameTerm f g && sameTerm x y
+
+        ( Rec x, Rec y ) ->
+            x.indName == y.indName
+                && x.motiveLevel == y.motiveLevel
+                && sameTerm x.major y.major
+                && sameList x.params y.params
+                && sameList x.indices y.indices
+                && sameTerm x.motive y.motive
+                && sameList x.minors y.minors
+
+        ( QuotType a r, QuotType b s ) ->
+            sameTerm a b && sameTerm r s
+
+        ( QuotMk a r x, QuotMk b s y ) ->
+            sameTerm a b && sameTerm r s && sameTerm x y
+
+        ( QuotLift a r b f h q, QuotLift c s d g i p ) ->
+            sameList [ a, r, b, f, h, q ] [ c, s, d, g, i, p ]
+
+        ( QuotSound a r x y p, QuotSound b s u v h ) ->
+            sameList [ a, r, x, y, p ] [ b, s, u, v, h ]
+
+        _ ->
+            left == right
+
+
 abstractTerm : Term -> Int -> Term -> Term
 abstractTerm needle targetIdx haystack =
-    if haystack == needle then
+    if sameTerm haystack needle then
         Var targetIdx
 
     else
