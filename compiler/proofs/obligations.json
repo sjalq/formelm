@@ -4,7 +4,7 @@
   "sources": {
     "FormElm.CoreRules": {
       "sourceSha256": "0633b82ac59b9320fba2d26db51a03112a936bfe965d9c84fec464719549dd13",
-      "coreSha256": "2f5af13539f18a9953c8eebd7c32a5e3d752fb494153bb254c3b0a9bda79dab6",
+      "coreSha256": "83dd7252d57e0b43d38a9d9629f5b8fc6b4c4335f8053ec83a61384e2a6dfb32",
       "file": "src/FormElm/CoreRules.elm",
       "certified": ["CheckMode","Nat","Polarity","Qty","ULevel","UseStatus","allowLargeElimRule","argCheckMode","canUseVar","combineBranch","combineSeq","composePolarity","ctxDepth","ctxExtend","ctxLookup","dischargeLin","flipPolarity","isStrictlyPositive","natAdd","natLeq","natMax","shiftIdx","uImax","uLeq","uSucc"]
     }

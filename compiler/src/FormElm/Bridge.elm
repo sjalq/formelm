@@ -946,7 +946,7 @@ liftSelfRecDef baseCtx selfName tvars argNames argCanTys argCoreTys retCoreTy bo
                                                             argNames
 
                                                     buildMinor ctor =
-                                                        buildSelfRecMinor ctxWithOuterArgs selfName scrutName recArgIdx indDecl scrutCoreTy paramCoreTys otherArgs retCoreTy ctor branches
+                                                        buildSelfRecMinor ctxWithOuterArgs selfName scrutName recArgIdx indDecl scrutCanTy paramCanTys scrutCoreTy paramCoreTys otherArgs retCoreTy ctor branches
                                                 in
                                                 traverseResult buildMinor indDecl.ctors
                                                     |> Result.map
@@ -1012,6 +1012,8 @@ buildSelfRecMinor :
     -> String
     -> Int
     -> K.IndDecl
+    -> Can.Type Name
+    -> List (Can.Type Name)
     -> Term
     -> List Term
     -> List ( Int, String, Term )
@@ -1019,127 +1021,145 @@ buildSelfRecMinor :
     -> K.CtorDecl
     -> List Can.CaseBranch
     -> Result UncertifiedReason Term
-buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCoreTy paramCoreTys otherArgs retCoreTy ctor branches =
+buildSelfRecMinor ctxOuter selfName scrutName recArgIdx indDecl scrutCanTy paramCanTys scrutCoreTy paramCoreTys otherArgs retCoreTy ctor branches =
     let
         numOuterArgs =
             List.length otherArgs + 1
-    in
-    case findMatchingBranchStrict ctor branches of
-        Err reason ->
-            Err reason
 
-        Ok ( fieldBinders, branchBody ) ->
+        -- Pattern names enter the scope only when the source row wins.
+        -- The synthetic fields cannot collide with an Elm identifier.
+        fieldBinders =
+            List.indexedMap (\i _ -> "$field_" ++ String.fromInt i) ctor.args
+
+        numFields =
+            List.length ctor.args
+
+        instFieldTy fIdx ( q, _, rawArgTy ) =
             let
-                numFields =
-                    List.length ctor.args
-
-                instFieldTy fIdx ( q, _, rawArgTy ) =
-                    let
-                        paramSubst =
-                            List.map (shiftTerm 0 (numOuterArgs + fIdx)) paramCoreTys
-                    in
-                    ( q, substParams fIdx paramSubst rawArgTy )
-
-                fieldCoreTys =
-                    List.indexedMap instFieldTy ctor.args
-
-                recFieldEntries =
-                    List.indexedMap
-                        (\fIdx ( fName, ( q, _, rawArgTy ) ) ->
-                            if isDirectRecOf indDecl.name rawArgTy then
-                                Just ( fName, "$ih_" ++ fName, q )
-
-                            else
-                                Nothing
-                        )
-                        (List.map2 Tuple.pair fieldBinders ctor.args)
-                        |> List.filterMap identity
-
-                numIHs =
-                    List.length recFieldEntries
-
-                ihCoreTyAt ihIdx =
-                    let
-                        baseShift =
-                            numOuterArgs + numFields + ihIdx
-                    in
-                    List.indexedMap
-                        (\k ( _, oName, oTy ) ->
-                            ( QMany, oName, shiftTerm 0 (baseShift + k) oTy )
-                        )
-                        otherArgs
-                        |> List.foldr
-                            (\( q, n, t ) acc -> Pi q n t acc)
-                            (shiftTerm 0 (baseShift + List.length otherArgs) retCoreTy)
-
-                ihBinders =
-                    List.indexedMap
-                        (\ihIdx ( _, ihName, q ) -> ( q, ihName, ihCoreTyAt ihIdx ))
-                        recFieldEntries
-
-                otherBinders =
-                    List.indexedMap
-                        (\k ( _, oName, oTy ) ->
-                            ( QMany, oName, shiftTerm 0 (numOuterArgs + numFields + numIHs + k) oTy )
-                        )
-                        otherArgs
-
-                numOthers =
-                    List.length otherArgs
-
-                -- Shadow `scrutName` with the reconstructed constructor value so referencing
-                -- `scrutName` inside a branch stays sound (not referring to the outer scrutinee)!
-                reconstructedCtor =
-                    let
-                        totalAdded =
-                            numOuterArgs + numFields + numIHs + numOthers
-
-                        pHere =
-                            List.map (shiftTerm 0 totalAdded) paramCoreTys
-
-                        fVars =
-                            List.range 0 (numFields - 1)
-                                |> List.map (\j -> Var (numOthers + numIHs + (numFields - 1 - j)))
-                    in
-                    List.foldl (\a f -> App f a) (Global ctor.name) (pHere ++ fVars)
-
-                scrutTyHere =
-                    shiftTerm 0 (numOuterArgs + numFields + numIHs + numOthers) scrutCoreTy
-
-                varEnvAfterFields =
-                    List.foldl (::) ctxOuter.varEnv fieldBinders
-
-                varEnvAfterIHs =
-                    List.foldl (\( _, ihName, _ ) acc -> ihName :: acc) varEnvAfterFields ihBinders
-
-                varEnvAfterOthers =
-                    List.foldl (\( _, oName, _ ) acc -> oName :: acc) varEnvAfterIHs otherBinders
-
-                varEnvShadowed =
-                    scrutName :: varEnvAfterOthers
-
-                ihMap =
-                    List.map (\( fName, ihName, _ ) -> ( fName, ihName )) recFieldEntries
-                        |> Dict.fromList
-
-                branchCtx =
-                    { ctxOuter
-                        | varEnv = varEnvShadowed
-                        , recInfo = Just { selfName = selfName, recArgIndex = recArgIdx, recFieldIHs = ihMap }
-                    }
+                paramSubst =
+                    List.map (shiftTerm 0 (numOuterArgs + fIdx)) paramCoreTys
             in
-            liftExpr branchCtx branchBody
-                |> Result.map
-                    (\coreBranchBody ->
-                        let
-                            withShadow =
-                                Let scrutName scrutTyHere reconstructedCtor coreBranchBody
+            ( q, substParams fIdx paramSubst rawArgTy )
 
-                            fieldLamBinders =
-                                List.map2 (\n ( q, t ) -> ( q, n, t )) fieldBinders fieldCoreTys
-                        in
-                        wrapLams fieldLamBinders (wrapLams ihBinders (wrapLams otherBinders withShadow))
-                    )
+        fieldCoreTys =
+            List.indexedMap instFieldTy ctor.args
+
+        recFieldEntries =
+            List.map
+                (\( fName, ( q, _, rawArgTy ) ) ->
+                    if isDirectRecOf indDecl.name rawArgTy then
+                        Just ( fName, "$ih_" ++ fName, q )
+
+                    else
+                        Nothing
+                )
+                (List.map2 Tuple.pair fieldBinders ctor.args)
+                |> List.filterMap identity
+
+        numIHs =
+            List.length recFieldEntries
+
+        ihCoreTyAt ihIdx =
+            let
+                baseShift =
+                    numOuterArgs + numFields + ihIdx
+            in
+            List.indexedMap
+                (\k ( _, oName, oTy ) ->
+                    ( QMany, oName, shiftTerm 0 (baseShift + k) oTy )
+                )
+                otherArgs
+                |> List.foldr
+                    (\( q, n, t ) acc -> Pi q n t acc)
+                    (shiftTerm 0 (baseShift + List.length otherArgs) retCoreTy)
+
+        ihBinders =
+            List.indexedMap
+                (\ihIdx ( _, ihName, q ) -> ( q, ihName, ihCoreTyAt ihIdx ))
+                recFieldEntries
+
+        otherBinders =
+            List.indexedMap
+                (\k ( _, oName, oTy ) ->
+                    ( QMany, oName, shiftTerm 0 (numOuterArgs + numFields + numIHs + k) oTy )
+                )
+                otherArgs
+
+        numOthers =
+            List.length otherArgs
+
+        -- Shadow `scrutName` with the reconstructed constructor value so referencing
+        -- `scrutName` inside a branch stays sound (not referring to the outer scrutinee)!
+        reconstructedCtor =
+            let
+                totalAdded =
+                    numOuterArgs + numFields + numIHs + numOthers
+
+                pHere =
+                    List.map (shiftTerm 0 totalAdded) paramCoreTys
+
+                fVars =
+                    List.range 0 (numFields - 1)
+                        |> List.map (\j -> Var (numOthers + numIHs + (numFields - 1 - j)))
+            in
+            List.foldl (\a f -> App f a) (Global ctor.name) (pHere ++ fVars)
+
+        scrutTyHere =
+            shiftTerm 0 (numOuterArgs + numFields + numIHs + numOthers) scrutCoreTy
+
+        varEnvAfterFields =
+            List.foldl (::) ctxOuter.varEnv fieldBinders
+
+        varEnvAfterIHs =
+            List.foldl (\( _, ihName, _ ) acc -> ihName :: acc) varEnvAfterFields ihBinders
+
+        varEnvAfterOthers =
+            List.foldl (\( _, oName, _ ) acc -> oName :: acc) varEnvAfterIHs otherBinders
+
+        varEnvShadowed =
+            scrutName :: varEnvAfterOthers
+
+        ihMap =
+            List.map (\( fName, ihName, _ ) -> ( fName, ihName )) recFieldEntries
+                |> Dict.fromList
+
+        branchCtx =
+            { ctxOuter
+                | varEnv = varEnvShadowed
+                , recInfo = Just { selfName = selfName, recArgIndex = recArgIdx, recFieldIHs = ihMap }
+            }
+
+        added =
+            numFields + numIHs + numOthers + 1
+
+        column =
+            { varName = scrutName
+            , canTy = scrutCanTy
+            , coreTy = shiftTerm 0 1 scrutTyHere
+            }
+
+        rows =
+            List.map (\(Can.CaseBranch p b) -> { pats = [ p ], bindings = [], body = b }) branches
+
+        columns =
+            fieldColumns added fieldBinders fieldCoreTys (ctorFieldCanTypes indDecl paramCanTys scrutCanTy ctor rows)
+
+        resultTy =
+            shiftTerm 0 (numOuterArgs + added) retCoreTy
+    in
+    Result.map2 Tuple.pair columns (specializeRowsForCtor ctor column 0 rows [])
+        |> Result.andThen (\( cols, specialized ) -> compileMatrix branchCtx 0 resultTy cols specialized)
+        |> Result.map
+            (\coreBranchBody ->
+                let
+                    withShadow =
+                        Let scrutName scrutTyHere reconstructedCtor coreBranchBody
+
+                    fieldLamBinders =
+                        List.map2 (\n ( q, t ) -> ( q, n, t )) fieldBinders fieldCoreTys
+                in
+                wrapLams fieldLamBinders (wrapLams ihBinders (wrapLams otherBinders withShadow))
+            )
 
 
 
@@ -1605,6 +1625,26 @@ pruneRecInfo boundNames maybeRec =
             )
 
 
+{-| Only a name bound to a direct structural subterm inherits a recursive
+hypothesis. A catch-all bound to the whole scrutinee never gains one.
+-}
+bindRecField : String -> String -> Maybe RecInfo -> Maybe RecInfo
+bindRecField name target =
+    Maybe.map
+        (\info ->
+            let
+                ihs =
+                    case Dict.get target info.recFieldIHs of
+                        Just ih ->
+                            Dict.insert name ih info.recFieldIHs
+
+                        Nothing ->
+                            Dict.remove name info.recFieldIHs
+            in
+            { info | recFieldIHs = ihs }
+        )
+
+
 inferLocalFnType : LiftCtx -> List Can.Pattern -> Can.Expr -> Maybe (Can.Type Name)
 inferLocalFnType ctx pats body =
     Dict.get (exprId body) ctx.nodeTypes
@@ -2030,7 +2070,7 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                                             wrapBindings restBinds
                                                 { curCtx
                                                     | varEnv = userVar :: curCtx.varEnv
-                                                    , recInfo = pruneRecInfo [ userVar ] curCtx.recInfo
+                                                    , recInfo = bindRecField userVar targetVar curCtx.recInfo
                                                 }
                                                 (bindDepth + 1)
                                                 |> Result.map (\inner -> Let userVar (shiftTerm 0 bindDepth varTy) (Var idx) inner)
@@ -2155,21 +2195,8 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
         fieldCanTys =
             ctorFieldCanTypes indDecl paramCanTys col0.canTy ctor rows
 
-        newCols =
-            List.indexedMap
-                (\i ( fv, fCanTy ) ->
-                    let
-                        fCoreTy =
-                            listGet i fieldCoreTys
-                                |> Maybe.map Tuple.second
-                                |> Maybe.withDefault (Sort (LType 0))
-                    in
-                    { varName = fv
-                    , canTy = fCanTy
-                    , coreTy = shiftTerm 0 (totalShift - i) fCoreTy
-                    }
-                )
-                (List.map2 Tuple.pair fieldVars fieldCanTys)
+        columns =
+            fieldColumns totalShift fieldVars fieldCoreTys fieldCanTys
 
         shiftedRestCols =
             List.map (\c -> { c | coreTy = shiftTerm 0 totalShift c.coreTy }) restCols
@@ -2187,9 +2214,9 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
         innerCtx =
             { ctx | varEnv = varEnvAfterIHs }
     in
-    specializedRowsRes
+    Result.map2 Tuple.pair columns specializedRowsRes
         |> Result.andThen
-            (\specRows ->
+            (\( newCols, specRows ) ->
                 compileMatrix innerCtx (freshBase + numFields + 1) (shiftTerm 0 totalShift retCoreTy) (newCols ++ shiftedRestCols) specRows
                     |> Result.map
                         (\body ->
@@ -2200,6 +2227,23 @@ compileMatrixCtorMinor ctx freshBase indDecl paramCanTys paramCoreTys retCoreTy 
                             wrapLams fieldLamBinders (wrapLams ihBinders body)
                         )
             )
+
+
+fieldColumns : Int -> List String -> List ( Quantity, Term ) -> List (Can.Type Name) -> Result UncertifiedReason (List MatrixCol)
+fieldColumns added names types canTypes =
+    if List.length names /= List.length canTypes || List.length names /= List.length types then
+        Err (UnsupportedConstruct "missing constructor field type in pattern match")
+
+    else
+        List.map3 (\n ( _, ty ) canTy -> ( n, ty, canTy )) names types canTypes
+            |> List.indexedMap
+                (\i ( name, ty, canTy ) ->
+                    { varName = name
+                    , canTy = canTy
+                    , coreTy = shiftTerm 0 (added - i) ty
+                    }
+                )
+            |> Ok
 
 
 ctorFieldCanTypes : K.IndDecl -> List (Can.Type Name) -> Can.Type Name -> K.CtorDecl -> List MatrixRow -> List (Can.Type Name)
@@ -2214,6 +2258,9 @@ ctorFieldCanTypes indDecl paramCanTys scrutCanTy ctor rows =
 
         ( "Pair", [ a, b ] ) ->
             [ a, b ]
+
+        ( "Triple", [ a, b, c ] ) ->
+            [ a, b, c ]
 
         ( "Maybe", [ a ] ) ->
             if ctor.name == "Just" then
@@ -2236,33 +2283,40 @@ ctorFieldCanTypes indDecl paramCanTys scrutCanTy ctor rows =
 
                 Nothing ->
                     let
-                        paramNames =
-                            List.map (\( _, n, _ ) -> n) indDecl.params
+                        -- A constructor pattern carries its entire union. Use
+                        -- that declaration even for a constructor covered only
+                        -- by a wildcard or an alias.
+                        fromPattern (A.At _ info) =
+                            case info.node of
+                                Can.PCtor { union } ->
+                                    let
+                                        (Can.Union data) =
+                                            union
 
-                        paramSubst =
-                            Dict.fromList (List.map2 Tuple.pair paramNames paramCanTys)
+                                        params =
+                                            Dict.fromList (List.map2 Tuple.pair data.vars paramCanTys)
+                                    in
+                                    data.alts
+                                        |> List.filterMap
+                                            (\(Can.Ctor candidate) ->
+                                                if candidate.name == ctor.name then
+                                                    Just (List.map (substCanType params) candidate.args)
 
-                        fromRow row =
-                            case row.pats of
-                                (A.At _ pInfo) :: _ ->
-                                    case pInfo.node of
-                                        Can.PCtor r ->
-                                            if r.name == ctor.name then
-                                                Just (List.map (\(Can.PatternCtorArg _ argTy _) -> substCanType paramSubst argTy) r.args)
+                                                else
+                                                    Nothing
+                                            )
+                                        |> List.head
 
-                                            else
-                                                Nothing
-
-                                        _ ->
-                                            Nothing
+                                Can.PAlias pat _ ->
+                                    fromPattern pat
 
                                 _ ->
                                     Nothing
                     in
                     rows
-                        |> List.filterMap fromRow
+                        |> List.filterMap (\row -> List.head row.pats |> Maybe.andThen fromPattern)
                         |> List.head
-                        |> Maybe.withDefault (List.map (\_ -> Can.TUnit) ctor.args)
+                        |> Maybe.withDefault []
 
 
 specializeRowsForCtor :
@@ -2371,8 +2425,12 @@ specializePatForCtor ctor col0 totalShift (A.At region pInfo) =
             else
                 Ok Nothing
 
-        Can.PTuple _ _ (Just _) ->
-            Err (UnsupportedConstruct "3-tuple patterns not yet lifted")
+        Can.PTuple a b (Just c) ->
+            if ctor.name == "MkTriple" then
+                Ok (Just ( [ a, b, c ], [] ))
+
+            else
+                Ok Nothing
 
         Can.PRecord fieldNames ->
             -- Match closed record constructor `$MkRec_...`: bind requested fields, wildcard the rest
@@ -2429,9 +2487,6 @@ validateColPatterns rows =
                         Can.PChr _ ->
                             Err (UnsupportedConstruct "Char literal pattern not in total fragment")
 
-                        Can.PTuple _ _ (Just _) ->
-                            Err (UnsupportedConstruct "3-tuple pattern not in total fragment")
-
                         _ ->
                             validateColPatterns rest
 
@@ -2473,132 +2528,6 @@ consumeWildcardCol col0 row =
 
         [] ->
             row
-
-
-{-| Strict top-level branch matcher for self-recursive functions.
-NEVER silently skips unsupported patterns.
--}
-findMatchingBranchStrict : K.CtorDecl -> List Can.CaseBranch -> Result UncertifiedReason ( List String, Can.Expr )
-findMatchingBranchStrict ctor branches =
-    case branches of
-        [] ->
-            Err (UnsupportedConstruct ("no matching branch for constructor '" ++ ctor.name ++ "'"))
-
-        (Can.CaseBranch pat body) :: rest ->
-            case matchSimpleCtorPatternStrict ctor pat of
-                Err reason ->
-                    Err reason
-
-                Ok (Just binders) ->
-                    Ok ( binders, body )
-
-                Ok Nothing ->
-                    findMatchingBranchStrict ctor rest
-
-
-matchSimpleCtorPatternStrict : K.CtorDecl -> Can.Pattern -> Result UncertifiedReason (Maybe (List String))
-matchSimpleCtorPatternStrict ctor (A.At _ pInfo) =
-    case pInfo.node of
-        Can.PAnything ->
-            Ok (Just (List.indexedMap (\i _ -> "_wild" ++ String.fromInt i) ctor.args))
-
-        Can.PVar _ ->
-            if List.isEmpty ctor.args then
-                Ok (Just [])
-
-            else
-                Ok (Just (List.indexedMap (\i _ -> "_wild" ++ String.fromInt i) ctor.args))
-
-        Can.PList [] ->
-            if ctor.name == "Nil" then
-                Ok (Just [])
-
-            else
-                Ok Nothing
-
-        Can.PCons (A.At _ hInfo) (A.At _ tInfo) ->
-            if ctor.name == "Cons" then
-                case ( patVarName hInfo.node, patVarName tInfo.node ) of
-                    ( Just h, Just t ) ->
-                        Ok (Just [ h, t ])
-
-                    _ ->
-                        Err (UnsupportedConstruct "nested pattern inside self-recursive match not yet supported")
-
-            else
-                Ok Nothing
-
-        Can.PTuple (A.At _ aInfo) (A.At _ bInfo) Nothing ->
-            if ctor.name == "MkPair" then
-                case ( patVarName aInfo.node, patVarName bInfo.node ) of
-                    ( Just a, Just b ) ->
-                        Ok (Just [ a, b ])
-
-                    _ ->
-                        Err (UnsupportedConstruct "nested tuple pattern inside self-recursive match not yet supported")
-
-            else
-                Ok Nothing
-
-        Can.PBool _ b ->
-            if (b && ctor.name == "True") || (not b && ctor.name == "False") then
-                Ok (Just [])
-
-            else
-                Ok Nothing
-
-        Can.PUnit ->
-            if ctor.name == "TT" then
-                Ok (Just [])
-
-            else
-                Ok Nothing
-
-        Can.PCtor r ->
-            if r.name == ctor.name then
-                let
-                    names =
-                        List.indexedMap
-                            (\i (Can.PatternCtorArg _ _ (A.At _ sub)) ->
-                                patVarName sub.node |> Maybe.map (\n -> if n == "_" then "_f" ++ String.fromInt i else n)
-                            )
-                            r.args
-                in
-                case sequenceMaybes names of
-                    Just ns ->
-                        Ok (Just ns)
-
-                    Nothing ->
-                        Err (UnsupportedConstruct "nested constructor pattern inside self-recursive match not yet supported")
-
-            else
-                Ok Nothing
-
-        Can.PInt _ ->
-            Err (UnsupportedConstruct "Int literal pattern not in total fragment")
-
-        Can.PStr _ _ ->
-            Err (UnsupportedConstruct "String literal pattern not in total fragment")
-
-        Can.PChr _ ->
-            Err (UnsupportedConstruct "Char literal pattern not in total fragment")
-
-        _ ->
-            Err (UnsupportedConstruct "unsupported pattern in self-recursive match")
-
-
-patVarName : Can.Pattern_ -> Maybe String
-patVarName p =
-    case p of
-        Can.PVar v ->
-            Just v
-
-        Can.PAnything ->
-            Just "_"
-
-        _ ->
-            Nothing
-
 
 
 -- ====== UTILITIES ======

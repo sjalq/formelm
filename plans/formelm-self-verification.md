@@ -298,6 +298,15 @@ separate review of the checker profile. The independent CLI accepts
 `--report=json` for checked signatures and direct dependencies. All four
 JS bootstrap checks and the byte comparison passed with replay enabled.
 
+The ordinary and recursive pattern compilers now share branch selection.
+The shadowing examples from C021 already failed Elm canonicalization.
+A valid catch-all bound to the whole tree lost its binding. A real optimized
+Elm worker and its proof companion now cover aliases, ordered nested cases,
+and a catch-all. Changing the selected leaf fails the theorem. Recursing on
+the entire input fails totality. The change adds local bindings to the five
+recursive definitions in the reviewed core slice. Independent replay and
+all 60 Elm and 49 CLI tests passed.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
