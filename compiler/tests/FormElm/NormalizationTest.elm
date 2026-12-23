@@ -57,6 +57,34 @@ suite =
                 in
                 ( run 300 (Var 3), run 300 use, run K.defaultFuel use )
                     |> Expect.equal ( Ok (Lam QMany "b" bit (Var 1)), Err OutOfFuel, Ok (Lam QMany "b" bit (Var 0)) )
+        , test "short-circuiting does not force the unselected Boolean input" <|
+            \_ ->
+                let
+                    run operation first =
+                        VNeutral (NApp (NApp (NGlobal operation) first) delayed)
+                            |> K.whnf 40 K.emptyEnv
+                            |> Result.map Tuple.first
+
+                    false =
+                        VCtor "False" []
+                in
+                ( run "andBool" false, run "orBool" true, run "andBool" true )
+                    |> Expect.equal ( Ok false, Ok true, Err OutOfFuel )
+        , test "a case inside a partial function waits for its remaining argument" <|
+            \_ ->
+                let
+                    partial =
+                        NApp (NGlobal "andBool") delayed
+
+                    head v =
+                        K.whnf 40 K.emptyEnv (VNeutral v) |> Result.map Tuple.first
+                in
+                case ( head partial, head (NApp partial true) ) of
+                    ( Ok (VLam _ _ _ _), Err OutOfFuel ) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "Only applying the second argument should demand the first."
         , test "an unknown neutral type is an error even for identical arguments" <|
             \_ ->
                 K.convert 32 K.emptyEnv (context []) (VNeutral (NGlobal "unknown")) true true
@@ -275,6 +303,11 @@ suite =
                 K.normalizeInCtx 1 K.emptyEnv [] (Lam QMany "x" (Global "Bool") (Var 0))
                     |> Expect.equal (Err OutOfFuel)
         ]
+
+
+delayed : Value
+delayed =
+    List.foldl (\_ value -> VNeutral (NApp (NGlobal "notBool") value)) true (List.range 1 100)
 
 
 bool : Value

@@ -539,7 +539,7 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType, pro
                             |> Result.andThen (\( actual, runtime ) -> solve pkg ifaces actual runtime)
                             |> Result.andThen (\output -> complete pass |> Result.map (commit output))
             in
-            verifyCanonicalWith graph env0 refines0 (names False) (names True) (Src.getName modul)
+            verifyCanonicalWith graph (K.withProofFuel proofFuel env0) refines0 (names False) (names True) (Src.getName modul)
                 canonical annotations base.nodeTypes parsed.surface
                 |> Result.andThen finish
     in

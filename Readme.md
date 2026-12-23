@@ -45,6 +45,9 @@ import available to Elm. A theorem still needs the checked implementation
 of a function it uses. Independent replay supports direct
 recursive fields and rejects quotient terms and partial coverage. Add
 `--report=json` to the replay command for checked signatures and dependencies.
+The default reduction budget is 500000. A smaller `--proof-fuel` limits
+tactics. A larger value also pays for conversion of the generated proof.
+Running out of fuel fails the check.
 The default `verify` command allows partial coverage
 and lists any uncertified declarations. Use `--report=evidence` to inspect
 the checked statements and coverage or `--report=json` for editor diagnostics.
@@ -130,6 +133,7 @@ elmRoundTrip xs =
 ```
 
 The checked library includes `List.map`, `List.filterMap`, both folds,
+`List.length`, `List.range`, `List.take`, `List.drop`, `List.indexedMap`,
 `Maybe.map`, `Result.andThen`, and the other operations in
 [Sequence](compiler/src/FormElm/Sequence.elm). See
 [the mapping to elm/core](compiler/src/FormElm/Interfaces.elm) for their Elm names.
@@ -165,6 +169,23 @@ supports `String.split` with a one-character literal separator.
 [TextProofs](compiler/proofs/TextProofs.felm) also covers concatenation,
 reversal and decimal rendering.
 
+For executable `String.toInt`, show that the input has at most 15 UTF-16
+units. This keeps every decimal step within the exact integer range. An Elm
+guard suffices, as in [Levels](compiler/src/FormElm/Levels.elm).
+
+```elm
+parseLevel : String -> Maybe Int
+parseLevel token =
+    if String.length token <= 6 then
+        String.toInt token
+
+    else
+        Nothing
+```
+
+[CountProofs](compiler/proofs/CountProofs.felm) connects the checked
+arithmetic to list positions, decimal parsing and multiplication.
+
 ### Integer arithmetic
 
 Use Elm integers in ordinary implementations and companion proofs. For
@@ -197,7 +218,7 @@ negativeStep =
 ```
 
 The proof model uses signed binary integers. Executable inputs, results
-and intermediate sums or differences must fit between -9007199254740991
+and intermediate sums, differences or products must fit between -9007199254740991
 and 9007199254740991. Branches and local bindings can establish bounds.
 For example, an unrestricted `n + 1` could overflow. Strict verification
 rejects it in ordinary Elm. A dependent definition with that body

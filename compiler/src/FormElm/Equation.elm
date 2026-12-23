@@ -120,7 +120,7 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                     Ok (SApp (SApp (SVar "orBool") left) right)
 
                 _ ->
-                    if List.member op [ "++", "+", "-", "<", "<=", ">", ">=" ] then
+                    if List.member op [ "++", "+", "-", "*", "<", "<=", ">", ">=" ] then
                         Ok (SInfix op left right)
 
                     else
@@ -141,6 +141,9 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
 
                     else if op == "::" || op == "++" then
                         5
+
+                    else if op == "*" then
+                        7
 
                     else if op == "+" || op == "-" then
                         6
@@ -166,7 +169,7 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
                                     if level op == level next && (level op == 4 || (level op == 0 && next /= op)) then
                                         invalid "Use parentheses to show how these operators group."
 
-                                    else if level op > level next || (level op == level next && List.member op [ "|>", "+", "-" ]) then
+                                    else if level op > level next || (level op == level next && List.member op [ "|>", "+", "-", "*" ]) then
                                         combine op lhs left |> Result.andThen (\e -> reduce e tail remaining)
 
                                     else

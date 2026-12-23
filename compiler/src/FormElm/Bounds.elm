@@ -11,6 +11,7 @@ and a nested binder can never inherit a fact about a different variable.
 -}
 
 import Dict exposing (Dict)
+import FormElm.Characters as Characters
 import FormElm.Kernel as K exposing (Term(..))
 import FormElm.Machine as Machine
 import FormElm.Portable exposing (limit)
@@ -25,8 +26,12 @@ full =
     Range -limit limit
 
 
+type alias Slot =
+    ( Int, String )
+
+
 type alias Context =
-    { depth : Int, known : Dict Int Range }
+    { depth : Int, known : Dict Slot Range }
 
 
 check : K.DefDecl -> Result String K.DefDecl
@@ -43,13 +48,53 @@ enter range ctx =
             ctx.known
 
         else
-            Dict.insert ctx.depth range ctx.known
+            Dict.insert ( ctx.depth, "" ) range ctx.known
     }
 
 
-get : Context -> Int -> Range
-get ctx i =
-    Dict.get (ctx.depth - 1 - i) ctx.known |> Maybe.withDefault full
+slot : Context -> Term -> Maybe Slot
+slot ctx term =
+    case term of
+        Var i ->
+            Just ( ctx.depth - 1 - i, "" )
+
+        App (Global key) (Var i) ->
+            if key == Characters.value "length" then
+                Just ( ctx.depth - 1 - i, key )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+get : Context -> Slot -> Range
+get ctx (( _, measure ) as key) =
+    let
+        fallback =
+            if measure == Characters.value "length" then
+                Range 0 limit
+
+            else
+                full
+    in
+    Dict.get key ctx.known |> Maybe.withDefault fallback
+
+
+textLength : Context -> Term -> Range
+textLength ctx arg =
+    case arg of
+        Var i ->
+            get ctx ( ctx.depth - 1 - i, Characters.value "length" )
+
+        _ ->
+            case Characters.units arg of
+                Just n ->
+                    Range n n
+
+                Nothing ->
+                    Range 0 limit
 
 
 hull : Range -> Range -> Range
@@ -61,8 +106,8 @@ narrow : Context -> Bool -> Term -> Context
 narrow ctx truth test =
     let
         compare key left right =
-            case ( left, right ) of
-                ( Var i, Var j ) ->
+            case ( slot ctx left, slot ctx right ) of
+                ( Just i, Just j ) ->
                     let
                         x =
                             get ctx i
@@ -72,7 +117,7 @@ narrow ctx truth test =
                     in
                     range key i True y |> (\c -> rangeIn c key j False x)
 
-                ( Var i, _ ) ->
+                ( Just i, _ ) ->
                     case infer ctx right of
                         Ok y ->
                             range key i True y
@@ -80,7 +125,7 @@ narrow ctx truth test =
                         Err _ ->
                             ctx
 
-                ( _, Var i ) ->
+                ( _, Just i ) ->
                     case infer ctx left of
                         Ok x ->
                             range key i False x
@@ -108,7 +153,7 @@ narrow ctx truth test =
                         c
 
                     else
-                        { c | known = Dict.insert (c.depth - 1 - i) next c.known }
+                        { c | known = Dict.insert i next c.known }
 
                 delta =
                     if truth == (key == Machine.value "below") then
@@ -162,7 +207,26 @@ infer ctx term =
             infer ctx
 
         binary key x y =
-            if key == Machine.value "add" then
+            if key == Machine.count "multiply" then
+                let
+                    a =
+                        x.low * y.low
+
+                    b =
+                        x.low * y.high
+
+                    c =
+                        x.high * y.low
+
+                    d =
+                        x.high * y.high
+                in
+                exact "*" (Range (min (min a b) (min c d)) (max (max a b) (max c d)))
+
+            else if key == Machine.count "length" then
+                Ok (Range 0 limit)
+
+            else if key == Machine.value "add" then
                 exact "+" (Range (x.low + y.low) (x.high + y.high))
 
             else if key == Machine.value "subtract" then
@@ -178,7 +242,13 @@ infer ctx term =
                 Ok full
 
         partial name =
-            if name == Machine.value "add" || name == Machine.value "subtract" then
+            if name == Machine.count "multiply" then
+                Err "Give both arguments to multiplication so I can check their bounds."
+
+            else if name == Machine.count "toInt" then
+                Err "Give String.toInt its input so I can check its length."
+
+            else if name == Machine.value "add" || name == Machine.value "subtract" then
                 Err "Give both arguments to integer addition or subtraction so I can check their bounds."
 
             else
@@ -186,7 +256,7 @@ infer ctx term =
     in
     case term of
         Var i ->
-            Ok (get ctx i)
+            Ok (get ctx ( ctx.depth - 1 - i, "" ))
 
         Global key ->
             if key == Machine.value "ZeroInt" then
@@ -202,7 +272,23 @@ infer ctx term =
                 |> Result.andThen (\( a, b ) -> binary key a b)
 
         App (Global key) arg ->
-            if key == Machine.value "negate" then
+            if key == Characters.value "length" then
+                visit arg |> Result.map (always (textLength ctx arg))
+
+            else if key == Characters.value "code" then
+                visit arg |> Result.map (always (Range 0 0x0010FFFF))
+
+            else if key == Machine.count "toInt" then
+                -- Elm's decimal parser adds the character code before
+                -- subtracting the code for zero. Fifteen digits leave
+                -- room for every intermediate, including the raw code.
+                if (textLength ctx arg).high <= 15 then
+                    visit arg |> Result.map (always full)
+
+                else
+                    Err "Guard String.toInt with String.length of at most 15 to keep every decimal step exact."
+
+            else if key == Machine.value "negate" then
                 visit arg |> Result.map (\r -> Range -r.high -r.low)
 
             else if key == Machine.value "Positive" || key == Machine.value "Negative" then

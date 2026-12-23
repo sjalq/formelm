@@ -76,6 +76,19 @@ reject("a replaced text operation", (_, named) => {
   named("startsWith")[3] = named("endsWith")[3];
 }, /FormElm\.Text prelude/);
 
+reject("a replaced count operation", (_, named) => {
+  named("multiply")[3] = named("add")[3];
+}, /FormElm\.Count prelude/);
+
+test("a version 7 archive still replays without the counting operations", () => {
+  const cert = getProof("QttSoundnessProofs");
+  const end = legacySize + 21 + 27 + 37;
+  cert.format = "formelm-core-v7";
+  cert.declarations.splice(end, preludeSize - end);
+  for (const mod of cert.modules) mod.through -= preludeSize - end;
+  assert.equal(replay(cert), cert.declarations.length);
+});
+
 test("a version 6 archive still replays without text", () => {
   const cert = getProof("QttSoundnessProofs");
   const end = legacySize + 21 + 27;

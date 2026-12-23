@@ -1,0 +1,499 @@
+module CountProofs exposing (..)
+
+import FormElm.CoreRules exposing (Nat(..), natAdd)
+import FormElm.Count exposing (..)
+import FormElm.Integer as I exposing (Digits(..), Whole(..))
+import FormElm.Sequence as Seq
+import FormElm.Text as Text
+import IntegerProofs exposing (doubleSum, magnitude, magnitudeSum, nextBalance, represents, rightSucc, rightZero, subtractSelf, twice)
+import ScopedTermGadtProofs exposing (natAddAssoc)
+
+
+size : List a -> Nat
+size xs =
+    case xs of
+        [] ->
+            Zero
+
+        _ :: rest ->
+            Succ (size rest)
+
+
+theorem lengthMeaning :
+    (xs : List a)
+    -> represents (length xs) (size xs) Zero
+lengthMeaning xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            exact (nextBalance ih)
+
+
+theorem splitAt :
+    (xs : List a)
+    -> (n : Whole)
+    -> Seq.append (take n xs) (drop n xs) == xs
+splitAt xs =
+    by
+        induction xs
+        case Nil ->
+            intro n
+            refl
+
+        case Cons x rest ih ->
+            intro n
+            cases n
+            case ZeroInt -> refl
+            case Negative _ -> refl
+            case Positive d ->
+                cong (Cons x)
+                exact (ih (I.previous (Positive d)))
+
+
+theorem firstPosition :
+    (f : Whole -> a -> b)
+    -> (x : a)
+    -> (xs : List a)
+    -> Seq.head (indexedMap f (x :: xs)) == Just (f ZeroInt x)
+firstPosition f x xs =
+    by refl
+
+
+theorem lengthFrom :
+    (f : Whole -> a -> b)
+    -> (xs : List a)
+    -> (n : Whole)
+    -> length (indexedFrom n f xs) == length xs
+lengthFrom f xs =
+    by
+        induction xs
+        case Nil ->
+            intro n
+            refl
+
+        case Cons x rest ih ->
+            intro n
+            rewrite (ih (I.next n))
+            refl
+
+
+theorem indexedLength :
+    (f : Whole -> a -> b)
+    -> (xs : List a)
+    -> length (indexedMap f xs) == length xs
+indexedLength f xs =
+    by exact (lengthFrom f xs ZeroInt)
+
+
+theorem sameEnds :
+    (n : Whole)
+    -> range n n == [ n ]
+sameEnds n =
+    by
+        simp [range]
+        rewrite (subtractSelf n)
+        refl
+
+
+theorem descending :
+    (lo : Whole)
+    -> (hi : Whole)
+    -> I.below hi lo == True
+    -> range lo hi == []
+descending lo hi =
+    by
+        simp [range, I.below]
+        generalize (I.subtract hi lo) as width
+        intro width
+        cases width
+        case ZeroInt ->
+            intro h
+            discriminate h
+
+        case Positive _ ->
+            intro h
+            discriminate h
+
+        case Negative _ ->
+            intro h
+            refl
+
+
+-- Repeated addition is the specification. The implementation doubles
+-- a partial product for each remaining binary digit.
+
+
+product : Nat -> Nat -> Nat
+product a b =
+    case a of
+        Zero ->
+            Zero
+
+        Succ n ->
+            natAdd b (product n b)
+
+
+bitsProduct : Digits -> Digits -> Digits
+bitsProduct a b =
+    case a of
+        One ->
+            b
+
+        Even n ->
+            Even (bitsProduct n b)
+
+        Odd n ->
+            I.sum b (Even (bitsProduct n b))
+
+
+absolute : Whole -> Nat
+absolute n =
+    case n of
+        ZeroInt ->
+            Zero
+
+        Positive d ->
+            magnitude d
+
+        Negative d ->
+            magnitude d
+
+
+theorem twiceMeaning : (n : Nat) -> twice n == natAdd n n
+twiceMeaning n =
+    by
+        induction n
+        case Zero -> refl
+        case Succ k ih ->
+            rewrite ih
+            rewrite rightSucc k k
+            refl
+
+
+theorem doubleProduct :
+    (n : Nat)
+    -> (m : Nat)
+    -> product (twice n) m == twice (product n m)
+doubleProduct n m =
+    by
+        induction n
+        case Zero -> refl
+        case Succ k ih ->
+            rewrite ih
+            rewrite (doubleSum m (product k m))
+            rewrite (twiceMeaning m)
+            rewrite (natAddAssoc m m (twice (product k m)))
+            refl
+
+
+theorem bitsMeaning :
+    (a : Digits)
+    -> (b : Digits)
+    -> magnitude (bitsProduct a b) == product (magnitude a) (magnitude b)
+bitsMeaning a b =
+    by
+        induction a
+        case One ->
+            rewrite (rightZero (magnitude b))
+            refl
+
+        case Even n ih ->
+            rewrite ih
+            rewrite (doubleProduct (magnitude n) (magnitude b))
+            refl
+
+        case Odd n ih ->
+            rewrite (magnitudeSum b (Even (bitsProduct n b)))
+            rewrite ih
+            rewrite (doubleProduct (magnitude n) (magnitude b))
+            refl
+
+
+theorem scaleZero : (a : Digits) -> scale a ZeroInt == ZeroInt
+scaleZero a =
+    by
+        induction a
+        case One -> refl
+        case Even n ih ->
+            rewrite ih
+            refl
+
+        case Odd n ih ->
+            rewrite ih
+            refl
+
+
+theorem scalePositive :
+    (a : Digits)
+    -> (b : Digits)
+    -> scale a (Positive b) == Positive (bitsProduct a b)
+scalePositive a b =
+    by
+        induction a
+        case One -> refl
+        case Even n ih ->
+            rewrite ih
+            refl
+
+        case Odd n ih ->
+            rewrite ih
+            refl
+
+
+theorem scaleNegative :
+    (a : Digits)
+    -> (b : Digits)
+    -> scale a (Negative b) == Negative (bitsProduct a b)
+scaleNegative a b =
+    by
+        induction a
+        case One -> refl
+        case Even n ih ->
+            rewrite ih
+            refl
+
+        case Odd n ih ->
+            rewrite ih
+            refl
+
+
+theorem productZero : (a : Nat) -> product a Zero == Zero
+productZero a =
+    by
+        induction a
+        case Zero -> refl
+        case Succ k ih -> exact ih
+
+
+theorem multiplicationMagnitude :
+    (x : Whole)
+    -> (y : Whole)
+    -> absolute (multiply x y) == product (absolute x) (absolute y)
+multiplicationMagnitude x y =
+    by
+        cases x
+        case ZeroInt -> refl
+        case Positive a ->
+            cases y
+            case ZeroInt ->
+                rewrite (scaleZero a)
+                rewrite (productZero (magnitude a))
+                refl
+
+            case Positive b ->
+                rewrite (scalePositive a b)
+                exact (bitsMeaning a b)
+
+            case Negative b ->
+                rewrite (scaleNegative a b)
+                exact (bitsMeaning a b)
+
+        case Negative a ->
+            cases y
+            case ZeroInt ->
+                rewrite (scaleZero a)
+                rewrite (productZero (magnitude a))
+                refl
+
+            case Positive b ->
+                rewrite (scalePositive a b)
+                exact (bitsMeaning a b)
+
+            case Negative b ->
+                rewrite (scaleNegative a b)
+                exact (bitsMeaning a b)
+
+
+theorem multiplicationSign :
+    (x : Whole)
+    -> (y : Whole)
+    -> I.negative (multiply x y) == orBool (andBool (I.negative x) (I.positive y)) (andBool (I.positive x) (I.negative y))
+multiplicationSign x y =
+    by
+        cases x
+        case ZeroInt -> refl
+        case Positive a ->
+            cases y
+            case ZeroInt ->
+                rewrite (scaleZero a)
+                refl
+
+            case Positive b ->
+                rewrite (scalePositive a b)
+                refl
+
+            case Negative b ->
+                rewrite (scaleNegative a b)
+                refl
+
+        case Negative a ->
+            cases y
+            case ZeroInt ->
+                rewrite (scaleZero a)
+                refl
+
+            case Positive b ->
+                rewrite (scalePositive a b)
+                refl
+
+            case Negative b ->
+                rewrite (scaleNegative a b)
+                refl
+
+
+theorem sizeAppend :
+    (xs : List a)
+    -> (ys : List a)
+    -> size (Seq.append xs ys) == natAdd (size xs) (size ys)
+sizeAppend xs ys =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong Succ
+            exact ih
+
+
+theorem sizeMap :
+    (f : a -> b)
+    -> (xs : List a)
+    -> size (Seq.map f xs) == size xs
+sizeMap f xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            cong Succ
+            exact ih
+
+
+theorem sizeTwice :
+    (d : Digits)
+    -> (xs : List Whole)
+    -> size (twoBlocks d xs) == twice (size xs)
+sizeTwice d xs =
+    by
+        simp [twoBlocks]
+        rewrite (sizeAppend xs (Seq.map (I.add (Positive d)) xs))
+        rewrite (sizeMap (I.add (Positive d)) xs)
+        rewrite (twiceMeaning (size xs))
+        refl
+
+
+theorem sizeAfter :
+    (width : Digits)
+    -> (lo : Whole)
+    -> size (after lo width) == magnitude width
+sizeAfter width =
+    by
+        induction width
+        case One ->
+            intro lo
+            refl
+
+        case Even d ih ->
+            intro lo
+            rewrite (sizeTwice d (after lo d))
+            rewrite (ih lo)
+            refl
+
+        case Odd d ih ->
+            intro lo
+            rewrite (sizeTwice d (after (I.next lo) d))
+            rewrite (ih (I.next lo))
+            refl
+
+
+theorem inclusive :
+    (lo : Whole)
+    -> (hi : Whole)
+    -> (width : Digits)
+    -> I.subtract hi lo == Positive width
+    -> size (range lo hi) == Succ (magnitude width)
+inclusive lo hi width difference =
+    by
+        simp [range]
+        rewrite difference
+        cong Succ
+        exact (sizeAfter width lo)
+
+
+theorem noDigits : toInt (Text.Text []) == Nothing
+noDigits =
+    by refl
+
+
+theorem invalidDigit :
+    (c : Text.Letter)
+    -> (n : Whole)
+    -> isDigit c == False
+    -> appendDigit c (Just n) == Nothing
+invalidDigit c n invalid =
+    by
+        rewrite invalid
+        refl
+
+
+theorem placeValue :
+    (c : Text.Letter)
+    -> (n : Whole)
+    -> isDigit c == True
+    -> appendDigit c (Just n) == Just (I.add (multiply Text.ten n) (digit c))
+placeValue c n valid =
+    by
+        rewrite valid
+        refl
+
+
+theorem invalidStaysInvalid :
+    (xs : List Text.Letter)
+    -> Seq.foldl appendDigit Nothing xs == Nothing
+invalidStaysInvalid xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons c rest ih -> exact ih
+
+
+theorem elmSplit :
+    (x : a)
+    -> (xs : List a)
+    -> List.take 1 (x :: xs) ++ List.drop 1 (x :: xs) == x :: xs
+elmSplit x xs =
+    by
+        cases xs
+        case _ -> refl
+
+
+theorem elmIndexed :
+    (f : Int -> a -> b)
+    -> (x : a)
+    -> (y : a)
+    -> List.indexedMap f [ x, y ] == [ f 0 x, f 1 y ]
+elmIndexed f x y =
+    by refl
+
+
+theorem elmRange :
+    List.range (-2) 2 == [ -2, -1, 0, 1, 2 ]
+elmRange =
+    by refl
+
+
+theorem precedence :
+    1 + 2 * 3 - 4 == 3
+precedence =
+    by refl
+
+
+theorem plusSign :
+    String.toInt "+12" == Just 12
+plusSign =
+    by refl
+
+
+theorem minusSign :
+    String.toInt "-12" == Just (-12)
+minusSign =
+    by refl

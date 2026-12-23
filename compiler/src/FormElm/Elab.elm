@@ -2032,7 +2032,7 @@ arithmetic asType op ty left right =
                 natural "LeNat" right left
 
             _ ->
-                Err "Subtraction requires two values of type Int."
+                Err ("The operator '" ++ op ++ "' requires two values of type Int.")
 
 
 mapSurfaceGlobal : K.VerifiedEnv -> String -> String

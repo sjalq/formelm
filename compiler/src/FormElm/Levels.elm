@@ -70,8 +70,17 @@ instance name =
                 case owner member of
                     Just ( family, count ) ->
                         let
+                            -- Valid levels have at most six decimal digits.
+                            -- The special Prop level is written as "-1".
+                            parseLevel token =
+                                if String.length token <= 6 then
+                                    String.toInt token
+
+                                else
+                                    Nothing
+
                             levels =
-                                String.split "," digits |> List.filterMap String.toInt
+                                String.split "," digits |> List.filterMap parseLevel
                         in
                         if List.length levels == count && List.all (valid family) levels && key member levels == name then
                             Just (Instance family member levels)

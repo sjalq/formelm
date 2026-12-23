@@ -8,6 +8,7 @@ import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source.Binop as Binop
 import Dict exposing (Dict)
 import FormElm.Characters as Characters
+import FormElm.Machine as Machine
 
 
 {-| Minimal built-in `elm/core` interfaces (`Basics`, `List`, `Maybe`, `Tuple`)
@@ -65,8 +66,8 @@ coreIfaces =
         comparison op name var =
             ( op, I.Binop { name = name, annotation = both var boolType, associativity = Binop.Non, precedence = 4 } )
 
-        arithmetic op name =
-            ( op, I.Binop { name = name, annotation = both "number" numeric, associativity = Binop.Left, precedence = 6 } )
+        arithmetic level op name =
+            ( op, I.Binop { name = name, annotation = both "number" numeric, associativity = Binop.Left, precedence = level } )
 
         pipeline op name assoc first second =
             ( op
@@ -99,8 +100,9 @@ coreIfaces =
                         [ pipeline "|>" "apR" Binop.Left a (Can.tLambda a b)
                         , pipeline "<|" "apL" Binop.Right (Can.tLambda a b) a
                         , ( "++", I.Binop { name = "append", annotation = both "appendable" (Can.TVar "appendable"), associativity = Binop.Right, precedence = 5 } )
-                        , arithmetic "+" "add"
-                        , arithmetic "-" "sub"
+                        , arithmetic 6 "+" "add"
+                        , arithmetic 6 "-" "sub"
+                        , arithmetic 7 "*" "mul"
                         , comparison "==" "eq" "a"
                         , comparison "/=" "neq" "a"
                         , comparison "<" "lt" "comparable"
@@ -372,6 +374,14 @@ textOperations =
     ]
 
 
+countOperations : List ( ModuleName.Canonical, List ( String, String ) )
+countOperations =
+    [ ( ModuleName.list, List.map (\n -> ( n, n )) [ "length", "indexedMap", "range", "take", "drop" ] )
+    , ( ModuleName.char, [ ( "isDigit", "isDigit" ) ] )
+    , ( ModuleName.string, [ ( "toInt", "toInt" ) ] )
+    ]
+
+
 modelValue : ModuleName.Canonical -> String -> Maybe String
 modelValue home name =
     let
@@ -390,11 +400,11 @@ modelValue home name =
             else
                 []
     in
-    if home == ModuleName.char || home == ModuleName.string then
-        List.concatMap (find Characters.value) textOperations |> List.head
-
-    else
-        List.concatMap (find sequenceName) sequence |> List.head
+    List.head
+        (List.concatMap (find Machine.count) countOperations
+            ++ List.concatMap (find Characters.value) textOperations
+            ++ List.concatMap (find sequenceName) sequence
+        )
 
 
 standalone : Dict ModuleName.Raw I.Interface -> Dict ModuleName.Raw I.Interface
@@ -429,6 +439,7 @@ standalone library =
     coreIfaces
         |> install "FormElm.Sequence" sequence
         |> install "FormElm.Text" textOperations
+        |> install "FormElm.Count" countOperations
 
 
 publicSignature : String -> Can.Type String -> Can.Type String

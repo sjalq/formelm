@@ -92,7 +92,7 @@ configure_file(
 
 # Bring the exact proof source along in standalone compiler binaries.
 # The verifier checks it in a private package before lifting user code.
-foreach(model IN ITEMS Integer Sequence Text)
+foreach(model IN ITEMS Integer Sequence Text Count)
     set(model_source "${COMPILER_DIR}/src/FormElm/${model}.elm")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${model_source}")
     file(READ "${model_source}" text)

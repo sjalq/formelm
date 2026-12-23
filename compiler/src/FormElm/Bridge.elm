@@ -1945,6 +1945,7 @@ knownOperator home op name =
                 , ( ">", "gt" )
                 , ( ">=", "ge" )
                 , ( "++", "append" )
+                , ( "*", "mul" )
                 , ( "+", "add" )
                 , ( "-", "sub" )
                 ]

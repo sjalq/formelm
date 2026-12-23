@@ -1,0 +1,113 @@
+module LevelNameProofs exposing (..)
+
+import FormElm.Levels exposing (..)
+
+
+theorem plain : (name : String) -> key name [] == name
+plain name =
+    by refl
+
+
+theorem zero : (name : String) -> key name [ 0 ] == name
+zero name =
+    by refl
+
+
+theorem higher : key "List" [ 2 ] == "$u:List:2"
+higher =
+    by refl
+
+
+theorem upperBound : (name : String) -> valid name 1000000 == False
+upperBound name =
+    by refl
+
+
+theorem underLimit : (name : String) -> valid name 999999 == True
+underLimit name =
+    by refl
+
+
+theorem propEquality : valid "Eq" (-1) == True
+propEquality =
+    by refl
+
+
+theorem rejectPropList : valid "List" (-1) == False
+rejectPropList =
+    by refl
+
+
+theorem eqOwner : owner "Refl" == Just ( "Eq", 1 )
+eqOwner =
+    by refl
+
+
+theorem atOne : instance "$u:Eq:1" == Just (Instance "Eq" "Eq" [ 1 ])
+atOne =
+    by refl
+
+
+theorem membership : base "$u:Refl:-1" == "Refl"
+membership =
+    by refl
+
+
+theorem noExtraZeros : instance "$u:Eq:01" == Nothing
+noExtraZeros =
+    by refl
+
+
+theorem rejectAlias : instance "$u:Eq:0" == Nothing
+rejectAlias =
+    by refl
+
+
+theorem unreserved :
+    (name : String)
+    -> reserved name == False
+    -> instance name == Nothing
+unreserved name ordinary =
+    by
+        rewrite ordinary
+        refl
+
+
+theorem unchanged :
+    (name : String)
+    -> reserved name == False
+    -> base name == name
+unchanged name ordinary =
+    by
+        rewrite (unreserved name ordinary)
+        refl
+
+
+theorem unknownMember : owner "Phantom" == Nothing
+unknownMember =
+    by refl
+
+
+theorem lastLevel : base "$u:List:999999" == "List"
+lastLevel =
+    by refl
+
+
+theorem tooLarge : instance "$u:List:1000000" == Nothing
+tooLarge =
+    by refl
+
+
+theorem tooMany : instance "$u:List:2,1" == Nothing
+tooMany =
+    by refl
+
+
+theorem pair : base "$u:MkPair:0,1" == "MkPair"
+pair =
+    by refl
+
+
+theorem noExtraColon : instance "$u:Eq:1:" == Nothing
+noExtraColon =
+    by refl

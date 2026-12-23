@@ -1206,6 +1206,7 @@ type Tok
     | TOrBool
     | TComparison String
     | TAddition String
+    | TMultiply
 
 
 tokenize : Int -> String -> Result ParseError (List Tok)
@@ -1293,6 +1294,9 @@ tokenize lineNum input =
 
                 '>' :: rest ->
                     go rest (TComparison ">" :: acc)
+
+                '*' :: rest ->
+                    go rest (TMultiply :: acc)
 
                 '+' :: rest ->
                     go rest (TAddition "+" :: acc)
@@ -1772,8 +1776,23 @@ parseAdd lineNum toks =
         more ( lhs, remaining ) =
             case remaining of
                 TAddition op :: after ->
-                    parseApp lineNum after
+                    parseProduct lineNum after
                         |> Result.andThen (\( rhs, rest ) -> more ( SInfix op lhs rhs, rest ))
+
+                _ ->
+                    Ok ( lhs, remaining )
+    in
+    parseProduct lineNum toks |> Result.andThen more
+
+
+parseProduct : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseProduct lineNum toks =
+    let
+        more ( lhs, remaining ) =
+            case remaining of
+                TMultiply :: after ->
+                    parseApp lineNum after
+                        |> Result.andThen (\( rhs, rest ) -> more ( SInfix "*" lhs rhs, rest ))
 
                 _ ->
                     Ok ( lhs, remaining )

@@ -1177,10 +1177,59 @@ runRewrite env ctx goal reversed syntax rest =
                                 Err "rewrite: term does not have an Eq type"
                     )
 
+        -- Try opening the named functions on the surface of the goal
+        -- before normalizing their implementations. Keep the side to
+        -- rewrite intact. For example, unfolding instance exposes
+        -- reserved without evaluating the entire string parser.
+        definitions term =
+            let
+                lookup sub =
+                    case sub of
+                        Global n ->
+                            K.lookupDef n env |> Maybe.map .name
+
+                        _ ->
+                            Nothing
+            in
+            collectSubterms term |> List.filterMap lookup |> Set.fromList
+
+        exposeOnce proof ty (( _, lhs, rhs ) as eq) =
+            let
+                keep =
+                    if reversed then
+                        rhs
+
+                    else
+                        lhs
+
+                names =
+                    Set.diff (definitions goal) (definitions keep)
+            in
+            if Set.isEmpty names then
+                normalized proof ty
+
+            else
+                K.simplifyInCtx ctx.proofFuel names env ctx.locals goal
+                    |> Result.mapError (reductionError ctx)
+                    |> Result.andThen
+                        (\opened ->
+                            case rewrite proof opened eq of
+                                Just result ->
+                                    result
+
+                                Nothing ->
+                                    normalized proof ty
+                        )
+
         use proof ty =
-            case extractEq ty |> Maybe.andThen (rewrite proof goal) of
-                Just result ->
-                    result
+            case extractEq ty of
+                Just eq ->
+                    case rewrite proof goal eq of
+                        Just result ->
+                            result
+
+                        Nothing ->
+                            exposeOnce proof ty eq
 
                 Nothing ->
                     normalized proof ty

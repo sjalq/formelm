@@ -1,4 +1,4 @@
-module FormElm.Characters exposing (character, encode, render, split, string, value)
+module FormElm.Characters exposing (character, encode, render, split, string, units, value)
 
 {-| The Elm parser retains escapes. Use the compiler's own decoded
 code points so different spellings of the same character agree in the
@@ -72,6 +72,43 @@ decodeLetter term =
         App (Global name) n ->
             if name == value "Letter" then
                 Machine.literal n
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+units : Term -> Maybe Int
+units term =
+    let
+        count xs n =
+            case xs of
+                App (Global "Nil") _ ->
+                    Just n
+
+                App (App (App (Global "Cons") _) c) rest ->
+                    case decodeLetter c of
+                        Just point ->
+                            count rest
+                                (if point <= 0xFFFF then
+                                    n + 1
+
+                                 else
+                                    n + 2
+                                )
+
+                        Nothing ->
+                            Nothing
+
+                _ ->
+                    Nothing
+    in
+    case term of
+        App (Global key) letters ->
+            if key == value "Text" then
+                count letters 0
 
             else
                 Nothing

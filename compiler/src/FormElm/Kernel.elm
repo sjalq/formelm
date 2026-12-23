@@ -50,6 +50,7 @@ module FormElm.Kernel exposing
     , substitute
     , listGet
     , defaultFuel
+    , withProofFuel
     , infer
     , errorToString
     , imax
@@ -249,7 +250,8 @@ type Declaration
 
 type VerifiedEnv
     = VerifiedEnv
-        { inductives : Dict String CheckedInd
+        { proofFuel : Int
+        , inductives : Dict String CheckedInd
         , opaques : Dict String OpaqueDecl
         , ctors : Dict String CtorInfo
         , defs : Dict String DefDecl
@@ -698,7 +700,8 @@ emptyEnv =
 
         Err _ ->
             VerifiedEnv
-                { inductives = Dict.empty
+                { proofFuel = defaultFuel
+                , inductives = Dict.empty
                 , opaques = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
@@ -718,7 +721,8 @@ initEnv =
         base =
             Ok
                 (VerifiedEnv
-                    { inductives = Dict.empty
+                    { proofFuel = defaultFuel
+                    , inductives = Dict.empty
                     , opaques = Dict.empty
                     , ctors = Dict.empty
                     , defs = Dict.empty
@@ -1726,7 +1730,21 @@ initEnv =
 
 defaultFuel : Int
 defaultFuel =
-    20000
+    500000
+
+
+{-| A larger requested proof budget can pay for the conversion of the
+generated proof too. A smaller search budget leaves routine typing and
+dependency checks at their normal limit. This changes no declarations.
+-}
+withProofFuel : Int -> VerifiedEnv -> VerifiedEnv
+withProofFuel requested (VerifiedEnv data) =
+    VerifiedEnv { data | proofFuel = max defaultFuel requested }
+
+
+reductionFuel : VerifiedEnv -> Int
+reductionFuel (VerifiedEnv data) =
+    data.proofFuel
 
 
 {-| Evaluates a term in an environment of semantic values with explicit fuel.
@@ -1735,7 +1753,7 @@ a synthetic neutral value.
 -}
 eval : VerifiedEnv -> List Value -> Term -> Result KernelError Value
 eval env envVals term =
-    evalWithFuel defaultFuel env envVals term |> Result.map Tuple.first
+    evalWithFuel (reductionFuel env) env envVals term |> Result.map Tuple.first
 
 
 evalWithFuel : Int -> VerifiedEnv -> List Value -> Term -> Result KernelError ( Value, Int )
@@ -2003,8 +2021,47 @@ whnfIn fuel env ctx val =
                 Ok ( val, fuel )
 
 
+{-| A case on the argument forces its constructor. Share that head with
+the branch, including when the case compiler first names the scrutinee.
+Walk past a lambda only if its argument is already in the application.
+Do not force an ignored argument or one used only inside another branch.
+-}
+matchesArgument : List Value -> List Term -> Term -> Bool
+matchesArgument pending domains term =
+    case term of
+        Rec r ->
+            case r.major of
+                Var index ->
+                    index == List.length domains
+
+                _ ->
+                    False
+
+        Lam _ _ ty body ->
+            case pending of
+                [] ->
+                    False
+
+                _ :: rest ->
+                    matchesArgument rest (ty :: domains) body
+
+        Let _ _ (Var index) body ->
+            index == List.length domains && matchesArgument pending [] body
+
+        App fn _ ->
+            matchesArgument pending domains fn
+
+        _ ->
+            False
+
+
 whnfNeutralIn : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
-whnfNeutralIn fuel ((VerifiedEnv envData) as env) ctx neu =
+whnfNeutralIn =
+    whnfNeutralWith []
+
+
+whnfNeutralWith : List Value -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
+whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
     if fuel <= 0 then
         Err OutOfFuel
 
@@ -2024,13 +2081,26 @@ whnfNeutralIn fuel ((VerifiedEnv envData) as env) ctx neu =
                         Ok ( VNeutral neu, fuel )
 
             NApp fn arg ->
-                whnfNeutralIn (fuel - 1) env ctx fn
+                whnfNeutralWith (arg :: pending) (fuel - 1) env ctx fn
                     |> Result.andThen
                         (\( fnVal, f1 ) ->
                             case fnVal of
-                                VLam _ _ _ cl ->
-                                    evalClosure f1 env cl arg
-                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+                                VLam q _ ty ((Closure _ body) as cl) ->
+                                    let
+                                        use ( v, f ) =
+                                            evalClosure f env cl v
+                                                |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+                                    in
+                                    case ( q, ty, arg ) of
+                                        ( QMany, VInd _ _, VNeutral _ ) ->
+                                            if matchesArgument pending [] body then
+                                                whnfIn f1 env ctx arg |> Result.andThen use
+
+                                            else
+                                                use ( arg, f1 )
+
+                                        _ ->
+                                            use ( arg, f1 )
 
                                 VInd name args ->
                                     Ok ( VInd name (args ++ [ arg ]), f1 )
@@ -2352,13 +2422,13 @@ advisory. The kernel checks every closed declaration again in its own context.
 -}
 sortInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Result KernelError Level
 sortInCtx env entries term =
-    contextFromTerms defaultFuel env entries
+    contextFromTerms (reductionFuel env) env entries
         |> Result.andThen (\( ctx, _ ) -> inferSort env ctx term)
 
 
 convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
-convertInCtx =
-    compareInCtx defaultFuel
+convertInCtx env =
+    compareInCtx (reductionFuel env) env
 
 
 compareInCtx : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()
@@ -2893,7 +2963,7 @@ inferIn env ctx mode term =
                                 Ok ( entry.ty, emptyUsage )
 
         Global name ->
-            inferGlobal defaultFuel env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
+            inferGlobal (reductionFuel env) env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
 
         Sort l ->
             sortOfLevel l |> Result.map (\v -> ( VSort v, emptyUsage ))
@@ -2934,7 +3004,7 @@ inferIn env ctx mode term =
                                                 leaveLambda 0 mode q name binderLvl uBody
                                                     |> Result.andThen
                                                         (\finalUsage ->
-                                                            quote PreserveGlobals defaultFuel env nextCtx bodyTy
+                                                            quote PreserveGlobals (reductionFuel env) env nextCtx bodyTy
                                                                 |> Result.map (\quoted -> ( VPi q name tyVal (Closure ctx.envVals quoted), finalUsage ))
                                                         )
                                             )
@@ -2945,7 +3015,7 @@ inferIn env ctx mode term =
             inferIn env ctx mode fn
                 |> Result.andThen
                     (\( fnTy, uFn ) ->
-                        whnfIn defaultFuel env ctx fnTy
+                        whnfIn (reductionFuel env) env ctx fnTy
                             |> Result.andThen
                                 (\( fnTyW, f1 ) ->
                                     case fnTyW of
@@ -3001,7 +3071,7 @@ inferIn env ctx mode term =
                         eval env ctx.envVals ty
                             |> Result.andThen
                                 (\tyVal ->
-                                    isPropType defaultFuel env ctx tyVal
+                                    isPropType (reductionFuel env) env ctx tyVal
                                         |> Result.andThen
                                             (\tyIsProp ->
                                                 let
@@ -3226,7 +3296,7 @@ inferIn env ctx mode term =
                                                                                                 eval env ctx.envVals y
                                                                                                     |> Result.andThen
                                                                                                         (\yVal ->
-                                                                                                            vAppMany defaultFuel env rVal [ xVal, yVal ]
+                                                                                                            vAppMany (reductionFuel env) env rVal [ xVal, yVal ]
                                                                                                                 |> Result.andThen
                                                                                                                     (\( rxyExpected, _ ) ->
                                                                                                                         checkIn env ctx Erased rxy rxyExpected
@@ -3257,7 +3327,7 @@ the branch runs. Any further lambda belongs to its returned value.
 -}
 checkApplied : Int -> VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError LinearUsage
 checkApplied applied env ctx mode term expectedTy =
-    isPropType defaultFuel env ctx expectedTy
+    isPropType (reductionFuel env) env ctx expectedTy
         |> Result.andThen
             (\expIsProp ->
                 let
@@ -3270,7 +3340,7 @@ checkApplied applied env ctx mode term expectedTy =
                 in
                 case term of
                     Lam q name ty body ->
-                        whnfIn defaultFuel env ctx expectedTy
+                        whnfIn (reductionFuel env) env ctx expectedTy
                             |> Result.andThen
                                 (\( expW, f1 ) ->
                                     case expW of
@@ -3313,7 +3383,7 @@ checkApplied applied env ctx mode term expectedTy =
                         inferIn env ctx effectiveMode term
                             |> Result.andThen
                                 (\( actualTy, uTerm ) ->
-                                    convertNoIrrel defaultFuel env ctx actualTy expectedTy
+                                    convertNoIrrel (reductionFuel env) env ctx actualTy expectedTy
                                         |> Result.map (\() -> uTerm)
                                 )
             )
@@ -3324,7 +3394,7 @@ inferSort env ctx term =
     inferIn env ctx Erased term
         |> Result.andThen
             (\( ty, _ ) ->
-                whnfIn defaultFuel env ctx ty
+                whnfIn (reductionFuel env) env ctx ty
                     |> Result.andThen
                         (\( tyW, _ ) ->
                             case tyW of
@@ -3521,7 +3591,7 @@ inferRec env ctx mode r =
                                                                                                                 eval env ctx.envVals r.major
                                                                                                                     |> Result.andThen
                                                                                                                         (\majorVal ->
-                                                                                                                            vAppMany defaultFuel env motiveVal (indexVals ++ [ majorVal ])
+                                                                                                                            vAppMany (reductionFuel env) env motiveVal (indexVals ++ [ majorVal ])
                                                                                                                                 |> Result.map (\( resTy, _ ) -> ( resTy, totalUsage ))
                                                                                                                         )
                                                                                                             )
@@ -4126,7 +4196,7 @@ checkBody env ty body =
 
 checkFactInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> String -> Term -> Term -> Result KernelError ()
 checkFactInCtx env entries name ty proof =
-    contextFromTerms defaultFuel env entries
+    contextFromTerms (reductionFuel env) env entries
         |> Result.andThen (\( ctx, _ ) -> checkProposition env ctx name ty proof)
 
 

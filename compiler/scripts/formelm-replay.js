@@ -138,6 +138,7 @@ const largeElimination = new Map([
 
 class Checker {
   constructor(prefix) {
+    this.heads = new WeakMap();
     this.templates = new Map();
     this.equalities = new Set(["Eq"]);
     for (const decl of prefix) {
@@ -228,9 +229,22 @@ class Checker {
     }
   }
 
+  // Only share a completed reduction of the very same term in the same
+  // lexical environment. Checking types, scope and linear use still runs
+  // at every occurrence. A failed or pending reduction never enters here.
+  reduce(ctx, term) {
+    if (!Array.isArray(term)) return this.reduceHead(ctx, term);
+    let heads = this.heads.get(ctx);
+    if (!heads) this.heads.set(ctx, heads = new WeakMap());
+    if (heads.has(term)) return heads.get(term);
+    const result = this.reduceHead(ctx, term);
+    heads.set(term, result);
+    return result;
+  }
+
   // Reduce only the head. Recursive calls are made on the actual direct
   // recursive fields, with their own indices, in constructor order.
-  reduce(ctx, t) {
+  reduceHead(ctx, t) {
     for (;;) {
       if (typeof t === "string") {
         const declaration = this.globals.get(t);
@@ -438,12 +452,12 @@ class Checker {
   }
 
   telescope(raw, initial) {
-    const ctx = new Map(initial);
+    let ctx = initial;
     const variables = list(raw).map(entry => {
       const [q, type] = tuple(entry, 2);
       const x = binder(q, this.term(type, [...ctx.keys()]));
       x.level = this.sortOf(ctx, x.type);
-      ctx.set(x.id, x);
+      ctx = extend(ctx, x);
       return x;
     });
     return { variables, ctx };
@@ -532,6 +546,7 @@ const standard = [
   { module: "FormElm.Integer", version: 5, size: 21, hash: "6b8a4bf55929f311f95eedc9e218292dd3f477bef203621d776d24a72beaa688" },
   { module: "FormElm.Sequence", version: 6, size: 27, hash: "579a760a40efb05e02b5f8a70b358927e00ab29931ee78ddc0a845c84d3dead3" },
   { module: "FormElm.Text", version: 7, size: 37, hash: "5b80c5860ff87fe16886e4553f4c48ec6a48d8230ee328801bba5e6b7a1971e4" },
+  { module: "FormElm.Count", version: 8, size: 15, hash: "a2ccffe466ba808a71f2565a7e0b93dc0cc03818f7effc0bc4c2f750f00be23d" },
 ];
 const preludeSize = standard.reduce((start, model) => start + model.size, legacySize);
 
@@ -786,6 +801,13 @@ function checkIntegerRanges(checker, modules, range) {
   const max = (x, y) => x > y ? x : y;
   const prefix = "formelm/standard:FormElm.Integer:value:";
   const name = t => typeof t === "string" && t.startsWith(prefix) ? t.slice(prefix.length) : null;
+  const count = "formelm/standard:FormElm.Count:value:";
+  const text = "formelm/standard:FormElm.Text:value:";
+  const lengthSlots = new Map();
+  function lengthSlot(variable) {
+    if (!lengthSlots.has(variable)) lengthSlots.set(variable, Symbol("length"));
+    return lengthSlots.get(variable);
+  }
   const point = x => [x, x];
   const checked = (x, y) => {
     requireThat(lo <= x && y <= hi, "Integer result outside the exact Elm range");
@@ -797,6 +819,25 @@ function checkIntegerRanges(checker, modules, range) {
     return 2n * literal(bits[2]) + (name(bits[1]) === "Odd" ? 1n : 0n);
   };
 
+  function textLength(scope, value) {
+    if (typeof value === "symbol") return scope.get(lengthSlot(value)) || [0n, hi];
+    const [ctor, fields] = spine(value);
+    if (ctor !== text + "Text") return [0n, hi];
+    let xs = fields[0], size = 0n;
+    for (;;) {
+      const [tag, items] = spine(xs);
+      if (tag === "Nil") return point(size);
+      if (tag !== "Cons") return [0n, hi];
+      const [letter, code] = spine(items[1]);
+      if (letter !== text + "Letter") return [0n, hi];
+      const [bits, digits] = spine(code[0]);
+      if (name(bits) === "Positive") size += literal(digits[0]) > 65535n ? 2n : 1n;
+      else if (name(bits) === "ZeroInt") size++;
+      else return [0n, hi];
+      xs = items[2];
+    }
+  }
+
   function restrict(scope, test, yes) {
     const [op, args] = spine(test);
     const [left, right] = args;
@@ -807,9 +848,15 @@ function checkIntegerRanges(checker, modules, range) {
     if (!["equal", "below", "noGreater"].includes(compare)) return scope;
     const next = new Map(scope);
     function refine(variable, other, first) {
-      if (typeof variable !== "symbol") return;
+      let fallback = full;
+      if (typeof variable !== "symbol") {
+        const [op, args] = spine(variable);
+        if (op !== text + "length" || args.length !== 1 || typeof args[0] !== "symbol") return;
+        variable = lengthSlot(args[0]);
+        fallback = [0n, hi];
+      }
       const [a, b] = visit(scope, other);
-      let [lower, upper] = next.get(variable) || full;
+      let [lower, upper] = next.get(variable) || fallback;
       if (compare === "equal") {
         if (yes) {
           lower = max(lower, a);
@@ -834,6 +881,7 @@ function checkIntegerRanges(checker, modules, range) {
     if (typeof term === "symbol") return scope.get(term) || full;
     if (typeof term === "string") {
       if (name(term) === "ZeroInt") return point(0n);
+      requireThat(term !== count + "multiply" && term !== count + "toInt", "Partial arithmetic operation");
       requireThat(!name(term) || ["equal", "below", "noGreater", "minimum", "maximum", "negate"].includes(name(term)),
         "Unsupported or partial integer operation");
       return full;
@@ -857,6 +905,24 @@ function checkIntegerRanges(checker, modules, range) {
       case "app": {
         const [head, args] = spine(term);
         const op = name(head);
+        if (head === text + "length" || head === text + "code" || head === count + "toInt") {
+          visit(scope, args[0]);
+          if (head === text + "code") return [0n, 0x10ffffn];
+          const size = textLength(scope, args[0]);
+          if (head === text + "length") return size;
+          requireThat(size[1] <= 15n, "Decimal input may exceed the exact Elm range");
+          return full;
+        }
+        if (head === count + "length" && args.length === 2) {
+          visit(scope, args[1]);
+          return [0n, hi];
+        }
+        if (head === count + "multiply" && args.length === 2) {
+          const x = visit(scope, args[0]);
+          const y = visit(scope, args[1]);
+          const products = x.flatMap(a => y.map(b => a * b));
+          return checked(products.reduce(min), products.reduce(max));
+        }
         if (op === "Positive" || op === "Negative") {
           const n = (op === "Positive" ? 1n : -1n) * literal(args[0]);
           return checked(n, n);
@@ -893,7 +959,7 @@ function checkIntegerRanges(checker, modules, range) {
 
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
-    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7"].indexOf(certificate.format);
+    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7", "formelm-core-v8"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;

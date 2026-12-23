@@ -683,6 +683,31 @@ function, and a case that must keep its own branches. No existing source
 or lifted body fingerprint changed. The direct reports now cover six of
 eight Levels declarations and 34 of 135 Kernel declarations.
 
+### Counting, arithmetic and universe names
+
+Format v8 adds a checked library for list positions, inclusive ranges,
+multiplication, decimal parsing and ASCII digits. The kernel checks
+`CountProofs` against the ordinary Elm implementations. The build also
+checks all eight declarations of `FormElm.Levels` directly, with laws
+in `LevelNameProofs` for names outside the reserved namespace and tests
+of canonical level names. Limiting decimal components to six characters
+before parsing preserves canonical levels from 0 to 999999 and the Eq
+level -1. Executable decimal parsing requires an input length at most
+15 to bound intermediate values. The replay checker calculates its own
+product and length bounds and rejects removing either guard.
+
+Reduction now shares a forced argument's head in an applied case.
+The default budget is 500000. A higher requested proof budget also
+applies during conversion. A smaller tactic budget leaves routine
+declaration checks at the default. A test exercises both outcomes on
+the same decimal proof. The ordinary Elm and optimized worker tests
+also cover negative ranges, multiplication and invalid signs.
+
+The JS bootstrap reached a byte-identical fixed point. Nine suites
+check 272 theorems with no assumptions. The ordinary source report
+covers 36 of 139 Kernel declarations. Remaining obstacles include
+maps, nested inductives and recursion across mutually dependent code.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

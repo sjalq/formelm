@@ -1,8 +1,8 @@
-module FormElm.Machine exposing (binary, encode, literal, spelling, tipe, value)
+module FormElm.Machine exposing (binary, count, encode, literal, spelling, tipe, value)
 
 {-| Give Elm integers a checked, ordinary inductive representation.
 Only a literal crosses the boundary as data. All the operations below
-refer to checked definitions loaded from FormElm.Integer.
+refer to checked definitions loaded from FormElm.Integer and FormElm.Count.
 -}
 
 import FormElm.Integer exposing (Digits(..), Whole(..))
@@ -18,6 +18,11 @@ tipe =
 value : String -> String
 value name =
     "formelm/standard:FormElm.Integer:value:" ++ name
+
+
+count : String -> String
+count name =
+    "formelm/standard:FormElm.Count:value:" ++ name
 
 
 encode : Int -> Result String Term
@@ -104,6 +109,9 @@ binary op x y =
             Ok (App (App (Global (value name)) left) right)
     in
     case op of
+        "*" ->
+            Ok (App (App (Global (count "multiply")) x) y)
+
         "+" ->
             apply "add" x y
 
@@ -131,7 +139,10 @@ binary op x y =
 
 spelling : String -> Maybe String
 spelling key =
-    if key == value "add" then
+    if key == count "multiply" then
+        Just "(*)"
+
+    else if key == value "add" then
         Just "(+)"
 
     else if key == value "subtract" then
