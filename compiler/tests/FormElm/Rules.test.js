@@ -29,3 +29,8 @@ function mutation(suite, before, after, claim) {
 mutation("QttSoundnessProofs", "ExactUsage (usageSet usage)", "usage", "delayedContradictionCannotDrop");
 mutation("QttSoundnessProofs", "if disjoint then", "if True then", "overlapAlwaysFails");
 mutation("QttSoundnessProofs", "if subset a b && subset b a then", "if subset a b then", "liveBranchesMustAgree");
+
+mutation("ScopedTermGadtProofs", "shiftIdx =\n    shiftWith natLeq natAdd",
+  "shiftIdx cutoff delta index =\n    shiftWith natLeq natAdd cutoff Zero index", "shiftOne");
+mutation("ScopedTermGadtProofs", "if leq cutoff index then", "if leq index cutoff then", "shiftFromCutoff");
+mutation("ScopedTermGadtProofs", "found x", "outer index", "substituteBoundVariable");

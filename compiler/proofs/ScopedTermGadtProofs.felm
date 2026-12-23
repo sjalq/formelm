@@ -12,9 +12,13 @@ import FormElm.CoreRules
         , ctxDepth
         , ctxExtend
         , ctxLookup
+        , ctxLookupWith
         , natAdd
         , natLeq
+        , predecessor
+        , resolveIndex
         , shiftIdx
+        , shiftWith
         )
 
 
@@ -82,6 +86,199 @@ theorem ctxLookupEmptyNone : (0 a : Type) -> (k : Nat) -> ctxLookup k (Nil a) ==
     by
         intro a k
         refl
+
+
+theorem shiftOne : (i : Nat) -> shiftIdx Zero (Succ Zero) i == Succ i
+shiftOne i =
+    by
+        induction i
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem lookupAfterBinding :
+    (0 a : Type) -> (x : a) -> (i : Nat) -> (xs : List a) ->
+    ctxLookup (shiftIdx Zero (Succ Zero) i) (ctxExtend x xs) == ctxLookup i xs
+lookupAfterBinding x i xs =
+    by
+        rewrite (shiftOne i)
+        refl
+
+
+theorem shiftUnderBinder :
+    (c : Nat) -> (d : Nat) -> (i : Nat) ->
+    shiftIdx (Succ c) d (Succ i) == Succ (shiftIdx c d i)
+shiftUnderBinder c d i =
+    by
+        generalize (natLeq c i) as b
+        intro b
+        cases b
+        case False -> refl
+        case True -> refl
+
+
+theorem shiftAtCutoff :
+    (c : Nat) -> (delta : Nat) -> shiftIdx c delta c == natAdd c delta
+shiftAtCutoff c delta =
+    by
+        induction c
+        case Zero -> refl
+        case Succ k ih ->
+            rewrite (shiftUnderBinder k delta k)
+            cong Succ
+            exact ih
+
+
+theorem innermostBinderIsFixed :
+    (c : Nat) -> (delta : Nat) -> shiftIdx (Succ c) delta Zero == Zero
+innermostBinderIsFixed c delta =
+    by refl
+
+
+theorem natAddAssoc :
+    (a : Nat) -> (b : Nat) -> (c : Nat) ->
+    natAdd (natAdd a b) c == natAdd a (natAdd b c)
+natAddAssoc a b c =
+    by
+        induction a
+        case Zero -> refl
+        case Succ k ih ->
+            cong Succ
+            exact ih
+
+
+theorem shiftsCompose :
+    (c : Nat) -> (i : Nat) -> (a : Nat) -> (b : Nat) ->
+    shiftIdx c b (shiftIdx c a i) == shiftIdx c (natAdd a b) i =
+    by
+        intro c
+        induction c
+        case Zero ->
+            intro i a b
+            exact (natAddAssoc i a b)
+        case Succ k ih ->
+            intro i
+            cases i
+            case Zero ->
+                intro a b
+                refl
+            case Succ j ->
+                intro a b
+                rewrite (shiftUnderBinder k a j)
+                rewrite (shiftUnderBinder k b (shiftIdx k a j))
+                rewrite (shiftUnderBinder k (natAdd a b) j)
+                cong Succ
+                exact (ih j a b)
+
+
+-- The same guarantee for any index representation. The hypotheses are
+-- precisely the two obligations on the integer operations in the kernel.
+
+
+theorem lookupAfterBindingWith :
+    (0 a : Type) -> (0 n : Type) ->
+    (leq : n -> n -> Bool) -> (add : n -> n -> n) -> (prev : n -> Maybe n) ->
+    (zero : n) -> (one : n) -> (i : n) -> (x : a) -> (xs : List a) ->
+    leq zero i == True -> prev (add i one) == Just i ->
+    ctxLookupWith prev (shiftWith leq add zero one i) (ctxExtend x xs) == ctxLookupWith prev i xs
+lookupAfterBindingWith leq add prev zero one i x xs inRange undo =
+    by
+        rewrite inRange
+        rewrite undo
+        refl
+
+
+theorem shiftBeforeCutoff :
+    (0 n : Type) -> (leq : n -> n -> Bool) -> (add : n -> n -> n) ->
+    (cutoff : n) -> (delta : n) -> (i : n) ->
+    leq cutoff i == False -> shiftWith leq add cutoff delta i == i
+shiftBeforeCutoff leq add cutoff delta i below =
+    by
+        rewrite below
+        refl
+
+
+theorem shiftFromCutoff :
+    (0 n : Type) -> (leq : n -> n -> Bool) -> (add : n -> n -> n) ->
+    (cutoff : n) -> (delta : n) -> (i : n) ->
+    leq cutoff i == True -> shiftWith leq add cutoff delta i == add i delta
+shiftFromCutoff leq add cutoff delta i above =
+    by
+        rewrite above
+        refl
+
+
+theorem lookupAtHead :
+    (0 a : Type) -> (0 n : Type) -> (prev : n -> Maybe n) ->
+    (zero : n) -> (x : a) -> (xs : List a) ->
+    prev zero == Nothing -> ctxLookupWith prev zero (ctxExtend x xs) == Just x
+lookupAtHead prev zero x xs atZero =
+    by
+        rewrite atZero
+        refl
+
+
+theorem lookupPastEnd :
+    (0 a : Type) -> (xs : List a) -> ctxLookup (ctxDepth xs) xs == Nothing
+lookupPastEnd xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih -> exact ih
+
+
+-- Lookup and simultaneous substitution use the same traversal. The
+-- callbacks determine what to do inside and outside the telescope.
+
+
+theorem substituteBoundVariable :
+    (0 a : Type) -> (0 n : Type) -> (0 result : Type) ->
+    (prev : n -> Maybe n) -> (outer : n -> result) -> (found : a -> result) ->
+    (zero : n) -> (x : a) -> (xs : List a) ->
+    prev zero == Nothing ->
+    resolveIndex prev outer found zero (ctxExtend x xs) == found x
+substituteBoundVariable prev outer found zero x xs base =
+    by
+        rewrite base
+        refl
+
+
+theorem substituteOuterVariable :
+    (0 a : Type) -> (0 n : Type) -> (0 result : Type) ->
+    (prev : n -> Maybe n) -> (outer : n -> result) -> (found : a -> result) ->
+    (i : n) -> (k : n) -> (x : a) -> (xs : List a) ->
+    prev i == Just k ->
+    resolveIndex prev outer found i (ctxExtend x xs) == resolveIndex prev outer found k xs
+substituteOuterVariable prev outer found i k x xs step =
+    by
+        rewrite step
+        refl
+
+
+theorem substitutionAfterWeakening :
+    (0 a : Type) -> (0 result : Type) ->
+    (outer : Nat -> result) -> (found : a -> result) ->
+    (i : Nat) -> (x : a) -> (xs : List a) ->
+    resolveIndex predecessor outer found (shiftIdx Zero (Succ Zero) i) (ctxExtend x xs)
+        == resolveIndex predecessor outer found i xs
+substitutionAfterWeakening outer found i x xs =
+    by
+        rewrite (shiftOne i)
+        refl
+
+
+theorem indexPastSubstitution :
+    (0 a : Type) -> (0 result : Type) ->
+    (outer : Nat -> result) -> (found : a -> result) ->
+    (xs : List a) -> (i : Nat) ->
+    resolveIndex predecessor outer found (natAdd (ctxDepth xs) i) xs == outer i
+indexPastSubstitution outer found xs i =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih -> exact ih
 
 
 -- 3. Scope Depth Arithmetic via Certified `omega` & `simp`

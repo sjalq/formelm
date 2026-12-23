@@ -31,7 +31,7 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 
 -}
 
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Surface as S exposing (STerm(..))
 
 
@@ -1251,129 +1251,13 @@ findFieldIndex target args =
 
 
 shiftCore : Int -> Int -> Term -> Term
-shiftCore cutoff delta term =
-    if delta == 0 then
-        term
-
-    else
-        case term of
-            Var i ->
-                if i >= cutoff then
-                    Var (i + delta)
-
-                else
-                    Var i
-
-            Global g ->
-                Global g
-
-            Sort l ->
-                Sort l
-
-            Pi q n dom cod ->
-                Pi q n (shiftCore cutoff delta dom) (shiftCore (cutoff + 1) delta cod)
-
-            Lam q n ty body ->
-                Lam q n (shiftCore cutoff delta ty) (shiftCore (cutoff + 1) delta body)
-
-            App f a ->
-                App (shiftCore cutoff delta f) (shiftCore cutoff delta a)
-
-            Let n ty val body ->
-                Let n (shiftCore cutoff delta ty) (shiftCore cutoff delta val) (shiftCore (cutoff + 1) delta body)
-
-            Rec r ->
-                Rec
-                    { indName = r.indName
-                    , motiveLevel = r.motiveLevel
-                    , params = List.map (shiftCore cutoff delta) r.params
-                    , motive = shiftCore cutoff delta r.motive
-                    , minors = List.map (shiftCore cutoff delta) r.minors
-                    , indices = List.map (shiftCore cutoff delta) r.indices
-                    , major = shiftCore cutoff delta r.major
-                    }
-
-            QuotType a r ->
-                QuotType (shiftCore cutoff delta a) (shiftCore cutoff delta r)
-
-            QuotMk a r x ->
-                QuotMk (shiftCore cutoff delta a) (shiftCore cutoff delta r) (shiftCore cutoff delta x)
-
-            QuotLift a r b f h q ->
-                QuotLift
-                    (shiftCore cutoff delta a)
-                    (shiftCore cutoff delta r)
-                    (shiftCore cutoff delta b)
-                    (shiftCore cutoff delta f)
-                    (shiftCore cutoff delta h)
-                    (shiftCore cutoff delta q)
-
-            QuotSound a r x y rxy ->
-                QuotSound
-                    (shiftCore cutoff delta a)
-                    (shiftCore cutoff delta r)
-                    (shiftCore cutoff delta x)
-                    (shiftCore cutoff delta y)
-                    (shiftCore cutoff delta rxy)
+shiftCore =
+    K.shiftAbove
 
 
 substCore0 : Term -> Term -> Term
-substCore0 replacement body =
-    let
-        go depth t =
-            case t of
-                Var i ->
-                    if i == depth then
-                        shiftCore 0 depth replacement
-
-                    else if i > depth then
-                        Var (i - 1)
-
-                    else
-                        Var i
-
-                Global g ->
-                    Global g
-
-                Sort l ->
-                    Sort l
-
-                Pi q n dom cod ->
-                    Pi q n (go depth dom) (go (depth + 1) cod)
-
-                Lam q n ty b ->
-                    Lam q n (go depth ty) (go (depth + 1) b)
-
-                App f a ->
-                    App (go depth f) (go depth a)
-
-                Let n ty val b ->
-                    Let n (go depth ty) (go depth val) (go (depth + 1) b)
-
-                Rec r ->
-                    Rec
-                        { indName = r.indName
-                        , motiveLevel = r.motiveLevel
-                        , params = List.map (go depth) r.params
-                        , motive = go depth r.motive
-                        , minors = List.map (go depth) r.minors
-                        , indices = List.map (go depth) r.indices
-                        , major = go depth r.major
-                        }
-
-                QuotType a r ->
-                    QuotType (go depth a) (go depth r)
-
-                QuotMk a r x ->
-                    QuotMk (go depth a) (go depth r) (go depth x)
-
-                QuotLift a r b f h q ->
-                    QuotLift (go depth a) (go depth r) (go depth b) (go depth f) (go depth h) (go depth q)
-
-                QuotSound a r x y rxy ->
-                    QuotSound (go depth a) (go depth r) (go depth x) (go depth y) (go depth rxy)
-    in
-    go 0 body
+substCore0 replacement =
+    K.substitute 0 [ replacement ]
 
 
 lookupAssoc : k -> List ( k, v ) -> Maybe v
@@ -1388,23 +1272,6 @@ lookupAssoc k xs =
 
             else
                 lookupAssoc k rest
-
-
-listGet : Int -> List a -> Maybe a
-listGet idx xs =
-    if idx < 0 then
-        Nothing
-
-    else
-        case ( idx, xs ) of
-            ( 0, x :: _ ) ->
-                Just x
-
-            ( n, _ :: rest ) ->
-                listGet (n - 1) rest
-
-            _ ->
-                Nothing
 
 
 traverseResult : (a -> Result e b) -> List a -> Result e (List b)

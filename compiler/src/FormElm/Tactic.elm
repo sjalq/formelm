@@ -28,7 +28,7 @@ Supported tactics:
 -}
 
 import FormElm.Elab as Elab exposing (ElabCtx)
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
 
 
@@ -434,13 +434,13 @@ instantiateEqLemmaForGoal env ctx normGoal cLem lemTy =
                                                         List.foldl (\a f -> App f a) cLem instArgs
 
                                                     instLhs =
-                                                        substBinders instArgs lhsTemplate
+                                                        K.substitute 0 instArgs lhsTemplate
 
                                                     instRhs =
-                                                        substBinders instArgs rhsTemplate
+                                                        K.substitute 0 instArgs rhsTemplate
 
                                                     instEqA =
-                                                        substBinders instArgs eqA
+                                                        K.substitute 0 instArgs eqA
 
                                                     motiveBodyAt0 =
                                                         abstractTerm (Elab.shiftCore 0 1 instLhs) 0 (Elab.shiftCore 0 1 normGoal)
@@ -546,45 +546,6 @@ matchPatternVars numBinders pat target acc =
 
             else
                 Nothing
-
-
-substBinders : List Term -> Term -> Term
-substBinders instArgs body =
-    let
-        n =
-            List.length instArgs
-
-        go depth t =
-            case t of
-                Var i ->
-                    if i >= depth && i < depth + n then
-                        let
-                            k =
-                                (n - 1) - (i - depth)
-                        in
-                        listGet k instArgs
-                            |> Maybe.map (Elab.shiftCore 0 depth)
-                            |> Maybe.withDefault (Var i)
-
-                    else if i >= depth + n then
-                        Var (i - n)
-
-                    else
-                        Var i
-
-                App f a ->
-                    App (go depth f) (go depth a)
-
-                Pi q nm d c ->
-                    Pi q nm (go depth d) (go (depth + 1) c)
-
-                Lam q nm ty b ->
-                    Lam q nm (go depth ty) (go (depth + 1) b)
-
-                _ ->
-                    t
-    in
-    go 0 body
 
 
 lookupAssoc : k -> List ( k, v ) -> Maybe v
@@ -695,7 +656,7 @@ runDestruct env ctx goalTy hypName binders rest =
                                         fieldTys =
                                             List.indexedMap
                                                 (\fIdx ( q, _, rawArgTy ) ->
-                                                    ( q, substIndParams fIdx (List.map (Elab.shiftCore 0 fIdx) paramTerms) rawArgTy )
+                                                    ( q, K.substitute fIdx paramTerms rawArgTy )
                                                 )
                                                 ctor.args
 
@@ -1342,7 +1303,7 @@ findSplittableFiniteVar env ctx goalTerm =
                     Nothing
 
                 ( name, _, rawTy ) :: rest ->
-                    if not (occursVarCore i goalTerm) then
+                    if not (K.occursVar i goalTerm) then
                         go rest (i + 1)
 
                     else
@@ -1377,59 +1338,6 @@ findSplittableFiniteVar env ctx goalTerm =
                                 go rest (i + 1)
     in
     go ctx 0
-
-
-occursVarCore : Int -> Term -> Bool
-occursVarCore target term =
-    case term of
-        Var i ->
-            i == target
-
-        Global _ ->
-            False
-
-        Sort _ ->
-            False
-
-        Pi _ _ dom cod ->
-            occursVarCore target dom || occursVarCore (target + 1) cod
-
-        Lam _ _ ty body ->
-            occursVarCore target ty || occursVarCore (target + 1) body
-
-        App f a ->
-            occursVarCore target f || occursVarCore target a
-
-        Let _ ty val body ->
-            occursVarCore target ty || occursVarCore target val || occursVarCore (target + 1) body
-
-        Rec r ->
-            List.any (occursVarCore target) r.params
-                || occursVarCore target r.motive
-                || List.any (occursVarCore target) r.minors
-                || List.any (occursVarCore target) r.indices
-                || occursVarCore target r.major
-
-        QuotType a r ->
-            occursVarCore target a || occursVarCore target r
-
-        QuotMk a r x ->
-            occursVarCore target a || occursVarCore target r || occursVarCore target x
-
-        QuotLift a r b f h q ->
-            occursVarCore target a
-                || occursVarCore target r
-                || occursVarCore target b
-                || occursVarCore target f
-                || occursVarCore target h
-                || occursVarCore target q
-
-        QuotSound a r x y rxy ->
-            occursVarCore target a
-                || occursVarCore target r
-                || occursVarCore target x
-                || occursVarCore target y
-                || occursVarCore target rxy
 
 
 hasDupStrings : List String -> Bool
@@ -1473,7 +1381,7 @@ buildInductionMinor env ctx indDecl paramTerms motiveBody ctor arm withIH =
         fieldTys =
             List.indexedMap
                 (\fIdx ( q, _, rawArgTy ) ->
-                    ( q, substIndParams fIdx (List.map (Elab.shiftCore 0 fIdx) paramTerms) rawArgTy )
+                    ( q, K.substitute fIdx paramTerms rawArgTy )
                 )
                 ctor.args
 
@@ -1609,7 +1517,7 @@ runDiscriminate env ctx goalTy hypName =
                                                     fBinders =
                                                         List.indexedMap
                                                             (\fIdx ( q, _, rawTy ) ->
-                                                                ( q, "_d" ++ String.fromInt fIdx, substIndParams fIdx (List.map (Elab.shiftCore 0 (fIdx + 2)) paramTerms) rawTy )
+                                                                ( q, "_d" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 2) paramTerms) rawTy )
                                                             )
                                                             ctor.args
 
@@ -1792,7 +1700,7 @@ buildProjectionFn indDecl paramTerms eqTy targetCtor fieldIdx fieldTy defaultVal
                 fBinders =
                     List.indexedMap
                         (\fIdx ( q, _, rawTy ) ->
-                            ( q, "_p" ++ String.fromInt fIdx, substIndParams fIdx (List.map (Elab.shiftCore 0 (fIdx + 1)) paramTerms) rawTy )
+                            ( q, "_p" ++ String.fromInt fIdx, K.substitute fIdx (List.map (K.shiftAbove 0 1) paramTerms) rawTy )
                         )
                         ctor.args
 
@@ -1887,68 +1795,10 @@ abstractTerm needle targetIdx haystack =
         Var targetIdx
 
     else
-        case haystack of
-            Var i ->
-                Var i
-
-            Global g ->
-                Global g
-
-            Sort l ->
-                Sort l
-
-            Pi q n dom cod ->
-                Pi q n
-                    (abstractTerm needle targetIdx dom)
-                    (abstractTerm (Elab.shiftCore 0 1 needle) (targetIdx + 1) cod)
-
-            Lam q n ty body ->
-                Lam q n
-                    (abstractTerm needle targetIdx ty)
-                    (abstractTerm (Elab.shiftCore 0 1 needle) (targetIdx + 1) body)
-
-            App f a ->
-                App (abstractTerm needle targetIdx f) (abstractTerm needle targetIdx a)
-
-            Let n ty val body ->
-                Let n
-                    (abstractTerm needle targetIdx ty)
-                    (abstractTerm needle targetIdx val)
-                    (abstractTerm (Elab.shiftCore 0 1 needle) (targetIdx + 1) body)
-
-            Rec r ->
-                Rec
-                    { indName = r.indName
-                    , motiveLevel = r.motiveLevel
-                    , params = List.map (abstractTerm needle targetIdx) r.params
-                    , motive = abstractTerm needle targetIdx r.motive
-                    , minors = List.map (abstractTerm needle targetIdx) r.minors
-                    , indices = List.map (abstractTerm needle targetIdx) r.indices
-                    , major = abstractTerm needle targetIdx r.major
-                    }
-
-            QuotType a r ->
-                QuotType (abstractTerm needle targetIdx a) (abstractTerm needle targetIdx r)
-
-            QuotMk a r x ->
-                QuotMk (abstractTerm needle targetIdx a) (abstractTerm needle targetIdx r) (abstractTerm needle targetIdx x)
-
-            QuotLift a r b f h q ->
-                QuotLift
-                    (abstractTerm needle targetIdx a)
-                    (abstractTerm needle targetIdx r)
-                    (abstractTerm needle targetIdx b)
-                    (abstractTerm needle targetIdx f)
-                    (abstractTerm needle targetIdx h)
-                    (abstractTerm needle targetIdx q)
-
-            QuotSound a r x y rxy ->
-                QuotSound
-                    (abstractTerm needle targetIdx a)
-                    (abstractTerm needle targetIdx r)
-                    (abstractTerm needle targetIdx x)
-                    (abstractTerm needle targetIdx y)
-                    (abstractTerm needle targetIdx rxy)
+        K.mapChildren
+            (abstractTerm needle targetIdx)
+            (\body -> abstractTerm (K.shiftAbove 0 1 needle) (targetIdx + 1) body)
+            haystack
 
 
 
@@ -2022,88 +1872,6 @@ isDirectRecApp indName ty =
 
         _ ->
             False
-
-
-substIndParams : Int -> List Term -> Term -> Term
-substIndParams fieldDepth paramTerms term =
-    let
-        numParams =
-            List.length paramTerms
-
-        go depth t =
-            case t of
-                Var i ->
-                    if i >= depth && i < depth + numParams then
-                        let
-                            pIdx =
-                                (numParams - 1) - (i - depth)
-                        in
-                        listGet pIdx paramTerms
-                            |> Maybe.map (Elab.shiftCore 0 (depth - fieldDepth))
-                            |> Maybe.withDefault (Var i)
-
-                    else
-                        Var i
-
-                Global g ->
-                    Global g
-
-                Sort l ->
-                    Sort l
-
-                Pi q n dom cod ->
-                    Pi q n (go depth dom) (go (depth + 1) cod)
-
-                Lam q n ty body ->
-                    Lam q n (go depth ty) (go (depth + 1) body)
-
-                App f a ->
-                    App (go depth f) (go depth a)
-
-                Let n ty val body ->
-                    Let n (go depth ty) (go depth val) (go (depth + 1) body)
-
-                Rec r ->
-                    Rec
-                        { indName = r.indName
-                        , motiveLevel = r.motiveLevel
-                        , params = List.map (go depth) r.params
-                        , motive = go depth r.motive
-                        , minors = List.map (go depth) r.minors
-                        , indices = List.map (go depth) r.indices
-                        , major = go depth r.major
-                        }
-
-                QuotType a r ->
-                    QuotType (go depth a) (go depth r)
-
-                QuotMk a r x ->
-                    QuotMk (go depth a) (go depth r) (go depth x)
-
-                QuotLift a r b f h q ->
-                    QuotLift (go depth a) (go depth r) (go depth b) (go depth f) (go depth h) (go depth q)
-
-                QuotSound a r x y rxy ->
-                    QuotSound (go depth a) (go depth r) (go depth x) (go depth y) (go depth rxy)
-    in
-    go fieldDepth term
-
-
-listGet : Int -> List a -> Maybe a
-listGet idx xs =
-    if idx < 0 then
-        Nothing
-
-    else
-        case ( idx, xs ) of
-            ( 0, x :: _ ) ->
-                Just x
-
-            ( n, _ :: rest ) ->
-                listGet (n - 1) rest
-
-            _ ->
-                Nothing
 
 
 traverseResult : (a -> Result e b) -> List a -> Result e (List b)

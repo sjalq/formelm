@@ -345,6 +345,20 @@ source rules failed their intended proofs independently of fingerprint checks.
 All 73 Elm tests and 58 CLI tests passed. All four JS compiler stages checked
 71 theorems without assumptions and the final two compilers matched.
 
+The kernel, bridge, elaborator and tactics use one traversal for shifts
+and simultaneous substitutions. The previous tactic missed lets, eliminators
+and quotients. `shiftWith`, `ctxExtend` and `resolveIndex` implement the
+production index decisions. The lookup theorem holds for any index type
+where zero is no greater than the index and taking the predecessor of its
+successor returns that index. Sixteen new proofs include that theorem,
+instantiation, shifts under binders and composition. All 87 compiler
+theorems replayed. The 84 Elm tests include machine adapter properties,
+partial and long contexts, simultaneous substitution, the 64 boundary and
+the last portable exact successor. All 61 CLI tests passed, including
+mutations that discard the shift delta, reverse the cutoff test and return
+the wrong binder. Integer operations, the mapping from levels to indices
+and the whole-term traversal still need correspondence proofs.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

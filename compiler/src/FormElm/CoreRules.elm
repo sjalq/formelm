@@ -15,6 +15,7 @@ module FormElm.CoreRules exposing
     , ctxDepth
     , ctxExtend
     , ctxLookup
+    , ctxLookupWith
     , dischargeLin
     , dischargeUsage
     , finishLambda
@@ -25,7 +26,10 @@ module FormElm.CoreRules exposing
     , natAdd
     , natLeq
     , natMax
+    , predecessor
+    , resolveIndex
     , shiftIdx
+    , shiftWith
     , uImax
     , uLeq
     , uSucc
@@ -362,12 +366,21 @@ natAdd a b =
 {-| Shifts a de Bruijn index `idx` by `delta` if `idx >= cutoff` (i.e. `natLeq cutoff idx`).
 -}
 shiftIdx : Nat -> Nat -> Nat -> Nat
-shiftIdx cutoff delta idx =
-    if natLeq cutoff idx then
-        natAdd idx delta
+shiftIdx =
+    shiftWith natLeq natAdd
+
+
+{-| The caller supplies its representation of comparison and addition.
+The kernel uses machine integers. The proof companion can use any
+representation, including the inductive naturals above.
+-}
+shiftWith : (n -> n -> Bool) -> (n -> n -> n) -> n -> n -> n -> n
+shiftWith leq add cutoff delta index =
+    if leq cutoff index then
+        add index delta
 
     else
-        idx
+        index
 
 
 ctxDepth : List a -> Nat
@@ -386,19 +399,42 @@ ctxExtend x xs =
 
 
 ctxLookup : Nat -> List a -> Maybe a
-ctxLookup idx xs =
-    case xs of
-        [] ->
+ctxLookup =
+    ctxLookupWith predecessor
+
+
+predecessor : Nat -> Maybe Nat
+predecessor index =
+    case index of
+        Zero ->
             Nothing
 
+        Succ prior ->
+            Just prior
+
+
+ctxLookupWith : (n -> Maybe n) -> n -> List a -> Maybe a
+ctxLookupWith previous =
+    resolveIndex previous (\_ -> Nothing) Just
+
+
+{-| Resolve an index relative to a list of binders, innermost first.
+A lookup yields Nothing outside the list. A substitution instead keeps
+the outer variable, with the removed binders subtracted from its index.
+-}
+resolveIndex : (n -> Maybe n) -> (n -> result) -> (a -> result) -> n -> List a -> result
+resolveIndex previous outer found index entries =
+    case entries of
+        [] ->
+            outer index
+
         x :: rest ->
-            case idx of
-                Zero ->
-                    Just x
+            case previous index of
+                Nothing ->
+                    found x
 
-                Succ k ->
-                    ctxLookup k rest
-
+                Just prior ->
+                    resolveIndex previous outer found prior rest
 
 
 -- ====== 5. STRICT POSITIVITY POLARITY ALGEBRA ======
