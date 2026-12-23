@@ -1,0 +1,15 @@
+id = "formelm"
+name = "FormElm"
+version = "0.1.0"
+schema_version = 1
+description = "FormElm (.felm) syntax highlighting and proof-checker LSP powered by eco verify."
+repository = "https://github.com/sjalq/formelm"
+authors = ["FormElm Contributors"]
+
+[grammars.elm]
+repository = "https://github.com/elm-tooling/tree-sitter-elm"
+rev = "09dbf221d7491dc8d8839616b27c21b9c025c457"
+
+[language_servers.formelm-lsp]
+name = "FormElm LSP"
+language = "FormElm"
