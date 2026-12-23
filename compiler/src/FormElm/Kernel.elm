@@ -2142,11 +2142,8 @@ evalRec fuel env r =
                                         fieldVals =
                                             List.drop numParams ctorAllArgs
                                     in
-                                    buildRecursiveIHs (fuel - 1) env checkedInd.decl r ctorInfo.ctor.args fieldVals
-                                        |> Result.andThen
-                                            (\( ihVals, f1 ) ->
-                                                vAppMany f1 env minorFn (fieldVals ++ ihVals)
-                                            )
+                                    vAppMany (fuel - 1) env minorFn fieldVals
+                                        |> Result.andThen (applyRecursiveIHs env checkedInd.decl r ctorInfo.ctor.args fieldVals)
 
                     _ ->
                         Err (UnknownGlobal ctorName)
@@ -2171,9 +2168,13 @@ evalRec fuel env r =
                 Err (InvalidRecursorArity ("major premise of '" ++ r.indName ++ ".rec' is not a constructor or neutral"))
 
 
-buildRecursiveIHs :
-    Int
-    -> VerifiedEnv
+{-| A plain case analysis has the same eliminator as induction, but
+does not use the recursive result. If the current minor discards that
+argument, remove the binder by weakening and evaluate the body in the
+original closure. No placeholder value enters the evaluator.
+-}
+applyRecursiveIHs :
+    VerifiedEnv
     -> IndDecl
     ->
         { indName : String
@@ -2186,39 +2187,47 @@ buildRecursiveIHs :
         }
     -> List ( Quantity, String, Term )
     -> List Value
-    -> Result KernelError ( List Value, Int )
-buildRecursiveIHs fuel env ind r ctorArgs fieldVals =
+    -> ( Value, Int )
+    -> Result KernelError ( Value, Int )
+applyRecursiveIHs env ind r ctorArgs fieldVals start =
     let
-        go f args vals envSoFar acc =
-            case ( args, vals ) of
-                ( ( _, _, argTy ) :: restArgs, fieldVal :: restVals ) ->
-                    case isDirectRecArgWithParams ind argTy of
-                        Just recIndexTerms ->
-                            evalListWithFuel f env envSoFar recIndexTerms
-                                |> Result.andThen
-                                    (\( recIndexVals, f1 ) ->
-                                        evalRec f1 env
-                                            { indName = r.indName
-                                            , motiveLevel = r.motiveLevel
-                                            , params = r.params
-                                            , motive = r.motive
-                                            , minors = r.minors
-                                            , indices = recIndexVals
-                                            , major = fieldVal
-                                            }
-                                            |> Result.andThen
-                                                (\( ihVal, f2 ) ->
-                                                    go f2 restArgs restVals (fieldVal :: envSoFar) (ihVal :: acc)
-                                                )
-                                    )
+        applyOne scope field indices ( fn, f ) =
+            let
+                use () =
+                    evalListWithFuel f env scope indices
+                        |> Result.andThen
+                            (\( ix, f1 ) -> evalRec f1 env { r | indices = ix, major = field })
+                        |> Result.andThen (\( ih, f2 ) -> vApp f2 env fn ih)
+            in
+            case fn of
+                VLam _ _ _ (Closure outer body) ->
+                    if occursVar 0 body then
+                        use ()
 
-                        Nothing ->
-                            go f restArgs restVals (fieldVal :: envSoFar) acc
+                    else
+                        evalWithFuel (f - 1) env outer (shiftAbove 1 -1 body)
 
                 _ ->
-                    Ok ( List.reverse acc, f )
+                    use ()
+
+        go args vals scope current =
+            case ( args, vals ) of
+                ( ( _, _, argTy ) :: rest, field :: others ) ->
+                    case isDirectRecArgWithParams ind argTy of
+                        Just indices ->
+                            applyOne scope field indices current
+                                |> Result.andThen (go rest others (field :: scope))
+
+                        Nothing ->
+                            go rest others (field :: scope) current
+
+                ( [], [] ) ->
+                    Ok current
+
+                _ ->
+                    Err (InvalidRecursorArity ("wrong number of fields for '" ++ ind.name ++ ".rec'"))
     in
-    go fuel ctorArgs fieldVals (List.reverse r.params) []
+    go ctorArgs fieldVals (List.reverse r.params) start
 
 
 isDirectRecArgWithParams : IndDecl -> Term -> Maybe (List Term)

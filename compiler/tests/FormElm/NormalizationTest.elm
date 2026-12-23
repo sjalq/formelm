@@ -22,6 +22,41 @@ suite =
                         K.convert fuel K.emptyEnv (context [ predicate ]) ty true true
                 in
                 Expect.equal ( Err OutOfFuel, Ok () ) ( check 5, check 32 )
+        , test "a case skips an unused induction hypothesis without capturing an outer variable" <|
+            \_ ->
+                let
+                    bit =
+                        Global "Bool"
+
+                    nat =
+                        Global "Nat"
+
+                    family =
+                        Pi QMany "b" bit bit
+
+                    count =
+                        List.foldl (\_ n -> App (Global "Succ") n) (Global "Zero") (List.range 1 128)
+
+                    run budget body =
+                        Rec
+                            { indName = "Nat"
+                            , motiveLevel = LType 0
+                            , params = []
+                            , motive = Lam QMany "n" nat family
+                            , minors =
+                                [ Lam QMany "b" bit (Var 0)
+                                , Lam QMany "n" nat (Lam QMany "ih" family (Lam QMany "b" bit body))
+                                ]
+                            , indices = []
+                            , major = count
+                            }
+                            |> K.normalizeInCtx budget K.emptyEnv [ ( "outer", QMany, bit ) ]
+
+                    use =
+                        App (Var 1) (Var 0)
+                in
+                ( run 300 (Var 3), run 300 use, run K.defaultFuel use )
+                    |> Expect.equal ( Ok (Lam QMany "b" bit (Var 1)), Err OutOfFuel, Ok (Lam QMany "b" bit (Var 0)) )
         , test "an unknown neutral type is an error even for identical arguments" <|
             \_ ->
                 K.convert 32 K.emptyEnv (context []) (VNeutral (NGlobal "unknown")) true true
