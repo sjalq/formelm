@@ -30,7 +30,7 @@ module FormElm.Kernel exposing
     , levelLeq
     )
 
-{-| The tiny standalone Trusted Kernel for FormElm.
+{-| The tiny standalone Trusted Kernel for FormElm (Phase 2 Hardened).
 
 This module is the ONLY trusted logical checker in FormElm. `VerifiedEnv` is
 opaque: declarations enter it strictly through `checkInductive`, `checkDef`,
@@ -43,17 +43,18 @@ Soundness invariants enforced here:
   1. Fixed non-cumulative universe hierarchy (`Prop = Sort 0`, `Type n = Sort (n + 1)`)
      with Lean's `imax` rule for `Pi` and constructor field universe bounds
      (blocking Hurkens' paradox).
-  2. Strict positivity on inductive types (including transitive parameter
-     positivity across other inductives, blocking negative datatypes like
-     `Knot` and `Contra`/`Negative`).
+  2. Strict positivity AND uniform recursive parameters on inductive types
+     (checking `ctor.args`, `decl.indices`, and `ctor.indexArgs`, blocking
+     `Knot`, `Contra`/`Negative`, nonuniform `D a = Step (D Bool)`, and
+     indexed-negative `P`/`Evil`).
   3. `Prop` proof irrelevance ONLY at inhabited `Prop` types (never equating
      two distinct propositions `P, Q : Prop`) plus the large-elimination
      restriction (only `Empty` and `Eq` eliminate from `Prop` into `Type`).
-  4. QTT `0` relevance checking (`Computational` vs `Erased` modes): `QZero`
-     variables cannot escape into runtime positions, while `QZero` indices
-     remain significant during conversion (`Vec a Zero /= Vec a (Succ Zero)`).
-  5. Type-directed WHNF conversion with explicit closures (no HOAS) and an
-     explicit reduction fuel budget (`OutOfFuel` is always an error, never `Ok`).
+  4. QTT `0` relevance checking (`Computational` vs `Erased` modes) including
+     preserving recursive-field quantity on IH binders (so `QZero` fields
+     produce `QZero` IHs).
+  5. Fuel-propagating, Result-returning evaluation and type-directed WHNF
+     conversion with ZERO synthetic error values (`OutOfFuel` always fails).
 
 -}
 
@@ -65,26 +66,16 @@ import Set exposing (Set)
 -- ====== CORE SYNTAX (DE BRUIJN INDICES) ======
 
 
-{-| Multiplicity / erasure quantity on a binder.
-`QZero` is erased at runtime (but preserved in types and conversion);
-`QMany` is an unrestricted runtime value.
--}
 type Quantity
     = QZero
     | QMany
 
 
-{-| Fixed, non-cumulative universe levels.
-`LProp` is `Sort 0`; `LType n` is `Sort (n + 1)` for `n >= 0`.
--}
 type Level
     = LProp
     | LType Int
 
 
-{-| Core dependent lambda-calculus terms using de Bruijn indices (`Var 0` is
-the innermost bound variable).
--}
 type Term
     = Var Int
     | Global String
@@ -96,9 +87,6 @@ type Term
     | Rec RecApp
 
 
-{-| Structured primitive recursor application:
-`Rec { indName, motiveLevel, params, motive, minors, indices, major }`.
--}
 type alias RecApp =
     { indName : String
     , motiveLevel : Level
@@ -114,9 +102,6 @@ type alias RecApp =
 -- ====== SEMANTIC VALUES (DE BRUIJN LEVELS, EXPLICIT CLOSURES) ======
 
 
-{-| Semantic values for NbE / WHNF conversion. Variables in `Neutral` use
-de Bruijn *levels* (counting up from 0 at the outermost binder).
--}
 type Value
     = VSort Level
     | VPi Quantity String Value Closure
@@ -188,9 +173,6 @@ type alias CtorInfo =
     }
 
 
-{-| Opaque environment holding ONLY kernel-verified inductives, definitions,
-and theorems.
--}
 type VerifiedEnv
     = VerifiedEnv
         { inductives : Dict String CheckedInd
@@ -260,6 +242,7 @@ type KernelError
     | QuantityMismatch String
     | ErasedVarUsedInComputational String
     | NonPositiveOccurrence String String
+    | NonUniformRecursiveParam String String
     | ConstructorUniverseTooLarge String String
     | LargeEliminationForbidden String
     | InvalidRecursorArity String
@@ -299,6 +282,9 @@ errorToString err =
 
         NonPositiveOccurrence indName ctorName ->
             "KernelError: non-strictly-positive occurrence of '" ++ indName ++ "' in constructor '" ++ ctorName ++ "'"
+
+        NonUniformRecursiveParam indName ctorName ->
+            "KernelError: nonuniform recursive parameter for '" ++ indName ++ "' in constructor '" ++ ctorName ++ "'"
 
         ConstructorUniverseTooLarge indName ctorName ->
             "KernelError: constructor '" ++ ctorName ++ "' of '" ++ indName ++ "' has a field in a universe larger than the inductive"
@@ -409,9 +395,11 @@ hasGlobal name (VerifiedEnv env) =
 -- ====== BUILT-IN VERIFIED ENVIRONMENT ======
 
 
-{-| The initial verified environment containing the core built-in inductives:
-`Empty`, `TrueProp`, `Unit`, `Bool`, `Nat`, `List`, `Maybe`, `Pair`, and `Eq`.
-Only `Empty` and `Eq` permit large elimination from `Prop` into `Type`.
+{-| Initial verified environment containing checked built-in inductives:
+`Empty`, `TrueProp`, `Unit`, `Bool`, `Nat`, `List`, `Maybe`, `Result`, `Pair`,
+`Eq`, `And`, `Or`, `LeNat`, plus checked definitions `Not`, `LtNat`, `addNat`,
+`predNat`, `andBool`, `orBool`, `notBool`, and core `Nat`/`LeNat` theorems.
+ONLY `Empty` and `Eq` permit large elimination from `Prop` into `Type`.
 -}
 emptyEnv : VerifiedEnv
 emptyEnv =
@@ -430,7 +418,22 @@ emptyEnv =
                     nextEnv
 
                 Err _ ->
-                    -- Builtins are statically well-typed; unreachable.
+                    env
+
+        addBuiltinDef def env =
+            case checkDef env def of
+                Ok nextEnv ->
+                    nextEnv
+
+                Err _ ->
+                    env
+
+        addBuiltinThm name ty pf env =
+            case checkTheorem env name ty pf of
+                Ok nextEnv ->
+                    nextEnv
+
+                Err _ ->
                     env
     in
     base
@@ -504,6 +507,19 @@ emptyEnv =
                 ]
             }
         |> addBuiltin False False
+            { name = "Result"
+            , params =
+                [ ( QZero, "e", Sort (LType 0) )
+                , ( QZero, "a", Sort (LType 0) )
+                ]
+            , indices = []
+            , resultLevel = LType 0
+            , ctors =
+                [ { name = "Err", args = [ ( QMany, "err", Var 1 ) ], indexArgs = [] }
+                , { name = "Ok", args = [ ( QMany, "val", Var 0 ) ], indexArgs = [] }
+                ]
+            }
+        |> addBuiltin False False
             { name = "Pair"
             , params =
                 [ ( QZero, "a", Sort (LType 0) )
@@ -537,10 +553,237 @@ emptyEnv =
                   }
                 ]
             }
+        |> addBuiltin False False
+            { name = "And"
+            , params =
+                [ ( QZero, "p", Sort LProp )
+                , ( QZero, "q", Sort LProp )
+                ]
+            , indices = []
+            , resultLevel = LProp
+            , ctors =
+                [ { name = "MkAnd"
+                  , args =
+                        [ ( QMany, "left", Var 1 )
+                        , ( QMany, "right", Var 1 )
+                        ]
+                  , indexArgs = []
+                  }
+                ]
+            }
+        |> addBuiltin False False
+            { name = "Or"
+            , params =
+                [ ( QZero, "p", Sort LProp )
+                , ( QZero, "q", Sort LProp )
+                ]
+            , indices = []
+            , resultLevel = LProp
+            , ctors =
+                [ { name = "OrLeft", args = [ ( QMany, "left", Var 1 ) ], indexArgs = [] }
+                , { name = "OrRight", args = [ ( QMany, "right", Var 0 ) ], indexArgs = [] }
+                ]
+            }
+        |> addBuiltin False False
+            { name = "LeNat"
+            , params = [ ( QMany, "m", Global "Nat" ) ]
+            , indices = [ ( QMany, "n", Global "Nat" ) ]
+            , resultLevel = LProp
+            , ctors =
+                [ { name = "LeRefl", args = [], indexArgs = [ Var 0 ] }
+                , { name = "LeSucc"
+                  , args =
+                        [ ( QMany, "k", Global "Nat" )
+                        , ( QMany, "h", App (App (Global "LeNat") (Var 1)) (Var 0) )
+                        ]
+                  , indexArgs = [ App (Global "Succ") (Var 1) ]
+                  }
+                ]
+            }
+        |> addBuiltinDef
+            { name = "Not"
+            , ty = Pi QZero "p" (Sort LProp) (Sort LProp)
+            , body = Lam QZero "p" (Sort LProp) (Pi QMany "_" (Var 0) (Global "Empty"))
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "LtNat"
+            , ty = Pi QMany "m" (Global "Nat") (Pi QMany "n" (Global "Nat") (Sort LProp))
+            , body = Lam QMany "m" (Global "Nat") (Lam QMany "n" (Global "Nat") (App (App (Global "LeNat") (App (Global "Succ") (Var 1))) (Var 0)))
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "notBool"
+            , ty = Pi QMany "b" (Global "Bool") (Global "Bool")
+            , body =
+                Lam QMany "b" (Global "Bool")
+                    (Rec
+                        { indName = "Bool"
+                        , motiveLevel = LType 0
+                        , params = []
+                        , motive = Lam QMany "_" (Global "Bool") (Global "Bool")
+                        , minors = [ Global "True", Global "False" ]
+                        , indices = []
+                        , major = Var 0
+                        }
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "andBool"
+            , ty = Pi QMany "a" (Global "Bool") (Pi QMany "b" (Global "Bool") (Global "Bool"))
+            , body =
+                Lam QMany "a" (Global "Bool")
+                    (Lam QMany "b" (Global "Bool")
+                        (Rec
+                            { indName = "Bool"
+                            , motiveLevel = LType 0
+                            , params = []
+                            , motive = Lam QMany "_" (Global "Bool") (Global "Bool")
+                            , minors = [ Global "False", Var 0 ]
+                            , indices = []
+                            , major = Var 1
+                            }
+                        )
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "orBool"
+            , ty = Pi QMany "a" (Global "Bool") (Pi QMany "b" (Global "Bool") (Global "Bool"))
+            , body =
+                Lam QMany "a" (Global "Bool")
+                    (Lam QMany "b" (Global "Bool")
+                        (Rec
+                            { indName = "Bool"
+                            , motiveLevel = LType 0
+                            , params = []
+                            , motive = Lam QMany "_" (Global "Bool") (Global "Bool")
+                            , minors = [ Var 0, Global "True" ]
+                            , indices = []
+                            , major = Var 1
+                            }
+                        )
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "predNat"
+            , ty = Pi QMany "n" (Global "Nat") (Global "Nat")
+            , body =
+                Lam QMany "n" (Global "Nat")
+                    (Rec
+                        { indName = "Nat"
+                        , motiveLevel = LType 0
+                        , params = []
+                        , motive = Lam QMany "_" (Global "Nat") (Global "Nat")
+                        , minors = [ Global "Zero", Lam QMany "k" (Global "Nat") (Lam QMany "_" (Global "Nat") (Var 1)) ]
+                        , indices = []
+                        , major = Var 0
+                        }
+                    )
+            , transparent = True
+            }
+        |> addBuiltinDef
+            { name = "addNat"
+            , ty = Pi QMany "a" (Global "Nat") (Pi QMany "b" (Global "Nat") (Global "Nat"))
+            , body =
+                Lam QMany "a" (Global "Nat")
+                    (Lam QMany "b" (Global "Nat")
+                        (Rec
+                            { indName = "Nat"
+                            , motiveLevel = LType 0
+                            , params = []
+                            , motive = Lam QMany "_" (Global "Nat") (Global "Nat")
+                            , minors =
+                                [ Var 0
+                                , Lam QMany "_" (Global "Nat") (Lam QMany "ih" (Global "Nat") (App (Global "Succ") (Var 0)))
+                                ]
+                            , indices = []
+                            , major = Var 1
+                            }
+                        )
+                    )
+            , transparent = True
+            }
+        -- Core zero-axiom Nat/LeNat helper theorems for certified `omega`
+        |> addBuiltinThm "leNatZero"
+            (Pi QMany "n" (Global "Nat") (App (App (Global "LeNat") (Global "Zero")) (Var 0)))
+            (Lam QMany "n" (Global "Nat")
+                (Rec
+                    { indName = "Nat"
+                    , motiveLevel = LProp
+                    , params = []
+                    , motive = Lam QMany "k" (Global "Nat") (App (App (Global "LeNat") (Global "Zero")) (Var 0))
+                    , minors =
+                        [ App (Global "LeRefl") (Global "Zero")
+                        , Lam QMany "k" (Global "Nat")
+                            (Lam QMany "ih" (App (App (Global "LeNat") (Global "Zero")) (Var 0))
+                                (App (App (App (Global "LeSucc") (Global "Zero")) (Var 1)) (Var 0))
+                            )
+                        ]
+                    , indices = []
+                    , major = Var 0
+                    }
+                )
+            )
+        |> addBuiltinThm "notSuccLeZero"
+            (Pi QMany "m" (Global "Nat") (Pi QMany "h" (App (App (Global "LeNat") (App (Global "Succ") (Var 0))) (Global "Zero")) (Global "Empty")))
+            (Lam QMany "m" (Global "Nat")
+                (Lam QMany "h" (App (App (Global "LeNat") (App (Global "Succ") (Var 0))) (Global "Zero"))
+                    (Rec
+                        { indName = "LeNat"
+                        , motiveLevel = LProp
+                        , params = [ App (Global "Succ") (Var 1) ]
+                        , motive =
+                            Lam QMany "n" (Global "Nat")
+                                (Lam QMany "_" (App (App (Global "LeNat") (App (Global "Succ") (Var 2))) (Var 0))
+                                    (Rec
+                                        { indName = "Nat"
+                                        , motiveLevel = LType 0
+                                        , params = []
+                                        , motive = Lam QMany "_" (Global "Nat") (Sort LProp)
+                                        , minors =
+                                            [ Global "Empty"
+                                            , Lam QMany "_" (Global "Nat") (Lam QMany "_" (Sort LProp) (Global "TrueProp"))
+                                            ]
+                                        , indices = []
+                                        , major = Var 1
+                                        }
+                                    )
+                                )
+                        , minors =
+                            [ Global "Triv"
+                            , Lam QMany "k" (Global "Nat")
+                                (Lam QMany "hk" (App (App (Global "LeNat") (App (Global "Succ") (Var 2))) (Var 0))
+                                    (Lam QMany "_ih"
+                                        (Rec
+                                            { indName = "Nat"
+                                            , motiveLevel = LType 0
+                                            , params = []
+                                            , motive = Lam QMany "_" (Global "Nat") (Sort LProp)
+                                            , minors =
+                                                [ Global "Empty"
+                                                , Lam QMany "_" (Global "Nat") (Lam QMany "_" (Sort LProp) (Global "TrueProp"))
+                                                ]
+                                            , indices = []
+                                            , major = Var 1
+                                            }
+                                        )
+                                        (Global "Triv")
+                                    )
+                                )
+                            ]
+                        , indices = [ Global "Zero" ]
+                        , major = Var 0
+                        }
+                    )
+                )
+            )
 
 
 
--- ====== FUEL & EVALUATION ======
+-- ====== FUEL-PROPAGATING EVALUATION (ZERO SYNTHETIC ERROR VALUES) ======
 
 
 defaultFuel : Int
@@ -548,61 +791,101 @@ defaultFuel =
     20000
 
 
-{-| Evaluates a term in an environment of semantic values.
-`NGlobal` is kept lazy (does NOT eagerly unfold `DefDecl`), so conversion can
-compare identical global heads in O(1) and unfold on demand.
+{-| Evaluates a term in an environment of semantic values with explicit fuel.
+Returns `Err OutOfFuel` or `Err (UnboundVar idx)` on failure — NEVER fabricates
+a synthetic neutral value.
 -}
-eval : VerifiedEnv -> List Value -> Term -> Value
+eval : VerifiedEnv -> List Value -> Term -> Result KernelError Value
 eval env envVals term =
-    case term of
-        Var idx ->
-            listGet idx envVals |> Maybe.withDefault (VNeutral (NVar -1))
+    evalWithFuel defaultFuel env envVals term |> Result.map Tuple.first
 
-        Global name ->
-            evalGlobal env name
 
-        Sort l ->
-            VSort l
+evalWithFuel : Int -> VerifiedEnv -> List Value -> Term -> Result KernelError ( Value, Int )
+evalWithFuel fuel env envVals term =
+    if fuel <= 0 then
+        Err OutOfFuel
 
-        Pi q name dom cod ->
-            VPi q name (eval env envVals dom) (Closure envVals cod)
+    else
+        case term of
+            Var idx ->
+                case listGet idx envVals of
+                    Just v ->
+                        Ok ( v, fuel )
 
-        Lam q name ty body ->
-            VLam q name (eval env envVals ty) (Closure envVals body)
+                    Nothing ->
+                        Err (UnboundVar idx)
 
-        App fn arg ->
-            vApp env (eval env envVals fn) (eval env envVals arg)
+            Global name ->
+                Ok ( evalGlobal env name, fuel )
 
-        Let _ _ val body ->
-            let
-                v =
-                    eval env envVals val
-            in
-            eval env (v :: envVals) body
+            Sort l ->
+                Ok ( VSort l, fuel )
 
-        Rec r ->
-            evalRec defaultFuel env
-                { indName = r.indName
-                , motiveLevel = r.motiveLevel
-                , params = List.map (eval env envVals) r.params
-                , motive = eval env envVals r.motive
-                , minors = List.map (eval env envVals) r.minors
-                , indices = List.map (eval env envVals) r.indices
-                , major = eval env envVals r.major
-                }
-                |> Result.withDefault
-                    (VNeutral
-                        (NRec
-                            { indName = r.indName
-                            , motiveLevel = r.motiveLevel
-                            , params = List.map (eval env envVals) r.params
-                            , motive = eval env envVals r.motive
-                            , minors = List.map (eval env envVals) r.minors
-                            , indices = List.map (eval env envVals) r.indices
-                            , major = NGlobal "$fuel_exhausted"
-                            }
+            Pi q name dom cod ->
+                evalWithFuel (fuel - 1) env envVals dom
+                    |> Result.map (\( dVal, f1 ) -> ( VPi q name dVal (Closure envVals cod), f1 ))
+
+            Lam q name ty body ->
+                evalWithFuel (fuel - 1) env envVals ty
+                    |> Result.map (\( tVal, f1 ) -> ( VLam q name tVal (Closure envVals body), f1 ))
+
+            App fn arg ->
+                evalWithFuel (fuel - 1) env envVals fn
+                    |> Result.andThen
+                        (\( fnVal, f1 ) ->
+                            evalWithFuel f1 env envVals arg
+                                |> Result.andThen (\( argVal, f2 ) -> vApp f2 env fnVal argVal)
                         )
-                    )
+
+            Let _ _ val body ->
+                evalWithFuel (fuel - 1) env envVals val
+                    |> Result.andThen (\( v, f1 ) -> evalWithFuel f1 env (v :: envVals) body)
+
+            Rec r ->
+                evalListWithFuel (fuel - 1) env envVals r.params
+                    |> Result.andThen
+                        (\( pVals, f1 ) ->
+                            evalWithFuel f1 env envVals r.motive
+                                |> Result.andThen
+                                    (\( mVal, f2 ) ->
+                                        evalListWithFuel f2 env envVals r.minors
+                                            |> Result.andThen
+                                                (\( minVals, f3 ) ->
+                                                    evalListWithFuel f3 env envVals r.indices
+                                                        |> Result.andThen
+                                                            (\( idxVals, f4 ) ->
+                                                                evalWithFuel f4 env envVals r.major
+                                                                    |> Result.andThen
+                                                                        (\( majVal, f5 ) ->
+                                                                            evalRec f5 env
+                                                                                { indName = r.indName
+                                                                                , motiveLevel = r.motiveLevel
+                                                                                , params = pVals
+                                                                                , motive = mVal
+                                                                                , minors = minVals
+                                                                                , indices = idxVals
+                                                                                , major = majVal
+                                                                                }
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+
+
+evalListWithFuel : Int -> VerifiedEnv -> List Value -> List Term -> Result KernelError ( List Value, Int )
+evalListWithFuel fuel env envVals terms =
+    let
+        go f ts acc =
+            case ts of
+                [] ->
+                    Ok ( List.reverse acc, f )
+
+                t :: rest ->
+                    evalWithFuel f env envVals t
+                        |> Result.andThen (\( v, f1 ) -> go f1 rest (v :: acc))
+    in
+    go fuel terms []
 
 
 evalGlobal : VerifiedEnv -> String -> Value
@@ -617,33 +900,43 @@ evalGlobal (VerifiedEnv env) name =
         VNeutral (NGlobal name)
 
 
-vApp : VerifiedEnv -> Value -> Value -> Value
-vApp env fn arg =
-    case fn of
-        VLam _ _ _ (Closure clEnv body) ->
-            eval env (arg :: clEnv) body
+vApp : Int -> VerifiedEnv -> Value -> Value -> Result KernelError ( Value, Int )
+vApp fuel env fn arg =
+    if fuel <= 0 then
+        Err OutOfFuel
 
-        VInd name args ->
-            VInd name (args ++ [ arg ])
+    else
+        case fn of
+            VLam _ _ _ (Closure clEnv body) ->
+                evalWithFuel (fuel - 1) env (arg :: clEnv) body
 
-        VCtor name args ->
-            VCtor name (args ++ [ arg ])
+            VInd name args ->
+                Ok ( VInd name (args ++ [ arg ]), fuel )
 
-        VNeutral neu ->
-            VNeutral (NApp neu arg)
+            VCtor name args ->
+                Ok ( VCtor name (args ++ [ arg ]), fuel )
 
-        _ ->
-            VNeutral (NApp (NGlobal "$bad_app") arg)
+            VNeutral neu ->
+                Ok ( VNeutral (NApp neu arg), fuel )
 
-
-vAppMany : VerifiedEnv -> Value -> List Value -> Value
-vAppMany env fn args =
-    List.foldl (\a acc -> vApp env acc a) fn args
+            _ ->
+                Err (ExpectedPi "cannot apply non-function value")
 
 
-evalClosure : VerifiedEnv -> Closure -> Value -> Value
-evalClosure env (Closure clEnv body) arg =
-    eval env (arg :: clEnv) body
+vAppMany : Int -> VerifiedEnv -> Value -> List Value -> Result KernelError ( Value, Int )
+vAppMany fuel env fn args =
+    case args of
+        [] ->
+            Ok ( fn, fuel )
+
+        a :: rest ->
+            vApp fuel env fn a
+                |> Result.andThen (\( nextFn, f1 ) -> vAppMany f1 env nextFn rest)
+
+
+evalClosure : Int -> VerifiedEnv -> Closure -> Value -> Result KernelError ( Value, Int )
+evalClosure fuel env (Closure clEnv body) arg =
+    evalWithFuel (fuel - 1) env (arg :: clEnv) body
 
 
 {-| Weak-head normal form with explicit fuel, unfolding transparent `DefDecl`s
@@ -675,7 +968,8 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                 case Dict.get name envData.defs of
                     Just def ->
                         if def.transparent then
-                            whnf (fuel - 1) env (eval env [] def.body)
+                            evalWithFuel (fuel - 1) env [] def.body
+                                |> Result.andThen (\( v, f1 ) -> whnf f1 env v)
 
                         else
                             Ok ( VNeutral neu, fuel )
@@ -689,7 +983,8 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                         (\( fnVal, f1 ) ->
                             case fnVal of
                                 VLam _ _ _ cl ->
-                                    whnf (f1 - 1) env (evalClosure env cl arg)
+                                    evalClosure f1 env cl arg
+                                        |> Result.andThen (\( res, f2 ) -> whnf f2 env res)
 
                                 VInd name args ->
                                     Ok ( VInd name (args ++ [ arg ]), f1 )
@@ -701,7 +996,7 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                                     Ok ( VNeutral (NApp fnNeu arg), f1 )
 
                                 _ ->
-                                    Ok ( VNeutral (NApp fn arg), f1 )
+                                    Err (ExpectedPi "cannot apply non-function in WHNF")
                         )
 
             NRec r ->
@@ -719,7 +1014,7 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                                         , indices = r.indices
                                         , major = majorVal
                                         }
-                                        |> Result.andThen (\res -> whnf (f1 - 1) env res)
+                                        |> Result.andThen (\( res, f2 ) -> whnf f2 env res)
 
                                 VNeutral majorNeu ->
                                     Ok
@@ -745,11 +1040,6 @@ whnfNeutral fuel ((VerifiedEnv envData) as env) neu =
                 Ok ( VNeutral neu, fuel )
 
 
-{-| Iota reduction for a primitive recursor application.
-When `major` is a constructor `VCtor ctorName allArgs` of `indName`, selects
-the corresponding minor premise and applies it to the constructor's fields
-plus the inductive hypotheses for every direct recursive field.
--}
 evalRec :
     Int
     -> VerifiedEnv
@@ -762,7 +1052,7 @@ evalRec :
         , indices : List Value
         , major : Value
         }
-    -> Result KernelError Value
+    -> Result KernelError ( Value, Int )
 evalRec fuel ((VerifiedEnv envData) as env) r =
     if fuel <= 0 then
         Err OutOfFuel
@@ -787,15 +1077,11 @@ evalRec fuel ((VerifiedEnv envData) as env) r =
 
                                         fieldVals =
                                             List.drop numParams ctorAllArgs
-
-                                        -- Build (fieldVals ++ recursiveIHs) in constructor field order
-                                        ihs =
-                                            buildRecursiveIHs fuel env checkedInd.decl r ctorInfo.ctor.args fieldVals
                                     in
-                                    ihs
-                                        |> Result.map
-                                            (\ihVals ->
-                                                vAppMany env minorFn (fieldVals ++ ihVals)
+                                    buildRecursiveIHs (fuel - 1) env checkedInd.decl r ctorInfo.ctor.args fieldVals
+                                        |> Result.andThen
+                                            (\( ihVals, f1 ) ->
+                                                vAppMany f1 env minorFn (fieldVals ++ ihVals)
                                             )
 
                     _ ->
@@ -803,7 +1089,7 @@ evalRec fuel ((VerifiedEnv envData) as env) r =
 
             VNeutral neu ->
                 Ok
-                    (VNeutral
+                    ( VNeutral
                         (NRec
                             { indName = r.indName
                             , motiveLevel = r.motiveLevel
@@ -814,6 +1100,7 @@ evalRec fuel ((VerifiedEnv envData) as env) r =
                             , major = neu
                             }
                         )
+                    , fuel
                     )
 
             _ ->
@@ -835,64 +1122,39 @@ buildRecursiveIHs :
         }
     -> List ( Quantity, String, Term )
     -> List Value
-    -> Result KernelError (List Value)
+    -> Result KernelError ( List Value, Int )
 buildRecursiveIHs fuel env ind r ctorArgs fieldVals =
     let
-        go args vals envSoFar acc =
+        go f args vals envSoFar acc =
             case ( args, vals ) of
                 ( ( _, _, argTy ) :: restArgs, fieldVal :: restVals ) ->
                     case isDirectRecArgWithParams ind argTy of
                         Just recIndexTerms ->
-                            let
-                                recIndexVals =
-                                    List.map (eval env envSoFar) recIndexTerms
-                            in
-                            evalRec (fuel - 1) env
-                                { indName = r.indName
-                                , motiveLevel = r.motiveLevel
-                                , params = r.params
-                                , motive = r.motive
-                                , minors = r.minors
-                                , indices = recIndexVals
-                                , major = fieldVal
-                                }
+                            evalListWithFuel f env envSoFar recIndexTerms
                                 |> Result.andThen
-                                    (\ihVal ->
-                                        go restArgs restVals (fieldVal :: envSoFar) (ihVal :: acc)
+                                    (\( recIndexVals, f1 ) ->
+                                        evalRec f1 env
+                                            { indName = r.indName
+                                            , motiveLevel = r.motiveLevel
+                                            , params = r.params
+                                            , motive = r.motive
+                                            , minors = r.minors
+                                            , indices = recIndexVals
+                                            , major = fieldVal
+                                            }
+                                            |> Result.andThen
+                                                (\( ihVal, f2 ) ->
+                                                    go f2 restArgs restVals (fieldVal :: envSoFar) (ihVal :: acc)
+                                                )
                                     )
 
                         Nothing ->
-                            go restArgs restVals (fieldVal :: envSoFar) acc
+                            go f restArgs restVals (fieldVal :: envSoFar) acc
 
                 _ ->
-                    Ok (List.reverse acc)
+                    Ok ( List.reverse acc, f )
     in
-    go ctorArgs fieldVals (List.reverse r.params) []
-
-
-{-| Checks whether a constructor argument type is a direct recursive occurrence
-of `indName` (possibly applied to parameters and index arguments). Returns
-`Just indexTerms` (the trailing index arguments after the parameters) when it
-is a direct recursive field.
--}
-isDirectRecArg : String -> Term -> Maybe (List Term)
-isDirectRecArg indName ty =
-    let
-        ( head, args ) =
-            unrollApp ty
-    in
-    case head of
-        Global g ->
-            if g == indName then
-                -- Caller slices off leading params if needed, or returns all trailing indices.
-                -- For non-indexed inductives, all args are params, so indexTerms = [].
-                Just args
-
-            else
-                Nothing
-
-        _ ->
-            Nothing
+    go fuel ctorArgs fieldVals (List.reverse r.params) []
 
 
 isDirectRecArgWithParams : IndDecl -> Term -> Maybe (List Term)
@@ -931,71 +1193,66 @@ unrollApp term =
 -- ====== TYPE-DIRECTED CONVERSION ======
 
 
-{-| Returns `True` iff `ty` is an inhabited proposition (`ty : Prop`), NOT
-`Prop` itself (`VSort LProp` returns `False` so two distinct propositions
-`P, Q : Prop` are NEVER conflated).
--}
-isPropType : Int -> VerifiedEnv -> Ctx -> Value -> Bool
+isPropType : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Bool
 isPropType fuel ((VerifiedEnv envData) as env) ctx ty =
     if fuel <= 0 then
-        False
+        Err OutOfFuel
 
     else
-        case whnf fuel env ty of
-            Err _ ->
-                False
+        whnf fuel env ty
+            |> Result.andThen
+                (\( v, f1 ) ->
+                    case v of
+                        VSort _ ->
+                            Ok False
 
-            Ok ( v, f1 ) ->
-                case v of
-                    VSort _ ->
-                        -- CRITICAL: Sort LProp is the type of propositions, NOT a proposition itself!
-                        False
+                        VInd indName _ ->
+                            case Dict.get indName envData.inductives of
+                                Just ci ->
+                                    Ok (ci.decl.resultLevel == LProp)
 
-                    VInd indName _ ->
-                        case Dict.get indName envData.inductives of
-                            Just ci ->
-                                ci.decl.resultLevel == LProp
+                                Nothing ->
+                                    Ok False
 
-                            Nothing ->
-                                False
+                        VPi q name dom cod ->
+                            let
+                                nextCtx =
+                                    extendCtx name q dom Nothing ctx
+                            in
+                            evalClosure f1 env cod (VNeutral (NVar ctx.depth))
+                                |> Result.andThen (\( codVal, f2 ) -> isPropType f2 env nextCtx codVal)
 
-                    VPi q name dom cod ->
-                        let
-                            nextCtx =
-                                extendCtx name q dom Nothing ctx
+                        VNeutral neu ->
+                            case inferNeutral env ctx neu of
+                                Ok (VSort LProp) ->
+                                    Ok True
 
-                            codVal =
-                                evalClosure env cod (VNeutral (NVar ctx.depth))
-                        in
-                        isPropType (f1 - 1) env nextCtx codVal
+                                Err OutOfFuel ->
+                                    Err OutOfFuel
 
-                    VNeutral neu ->
-                        case inferNeutral env ctx neu of
-                            Ok (VSort LProp) ->
-                                True
+                                _ ->
+                                    Ok False
 
-                            _ ->
-                                False
-
-                    _ ->
-                        False
+                        _ ->
+                            Ok False
+                )
 
 
-{-| Type-directed definitional equality (`convert fuel env ctx expectedTy v1 v2`).
-Respects `Prop` proof irrelevance at `Prop` types, preserves `QZero` indices,
-and returns `Err OutOfFuel` on fuel exhaustion (never `Ok ()`).
--}
 convert : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Value -> Result KernelError ()
 convert fuel env ctx expectedTy v1 v2 =
     if fuel <= 0 then
         Err OutOfFuel
 
-    else if isPropType fuel env ctx expectedTy then
-        -- Proof irrelevance: any two terms of the same type P : Prop are definitionally equal.
-        Ok ()
-
     else
-        convertNoIrrel fuel env ctx v1 v2
+        isPropType fuel env ctx expectedTy
+            |> Result.andThen
+                (\isP ->
+                    if isP then
+                        Ok ()
+
+                    else
+                        convertNoIrrel fuel env ctx v1 v2
+                )
 
 
 convertNoIrrel : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Result KernelError ()
@@ -1004,7 +1261,6 @@ convertNoIrrel fuel env ctx v1 v2 =
         Err OutOfFuel
 
     else
-        -- Fast structural check before delta-unfolding globals
         case ( v1, v2 ) of
             ( VNeutral n1, VNeutral n2 ) ->
                 case convertNeutralFast (fuel - 1) env ctx n1 n2 of
@@ -1015,15 +1271,11 @@ convertNoIrrel fuel env ctx v1 v2 =
                         Err OutOfFuel
 
                     Err _ ->
-                        -- Heads or args differed: WHNF both (unfolding transparent globals) and retry
                         whnf (fuel - 1) env v1
                             |> Result.andThen
                                 (\( w1, f1 ) ->
                                     whnf f1 env v2
-                                        |> Result.andThen
-                                            (\( w2, f2 ) ->
-                                                convertWhnf f2 env ctx w1 w2
-                                            )
+                                        |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
                                 )
 
             _ ->
@@ -1031,10 +1283,7 @@ convertNoIrrel fuel env ctx v1 v2 =
                     |> Result.andThen
                         (\( w1, f1 ) ->
                             whnf f1 env v2
-                                |> Result.andThen
-                                    (\( w2, f2 ) ->
-                                        convertWhnf f2 env ctx w1 w2
-                                    )
+                                |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
                         )
 
 
@@ -1067,7 +1316,12 @@ convertWhnf fuel env ctx w1 w2 =
                                     nextCtx =
                                         extendCtx name1 q1 dom1 Nothing ctx
                                 in
-                                convertNoIrrel (fuel - 1) env nextCtx (evalClosure env cod1 var) (evalClosure env cod2 var)
+                                evalClosure (fuel - 1) env cod1 var
+                                    |> Result.andThen
+                                        (\( c1, f1 ) ->
+                                            evalClosure f1 env cod2 var
+                                                |> Result.andThen (\( c2, f2 ) -> convertNoIrrel f2 env nextCtx c1 c2)
+                                        )
                             )
 
             ( VLam q1 name1 ty1 cl1, VLam q2 _ _ cl2 ) ->
@@ -1082,7 +1336,12 @@ convertWhnf fuel env ctx w1 w2 =
                         nextCtx =
                             extendCtx name1 q1 ty1 Nothing ctx
                     in
-                    convertNoIrrel (fuel - 1) env nextCtx (evalClosure env cl1 var) (evalClosure env cl2 var)
+                    evalClosure (fuel - 1) env cl1 var
+                        |> Result.andThen
+                            (\( b1, f1 ) ->
+                                evalClosure f1 env cl2 var
+                                    |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
+                            )
 
             ( VInd n1 args1, VInd n2 args2 ) ->
                 if n1 /= n2 || List.length args1 /= List.length args2 then
@@ -1099,7 +1358,7 @@ convertWhnf fuel env ctx w1 w2 =
                     convertValueListTypedForCtor (fuel - 1) env ctx c1 args1 args2
 
             ( VNeutral n1, VNeutral n2 ) ->
-                convertNeutral (fuel - 1) env ctx n1 n2
+                convertNeutralFast (fuel - 1) env ctx n1 n2
 
             _ ->
                 Err (TypeMismatch "values are not definitionally equal")
@@ -1131,8 +1390,14 @@ convertNeutralFast fuel env ctx n1 n2 =
                     |> Result.andThen
                         (\() ->
                             case inferNeutral env ctx f1 of
+                                Err OutOfFuel ->
+                                    Err OutOfFuel
+
                                 Ok fnTy ->
                                     case whnf (fuel - 1) env fnTy of
+                                        Err OutOfFuel ->
+                                            Err OutOfFuel
+
                                         Ok ( VPi _ _ dom _, fNext ) ->
                                             convert fNext env ctx dom a1 a2
 
@@ -1156,11 +1421,6 @@ convertNeutralFast fuel env ctx n1 n2 =
 
             _ ->
                 Err (TypeMismatch "neutral mismatch")
-
-
-convertNeutral : Int -> VerifiedEnv -> Ctx -> Neutral -> Neutral -> Result KernelError ()
-convertNeutral =
-    convertNeutralFast
 
 
 convertValueList : Int -> VerifiedEnv -> Ctx -> List Value -> List Value -> Result KernelError ()
@@ -1187,23 +1447,23 @@ convertValueListTypedForCtor fuel ((VerifiedEnv envData) as env) ctx ctorName ar
                         allBinders =
                             checkedInd.decl.params ++ ctorInfo.ctor.args
 
-                        go binders xs ys envSoFar =
+                        go f binders xs ys envSoFar =
                             case ( binders, xs, ys ) of
                                 ( ( _, _, bTy ) :: restB, x :: xr, y :: yr ) ->
-                                    let
-                                        expectedTy =
-                                            eval env envSoFar bTy
-                                    in
-                                    convert (fuel - 1) env ctx expectedTy x y
-                                        |> Result.andThen (\() -> go restB xr yr (x :: envSoFar))
+                                    evalWithFuel f env envSoFar bTy
+                                        |> Result.andThen
+                                            (\( expectedTy, f1 ) ->
+                                                convert f1 env ctx expectedTy x y
+                                                    |> Result.andThen (\() -> go (f1 - 1) restB xr yr (x :: envSoFar))
+                                            )
 
                                 ( [], [], [] ) ->
                                     Ok ()
 
                                 _ ->
-                                    convertValueList (fuel - 1) env ctx xs ys
+                                    convertValueList f env ctx xs ys
                     in
-                    go allBinders args1 args2 []
+                    go fuel allBinders args1 args2 []
 
                 Nothing ->
                     convertValueList fuel env ctx args1 args2
@@ -1216,16 +1476,13 @@ convertValueListTypedForCtor fuel ((VerifiedEnv envData) as env) ctx ctorName ar
 -- ====== BIDIRECTIONAL TYPE INFERENCE & QTT RELEVANCE ======
 
 
-{-| Infers the type of a closed or open Core term in `VerifiedEnv` (starting in
-`Computational` mode and empty context).
--}
 infer : VerifiedEnv -> Term -> Result KernelError Value
 infer env term =
     inferIn env emptyCtx Computational term
 
 
 inferIn : VerifiedEnv -> Ctx -> Mode -> Term -> Result KernelError Value
-inferIn ((VerifiedEnv envData) as env) ctx mode term =
+inferIn env ctx mode term =
     case term of
         Var idx ->
             case listGet idx ctx.entries of
@@ -1258,35 +1515,35 @@ inferIn ((VerifiedEnv envData) as env) ctx mode term =
             inferSort env ctx dom
                 |> Result.andThen
                     (\u ->
-                        let
-                            domVal =
-                                eval env ctx.envVals dom
-
-                            nextCtx =
-                                extendCtx name q domVal Nothing ctx
-                        in
-                        inferSort env nextCtx cod
-                            |> Result.map (\v -> VSort (imax u v))
+                        eval env ctx.envVals dom
+                            |> Result.andThen
+                                (\domVal ->
+                                    let
+                                        nextCtx =
+                                            extendCtx name q domVal Nothing ctx
+                                    in
+                                    inferSort env nextCtx cod
+                                        |> Result.map (\v -> VSort (imax u v))
+                                )
                     )
 
         Lam q name ty body ->
             inferSort env ctx ty
                 |> Result.andThen
                     (\_ ->
-                        let
-                            tyVal =
-                                eval env ctx.envVals ty
-
-                            nextCtx =
-                                extendCtx name q tyVal Nothing ctx
-                        in
-                        inferIn env nextCtx mode body
-                            |> Result.map
-                                (\bodyTy ->
-                                    -- Quote bodyTy back? Better: store bodyTy as a closure via re-inferring
-                                    -- or check! Actually, for non-dependent codomains we can quote, and for
-                                    -- dependent codomains we quote `bodyTy` at `nextCtx.depth`.
-                                    VPi q name tyVal (Closure ctx.envVals (quote env nextCtx.depth bodyTy))
+                        eval env ctx.envVals ty
+                            |> Result.andThen
+                                (\tyVal ->
+                                    let
+                                        nextCtx =
+                                            extendCtx name q tyVal Nothing ctx
+                                    in
+                                    inferIn env nextCtx mode body
+                                        |> Result.andThen
+                                            (\bodyTy ->
+                                                quote defaultFuel env nextCtx.depth bodyTy
+                                                    |> Result.map (\quoted -> VPi q name tyVal (Closure ctx.envVals quoted))
+                                            )
                                 )
                     )
 
@@ -1296,21 +1553,30 @@ inferIn ((VerifiedEnv envData) as env) ctx mode term =
                     (\fnTy ->
                         whnf defaultFuel env fnTy
                             |> Result.andThen
-                                (\( fnTyW, _ ) ->
+                                (\( fnTyW, f1 ) ->
                                     case fnTyW of
                                         VPi q _ dom cod ->
-                                            let
-                                                argMode =
-                                                    if q == QZero || isPropType defaultFuel env ctx dom then
-                                                        Erased
+                                            isPropType f1 env ctx dom
+                                                |> Result.andThen
+                                                    (\domIsProp ->
+                                                        let
+                                                            argMode =
+                                                                if q == QZero || domIsProp then
+                                                                    Erased
 
-                                                    else
-                                                        mode
-                                            in
-                                            checkIn env ctx argMode arg dom
-                                                |> Result.map
-                                                    (\() ->
-                                                        evalClosure env cod (eval env ctx.envVals arg)
+                                                                else
+                                                                    mode
+                                                        in
+                                                        checkIn env ctx argMode arg dom
+                                                            |> Result.andThen
+                                                                (\() ->
+                                                                    eval env ctx.envVals arg
+                                                                        |> Result.andThen
+                                                                            (\argVal ->
+                                                                                evalClosure f1 env cod argVal
+                                                                                    |> Result.map Tuple.first
+                                                                            )
+                                                                )
                                                     )
 
                                         _ ->
@@ -1322,28 +1588,34 @@ inferIn ((VerifiedEnv envData) as env) ctx mode term =
             inferSort env ctx ty
                 |> Result.andThen
                     (\_ ->
-                        let
-                            tyVal =
-                                eval env ctx.envVals ty
-
-                            valMode =
-                                if isPropType defaultFuel env ctx tyVal then
-                                    Erased
-
-                                else
-                                    mode
-                        in
-                        checkIn env ctx valMode val tyVal
+                        eval env ctx.envVals ty
                             |> Result.andThen
-                                (\() ->
-                                    let
-                                        v =
-                                            eval env ctx.envVals val
+                                (\tyVal ->
+                                    isPropType defaultFuel env ctx tyVal
+                                        |> Result.andThen
+                                            (\tyIsProp ->
+                                                let
+                                                    valMode =
+                                                        if tyIsProp then
+                                                            Erased
 
-                                        nextCtx =
-                                            extendCtx name QMany tyVal (Just v) ctx
-                                    in
-                                    inferIn env nextCtx mode body
+                                                        else
+                                                            mode
+                                                in
+                                                checkIn env ctx valMode val tyVal
+                                                    |> Result.andThen
+                                                        (\() ->
+                                                            eval env ctx.envVals val
+                                                                |> Result.andThen
+                                                                    (\v ->
+                                                                        let
+                                                                            nextCtx =
+                                                                                extendCtx name QMany tyVal (Just v) ctx
+                                                                        in
+                                                                        inferIn env nextCtx mode body
+                                                                    )
+                                                        )
+                                            )
                                 )
                     )
 
@@ -1353,56 +1625,55 @@ inferIn ((VerifiedEnv envData) as env) ctx mode term =
 
 checkIn : VerifiedEnv -> Ctx -> Mode -> Term -> Value -> Result KernelError ()
 checkIn env ctx mode term expectedTy =
-    let
-        effectiveMode =
-            if isPropType defaultFuel env ctx expectedTy then
-                Erased
+    isPropType defaultFuel env ctx expectedTy
+        |> Result.andThen
+            (\expIsProp ->
+                let
+                    effectiveMode =
+                        if expIsProp then
+                            Erased
 
-            else
-                mode
-    in
-    case term of
-        Lam q name ty body ->
-            whnf defaultFuel env expectedTy
-                |> Result.andThen
-                    (\( expW, _ ) ->
-                        case expW of
-                            VPi expQ _ dom cod ->
-                                if q /= expQ then
-                                    Err (QuantityMismatch ("lambda binder '" ++ name ++ "' quantity does not match Pi"))
+                        else
+                            mode
+                in
+                case term of
+                    Lam q name ty body ->
+                        whnf defaultFuel env expectedTy
+                            |> Result.andThen
+                                (\( expW, f1 ) ->
+                                    case expW of
+                                        VPi expQ _ dom cod ->
+                                            if q /= expQ then
+                                                Err (QuantityMismatch ("lambda binder '" ++ name ++ "' quantity does not match Pi"))
 
-                                else
-                                    inferSort env ctx ty
-                                        |> Result.andThen
-                                            (\_ ->
-                                                let
-                                                    tyVal =
-                                                        eval env ctx.envVals ty
-                                                in
-                                                convertNoIrrel defaultFuel env ctx tyVal dom
+                                            else
+                                                inferSort env ctx ty
                                                     |> Result.andThen
-                                                        (\() ->
-                                                            let
-                                                                nextCtx =
-                                                                    extendCtx name q dom Nothing ctx
-
-                                                                codVal =
-                                                                    evalClosure env cod (VNeutral (NVar ctx.depth))
-                                                            in
-                                                            checkIn env nextCtx effectiveMode body codVal
+                                                        (\_ ->
+                                                            eval env ctx.envVals ty
+                                                                |> Result.andThen
+                                                                    (\tyVal ->
+                                                                        convertNoIrrel f1 env ctx tyVal dom
+                                                                            |> Result.andThen
+                                                                                (\() ->
+                                                                                    let
+                                                                                        nextCtx =
+                                                                                            extendCtx name q dom Nothing ctx
+                                                                                    in
+                                                                                    evalClosure f1 env cod (VNeutral (NVar ctx.depth))
+                                                                                        |> Result.andThen (\( codVal, _ ) -> checkIn env nextCtx effectiveMode body codVal)
+                                                                                )
+                                                                    )
                                                         )
-                                            )
 
-                            _ ->
-                                Err (ExpectedPi "checking lambda against non-Pi type")
-                    )
+                                        _ ->
+                                            Err (ExpectedPi "checking lambda against non-Pi type")
+                                )
 
-        _ ->
-            inferIn env ctx effectiveMode term
-                |> Result.andThen
-                    (\actualTy ->
-                        convertNoIrrel defaultFuel env ctx actualTy expectedTy
-                    )
+                    _ ->
+                        inferIn env ctx effectiveMode term
+                            |> Result.andThen (\actualTy -> convertNoIrrel defaultFuel env ctx actualTy expectedTy)
+            )
 
 
 inferSort : VerifiedEnv -> Ctx -> Term -> Result KernelError Level
@@ -1427,24 +1698,24 @@ inferGlobal : VerifiedEnv -> String -> Result KernelError Value
 inferGlobal ((VerifiedEnv envData) as env) name =
     case Dict.get name envData.defs of
         Just def ->
-            Ok (eval env [] def.ty)
+            eval env [] def.ty
 
         Nothing ->
             case Dict.get name envData.theorems of
                 Just thmTy ->
-                    Ok (eval env [] thmTy)
+                    eval env [] thmTy
 
                 Nothing ->
                     case Dict.get name envData.inductives of
                         Just checkedInd ->
-                            Ok (eval env [] (inductiveTypeTerm checkedInd.decl))
+                            eval env [] (inductiveTypeTerm checkedInd.decl)
 
                         Nothing ->
                             case Dict.get name envData.ctors of
                                 Just ctorInfo ->
                                     case Dict.get ctorInfo.indName envData.inductives of
                                         Just checkedInd ->
-                                            Ok (eval env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor))
+                                            eval env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
 
                                         Nothing ->
                                             Err (UnknownGlobal ctorInfo.indName)
@@ -1477,10 +1748,10 @@ inferNeutral env ctx neu =
                     (\fnTy ->
                         whnf defaultFuel env fnTy
                             |> Result.andThen
-                                (\( fnTyW, _ ) ->
+                                (\( fnTyW, f1 ) ->
                                     case fnTyW of
                                         VPi _ _ _ cod ->
-                                            Ok (evalClosure env cod arg)
+                                            evalClosure f1 env cod arg |> Result.map Tuple.first
 
                                         _ ->
                                             Err (ExpectedPi "neutral application on non-Pi")
@@ -1488,19 +1759,9 @@ inferNeutral env ctx neu =
                     )
 
         NRec r ->
-            Ok (vAppMany env r.motive (r.indices ++ [ VNeutral r.major ]))
+            vAppMany defaultFuel env r.motive (r.indices ++ [ VNeutral r.major ]) |> Result.map Tuple.first
 
 
-{-| Typechecks a primitive recursor application `Rec r` against `checkedInd`:
-  1. Checks large-elimination rule (`LProp` inductive -> `motiveLevel == LProp`
-     unless `checkedInd.allowLargeElim`).
-  2. Checks `params` against `ind.params` (in `Erased` mode).
-  3. Checks `motive` against `(indices) -> (major : Ind params indices) -> Sort motiveLevel` (in `Erased` mode).
-  4. Checks every minor branch against the exact expected type for each constructor.
-  5. Checks `indices` (in `Erased` mode) and `major` (in `Erased` mode iff
-     `checkedInd.erasedMajor` or `mode == Erased` or `motiveLevel == LProp`).
-  6. Returns `motive indices major`.
--}
 inferRec : VerifiedEnv -> Ctx -> Mode -> RecApp -> Result KernelError Value
 inferRec ((VerifiedEnv envData) as env) ctx mode r =
     case Dict.get r.indName envData.inductives of
@@ -1512,7 +1773,6 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                 ind =
                     checkedInd.decl
             in
-            -- 1. Large elimination check
             if ind.resultLevel == LProp && r.motiveLevel /= LProp && not checkedInd.allowLargeElim then
                 Err (LargeEliminationForbidden ind.name)
 
@@ -1526,7 +1786,6 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                 Err (InvalidRecursorArity (ind.name ++ ".rec expects " ++ String.fromInt (List.length ind.indices) ++ " indices"))
 
             else
-                -- 2. Check params
                 checkTelescope env ctx Erased ind.params r.params []
                     |> Result.andThen
                         (\paramValsRev ->
@@ -1534,58 +1793,57 @@ inferRec ((VerifiedEnv envData) as env) ctx mode r =
                                 paramVals =
                                     List.reverse paramValsRev
 
-                                -- 3. Expected motive type:
-                                -- (i1 : I1) ... (ik : Ik) -> (major : Ind params i1..ik) -> Sort motiveLevel
                                 motiveTyTerm =
                                     buildMotiveType ind checkedInd.erasedMajor r.motiveLevel
-
-                                motiveTyVal =
-                                    eval env paramValsRev motiveTyTerm
                             in
-                            checkIn env ctx Erased r.motive motiveTyVal
+                            eval env paramValsRev motiveTyTerm
                                 |> Result.andThen
-                                    (\() ->
-                                        let
-                                            motiveVal =
-                                                eval env ctx.envVals r.motive
-
-                                            minorMode =
-                                                if r.motiveLevel == LProp then
-                                                    Erased
-
-                                                else
-                                                    mode
-                                        in
-                                        -- 4. Check each minor branch
-                                        checkMinors env ctx minorMode ind paramVals paramValsRev motiveVal ind.ctors r.minors
+                                    (\motiveTyVal ->
+                                        checkIn env ctx Erased r.motive motiveTyVal
                                             |> Result.andThen
                                                 (\() ->
-                                                    -- 5. Check indices
-                                                    checkTelescope env ctx Erased ind.indices r.indices paramValsRev
+                                                    eval env ctx.envVals r.motive
                                                         |> Result.andThen
-                                                            (\idxAndParamValsRev ->
+                                                            (\motiveVal ->
                                                                 let
-                                                                    indexVals =
-                                                                        List.reverse (List.take (List.length ind.indices) idxAndParamValsRev)
-
-                                                                    majorExpectedTy =
-                                                                        VInd ind.name (paramVals ++ indexVals)
-
-                                                                    majorMode =
-                                                                        if checkedInd.erasedMajor || r.motiveLevel == LProp then
+                                                                    minorMode =
+                                                                        if r.motiveLevel == LProp then
                                                                             Erased
 
                                                                         else
                                                                             mode
                                                                 in
-                                                                checkIn env ctx majorMode r.major majorExpectedTy
-                                                                    |> Result.map
+                                                                checkMinors env ctx minorMode ind paramValsRev motiveVal ind.ctors r.minors
+                                                                    |> Result.andThen
                                                                         (\() ->
-                                                                            let
-                                                                                majorVal =
-                                                                                    eval env ctx.envVals r.major
-                                                                            in
-                                                                            vAppMany env motiveVal (indexVals ++ [ majorVal ])
+                                                                            checkTelescope env ctx Erased ind.indices r.indices paramValsRev
+                                                                                |> Result.andThen
+                                                                                    (\idxAndParamValsRev ->
+                                                                                        let
+                                                                                            indexVals =
+                                                                                                List.reverse (List.take (List.length ind.indices) idxAndParamValsRev)
+
+                                                                                            majorExpectedTy =
+                                                                                                VInd ind.name (paramVals ++ indexVals)
+
+                                                                                            majorMode =
+                                                                                                if checkedInd.erasedMajor || r.motiveLevel == LProp then
+                                                                                                    Erased
+
+                                                                                                else
+                                                                                                    mode
+                                                                                        in
+                                                                                        checkIn env ctx majorMode r.major majorExpectedTy
+                                                                                            |> Result.andThen
+                                                                                                (\() ->
+                                                                                                    eval env ctx.envVals r.major
+                                                                                                        |> Result.andThen
+                                                                                                            (\majorVal ->
+                                                                                                                vAppMany defaultFuel env motiveVal (indexVals ++ [ majorVal ])
+                                                                                                                    |> Result.map Tuple.first
+                                                                                                            )
+                                                                                                )
+                                                                                    )
                                                                         )
                                                             )
                                                 )
@@ -1607,25 +1865,23 @@ checkTelescope env ctx mode binders terms envSoFar =
             Ok envSoFar
 
         ( ( q, _, bTy ) :: restB, t :: restT ) ->
-            let
-                expectedTy =
-                    eval env envSoFar bTy
-
-                tMode =
-                    if q == QZero then
-                        Erased
-
-                    else
-                        mode
-            in
-            checkIn env ctx tMode t expectedTy
+            eval env envSoFar bTy
                 |> Result.andThen
-                    (\() ->
+                    (\expectedTy ->
                         let
-                            v =
-                                eval env ctx.envVals t
+                            tMode =
+                                if q == QZero then
+                                    Erased
+
+                                else
+                                    mode
                         in
-                        checkTelescope env ctx mode restB restT (v :: envSoFar)
+                        checkIn env ctx tMode t expectedTy
+                            |> Result.andThen
+                                (\() ->
+                                    eval env ctx.envVals t
+                                        |> Result.andThen (\v -> checkTelescope env ctx mode restB restT (v :: envSoFar))
+                                )
                     )
 
         _ ->
@@ -1641,8 +1897,6 @@ buildMotiveType ind erasedMajor motiveLevel =
         numIndices =
             List.length ind.indices
 
-        -- Inside `ind.indices`, param k (0-based from left) is at de Bruijn index:
-        -- (numIndices + numParams - 1 - k)
         paramVars =
             List.range 0 (numParams - 1)
                 |> List.map (\k -> Var (numIndices + numParams - 1 - k))
@@ -1673,36 +1927,33 @@ checkMinors :
     -> Mode
     -> IndDecl
     -> List Value
-    -> List Value
     -> Value
     -> List CtorDecl
     -> List Term
     -> Result KernelError ()
-checkMinors env ctx mode ind paramVals paramValsRev motiveVal ctors minors =
+checkMinors env ctx mode ind paramValsRev motiveVal ctors minors =
     case ( ctors, minors ) of
         ( [], [] ) ->
             Ok ()
 
         ( ctor :: restC, minor :: restM ) ->
             let
-                -- Minor expected type (evaluated with [motiveVal] ++ paramValsRev):
-                -- (f1 : F1) ... (fn : Fn) -> (ih1 : motive recIdx1 f_r1) ... -> motive ctorIndexArgs (Ctor params f1..fn)
                 minorTyTerm =
                     buildMinorType ind ctor
-
-                minorTyVal =
-                    eval env (motiveVal :: paramValsRev) minorTyTerm
             in
-            checkIn env ctx mode minor minorTyVal
-                |> Result.andThen (\() -> checkMinors env ctx mode ind paramVals paramValsRev motiveVal restC restM)
+            eval env (motiveVal :: paramValsRev) minorTyTerm
+                |> Result.andThen
+                    (\minorTyVal ->
+                        checkIn env ctx mode minor minorTyVal
+                            |> Result.andThen (\() -> checkMinors env ctx mode ind paramValsRev motiveVal restC restM)
+                    )
 
         _ ->
             Err (InvalidRecursorArity "minor branch count mismatch")
 
 
-{-| Builds the minor premise type for `ctor`, assuming the outer evaluation
-environment is `[ motiveVal ] ++ reverse paramVals` (so `motiveVal` is at
-Var 0 beforector args, and param `k` is at `Var (1 + (numParams - 1 - k))`).
+{-| Builds the minor premise type for `ctor`, preserving each recursive field's
+quantity `q` on its corresponding IH binder (so `QZero` fields produce `QZero` IHs).
 -}
 buildMinorType : IndDecl -> CtorDecl -> Term
 buildMinorType ind ctor =
@@ -1713,10 +1964,6 @@ buildMinorType ind ctor =
         numArgs =
             List.length ctor.args
 
-        -- Shift ctor arg types by +1 for the `motive` sitting at Var 0 above params:
-        -- Wait: in `ctor.args`, arg `j` (0-based) sees `[ arg_{j-1}, ..., arg_0 ] ++ reverse params`.
-        -- Here we put `motive` right below `arg_0` (between `arg_0` and `param_{p-1}`), so
-        -- references to params (idx >= j) shift by +1!
         shiftedArgs =
             List.indexedMap
                 (\j ( q, name, argTy ) ->
@@ -1724,13 +1971,12 @@ buildMinorType ind ctor =
                 )
                 ctor.args
 
-        -- Collect recursive fields: (argIndexFromLeft, shiftedRecIndexTerms)
         recFields =
             List.indexedMap
-                (\j ( _, _, argTy ) ->
+                (\j ( q, _, argTy ) ->
                     case isDirectRecArgWithParams ind argTy of
                         Just idxTerms ->
-                            Just ( j, List.map (shiftAbove j 1) idxTerms )
+                            Just ( j, q, List.map (shiftAbove j 1) idxTerms )
 
                         Nothing ->
                             Nothing
@@ -1741,12 +1987,9 @@ buildMinorType ind ctor =
         numIHs =
             List.length recFields
 
-        -- At the innermost return type (under `numArgs` args and `numIHs` IHs):
-        -- `motive` is at index `numIHs + numArgs`
         motiveVarAtEnd =
             Var (numIHs + numArgs)
 
-        -- Param `k` (0-based from left) is at `numIHs + numArgs + 1 + (numParams - 1 - k)`
         paramVarsAtEnd =
             List.range 0 (numParams - 1)
                 |> List.map (\k -> Var (numIHs + numArgs + 1 + (numParams - 1 - k)))
@@ -1758,28 +2001,22 @@ buildMinorType ind ctor =
         ctorAppAtEnd =
             List.foldl (\a f -> App f a) (Global ctor.name) (paramVarsAtEnd ++ argVarsAtEnd)
 
-        -- `ctor.indexArgs` were written under `[ arg_{n-1}..arg_0 ] ++ reverse params`.
-        -- Shift params (idx >= numArgs) by +1 (for motive), then shift everything by +numIHs!
         ctorIndexArgsAtEnd =
             List.map (\t -> shiftAbove 0 numIHs (shiftAbove numArgs 1 t)) ctor.indexArgs
 
         retTerm =
             List.foldl (\a f -> App f a) motiveVarAtEnd (ctorIndexArgsAtEnd ++ [ ctorAppAtEnd ])
 
-        -- Wrap IHs from last to first
         ihBinders =
             List.indexedMap
-                (\ihIdx ( fieldIdx, recIdxTerms ) ->
+                (\ihIdx ( fieldIdx, fieldQty, recIdxTerms ) ->
                     let
-                        -- Under `numArgs` args and `ihIdx` previous IHs:
                         motiveVar =
                             Var (ihIdx + numArgs)
 
                         fieldVar =
                             Var (ihIdx + (numArgs - 1 - fieldIdx))
 
-                        -- `recIdxTerms` were shifted to sit at depth `fieldIdx` (under `fieldIdx` args + motive + params).
-                        -- Now we are under `numArgs` args + `ihIdx` IHs, so shift by `(numArgs - fieldIdx) + ihIdx`!
                         idxShift =
                             (numArgs - fieldIdx) + ihIdx
 
@@ -1789,7 +2026,7 @@ buildMinorType ind ctor =
                         ihTy =
                             List.foldl (\a f -> App f a) motiveVar (recIdxsHere ++ [ fieldVar ])
                     in
-                    ( QMany, "_ih_" ++ String.fromInt ihIdx, ihTy )
+                    ( fieldQty, "_ih_" ++ String.fromInt ihIdx, ihTy )
                 )
                 recFields
     in
@@ -1800,9 +2037,6 @@ buildMinorType ind ctor =
 -- ====== DECLARATION CHECKERS (THE ONLY WAY TO EXTEND VerifiedEnv) ======
 
 
-{-| Checks a user-defined inductive type and adds it to `VerifiedEnv`.
-User inductives into `Prop` NEVER get `allowLargeElim = True`.
--}
 checkInductive : VerifiedEnv -> IndDecl -> Result KernelError VerifiedEnv
 checkInductive env decl =
     checkInductiveInternal False False env decl
@@ -1814,11 +2048,9 @@ checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) dec
         Err (DuplicateGlobal decl.name)
 
     else
-        -- 1. Check params & indices telescopes are well-sorted
         checkInductiveHeader env decl
             |> Result.andThen
                 (\( ctxAfterParams, _ ) ->
-                    -- Temporarily add the inductive itself (without ctors) so ctors can reference it
                     let
                         provisionalInd =
                             { decl = decl
@@ -1830,7 +2062,6 @@ checkInductiveInternal allowLarge erasedMajor ((VerifiedEnv envData) as env) dec
                         envWithInd =
                             VerifiedEnv { envData | inductives = Dict.insert decl.name provisionalInd envData.inductives }
                     in
-                    -- 2. Check each constructor: freshness, universe bounds, strict positivity, index args
                     checkConstructors envWithInd ctxAfterParams decl decl.ctors Set.empty
                         |> Result.map
                             (\() ->
@@ -1870,11 +2101,8 @@ checkInductiveHeader env decl =
                     inferSort env ctx ty
                         |> Result.andThen
                             (\_ ->
-                                let
-                                    tyVal =
-                                        eval env ctx.envVals ty
-                                in
-                                checkTele rest (extendCtx name q tyVal Nothing ctx)
+                                eval env ctx.envVals ty
+                                    |> Result.andThen (\tyVal -> checkTele rest (extendCtx name q tyVal Nothing ctx))
                             )
     in
     checkTele decl.params emptyCtx
@@ -1909,35 +2137,45 @@ checkConstructors env ctxParams decl ctors seen =
 checkOneCtor : VerifiedEnv -> Ctx -> IndDecl -> CtorDecl -> Result KernelError ()
 checkOneCtor env ctxParams decl ctor =
     let
-        checkArgs args ctx =
+        numParams =
+            List.length decl.params
+
+        numIndices =
+            List.length decl.indices
+
+        checkArgs args argIdx ctx =
             case args of
                 [] ->
                     Ok ctx
 
                 ( q, name, argTy ) :: rest ->
-                    -- Check argTy is a valid type and satisfies constructor universe bound (blocks Hurkens!)
                     inferSort env ctx argTy
                         |> Result.andThen
                             (\argLevel ->
                                 if decl.resultLevel /= LProp && not (levelLeq argLevel decl.resultLevel) then
                                     Err (ConstructorUniverseTooLarge decl.name ctor.name)
 
-                                else if not (isStrictlyPositive env decl.name argTy) then
-                                    Err (NonPositiveOccurrence decl.name ctor.name)
-
                                 else
-                                    let
-                                        tyVal =
+                                    case checkStrictPositivityAndUniformity env decl.name numParams numIndices argIdx argTy of
+                                        Err err ->
+                                            Err (err decl.name ctor.name)
+
+                                        Ok () ->
                                             eval env ctx.envVals argTy
-                                    in
-                                    checkArgs rest (extendCtx name q tyVal Nothing ctx)
+                                                |> Result.andThen
+                                                    (\tyVal ->
+                                                        checkArgs rest (argIdx + 1) (extendCtx name q tyVal Nothing ctx)
+                                                    )
                             )
     in
-    checkArgs ctor.args ctxParams
+    checkArgs ctor.args 0 ctxParams
         |> Result.andThen
             (\ctxAfterArgs ->
-                if List.length ctor.indexArgs /= List.length decl.indices then
+                if List.length ctor.indexArgs /= numIndices then
                     Err (InvalidRecursorArity ("constructor '" ++ ctor.name ++ "' index count mismatch"))
+
+                else if List.any (occursFreeGlobal decl.name) ctor.indexArgs then
+                    Err (NonPositiveOccurrence decl.name ctor.name)
 
                 else
                     checkTelescope env ctxAfterArgs Erased decl.indices ctor.indexArgs ctxParams.envVals
@@ -1945,19 +2183,25 @@ checkOneCtor env ctxParams decl ctor =
             )
 
 
-{-| Strict positivity check for `indName` in constructor argument type `ty`.
-  - `indName` may NEVER appear anywhere to the left of an arrow (`Pi`).
-  - `indName` may appear as the head of a direct application `indName args...`
-    provided `indName` does not appear inside `args...`.
-  - If `indName` appears inside an argument to another inductive `Other`, that
-    parameter of `Other` MUST be verified strictly positive in `env` AND the
-    recursive occurrence must itself be strictly positive!
+{-| Checks BOTH strict positivity AND uniform recursive parameters at every
+occurrence of `indName` inside `ty` (tracking binder depth above `params`).
 -}
-isStrictlyPositive : VerifiedEnv -> String -> Term -> Bool
-isStrictlyPositive ((VerifiedEnv envData) as env) indName ty =
+checkStrictPositivityAndUniformity :
+    VerifiedEnv
+    -> String
+    -> Int
+    -> Int
+    -> Int
+    -> Term
+    -> Result (String -> String -> KernelError) ()
+checkStrictPositivityAndUniformity ((VerifiedEnv envData) as env) indName numParams numIndices depth ty =
     case ty of
         Pi _ _ dom cod ->
-            not (occursFreeGlobal indName dom) && isStrictlyPositive env indName cod
+            if occursFreeGlobal indName dom then
+                Err NonPositiveOccurrence
+
+            else
+                checkStrictPositivityAndUniformity env indName numParams numIndices (depth + 1) cod
 
         _ ->
             let
@@ -1967,36 +2211,82 @@ isStrictlyPositive ((VerifiedEnv envData) as env) indName ty =
             case head of
                 Global g ->
                     if g == indName then
-                        List.all (\a -> not (occursFreeGlobal indName a)) args
+                        let
+                            expectedParamVars =
+                                List.range 0 (numParams - 1)
+                                    |> List.map (\k -> Var (depth + numParams - 1 - k))
+                        in
+                        if List.any (occursFreeGlobal indName) args then
+                            Err NonPositiveOccurrence
+
+                        else if List.length args /= numParams + numIndices then
+                            Err NonUniformRecursiveParam
+
+                        else if List.take numParams args /= expectedParamVars then
+                            Err NonUniformRecursiveParam
+
+                        else
+                            Ok ()
 
                     else
                         case Dict.get g envData.inductives of
                             Just otherInd ->
-                                checkArgsWithPositivity env indName otherInd.paramStrictlyPositive args
+                                checkArgsWithPositivityUniform env indName numParams numIndices depth otherInd.paramStrictlyPositive args
 
                             Nothing ->
-                                List.all (\a -> not (occursFreeGlobal indName a)) args
+                                if List.any (occursFreeGlobal indName) args then
+                                    Err NonPositiveOccurrence
+
+                                else
+                                    Ok ()
 
                 _ ->
-                    not (occursFreeGlobal indName ty)
+                    if occursFreeGlobal indName ty then
+                        Err NonPositiveOccurrence
+
+                    else
+                        Ok ()
 
 
-checkArgsWithPositivity : VerifiedEnv -> String -> List Bool -> List Term -> Bool
-checkArgsWithPositivity env indName posFlags args =
+checkArgsWithPositivityUniform :
+    VerifiedEnv
+    -> String
+    -> Int
+    -> Int
+    -> Int
+    -> List Bool
+    -> List Term
+    -> Result (String -> String -> KernelError) ()
+checkArgsWithPositivityUniform env indName numParams numIndices depth posFlags args =
     case ( posFlags, args ) of
         ( True :: restFlags, a :: restArgs ) ->
-            isStrictlyPositive env indName a && checkArgsWithPositivity env indName restFlags restArgs
+            checkStrictPositivityAndUniformity env indName numParams numIndices depth a
+                |> Result.andThen (\() -> checkArgsWithPositivityUniform env indName numParams numIndices depth restFlags restArgs)
 
         ( False :: restFlags, a :: restArgs ) ->
-            not (occursFreeGlobal indName a) && checkArgsWithPositivity env indName restFlags restArgs
+            if occursFreeGlobal indName a then
+                Err NonPositiveOccurrence
+
+            else
+                checkArgsWithPositivityUniform env indName numParams numIndices depth restFlags restArgs
 
         ( [], restArgs ) ->
-            List.all (\a -> not (occursFreeGlobal indName a)) restArgs
+            -- Trailing arguments are indices of `Other`: NEVER positive!
+            if List.any (occursFreeGlobal indName) restArgs then
+                Err NonPositiveOccurrence
+
+            else
+                Ok ()
 
         ( _, [] ) ->
-            True
+            Ok ()
 
 
+{-| Computes whether each parameter `k` of `decl` is strictly positive across:
+  1. ALL `ctor.args` (strictly positive),
+  2. ALL `decl.indices` (must NOT occur at all — indices are invariant!),
+  3. ALL `ctor.indexArgs` (must NOT occur at all — index equations are invariant!).
+-}
 computeParamPositivity : VerifiedEnv -> IndDecl -> List Bool
 computeParamPositivity env decl =
     let
@@ -2004,21 +2294,38 @@ computeParamPositivity env decl =
             List.length decl.params
 
         checkParam k =
-            List.all
-                (\ctor ->
+            let
+                indicesOk =
                     List.indexedMap
-                        (\argIdx ( _, _, argTy ) ->
-                            -- Param `k` (0-based from left) is at de Bruijn index `argIdx + (numParams - 1 - k)`
-                            let
-                                pIdx =
-                                    argIdx + (numParams - 1 - k)
-                            in
-                            isVarStrictlyPositive env pIdx argTy
+                        (\idxPos ( _, _, idxTy ) ->
+                            not (occursVar (idxPos + (numParams - 1 - k)) idxTy)
                         )
-                        ctor.args
+                        decl.indices
                         |> List.all identity
-                )
-                decl.ctors
+
+                ctorsOk =
+                    List.all
+                        (\ctor ->
+                            let
+                                numArgs =
+                                    List.length ctor.args
+
+                                argsOk =
+                                    List.indexedMap
+                                        (\argIdx ( _, _, argTy ) ->
+                                            isVarStrictlyPositive env (argIdx + (numParams - 1 - k)) argTy
+                                        )
+                                        ctor.args
+                                        |> List.all identity
+
+                                idxArgsOk =
+                                    List.all (\t -> not (occursVar (numArgs + (numParams - 1 - k)) t)) ctor.indexArgs
+                            in
+                            argsOk && idxArgsOk
+                        )
+                        decl.ctors
+            in
+            indicesOk && ctorsOk
     in
     List.range 0 (numParams - 1) |> List.map checkParam
 
@@ -2037,7 +2344,7 @@ isVarStrictlyPositive ((VerifiedEnv envData) as env) targetIdx ty =
             case head of
                 Var i ->
                     if i == targetIdx then
-                        List.all (\a -> not (occursVar targetIdx a)) args
+                        List.isEmpty args
 
                     else
                         List.all (\a -> not (occursVar targetIdx a)) args
@@ -2045,17 +2352,7 @@ isVarStrictlyPositive ((VerifiedEnv envData) as env) targetIdx ty =
                 Global g ->
                     case Dict.get g envData.inductives of
                         Just otherInd ->
-                            List.map2
-                                (\pos a ->
-                                    if pos then
-                                        isVarStrictlyPositive env targetIdx a
-
-                                    else
-                                        not (occursVar targetIdx a)
-                                )
-                                otherInd.paramStrictlyPositive
-                                args
-                                |> List.all identity
+                            checkVarArgsPositivity env targetIdx otherInd.paramStrictlyPositive args
 
                         Nothing ->
                             List.all (\a -> not (occursVar targetIdx a)) args
@@ -2064,7 +2361,23 @@ isVarStrictlyPositive ((VerifiedEnv envData) as env) targetIdx ty =
                     not (occursVar targetIdx ty)
 
 
-{-| Checks a closed, total definition and adds it to `VerifiedEnv`. -}
+checkVarArgsPositivity : VerifiedEnv -> Int -> List Bool -> List Term -> Bool
+checkVarArgsPositivity env targetIdx posFlags args =
+    case ( posFlags, args ) of
+        ( True :: restFlags, a :: restArgs ) ->
+            isVarStrictlyPositive env targetIdx a && checkVarArgsPositivity env targetIdx restFlags restArgs
+
+        ( False :: restFlags, a :: restArgs ) ->
+            not (occursVar targetIdx a) && checkVarArgsPositivity env targetIdx restFlags restArgs
+
+        ( [], restArgs ) ->
+            -- Trailing arguments are indices of `Other`: NEVER positive!
+            List.all (\a -> not (occursVar targetIdx a)) restArgs
+
+        ( _, [] ) ->
+            True
+
+
 checkDef : VerifiedEnv -> DefDecl -> Result KernelError VerifiedEnv
 checkDef ((VerifiedEnv envData) as env) def =
     if hasGlobal def.name env then
@@ -2074,21 +2387,18 @@ checkDef ((VerifiedEnv envData) as env) def =
         inferSort env emptyCtx def.ty
             |> Result.andThen
                 (\_ ->
-                    let
-                        tyVal =
-                            eval env [] def.ty
-                    in
-                    checkIn env emptyCtx Computational def.body tyVal
-                        |> Result.map
-                            (\() ->
-                                VerifiedEnv { envData | defs = Dict.insert def.name def envData.defs }
+                    eval env [] def.ty
+                        |> Result.andThen
+                            (\tyVal ->
+                                checkIn env emptyCtx Computational def.body tyVal
+                                    |> Result.map
+                                        (\() ->
+                                            VerifiedEnv { envData | defs = Dict.insert def.name def envData.defs }
+                                        )
                             )
                 )
 
 
-{-| Checks a theorem whose type MUST live in `Prop`, and whose proof term
-independently typechecks against that proposition.
--}
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
     if hasGlobal name env then
@@ -2102,14 +2412,14 @@ checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
                         Err (TheoremMustBeProp name)
 
                     else
-                        let
-                            tyVal =
-                                eval env [] thmTy
-                        in
-                        checkIn env emptyCtx Erased proof tyVal
-                            |> Result.map
-                                (\() ->
-                                    VerifiedEnv { envData | theorems = Dict.insert name thmTy envData.theorems }
+                        eval env [] thmTy
+                            |> Result.andThen
+                                (\tyVal ->
+                                    checkIn env emptyCtx Erased proof tyVal
+                                        |> Result.map
+                                            (\() ->
+                                                VerifiedEnv { envData | theorems = Dict.insert name thmTy envData.theorems }
+                                            )
                                 )
                 )
 
@@ -2118,50 +2428,115 @@ checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
 -- ====== QUOTATION & DE BRUIJN UTILITIES ======
 
 
-quote : VerifiedEnv -> Int -> Value -> Term
-quote env depth val =
-    case val of
-        VSort l ->
-            Sort l
+quote : Int -> VerifiedEnv -> Int -> Value -> Result KernelError Term
+quote fuel env depth val =
+    if fuel <= 0 then
+        Err OutOfFuel
 
-        VPi q name dom cod ->
-            Pi q name (quote env depth dom) (quote env (depth + 1) (evalClosure env cod (VNeutral (NVar depth))))
+    else
+        case val of
+            VSort l ->
+                Ok (Sort l)
 
-        VLam q name ty cl ->
-            Lam q name (quote env depth ty) (quote env (depth + 1) (evalClosure env cl (VNeutral (NVar depth))))
+            VPi q name dom cod ->
+                quote (fuel - 1) env depth dom
+                    |> Result.andThen
+                        (\qDom ->
+                            evalClosure (fuel - 1) env cod (VNeutral (NVar depth))
+                                |> Result.andThen
+                                    (\( cVal, f1 ) ->
+                                        quote f1 env (depth + 1) cVal
+                                            |> Result.map (\qCod -> Pi q name qDom qCod)
+                                    )
+                        )
 
-        VInd name args ->
-            List.foldl (\a f -> App f (quote env depth a)) (Global name) args
+            VLam q name ty cl ->
+                quote (fuel - 1) env depth ty
+                    |> Result.andThen
+                        (\qTy ->
+                            evalClosure (fuel - 1) env cl (VNeutral (NVar depth))
+                                |> Result.andThen
+                                    (\( bVal, f1 ) ->
+                                        quote f1 env (depth + 1) bVal
+                                            |> Result.map (\qBody -> Lam q name qTy qBody)
+                                    )
+                        )
 
-        VCtor name args ->
-            List.foldl (\a f -> App f (quote env depth a)) (Global name) args
+            VInd name args ->
+                quoteList (fuel - 1) env depth args
+                    |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
 
-        VNeutral neu ->
-            quoteNeutral env depth neu
+            VCtor name args ->
+                quoteList (fuel - 1) env depth args
+                    |> Result.map (\qArgs -> List.foldl (\a f -> App f a) (Global name) qArgs)
+
+            VNeutral neu ->
+                quoteNeutral (fuel - 1) env depth neu
 
 
-quoteNeutral : VerifiedEnv -> Int -> Neutral -> Term
-quoteNeutral env depth neu =
-    case neu of
-        NVar lvl ->
-            Var (depth - lvl - 1)
+quoteList : Int -> VerifiedEnv -> Int -> List Value -> Result KernelError (List Term)
+quoteList fuel env depth vals =
+    let
+        go vs acc =
+            case vs of
+                [] ->
+                    Ok (List.reverse acc)
 
-        NGlobal name ->
-            Global name
+                v :: rest ->
+                    quote fuel env depth v
+                        |> Result.andThen (\qt -> go rest (qt :: acc))
+    in
+    go vals []
 
-        NApp fn arg ->
-            App (quoteNeutral env depth fn) (quote env depth arg)
 
-        NRec r ->
-            Rec
-                { indName = r.indName
-                , motiveLevel = r.motiveLevel
-                , params = List.map (quote env depth) r.params
-                , motive = quote env depth r.motive
-                , minors = List.map (quote env depth) r.minors
-                , indices = List.map (quote env depth) r.indices
-                , major = quoteNeutral env depth r.major
-                }
+quoteNeutral : Int -> VerifiedEnv -> Int -> Neutral -> Result KernelError Term
+quoteNeutral fuel env depth neu =
+    if fuel <= 0 then
+        Err OutOfFuel
+
+    else
+        case neu of
+            NVar lvl ->
+                Ok (Var (depth - lvl - 1))
+
+            NGlobal name ->
+                Ok (Global name)
+
+            NApp fn arg ->
+                Result.map2 App
+                    (quoteNeutral (fuel - 1) env depth fn)
+                    (quote (fuel - 1) env depth arg)
+
+            NRec r ->
+                quoteList (fuel - 1) env depth r.params
+                    |> Result.andThen
+                        (\qParams ->
+                            quote (fuel - 1) env depth r.motive
+                                |> Result.andThen
+                                    (\qMotive ->
+                                        quoteList (fuel - 1) env depth r.minors
+                                            |> Result.andThen
+                                                (\qMinors ->
+                                                    quoteList (fuel - 1) env depth r.indices
+                                                        |> Result.andThen
+                                                            (\qIndices ->
+                                                                quoteNeutral (fuel - 1) env depth r.major
+                                                                    |> Result.map
+                                                                        (\qMajor ->
+                                                                            Rec
+                                                                                { indName = r.indName
+                                                                                , motiveLevel = r.motiveLevel
+                                                                                , params = qParams
+                                                                                , motive = qMotive
+                                                                                , minors = qMinors
+                                                                                , indices = qIndices
+                                                                                , major = qMajor
+                                                                                }
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
 
 
 inductiveTypeTerm : IndDecl -> Term

@@ -8,6 +8,10 @@ module FormElm.Elab exposing
     , inferCoreInElabCtx
     , shiftCore
     , substCore0
+    , formatCoreTerm
+    , formatGoal
+    , recordIndName
+    , recordCtorName
     )
 
 {-| Bidirectional surface-to-Core elaborator (`Surface.STerm` -> `Kernel.Term`).
@@ -17,7 +21,9 @@ Handles:
   - Automatic insertion of omitted leading `(0 a : Type 0)` implicit type
     arguments on polymorphic globals and constructors
   - Surface sugars: `[]` -> `Nil`, `h :: t` -> `Cons h t`, `(x, y)` -> `MkPair x y`,
-    `lhs == rhs` -> `Eq <inferredTy> lhs rhs`
+    `lhs == rhs` -> `Eq <inferredTy> lhs rhs`, `P /\ Q` -> `And P Q`,
+    `P \/ Q` -> `Or P Q`, `{ f = e }` / `r.f` / `{ r | f = e }` -> interned records
+  - `?hole` interactive goal inspection (returns rich formatted context + goal)
   - Indexed GADT declaration elaboration (`IndexedTypeDecl` -> `Kernel.IndDecl`)
 
 All elaborated terms are untrusted until independently verified by `FormElm.Kernel`.
@@ -42,6 +48,18 @@ extendElabCtx name qty ty ctx =
     ( name, qty, ty ) :: ctx
 
 
+{-| Canonical inductive name for a closed record shape with sorted field names. -}
+recordIndName : List String -> String
+recordIndName sortedFields =
+    "$Rec_" ++ String.fromInt (List.length sortedFields) ++ "_" ++ String.join "_" sortedFields
+
+
+{-| Canonical constructor name for a closed record shape with sorted field names. -}
+recordCtorName : List String -> String
+recordCtorName sortedFields =
+    "$MkRec_" ++ String.fromInt (List.length sortedFields) ++ "_" ++ String.join "_" sortedFields
+
+
 elabTerm : K.VerifiedEnv -> ElabCtx -> STerm -> Result String Term
 elabTerm env ctx sterm =
     elabTermWithExpected env ctx Nothing sterm
@@ -50,6 +68,14 @@ elabTerm env ctx sterm =
 elabTermWithExpected : K.VerifiedEnv -> ElabCtx -> Maybe Term -> STerm -> Result String Term
 elabTermWithExpected env ctx maybeExpected sterm =
     case sterm of
+        SHole holeName ->
+            Err
+                ("Hole ?"
+                    ++ holeName
+                    ++ ":\n"
+                    ++ formatGoal ctx (Maybe.withDefault (Global "<unknown goal>") maybeExpected)
+                )
+
         SSort lvl ->
             Ok (Sort lvl)
 
@@ -63,7 +89,6 @@ elabTermWithExpected env ctx maybeExpected sterm =
                         coreName =
                             mapSurfaceGlobal name
                     in
-                    -- Check if it's a nullary polymorphic ctor like `Nil` or `Nothing` that needs an implicit type arg from `maybeExpected`
                     case maybeExpected of
                         Just expTy ->
                             maybeInsertImplicitForNullary env ctx coreName expTy
@@ -164,6 +189,199 @@ elabTermWithExpected env ctx maybeExpected sterm =
                                 )
                     )
 
+        SAnd p q ->
+            Result.map2
+                (\cp cq -> App (App (Global "And") cp) cq)
+                (elabTerm env ctx p)
+                (elabTerm env ctx q)
+
+        SOr p q ->
+            Result.map2
+                (\cp cq -> App (App (Global "Or") cp) cq)
+                (elabTerm env ctx p)
+                (elabTerm env ctx q)
+
+        SRecord rawFields ->
+            let
+                sorted =
+                    List.sortBy Tuple.first rawFields
+
+                fieldNames =
+                    List.map Tuple.first sorted
+
+                indName =
+                    recordIndName fieldNames
+
+                ctorName =
+                    recordCtorName fieldNames
+            in
+            case K.lookupInd indName env of
+                Nothing ->
+                    Err ("Unknown record shape '{" ++ String.join ", " fieldNames ++ "}' (not interned in module)")
+
+                Just _ ->
+                    traverseResult (\( _, v ) -> elabTerm env ctx v) sorted
+                        |> Result.andThen
+                            (\cVals ->
+                                traverseResult (inferCoreInElabCtx env ctx) cVals
+                                    |> Result.map
+                                        (\cTys ->
+                                            List.foldl (\a f -> App f a) (Global ctorName) (cTys ++ cVals)
+                                        )
+                            )
+
+        SFieldAccess recExpr fieldName ->
+            elabTerm env ctx recExpr
+                |> Result.andThen
+                    (\cRec ->
+                        inferCoreInElabCtx env ctx cRec
+                            |> Result.andThen
+                                (\rawRecTy ->
+                                    let
+                                        recTy =
+                                            unfoldTypeAlias env rawRecTy
+
+                                        ( head, paramTys ) =
+                                            unrollCoreApp recTy
+                                    in
+                                    case head of
+                                        Global indName ->
+                                            case K.lookupInd indName env of
+                                                Just indDecl ->
+                                                    case indDecl.ctors of
+                                                        [ ctor ] ->
+                                                            case findFieldIndex fieldName ctor.args of
+                                                                Nothing ->
+                                                                    Err ("Record '" ++ indName ++ "' has no field '" ++ fieldName ++ "'")
+
+                                                                Just fIdx ->
+                                                                    case listGet fIdx paramTys of
+                                                                        Nothing ->
+                                                                            Err ("Missing type argument for field '" ++ fieldName ++ "'")
+
+                                                                        Just fieldTy ->
+                                                                            let
+                                                                                numF =
+                                                                                    List.length ctor.args
+
+                                                                                minor =
+                                                                                    List.indexedMap
+                                                                                        (\i ( _, fn, _ ) ->
+                                                                                            let
+                                                                                                ft =
+                                                                                                    listGet i paramTys |> Maybe.withDefault (Sort (LType 0))
+                                                                                            in
+                                                                                            ( QMany, fn, shiftCore 0 i ft )
+                                                                                        )
+                                                                                        ctor.args
+                                                                                        |> List.foldr
+                                                                                            (\( q, n, t ) acc -> Lam q n t acc)
+                                                                                            (Var (numF - 1 - fIdx))
+                                                                            in
+                                                                            Ok
+                                                                                (Rec
+                                                                                    { indName = indName
+                                                                                    , motiveLevel = LType 0
+                                                                                    , params = paramTys
+                                                                                    , motive = Lam QMany "_r" recTy (shiftCore 0 1 fieldTy)
+                                                                                    , minors = [ minor ]
+                                                                                    , indices = []
+                                                                                    , major = cRec
+                                                                                    }
+                                                                                )
+
+                                                        _ ->
+                                                            Err ("Type '" ++ indName ++ "' is not a record")
+
+                                                Nothing ->
+                                                    Err ("Field access '." ++ fieldName ++ "' on non-record type '" ++ indName ++ "'")
+
+                                        _ ->
+                                            Err ("Field access '." ++ fieldName ++ "' on non-record expression")
+                                )
+                    )
+
+        SRecordUpdate recExpr updates ->
+            elabTerm env ctx recExpr
+                |> Result.andThen
+                    (\cRec ->
+                        inferCoreInElabCtx env ctx cRec
+                            |> Result.andThen
+                                (\rawRecTy ->
+                                    let
+                                        recTy =
+                                            unfoldTypeAlias env rawRecTy
+
+                                        ( head, paramTys ) =
+                                            unrollCoreApp recTy
+                                    in
+                                    case head of
+                                        Global indName ->
+                                            case K.lookupInd indName env of
+                                                Just indDecl ->
+                                                    case indDecl.ctors of
+                                                        [ ctor ] ->
+                                                            traverseResult (\( fn, sv ) -> elabTerm env ctx sv |> Result.map (\cv -> ( fn, cv ))) updates
+                                                                |> Result.map
+                                                                    (\cUpdates ->
+                                                                        let
+                                                                            numF =
+                                                                                List.length ctor.args
+
+                                                                            rebuiltArgs =
+                                                                                List.indexedMap
+                                                                                    (\i ( _, fn, _ ) ->
+                                                                                        case lookupAssoc fn cUpdates of
+                                                                                            Just newVal ->
+                                                                                                shiftCore 0 numF newVal
+
+                                                                                            Nothing ->
+                                                                                                Var (numF - 1 - i)
+                                                                                    )
+                                                                                    ctor.args
+
+                                                                            shiftedParams =
+                                                                                List.map (shiftCore 0 numF) paramTys
+
+                                                                            rebuilt =
+                                                                                List.foldl (\a f -> App f a) (Global ctor.name) (shiftedParams ++ rebuiltArgs)
+
+                                                                            minor =
+                                                                                List.indexedMap
+                                                                                    (\i ( _, fn, _ ) ->
+                                                                                        let
+                                                                                            ft =
+                                                                                                listGet i paramTys |> Maybe.withDefault (Sort (LType 0))
+                                                                                        in
+                                                                                        ( QMany, fn, shiftCore 0 i ft )
+                                                                                    )
+                                                                                    ctor.args
+                                                                                    |> List.foldr
+                                                                                        (\( q, n, t ) acc -> Lam q n t acc)
+                                                                                        rebuilt
+                                                                        in
+                                                                        Rec
+                                                                            { indName = indName
+                                                                            , motiveLevel = LType 0
+                                                                            , params = paramTys
+                                                                            , motive = Lam QMany "_r" recTy (shiftCore 0 1 recTy)
+                                                                            , minors = [ minor ]
+                                                                            , indices = []
+                                                                            , major = cRec
+                                                                            }
+                                                                    )
+
+                                                        _ ->
+                                                            Err ("Type '" ++ indName ++ "' is not a record")
+
+                                                Nothing ->
+                                                    Err ("Record update on unknown type '" ++ indName ++ "'")
+
+                                        _ ->
+                                            Err "Record update on non-record expression"
+                                )
+                    )
+
         SApp _ _ ->
             let
                 ( head, args ) =
@@ -203,15 +421,10 @@ elabListRest env ctx elemTy elems =
                     )
 
 
-{-| Elaborates a global application `g arg1 ... argN`, automatically inserting
-omitted leading `(0 a : Type 0)` implicit type arguments when the user wrote
-the value arguments directly (e.g. `append xs ys`, `Just x`, `Cons h t`).
--}
 elabGlobalApp : K.VerifiedEnv -> ElabCtx -> Maybe Term -> String -> List STerm -> Result String Term
 elabGlobalApp env ctx maybeExpected gName sArgs =
     case lookupGlobalCoreType env gName of
         Nothing ->
-            -- Fallback: elaborate directly
             traverseResult (elabTerm env ctx) sArgs
                 |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global gName) cArgs)
 
@@ -227,15 +440,10 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
                     countPis bodyTy
             in
             if numImplicits == 0 || List.length sArgs > totalPiArgs then
-                -- User supplied explicit type args (or global has none): elaborate directly
                 traverseResult (elabTerm env ctx) sArgs
                     |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global gName) cArgs)
 
             else
-                -- User omitted the leading `(0 a : Type 0)` args!
-                -- First pass: elaborate args that do NOT need expected types (non-empty-list / non-Nothing),
-                -- unify their types against `paramDomTys` (plus `maybeExpected` against `retTemplate`),
-                -- then elaborate any remaining args (like `[]`) with their instantiated expected type!
                 let
                     ( paramDomTys, retTemplate ) =
                         peelPiDomains (List.length sArgs) bodyTy
@@ -248,7 +456,6 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
                             Nothing ->
                                 []
 
-                    -- Also collect type vars already in `ctx` (e.g. `(0 a : Type)`) as fallback for `Q [] []`
                     pass1 =
                         List.foldl
                             (\( sArg, domTemplate ) acc ->
@@ -266,7 +473,6 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
                             inferredFromExpected
                             (List.map2 Tuple.pair sArgs paramDomTys)
 
-                    -- Fallback: if an implicit param is still unresolved, use the first Type var in `ctx` if unique
                     fallbackTypeVar =
                         ctx
                             |> List.indexedMap (\i ( _, _, t ) -> if t == Sort (LType 0) then Just (Var i) else Nothing)
@@ -336,7 +542,6 @@ maybeInsertImplicitForNullary env _ gName expTy =
                         Ok (Global gName)
 
 
-{-| Elaborates an `IndexedTypeDecl` (GADT) into a `Kernel.IndDecl`. -}
 elabIndexedType :
     K.VerifiedEnv
     ->
@@ -400,14 +605,12 @@ elabIndexedType env decl =
 -- ====== CORE TYPE INFERENCE IN ELAB CONTEXT ======
 
 
-{-| Infers the syntactic Core type of an already-elaborated term inside `ElabCtx`. -}
 inferCoreInElabCtx : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 inferCoreInElabCtx env ctx term =
     case term of
         Var idx ->
             case listGet idx ctx of
                 Just ( _, _, ty ) ->
-                    -- `ty` was stored at depth `len - idx - 1`, so shift it up by `idx + 1`!
                     Ok (shiftCore 0 (idx + 1) ty)
 
                 Nothing ->
@@ -448,7 +651,26 @@ inferCoreInElabCtx env ctx term =
                 |> Result.map (substCore0 val)
 
         Rec r ->
-            Ok (List.foldl (\a f -> App f a) r.motive (r.indices ++ [ r.major ]))
+            let
+                applied =
+                    List.foldl (\a f -> App f a) r.motive (r.indices ++ [ r.major ])
+            in
+            Ok (betaReduceHead applied)
+
+
+betaReduceHead : Term -> Term
+betaReduceHead term =
+    case term of
+        App fn arg ->
+            case betaReduceHead fn of
+                Lam _ _ _ body ->
+                    betaReduceHead (substCore0 arg body)
+
+                other ->
+                    App other arg
+
+        _ ->
+            term
 
 
 lookupGlobalCoreType : K.VerifiedEnv -> String -> Maybe Term
@@ -498,6 +720,119 @@ lookupGlobalCoreType env name =
 
                                 Nothing ->
                                     Nothing
+
+
+
+-- ====== GOAL & TERM PRETTY-PRINTER (FOR ?HOLE) ======
+
+
+formatGoal : ElabCtx -> Term -> String
+formatGoal ctx goalTy =
+    let
+        ctxRev =
+            List.reverse ctx
+
+        hypLines =
+            List.indexedMap
+                (\i ( name, q, ty ) ->
+                    let
+                        prefix =
+                            if q == QZero then
+                                "  (0 " ++ name ++ " : "
+
+                            else
+                                "  " ++ name ++ " : "
+
+                        suffix =
+                            if q == QZero then
+                                ")"
+
+                            else
+                                ""
+
+                        subCtx =
+                            List.drop (List.length ctx - i) ctx
+                    in
+                    prefix ++ formatCoreTerm subCtx ty ++ suffix
+                )
+                ctxRev
+
+        sep =
+            "  ----------------------------------------"
+
+        goalLine =
+            "  |- " ++ formatCoreTerm ctx goalTy
+    in
+    String.join "\n" (hypLines ++ [ sep, goalLine ])
+
+
+formatCoreTerm : ElabCtx -> Term -> String
+formatCoreTerm ctx term =
+    case term of
+        Var idx ->
+            case listGet idx ctx of
+                Just ( n, _, _ ) ->
+                    n
+
+                Nothing ->
+                    "#" ++ String.fromInt idx
+
+        Global g ->
+            g
+
+        Sort LProp ->
+            "Prop"
+
+        Sort (LType 0) ->
+            "Type"
+
+        Sort (LType n) ->
+            "Type " ++ String.fromInt n
+
+        Pi q n dom cod ->
+            let
+                domStr =
+                    formatCoreTerm ctx dom
+
+                codStr =
+                    formatCoreTerm (extendElabCtx n q dom ctx) cod
+            in
+            if n == "_" then
+                "(" ++ domStr ++ " -> " ++ codStr ++ ")"
+
+            else if q == QZero then
+                "(0 " ++ n ++ " : " ++ domStr ++ ") -> " ++ codStr
+
+            else
+                "(" ++ n ++ " : " ++ domStr ++ ") -> " ++ codStr
+
+        Lam q n ty body ->
+            let
+                tyStr =
+                    formatCoreTerm ctx ty
+
+                bodyStr =
+                    formatCoreTerm (extendElabCtx n q ty ctx) body
+            in
+            "\\(" ++ n ++ " : " ++ tyStr ++ ") -> " ++ bodyStr
+
+        App (App (App (Global "Eq") _) lhs) rhs ->
+            "(" ++ formatCoreTerm ctx lhs ++ " == " ++ formatCoreTerm ctx rhs ++ ")"
+
+        App (App (Global "And") p) q ->
+            "(" ++ formatCoreTerm ctx p ++ " /\\ " ++ formatCoreTerm ctx q ++ ")"
+
+        App (App (Global "Or") p) q ->
+            "(" ++ formatCoreTerm ctx p ++ " \\/ " ++ formatCoreTerm ctx q ++ ")"
+
+        App f a ->
+            "(" ++ formatCoreTerm ctx f ++ " " ++ formatCoreTerm ctx a ++ ")"
+
+        Let n _ val body ->
+            "let " ++ n ++ " = " ++ formatCoreTerm ctx val ++ " in " ++ formatCoreTerm (extendElabCtx n QMany (Sort (LType 0)) ctx) body
+
+        Rec r ->
+            r.indName ++ ".rec(" ++ formatCoreTerm ctx r.major ++ ")"
 
 
 
@@ -552,7 +887,6 @@ unifyCoreTypeImplicits numImplicits template actual acc =
         ( Var idx, _ ) ->
             if idx >= 0 && idx < numImplicits then
                 let
-                    -- Param index from left: `(numImplicits - 1) - idx`
                     k =
                         (numImplicits - 1) - idx
                 in
@@ -568,8 +902,12 @@ unifyCoreTypeImplicits numImplicits template actual acc =
         ( App f1 a1, App f2 a2 ) ->
             unifyCoreTypeImplicits numImplicits a1 a2 (unifyCoreTypeImplicits numImplicits f1 f2 acc)
 
-        ( Pi _ _ d1 c1, Pi _ _ d2 c2 ) ->
-            unifyCoreTypeImplicits numImplicits d1 d2 acc
+        ( Pi q1 _ d1 c1, Pi q2 _ d2 c2 ) ->
+            if q1 == q2 then
+                unifyCoreTypeImplicits numImplicits d1 d2 acc
+
+            else
+                acc
 
         _ ->
             acc
@@ -650,6 +988,9 @@ mapSurfaceGlobal name =
         "()" ->
             "TT"
 
+        "not" ->
+            "notBool"
+
         other ->
             other
 
@@ -668,6 +1009,43 @@ unrollSApp t =
     go t []
 
 
+unrollCoreApp : Term -> ( Term, List Term )
+unrollCoreApp t =
+    let
+        go curr acc =
+            case curr of
+                App f a ->
+                    go f (a :: acc)
+
+                _ ->
+                    ( curr, acc )
+    in
+    go t []
+
+
+unfoldTypeAlias : K.VerifiedEnv -> Term -> Term
+unfoldTypeAlias env ty =
+    let
+        ( head, args ) =
+            unrollCoreApp ty
+    in
+    case head of
+        Global name ->
+            case K.lookupDef name env of
+                Just def ->
+                    if def.transparent then
+                        betaReduceHead (List.foldl (\a f -> App f a) def.body args)
+
+                    else
+                        ty
+
+                Nothing ->
+                    ty
+
+        _ ->
+            ty
+
+
 findLocal : String -> ElabCtx -> Maybe Int
 findLocal target ctx =
     let
@@ -684,6 +1062,24 @@ findLocal target ctx =
                         go rest (i + 1)
     in
     go ctx 0
+
+
+findFieldIndex : String -> List ( Quantity, String, Term ) -> Maybe Int
+findFieldIndex target args =
+    let
+        go rem i =
+            case rem of
+                [] ->
+                    Nothing
+
+                ( _, n, _ ) :: rest ->
+                    if n == target then
+                        Just i
+
+                    else
+                        go rest (i + 1)
+    in
+    go args 0
 
 
 shiftCore : Int -> Int -> Term -> Term
@@ -815,4 +1211,4 @@ traverseResult f xs =
 
 sequenceMaybes : List (Maybe a) -> Maybe (List a)
 sequenceMaybes xs =
-    List.foldr (\x acc -> Maybe.map2 (::) x acc) (Just []) xs
+    List.foldr (\m acc -> Maybe.map2 (::) m acc) (Just []) xs

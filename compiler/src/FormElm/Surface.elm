@@ -76,6 +76,12 @@ type STerm
     | SCons STerm STerm
     | SPair STerm STerm
     | SEq STerm STerm
+    | SAnd STerm STerm
+    | SOr STerm STerm
+    | SRecord (List ( String, STerm ))
+    | SFieldAccess STerm String
+    | SRecordUpdate STerm (List ( String, STerm ))
+    | SHole String
 
 
 type alias CaseArm =
@@ -98,3 +104,10 @@ type Tactic
     | TInjection String (List String)
     | TSimp
     | TCong STerm
+    | TSplit (List CaseArm)
+    | TLeft
+    | TRight
+    | TDestruct String (List String)
+    | TContradiction
+    | TOmega
+    | THoleTactic String

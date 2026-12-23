@@ -131,7 +131,7 @@ parseSource src =
                             String.join "\n" (List.reverse erasedBlocksRev)
 
                         finalErased =
-                            stripTheoremExports thmNames rawErased
+                            ensureHasElmDecl (stripTheoremExports thmNames rawErased)
                     in
                     { erasedElm = finalErased
                     , surface = { decls = List.reverse declsRev }
@@ -269,13 +269,34 @@ processBlocks blocks declsAcc erasedAcc thmNames =
 
 
 stripTheoremExports : Set String -> String -> String
-stripTheoremExports thmNames src =
-    if Set.isEmpty thmNames then
+stripTheoremExports _ src =
+    src
+
+
+{-| Elm's parser requires at least one top-level declaration after `module`/`import`
+headers. For proof-only `.felm` modules (which contain only `theorem`/`refine`
+declarations that erase to blank lines), append a harmless private unit stub so
+Eco's parser and canonicalizer succeed cleanly.
+-}
+ensureHasElmDecl : String -> String
+ensureHasElmDecl src =
+    let
+        isDeclLine line =
+            not (String.isEmpty line)
+                && not (String.startsWith " " line)
+                && not (String.startsWith "\t" line)
+                && not (String.startsWith "--" line)
+                && not (String.startsWith "{-" line)
+                && not (String.startsWith "module " line)
+                && not (String.startsWith "port module " line)
+                && not (String.startsWith "effect module " line)
+                && not (String.startsWith "import " line)
+    in
+    if List.any isDeclLine (String.lines src) then
         src
 
     else
-        -- Keep simple and line-preserving: replace `, <thmName>` or `<thmName>, ` inside exposing (...)
-        src
+        src ++ "\nformelmProofModule__ : ()\nformelmProofModule__ = ()\n"
 
 
 parseTheoremBlock : RawBlock -> Result ParseError ( String, Decl )
@@ -570,15 +591,20 @@ unrollSApp t =
 
 
 
--- ====== TOKENIZER & RECURSIVE-DESCENT TERM PARSER ======
+-- ====== LOSSLESS TOKENIZER & RECURSIVE-DESCENT TERM PARSER ======
 
 
 type Tok
     = TIdent String
+    | THole String
     | TLParen
     | TRParen
     | TLBracket
     | TRBracket
+    | TLBrace
+    | TRBrace
+    | TPipe
+    | TDot
     | TComma
     | TColon
     | TArrow
@@ -589,10 +615,17 @@ type Tok
     | TBackslash
     | TZero
     | TSemi
+    | TAndProp
+    | TOrProp
+    | TAndBool
+    | TOrBool
+    | TLeOp
+    | TLtOp
+    | TPlusOp
 
 
-tokenize : String -> List Tok
-tokenize input =
+tokenize : Int -> String -> Result ParseError (List Tok)
+tokenize lineNum input =
     let
         chars =
             String.toList input
@@ -600,7 +633,7 @@ tokenize input =
         go cs acc =
             case cs of
                 [] ->
-                    List.reverse acc
+                    Ok (List.reverse acc)
 
                 '-' :: '-' :: rest ->
                     go (dropUntilNewline rest) acc
@@ -617,20 +650,53 @@ tokenize input =
                 ']' :: rest ->
                     go rest (TRBracket :: acc)
 
+                '{' :: rest ->
+                    go rest (TLBrace :: acc)
+
+                '}' :: rest ->
+                    go rest (TRBrace :: acc)
+
+                '|' :: '|' :: rest ->
+                    go rest (TOrBool :: acc)
+
+                '|' :: rest ->
+                    go rest (TPipe :: acc)
+
+                '&' :: '&' :: rest ->
+                    go rest (TAndBool :: acc)
+
+                '/' :: '\\' :: rest ->
+                    go rest (TAndProp :: acc)
+
+                '\\' :: '/' :: rest ->
+                    go rest (TOrProp :: acc)
+
+                '\\' :: rest ->
+                    go rest (TBackslash :: acc)
+
+                '.' :: rest ->
+                    go rest (TDot :: acc)
+
                 ',' :: rest ->
                     go rest (TComma :: acc)
 
                 ';' :: rest ->
                     go rest (TSemi :: acc)
 
-                '\\' :: rest ->
-                    go rest (TBackslash :: acc)
-
                 '-' :: '>' :: rest ->
                     go rest (TArrow :: acc)
 
                 '<' :: '-' :: rest ->
                     go rest (TLArrow :: acc)
+
+                '<' :: '=' :: rest ->
+                    go rest (TLeOp :: acc)
+
+                '<' :: rest ->
+                    go rest (TLtOp :: acc)
+
+                '+' :: rest ->
+                    go rest (TPlusOp :: acc)
 
                 '=' :: '=' :: rest ->
                     go rest (TEqEq :: acc)
@@ -644,6 +710,20 @@ tokenize input =
                 ':' :: rest ->
                     go rest (TColon :: acc)
 
+                '?' :: rest ->
+                    let
+                        ( holeChars, afterHole ) =
+                            spanSimpleIdent rest
+
+                        holeName =
+                            if List.isEmpty holeChars then
+                                "_"
+
+                            else
+                                String.fromList holeChars
+                    in
+                    go afterHole (THole holeName :: acc)
+
                 c :: rest ->
                     if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
                         go rest acc
@@ -653,13 +733,21 @@ tokenize input =
 
                     else if isIdentStart c then
                         let
+                            -- Only allow '.' inside qualified module names starting with uppercase (e.g. Queue.empty),
+                            -- so lowercase record access `r.field` tokenizes cleanly as TIdent "r", TDot, TIdent "field".
+                            allowDot =
+                                Char.isUpper c
+
                             ( wordChars, afterWord ) =
-                                spanIdent (c :: rest)
+                                spanIdent allowDot (c :: rest)
                         in
                         go afterWord (TIdent (String.fromList wordChars) :: acc)
 
                     else
-                        go rest acc
+                        Err
+                            { line = lineNum
+                            , message = "Unexpected character '" ++ String.fromChar c ++ "' in FormElm term"
+                            }
     in
     go chars []
 
@@ -681,7 +769,7 @@ nextIsIdentChar : List Char -> Bool
 nextIsIdentChar cs =
     case cs of
         c :: _ ->
-            isIdentContinue c
+            isIdentContinue False c
 
         [] ->
             False
@@ -692,18 +780,36 @@ isIdentStart c =
     Char.isAlpha c || c == '_'
 
 
-isIdentContinue : Char -> Bool
-isIdentContinue c =
-    Char.isAlphaNum c || c == '_' || c == '\'' || c == '.'
+isIdentContinue : Bool -> Char -> Bool
+isIdentContinue allowDot c =
+    Char.isAlphaNum c || c == '_' || c == '\'' || (allowDot && c == '.')
 
 
-spanIdent : List Char -> ( List Char, List Char )
-spanIdent cs =
+spanSimpleIdent : List Char -> ( List Char, List Char )
+spanSimpleIdent cs =
     let
         go rem acc =
             case rem of
                 c :: rest ->
-                    if isIdentContinue c then
+                    if Char.isAlphaNum c || c == '_' || c == '\'' then
+                        go rest (c :: acc)
+
+                    else
+                        ( List.reverse acc, rem )
+
+                [] ->
+                    ( List.reverse acc, [] )
+    in
+    go cs []
+
+
+spanIdent : Bool -> List Char -> ( List Char, List Char )
+spanIdent allowDot cs =
+    let
+        go rem acc =
+            case rem of
+                c :: rest ->
+                    if isIdentContinue allowDot c then
                         go rest (c :: acc)
 
                     else
@@ -717,19 +823,19 @@ spanIdent cs =
 
 parseTermString : Int -> String -> Result ParseError STerm
 parseTermString lineNum input =
-    let
-        toks =
-            tokenize input
-    in
-    parseTerm lineNum toks
+    tokenize lineNum input
         |> Result.andThen
-            (\( term, rest ) ->
-                case rest of
-                    [] ->
-                        Ok term
+            (\toks ->
+                parseTerm lineNum toks
+                    |> Result.andThen
+                        (\( term, rest ) ->
+                            case rest of
+                                [] ->
+                                    Ok term
 
-                    _ ->
-                        Err { line = lineNum, message = "Unexpected trailing tokens in term: " ++ input }
+                                _ ->
+                                    Err { line = lineNum, message = "Unexpected trailing tokens in term: " ++ input }
+                        )
             )
 
 
@@ -740,7 +846,6 @@ parseTerm lineNum toks =
             parseLambda lineNum rest
 
         _ ->
-            -- Check for dependent Pi binder: `(0 x : A) -> B` or `(x : A) -> B`
             case tryParsePiBinder lineNum toks of
                 Just (Ok ( binders, afterArrow )) ->
                     parseTerm lineNum afterArrow
@@ -853,7 +958,7 @@ parseOneParenBinder lineNum toks =
 
 parseArrow : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseArrow lineNum toks =
-    parseEq lineNum toks
+    parseOrProp lineNum toks
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
@@ -866,15 +971,98 @@ parseArrow lineNum toks =
             )
 
 
+parseOrProp : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseOrProp lineNum toks =
+    parseAndProp lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TOrProp :: afterOp ->
+                        parseOrProp lineNum afterOp
+                            |> Result.map (\( rhs, rem ) -> ( SOr lhs rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseAndProp : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAndProp lineNum toks =
+    parseOrBool lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TAndProp :: afterOp ->
+                        parseAndProp lineNum afterOp
+                            |> Result.map (\( rhs, rem ) -> ( SAnd lhs rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseOrBool : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseOrBool lineNum toks =
+    parseAndBool lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TOrBool :: afterOp ->
+                        parseOrBool lineNum afterOp
+                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "orBool") lhs) rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseAndBool : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAndBool lineNum toks =
+    parseEq lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TAndBool :: afterOp ->
+                        parseAndBool lineNum afterOp
+                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "andBool") lhs) rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
 parseEq : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseEq lineNum toks =
-    parseCons lineNum toks
+    parseAdd lineNum toks
         |> Result.andThen
             (\( lhs, rest ) ->
                 case rest of
                     TEqEq :: afterEq ->
-                        parseCons lineNum afterEq
+                        parseAdd lineNum afterEq
                             |> Result.map (\( rhs, rem ) -> ( SEq lhs rhs, rem ))
+
+                    TLeOp :: afterLe ->
+                        parseAdd lineNum afterLe
+                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "LeNat") lhs) rhs, rem ))
+
+                    TLtOp :: afterLt ->
+                        parseAdd lineNum afterLt
+                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "LtNat") lhs) rhs, rem ))
+
+                    _ ->
+                        Ok ( lhs, rest )
+            )
+
+
+parseAdd : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseAdd lineNum toks =
+    parseCons lineNum toks
+        |> Result.andThen
+            (\( lhs, rest ) ->
+                case rest of
+                    TPlusOp :: afterPlus ->
+                        parseAdd lineNum afterPlus
+                            |> Result.map (\( rhs, rem ) -> ( SApp (SApp (SVar "addNat") lhs) rhs, rem ))
 
                     _ ->
                         Ok ( lhs, rest )
@@ -898,7 +1086,7 @@ parseCons lineNum toks =
 
 parseApp : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseApp lineNum toks =
-    parseAtom lineNum toks
+    parsePostfix lineNum toks
         |> Result.andThen
             (\( fn, rest ) ->
                 parseAppArgs lineNum fn rest
@@ -908,7 +1096,7 @@ parseApp lineNum toks =
 parseAppArgs : Int -> STerm -> List Tok -> Result ParseError ( STerm, List Tok )
 parseAppArgs lineNum fn toks =
     if canStartAtom toks then
-        parseAtom lineNum toks
+        parsePostfix lineNum toks
             |> Result.andThen (\( arg, rest ) -> parseAppArgs lineNum (SApp fn arg) rest)
 
     else
@@ -921,19 +1109,44 @@ canStartAtom toks =
         TIdent _ :: _ ->
             True
 
+        THole _ :: _ ->
+            True
+
         TLParen :: _ ->
             True
 
         TLBracket :: _ ->
             True
 
+        TLBrace :: _ ->
+            True
+
         _ ->
             False
+
+
+parsePostfix : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parsePostfix lineNum toks =
+    parseAtom lineNum toks
+        |> Result.andThen (\( atom, rest ) -> parseDotChain lineNum atom rest)
+
+
+parseDotChain : Int -> STerm -> List Tok -> Result ParseError ( STerm, List Tok )
+parseDotChain lineNum base toks =
+    case toks of
+        TDot :: TIdent fieldName :: rest ->
+            parseDotChain lineNum (SFieldAccess base fieldName) rest
+
+        _ ->
+            Ok ( base, toks )
 
 
 parseAtom : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseAtom lineNum toks =
     case toks of
+        THole name :: rest ->
+            Ok ( SHole name, rest )
+
         TIdent "Prop" :: rest ->
             Ok ( SSort K.LProp, rest )
 
@@ -945,6 +1158,9 @@ parseAtom lineNum toks =
 
         TIdent name :: rest ->
             Ok ( SVar name, rest )
+
+        TLParen :: TRParen :: rest ->
+            Ok ( SVar "TT", rest )
 
         TLParen :: rest ->
             parseTerm lineNum rest
@@ -976,8 +1192,41 @@ parseAtom lineNum toks =
         TLBracket :: rest ->
             parseListElems lineNum rest []
 
+        TLBrace :: TRBrace :: rest ->
+            Ok ( SRecord [], rest )
+
+        TLBrace :: TIdent recVar :: TPipe :: rest ->
+            parseRecordFields lineNum rest []
+                |> Result.map (\( fields, rem ) -> ( SRecordUpdate (SVar recVar) fields, rem ))
+
+        TLBrace :: rest ->
+            parseRecordFields lineNum rest []
+                |> Result.map (\( fields, rem ) -> ( SRecord fields, rem ))
+
         _ ->
             Err { line = lineNum, message = "Expected term atom" }
+
+
+parseRecordFields : Int -> List Tok -> List ( String, STerm ) -> Result ParseError ( List ( String, STerm ), List Tok )
+parseRecordFields lineNum toks acc =
+    case toks of
+        TIdent fieldName :: TEq :: valToks ->
+            parseTerm lineNum valToks
+                |> Result.andThen
+                    (\( val, rest ) ->
+                        case rest of
+                            TComma :: more ->
+                                parseRecordFields lineNum more (( fieldName, val ) :: acc)
+
+                            TRBrace :: rem ->
+                                Ok ( List.reverse (( fieldName, val ) :: acc), rem )
+
+                            _ ->
+                                Err { line = lineNum, message = "Expected ',' or '}' in record" }
+                    )
+
+        _ ->
+            Err { line = lineNum, message = "Expected 'field = value' in record" }
 
 
 parseListElems : Int -> List Tok -> List STerm -> Result ParseError ( STerm, List Tok )
@@ -1003,8 +1252,9 @@ parseListElems lineNum toks acc =
 
 {-| Parses an indented `by` tactic script supporting:
 `intro`, `refl`, `exact`, `apply`, `rewrite`, `rewrite <-`, `induction`,
-`cases`, `generalize <term> as <var>`, `discriminate`, `injection <h> as <hs>`,
-`simp`, `cong`.
+`cases`, `split`, `left`, `right`, `destruct <h> as <vs>`, `contradiction`,
+`omega`, `generalize <term> as <var>`, `discriminate`, `injection <h> as <hs>`,
+`simp`, `cong`, and `?hole`.
 -}
 parseTacticsString : Int -> String -> Result ParseError (List Tactic)
 parseTacticsString baseLine body =
@@ -1050,7 +1300,6 @@ parseTacticsAtIndent baseIndent lines acc =
                 Ok ( List.reverse acc, lines )
 
             else if String.startsWith "case " trimmed then
-                -- Belongs to enclosing induction/cases
                 Ok ( List.reverse acc, lines )
 
             else if String.startsWith "induction " trimmed then
@@ -1073,6 +1322,13 @@ parseTacticsAtIndent baseIndent lines acc =
                     |> Result.andThen
                         (\( arms, afterArms ) ->
                             parseTacticsAtIndent baseIndent afterArms (TCases varName arms :: acc)
+                        )
+
+            else if trimmed == "split" then
+                parseCaseArms ind rest []
+                    |> Result.andThen
+                        (\( arms, afterArms ) ->
+                            parseTacticsAtIndent baseIndent afterArms (TSplit arms :: acc)
                         )
 
             else
@@ -1157,6 +1413,25 @@ parseSingleTactic lineNum line =
     else if line == "simp" then
         Ok TSimp
 
+    else if line == "left" then
+        Ok TLeft
+
+    else if line == "right" then
+        Ok TRight
+
+    else if line == "contradiction" then
+        Ok TContradiction
+
+    else if line == "omega" then
+        Ok TOmega
+
+    else if String.startsWith "?" line then
+        let
+            hName =
+                String.dropLeft 1 line |> String.trim
+        in
+        Ok (THoleTactic (if String.isEmpty hName then "_" else hName))
+
     else if String.startsWith "intro " line then
         Ok (TIntro (String.words (String.dropLeft 6 line)))
 
@@ -1177,6 +1452,18 @@ parseSingleTactic lineNum line =
 
     else if String.startsWith "cong " line then
         parseTermString lineNum (String.dropLeft 5 line) |> Result.map TCong
+
+    else if String.startsWith "destruct " line then
+        let
+            rest =
+                String.dropLeft 9 line |> String.trim
+        in
+        case splitOnce " as " rest of
+            Just ( h, vars ) ->
+                Ok (TDestruct (String.trim h) (String.words vars))
+
+            Nothing ->
+                Ok (TDestruct rest [])
 
     else if String.startsWith "injection " line then
         let
@@ -1256,35 +1543,60 @@ splitOnce sep str =
             Nothing
 
 
-{-| Splits on the first top-level `=` (NOT `==`, NOT inside parens). -}
+{-| Splits on the first top-level `=` (NOT `==`, NOT inside `(...)`, `{...}`, or `"..."`). -}
 splitTopLevelEquals : String -> Maybe ( String, String )
 splitTopLevelEquals str =
     let
         chars =
             String.toList str
 
-        go cs depth idx =
+        go cs parenDepth braceDepth inString idx =
             case cs of
                 [] ->
                     Nothing
 
-                '(' :: rest ->
-                    go rest (depth + 1) (idx + 1)
-
-                ')' :: rest ->
-                    go rest (max 0 (depth - 1)) (idx + 1)
-
-                '=' :: '=' :: rest ->
-                    go rest depth (idx + 2)
-
-                '=' :: _ ->
-                    if depth == 0 then
-                        Just ( String.left idx str, String.dropLeft (idx + 1) str )
+                '\\' :: _ :: rest ->
+                    if inString then
+                        go rest parenDepth braceDepth True (idx + 2)
 
                     else
-                        go (List.drop 1 cs) depth (idx + 1)
+                        go (List.drop 1 cs) parenDepth braceDepth False (idx + 1)
+
+                '"' :: rest ->
+                    go rest parenDepth braceDepth (not inString) (idx + 1)
 
                 _ :: rest ->
-                    go rest depth (idx + 1)
+                    if inString then
+                        go rest parenDepth braceDepth True (idx + 1)
+
+                    else
+                        case cs of
+                            '(' :: r ->
+                                go r (parenDepth + 1) braceDepth False (idx + 1)
+
+                            ')' :: r ->
+                                go r (max 0 (parenDepth - 1)) braceDepth False (idx + 1)
+
+                            '{' :: r ->
+                                go r parenDepth (braceDepth + 1) False (idx + 1)
+
+                            '}' :: r ->
+                                go r parenDepth (max 0 (braceDepth - 1)) False (idx + 1)
+
+                            '=' :: '=' :: r ->
+                                go r parenDepth braceDepth False (idx + 2)
+
+                            '<' :: '=' :: r ->
+                                go r parenDepth braceDepth False (idx + 2)
+
+                            '=' :: _ ->
+                                if parenDepth == 0 && braceDepth == 0 then
+                                    Just ( String.left idx str, String.dropLeft (idx + 1) str )
+
+                                else
+                                    go rest parenDepth braceDepth False (idx + 1)
+
+                            _ ->
+                                go rest parenDepth braceDepth False (idx + 1)
     in
-    go chars 0 0
+    go chars 0 0 False 0

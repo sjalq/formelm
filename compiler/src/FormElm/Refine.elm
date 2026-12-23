@@ -11,16 +11,16 @@ Enforces every `refine <fn> : ...` contract at EVERY use of `<fn>` in a module:
   - Direct fully-applied calls `fn e1 ... en`: checks the precondition under
     enclosing `case`-branch path conditions and requires a kernel-checked proof.
   - Bare/partial/higher-order escapes (`alias = fn`, `List.map fn xs`, storing
-    `fn` in a tuple/list/record): REJECTED with `UncheckedRefinedEscape` so an
-    unrestricted HM function can never silently bypass a refined domain.
+    `fn` in a tuple/list/record/update): REJECTED with `UncheckedRefinedEscape`
+    so an unrestricted HM function can never silently bypass a refined domain.
 
 -}
 
 import Compiler.Core.Annotation as A
-import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Canonical as Can
+import Data.Map
 import Dict exposing (Dict)
-import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel as K exposing (Term(..))
 import Set exposing (Set)
 
 
@@ -96,14 +96,9 @@ checkDef env specs def =
                 Can.TypedDef (A.At _ n) _ _ b _ ->
                     ( n, b )
     in
-    -- Do not reject the refined function's own definition body for mentioning itself,
-    -- only check its calls to refined functions.
     checkExpr env specs caller Set.empty body
 
 
-{-| `knownNonEmptyVars` tracks local variables known to be non-empty (e.g., from
-enclosing `case` branches matching `x :: rest` or `Q (x :: _) _` or `Q _ (x :: _)`).
--}
 checkExpr : K.VerifiedEnv -> Dict String RefineSpec -> String -> Set String -> Can.Expr -> List RefineError
 checkExpr env specs caller knownNonEmpty (A.At _ info) =
     case info.node of
@@ -132,7 +127,6 @@ checkExpr env specs caller knownNonEmpty (A.At _ info) =
                         UncheckedRefinedEscape caller spec.name :: argErrs
 
                     else
-                        -- Check precondition on the value arguments!
                         case checkCallObligation env spec knownNonEmpty args of
                             Ok () ->
                                 argErrs
@@ -217,9 +211,17 @@ checkExpr env specs caller knownNonEmpty (A.At _ info) =
             scrutErrs ++ List.concatMap checkBranch branches
 
         Can.Record fields ->
-            Dict.values (Dict.empty)
-                -- Records checked via Data.Map if needed
-                |> (\_ -> [])
+            Data.Map.values fields
+                |> List.concatMap (checkExpr env specs caller knownNonEmpty)
+
+        Can.Update recExpr updates ->
+            checkExpr env specs caller knownNonEmpty recExpr
+                ++ (Data.Map.values updates
+                        |> List.concatMap (\(Can.FieldUpdate _ e) -> checkExpr env specs caller knownNonEmpty e)
+                   )
+
+        Can.Access recExpr _ ->
+            checkExpr env specs caller knownNonEmpty recExpr
 
         _ ->
             []
@@ -238,11 +240,6 @@ extractRefinedCallee specs (A.At _ info) =
             Nothing
 
 
-{-| Synthesizes and checks the precondition obligation for a call to a refined
-function. Currently supports `NonEmpty` preconditions over `List` and `Queue`
-arguments (proven via constructor structure, `push`, `::`, non-empty list
-literals, or `case`-branch path conditions).
--}
 checkCallObligation : K.VerifiedEnv -> RefineSpec -> Set String -> List Can.Expr -> Result String ()
 checkCallObligation _ _ knownNonEmpty args =
     case args of

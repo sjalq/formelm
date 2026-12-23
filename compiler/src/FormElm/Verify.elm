@@ -291,20 +291,24 @@ verifyCanonicalWith env0 refines0 modName canMod annotations nodeTypes surface =
                                     }
 
                         S.RefineDecl { name, ty } ->
-                            case Elab.elabTerm st.env Elab.emptyElabCtx ty of
-                                Err e ->
-                                    { st | errs = ("refine " ++ name ++ ": " ++ e) :: st.errs }
+                            if not (Dict.member name bridgeRes.certifications) && K.lookupDef name st.env == Nothing then
+                                { st | errs = ("refine " ++ name ++ ": unknown function '" ++ name ++ "'") :: st.errs }
 
-                                Ok cTy ->
-                                    let
-                                        spec =
-                                            { name = name
-                                            , valueArity = countValuePis cTy
-                                            , preconditionName = "NonEmpty"
-                                            , fullType = cTy
-                                            }
-                                    in
-                                    { st | refines = Dict.insert name spec st.refines }
+                            else
+                                case Elab.elabTerm st.env Elab.emptyElabCtx ty of
+                                    Err e ->
+                                        { st | errs = ("refine " ++ name ++ ": " ++ e) :: st.errs }
+
+                                    Ok cTy ->
+                                        let
+                                            spec =
+                                                { name = name
+                                                , valueArity = countValuePis cTy
+                                                , preconditionName = "NonEmpty"
+                                                , fullType = cTy
+                                                }
+                                        in
+                                        { st | refines = Dict.insert name spec st.refines }
 
                         S.TheoremDecl { name, ty, proof } ->
                             case Elab.elabTerm st.env Elab.emptyElabCtx ty of

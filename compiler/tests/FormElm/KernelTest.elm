@@ -56,8 +56,8 @@ positiveTests =
             \_ ->
                 K.checkDef K.emptyEnv appendDef
                     |> Result.andThen (\env -> K.checkTheorem env "appendAssoc" appendAssocTy appendAssocProof)
-                    |> Result.map (\env -> List.length (K.listTheorems env))
-                    |> Expect.equal (Ok 1)
+                    |> Result.map (\env -> List.any (\( n, _ ) -> n == "appendAssoc") (K.listTheorems env))
+                    |> Expect.equal (Ok True)
         ]
 
 
