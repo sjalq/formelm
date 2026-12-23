@@ -590,85 +590,228 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
 
         Just gTy ->
             let
-                ( leadingImplicits, bodyTy ) =
-                    peelLeadingTypeImplicits gTy
+                hidden =
+                    implicitArguments env ctx gTy sArgs maybeExpected
+                        |> Maybe.withDefault []
 
-                numImplicits =
-                    List.length leadingImplicits
+                fn =
+                    List.foldl (\value f -> App f value) (Global gName) hidden
 
-                totalPiArgs =
-                    countPis bodyTy
+                remaining =
+                    List.foldl
+                        (\value ty ->
+                            case ty of
+                                Pi _ _ _ cod ->
+                                    substCore0 value cod
+
+                                _ ->
+                                    ty
+                        )
+                        gTy
+                        hidden
             in
-            if numImplicits == 0 || List.length sArgs > totalPiArgs then
-                elabArguments env ctx (Global gName) gTy sArgs
+            elabArguments env ctx fn remaining sArgs
+
+
+{-| Infer a prefix of erased binders from the result and the argument
+domains. Both element types and family indices participate. An empty
+literal may use the unique type parameter in scope. When more than one
+type could fit, keep the original explicit application.
+-}
+implicitArguments : K.VerifiedEnv -> ElabCtx -> Term -> List STerm -> Maybe Term -> Maybe (List Term)
+implicitArguments env ctx signature args expected =
+    let
+        supplied =
+            List.length args
+
+        missing =
+            countPis signature - supplied
+
+        leading n t =
+            case t of
+                Pi QZero _ _ cod ->
+                    leading (n + 1) cod
+
+                _ ->
+                    n
+
+        maxHidden =
+            min missing (leading 0 signature)
+
+        infer arg =
+            if isAmbiguousEmpty arg then
+                Nothing
 
             else
-                let
-                    ( paramDomTys, retTemplate ) =
-                        peelPiDomains (List.length sArgs) bodyTy
+                elabTerm env ctx arg
+                    |> Result.andThen (inferCoreInElabCtx env ctx)
+                    |> Result.toMaybe
 
-                    inferredFromExpected =
-                        case maybeExpected of
-                            Just expTy ->
-                                unifyTypeArgs numImplicits (List.length sArgs) retTemplate expTy []
+        solve n =
+            let
+                ( _, ty ) =
+                    peelPiDomains n signature
+
+                ( domains, result ) =
+                    peelPiDomains supplied ty
+
+                fromResult =
+                    case expected of
+                        Just target ->
+                            unifyTypeArgs n supplied result target []
+
+                        Nothing ->
+                            []
+
+                step ( arg, ( prior, template ) ) known =
+                    if List.length known == n then
+                        known
+
+                    else
+                        case infer arg of
+                            Just actual ->
+                                unifyTypeArgs n prior template actual known
 
                             Nothing ->
-                                []
+                                known
 
-                    pass1 =
-                        List.foldl
-                            (\( sArg, ( prior, domTemplate ) ) acc ->
-                                if isAmbiguousEmpty sArg then
-                                    acc
+                candidates =
+                    List.map2 Tuple.pair args domains
 
-                                else
-                                    case elabTerm env ctx sArg |> Result.andThen (inferCoreInElabCtx env ctx) of
-                                        Ok argTy ->
-                                            unifyTypeArgs numImplicits prior domTemplate argTy acc
+                first =
+                    List.foldl step fromResult candidates
 
-                                        Err _ ->
-                                            acc
-                            )
-                            inferredFromExpected
-                            (List.map2 Tuple.pair sArgs paramDomTys)
+                -- In map identity xs, xs fixes the element type.
+                -- Specialize identity at that input and use its output
+                -- to determine the remaining result parameter.
+                improve ( arg, ( prior, template ) ) known =
+                    if List.length known == n then
+                        known
 
-                    fallbackTypeVar =
-                        ctx.locals
-                            |> List.indexedMap (\i ( _, _, t ) -> if t == Sort (LType 0) then Just (Var i) else Nothing)
-                            |> List.filterMap identity
-                            |> List.head
+                    else
+                        case template of
+                            Pi _ _ _ _ ->
+                                higherOrder arg prior template known
 
-                    resolvedImplicits =
-                        List.range 0 (numImplicits - 1)
-                            |> List.map
-                                (\k ->
-                                    case lookupAssoc k pass1 of
-                                        Just t ->
-                                            Just t
+                            _ ->
+                                known
 
-                                        Nothing ->
-                                            fallbackTypeVar
-                                )
-                in
-                case sequenceMaybes resolvedImplicits of
-                    Just implTerms ->
-                        let
-                            applyImplicit arg fnTy =
-                                case fnTy of
-                                    Pi _ _ _ cod ->
-                                        substCore0 arg cod
+                higherOrder arg prior template known =
+                    case infer arg of
+                        Just ((Pi QZero _ _ _) as polymorphic) ->
+                            let
+                                ( vs, body ) =
+                                    peelLeadingTypeImplicits polymorphic
+
+                                count =
+                                    List.length vs
+
+                                fill i =
+                                    lookupAssoc i known
+                                        |> Maybe.map (shiftCore 0 n)
+                                        |> Maybe.withDefault (Var (n - 1 - i))
+
+                                partial =
+                                    K.substitute prior (List.map fill (List.range 0 (n - 1))) template
+
+                                inferred =
+                                    unifyOpenArgs count 0 (n + prior) body partial []
+                            in
+                            case List.range 0 (count - 1) |> List.map (\i -> lookupAssoc i inferred) |> sequenceMaybes of
+                                Just params ->
+                                    unifyTypeArgs n prior template (K.substitute 0 params body) known
+
+                                Nothing ->
+                                    known
+
+                        _ ->
+                            known
+
+                knownAll =
+                    List.foldl improve first candidates
+
+                resolution k =
+                    case ( lookupAssoc k knownAll, signature ) of
+                        ( Nothing, Pi QZero _ (Sort (LType 0)) _ ) ->
+                            if n == 1 && supplied > 0 && List.all isAmbiguousEmpty args then
+                                case List.filterMap identity (List.indexedMap typeVariable ctx.locals) of
+                                    [ variable ] ->
+                                        Just variable
 
                                     _ ->
-                                        fnTy
+                                        Nothing
 
-                            fn =
-                                List.foldl (\arg acc -> App acc arg) (Global gName) implTerms
-                        in
-                        elabArguments env ctx fn (List.foldl applyImplicit gTy implTerms) sArgs
+                            else
+                                Nothing
+
+                        ( other, _ ) ->
+                            other
+
+                typeVariable i ( _, _, localType ) =
+                    if localType == Sort (LType 0) then
+                        Just (Var i)
+
+                    else
+                        Nothing
+            in
+            List.range 0 (n - 1)
+                |> List.map resolution
+                |> sequenceMaybes
+
+        try n =
+            if n <= 0 then
+                Nothing
+
+            else
+                case solve n of
+                    Just values ->
+                        Just values
 
                     Nothing ->
-                        traverseResult (elabTerm env ctx) sArgs
-                            |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global gName) cArgs)
+                        try (n - 1)
+
+        -- A supplied type in the position of a type parameter is
+        -- explicit, even on a partially applied constructor.
+        explicit =
+            case ( signature, args ) of
+                ( Pi QZero _ (Sort (LType _)) _, arg :: _ ) ->
+                    case unrollSApp arg of
+                        ( SVar name, suppliedArgs ) ->
+                            let
+                                headTy =
+                                    case findLocal name ctx of
+                                        Just i ->
+                                            inferCoreInElabCtx env ctx (Var i) |> Result.toMaybe
+
+                                        Nothing ->
+                                            Names.resolve ctx.names True name
+                                                |> Result.toMaybe
+                                                |> Maybe.andThen (lookupGlobalCoreType env)
+                            in
+                            case Maybe.map (peelPiDomains (List.length suppliedArgs) >> Tuple.second) headTy of
+                                Just (Sort _) ->
+                                    True
+
+                                _ ->
+                                    False
+
+                        ( SPi _ _ _ _, _ ) ->
+                            True
+
+                        ( SSort _, _ ) ->
+                            True
+
+                        _ ->
+                            False
+
+                _ ->
+                    False
+    in
+    if maxHidden <= 0 || explicit then
+        Nothing
+
+    else
+        try maxHidden
 
 
 {-| Use each checked argument to specialize the remaining signature. This
@@ -695,13 +838,17 @@ elabArguments env ctx fn ty args =
 
 
 maybeInsertImplicitForNullary : K.VerifiedEnv -> ElabCtx -> String -> Term -> Result String Term
-maybeInsertImplicitForNullary env _ gName expTy =
+maybeInsertImplicitForNullary env ctx gName expTy =
     case lookupGlobalCoreType env gName of
         Nothing ->
             Ok (Global gName)
 
         Just gTy ->
-            Ok (instantiateTypes gName gTy expTy |> Maybe.withDefault (Global gName))
+            Ok
+                (implicitArguments env ctx gTy [] (Just expTy)
+                    |> Maybe.withDefault []
+                    |> List.foldl (\arg fn -> App fn arg) (Global gName)
+                )
 
 
 {-| Match the actual function type against the checked declaration. This
@@ -1099,8 +1246,13 @@ matching under further binders a solution cannot depend on those binders.
 -}
 unifyTypeArgs : Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
 unifyTypeArgs count prior =
+    unifyOpenArgs count prior 0
+
+
+unifyOpenArgs : Int -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
+unifyOpenArgs count prior initial =
     let
-        match depth template actual acc =
+        match depth extra template actual acc =
             case ( template, actual ) of
                 ( Var idx, _ ) ->
                     let
@@ -1110,18 +1262,23 @@ unifyTypeArgs count prior =
                     if pos < 0 || pos >= count || lookupAssoc pos acc /= Nothing then
                         acc
 
-                    else if List.any (\i -> K.occursVar i actual) (List.range 0 (depth - 1)) then
+                    else if List.any (\i -> K.occursVar i actual) (List.range 0 (depth + extra - 1)) then
                         acc
 
                     else
-                        ( pos, shiftCore 0 -depth actual ) :: acc
+                        ( pos, shiftCore 0 -(depth + extra) actual ) :: acc
 
                 ( App f1 a1, App f2 a2 ) ->
-                    match depth a1 a2 (match depth f1 f2 acc)
+                    match depth extra a1 a2 (match depth extra f1 f2 acc)
+
+                ( App _ _, Pi QZero _ _ body ) ->
+                    -- A bare VNil reveals its zero length even when
+                    -- its element type still awaits an expected type.
+                    match depth (extra + 1) template body acc
 
                 ( Pi q1 _ d1 c1, Pi q2 _ d2 c2 ) ->
                     if q1 == q2 then
-                        match (depth + 1) c1 c2 (match depth d1 d2 acc)
+                        match (depth + 1) extra c1 c2 (match depth extra d1 d2 acc)
 
                     else
                         acc
@@ -1129,7 +1286,7 @@ unifyTypeArgs count prior =
                 _ ->
                     acc
     in
-    match 0
+    match 0 initial
 
 
 extractListElemTy : Term -> Maybe Term

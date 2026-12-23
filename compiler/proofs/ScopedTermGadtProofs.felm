@@ -318,3 +318,41 @@ theorem addDepthZeroRight : (d : Nat) -> (d + Zero) == d =
     by
         intro d
         simp [addNatZeroRight]
+
+-- 4. Each branch refines the depth. A closed context has no variable.
+
+
+theorem noFinZero : Fin Zero -> Empty
+noFinZero i =
+    by
+        cases i
+
+
+theorem vectorHasNoElements : (0 a : Type) -> (xs : Vec a Zero) -> xs == VNil
+vectorHasNoElements xs =
+    by
+        cases xs
+        case VNil -> refl
+
+
+theorem indexRequiresScope :
+    (0 n : Nat)
+    -> Fin n
+    -> Succ Zero <= n
+indexRequiresScope i =
+    by
+        induction i
+        case FZ k -> omega
+        case FS k rest ih -> exact (LeSucc (Succ Zero) k ih)
+
+
+theorem successorPreservesOrder :
+    (a : Nat)
+    -> (b : Nat)
+    -> a <= b
+    -> Succ a <= Succ b
+successorPreservesOrder a b ordered =
+    by
+        induction ordered
+        case LeRefl -> exact (LeRefl (Succ a))
+        case LeSucc k previous ih -> exact (LeSucc (Succ a) (Succ k) ih)

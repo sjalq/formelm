@@ -22,6 +22,8 @@ module FormElm.Kernel exposing
     , checkDef
     , checkTheorem
     , lookupInd
+    , recursorMotive
+    , buildMinorType
     , parameterPositivity
     , lookupOpaque
     , lookupCtor
@@ -3404,6 +3406,18 @@ checkTelescope env ctx mode binders terms envSoFar =
 
         _ ->
             Err (InvalidRecursorArity "telescope length mismatch")
+
+
+{-| Specialize the same telescope used by the checker for proof search
+and dependent pattern matching. The result is syntax, never evidence.
+-}
+recursorMotive : VerifiedEnv -> IndDecl -> Level -> List Term -> Term
+recursorMotive (VerifiedEnv env) ind level params =
+    let
+        erased =
+            Dict.get ind.name env.inductives |> Maybe.map .erasedMajor |> Maybe.withDefault False
+    in
+    substitute 0 params (buildMotiveType ind erased level)
 
 
 buildMotiveType : IndDecl -> Bool -> Level -> Term

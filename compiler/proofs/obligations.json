@@ -117,7 +117,11 @@
         ["shiftSuccPreservesBound",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app","LeNat",1],0],["app",["app","LeNat",["app","Succ",2]],["app","Succ",1]]]]]],
         ["noNegativeScopeDepth",["pi","many","Nat",["pi","many",["app",["app","LeNat",["app","Succ",0]],"Zero"],"Empty"]]],
         ["zeroScopeLeqAny",["pi","many","Nat",["app",["app","LeNat","Zero"],0]]],
-        ["addDepthZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","addNat",0],"Zero"]],0]]]
+        ["addDepthZeroRight",["pi","many","Nat",["app",["app",["app","Eq","Nat"],["app",["app","addNat",0],"Zero"]],0]]],
+        ["noFinZero",["pi","many",["app","author/project:ScopedTermGadtProofs:type:Fin","Zero"],"Empty"]],
+        ["vectorHasNoElements",["pi",0,["sort",0],["pi","many",["app",["app","author/project:ScopedTermGadtProofs:type:Vec",0],"Zero"],["app",["app",["app","Eq",["app",["app","author/project:ScopedTermGadtProofs:type:Vec",1],"Zero"]],0],["app","author/project:ScopedTermGadtProofs:value:VNil",1]]]]],
+        ["indexRequiresScope",["pi",0,"Nat",["pi","many",["app","author/project:ScopedTermGadtProofs:type:Fin",0],["app",["app","LeNat",["app","Succ","Zero"]],1]]]],
+        ["successorPreservesOrder",["pi","many","Nat",["pi","many","Nat",["pi","many",["app",["app","LeNat",1],0],["app",["app","LeNat",["app","Succ",2]],["app","Succ",1]]]]]]
       ]
     },
     "UniverseProofs.felm": {

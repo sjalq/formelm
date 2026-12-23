@@ -1,0 +1,266 @@
+module FormElm.Eliminate exposing (Binder, Branch, Plan, abstractTerm, branch, finish, plan, telescope, wrap)
+
+{-| Build a recursor from its checked family telescope. A branch is
+specialized at its constructor's result indices. Each recursive hypothesis
+is specialized independently at the indices of its field.
+-}
+
+import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
+
+
+type alias Binder =
+    ( Quantity, String, Term )
+
+
+type alias Plan =
+    { family : K.IndDecl
+    , params : List Term
+    , indices : List Term
+    , major : Term
+    , level : Level
+    , motive : Term
+    , evidence : List Term
+    }
+
+
+type alias Branch =
+    { fields : List Binder
+    , hypotheses : List Binder
+    , assumptions : List Binder
+    , target : Term
+    }
+
+
+wrap : (Quantity -> String -> Term -> Term -> Term) -> List Binder -> Term -> Term
+wrap make binders body =
+    List.foldr (\( q, n, ty ) -> make q n ty) body binders
+
+
+telescope : Term -> ( List Binder, Term )
+telescope term =
+    let
+        go t rev =
+            case t of
+                Pi q n ty cod ->
+                    go cod (( q, n, ty ) :: rev)
+
+                _ ->
+                    ( List.reverse rev, t )
+    in
+    go term []
+
+
+abstractTerm : Term -> Int -> Term -> Term
+abstractTerm needle targetIdx haystack =
+    if haystack == needle then
+        Var targetIdx
+
+    else
+        K.mapChildren
+            (abstractTerm needle targetIdx)
+            (\body -> abstractTerm (K.shiftAbove 0 1 needle) (targetIdx + 1) body)
+            haystack
+
+
+plan : K.VerifiedEnv -> K.IndDecl -> List Term -> Term -> Level -> Term -> Plan
+plan env family args major level goal =
+    let
+        params =
+            List.take (List.length family.params) args
+
+        indices =
+            List.drop (List.length family.params) args
+
+        ( binders, _ ) =
+            telescope (K.recursorMotive env family level params)
+
+        depth =
+            List.length binders
+
+        numbered =
+            List.indexedMap Tuple.pair indices
+
+        -- Preserve a fixed natural index with a proof of equality.
+        -- The caller supplies reflexivity. Impossible branches can only
+        -- disappear by constructing a proof from that equality.
+        fixed ( i, index ) =
+            case ( index, K.listGet i family.indices ) of
+                ( Var _, _ ) ->
+                    Nothing
+
+                ( _, Just ( _, _, Global "Nat" ) ) ->
+                    if level == LProp then
+                        Just ( depth - 1 - i, index )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        constraints =
+            List.filterMap fixed numbered
+
+        assumption i ( n, index ) =
+            ( QZero
+            , "$index" ++ String.fromInt i
+            , App (App (App (Global "Eq") (Global "Nat")) (Var (n + i))) (K.shiftAbove 0 (depth + i) index)
+            )
+
+        count =
+            List.length constraints
+
+        shift =
+            K.shiftAbove 0 (depth + count)
+
+        abstractIndex ( i, index ) body =
+            if fixed ( i, index ) == Nothing then
+                abstractTerm (shift index) (count + depth - 1 - i) body
+
+            else
+                body
+
+        -- When the goal mentions the scrutinee itself, transport the
+        -- branch value to the original fibre before substituting. Replacing
+        -- every Zero in "xs == VNil" would give an ill-typed equality.
+        value =
+            transport family (List.map shift params) depth count constraints
+
+        shiftedGoal =
+            K.shiftAbove 0 1 (shift goal)
+                |> abstractTerm (K.shiftAbove 0 1 (shift major)) 0
+                |> K.substitute 0 [ value ]
+
+        result =
+            wrap Pi (List.indexedMap assumption constraints) (List.foldl abstractIndex shiftedGoal numbered)
+    in
+    { family = family
+    , params = params
+    , indices = indices
+    , major = major
+    , level = level
+    , motive = wrap Lam binders result
+    , evidence = List.map (\( _, index ) -> App (App (Global "Refl") (Global "Nat")) index) constraints
+    }
+
+
+transport : K.IndDecl -> List Term -> Int -> Int -> List ( Int, Term ) -> Term
+transport family params depth count constraints =
+    let
+        positions =
+            List.range 1 (depth - 1) |> List.reverse
+
+        original n =
+            Var (n + count)
+
+        go i pending done body =
+            case pending of
+                [] ->
+                    body
+
+                ( position, target ) :: rest ->
+                    let
+                        move n =
+                            if n == position then
+                                Var 1
+
+                            else
+                                K.listGet (n - 1) done |> Maybe.withDefault (original n) |> K.shiftAbove 0 2
+
+                        dest =
+                            K.shiftAbove 0 (depth + count) target
+
+                        familyAt =
+                            List.foldl (\arg fn -> App fn arg)
+                                (Global family.name)
+                                (List.map (K.shiftAbove 0 2) params ++ List.map move positions)
+
+                        evidence =
+                            App (App (App (Global "Eq") (Global "Nat")) (K.shiftAbove 0 1 (original position))) (Var 0)
+
+                        cast =
+                            Rec
+                                { indName = "Eq"
+                                , motiveLevel = family.resultLevel
+                                , params = [ Global "Nat", original position ]
+                                , motive = Lam QZero "_index" (Global "Nat") (Lam QZero "_proof" evidence familyAt)
+                                , minors = [ body ]
+                                , indices = [ dest ]
+                                , major = Var (count - 1 - i)
+                                }
+
+                        next =
+                            List.indexedMap
+                                (\j prev ->
+                                    if j + 1 == position then
+                                        dest
+
+                                    else
+                                        prev
+                                )
+                                done
+                    in
+                    go (i + 1) rest next cast
+    in
+    go 0 constraints (List.map original (List.reverse positions)) (Var count)
+
+
+{-| Only contract the application of the motive, preserving every other
+definition and redex for the tactics or the kernel to inspect.
+-}
+specialize : Term -> Term
+specialize term =
+    case term of
+        App fn arg ->
+            case specialize fn of
+                Lam _ _ _ body ->
+                    K.substitute 0 [ arg ] body
+
+                other ->
+                    App other arg
+
+        _ ->
+            term
+
+
+branch : Plan -> K.CtorDecl -> Branch
+branch split ctor =
+    let
+        ( binders, conclusion ) =
+            K.buildMinorType split.family ctor
+                |> K.substitute 0 (split.params ++ [ split.motive ])
+                |> telescope
+
+        fieldCount =
+            List.length ctor.args
+
+        ( conditions, body ) =
+            telescope (specialize conclusion)
+
+        count =
+            List.length split.evidence
+    in
+    { fields = List.take fieldCount binders
+    , hypotheses =
+        List.drop fieldCount binders
+            |> List.map (\( q, n, ty ) -> ( q, n, specialize ty ))
+    , assumptions = List.take count conditions
+    , target = wrap Pi (List.drop count conditions) body
+    }
+
+
+finish : Plan -> List Term -> Term
+finish split minors =
+    let
+        rec =
+            Rec
+                { indName = split.family.name
+                , params = split.params
+                , indices = split.indices
+                , major = split.major
+                , motive = split.motive
+                , motiveLevel = split.level
+                , minors = minors
+                }
+    in
+    List.foldl (\arg fn -> App fn arg) rec split.evidence

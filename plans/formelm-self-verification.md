@@ -441,6 +441,16 @@ the syntax changes, byte for byte. All 94 Elm tests and 120 CLI tests
 passed. All four JS stages replayed the 105 compiler theorems and the last
 two matched byte for byte.
 
+Indexed cases and induction now specialize the kernel's own motive and
+minor types. Closed natural indices get equality premises and transport
+where the value occurs in the goal. Omitting a branch requires a checked
+contradiction. The compiler rejects a constructor that changes a uniform
+type parameter and supports type indices in their place. The compiler
+suite gained four statements on `Fin`, `Vec` and `LeNat`. All 109 theorems
+replayed in all four JS stages. Both final artifacts matched, and 94 Elm
+tests and 138 CLI tests passed. This step covers elimination in proofs.
+Computational matching and executable erasure follow.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

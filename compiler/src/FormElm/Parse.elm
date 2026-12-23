@@ -160,7 +160,12 @@ isKeywordDeclHeader kw line =
 isIndexedTypeHeader : String -> Bool
 isIndexedTypeHeader line =
     if String.startsWith "type " line && not (String.startsWith "type alias " line) then
-        String.contains " : " line
+        case splitOnce ":" (stripComments line) of
+            Just ( prefix, _ ) ->
+                not (String.contains "=" prefix) && not (String.contains "{" prefix)
+
+            Nothing ->
+                False
 
     else
         False
@@ -818,14 +823,32 @@ And lowers it to line-count-preserving plain Elm:
 parseIndexedTypeBlock : RawBlock -> Result ParseError ( Decl, String )
 parseIndexedTypeBlock block =
     let
-        nonEmptyLines =
-            List.filter (\l -> not (String.isEmpty (String.trim l))) block.lines
+        -- Keep every continuation, including the return family. A
+        -- discarded suffix could change the proposition being checked.
+        lines =
+            String.join "\n" block.lines
+                |> stripComments
+                |> String.lines
+                |> List.indexedMap (\i line -> ( block.startLine + i, String.trim line ))
+                |> List.filter (\( _, line ) -> not (String.isEmpty line))
 
-        firstLine =
-            List.head nonEmptyLines |> Maybe.withDefault ""
+        collect ( line, text ) rev =
+            if String.startsWith "=" text || String.startsWith "|" text then
+                ( line, text ) :: rev
+
+            else
+                case rev of
+                    ( start, previous ) :: rest ->
+                        ( start, previous ++ " " ++ text ) :: rest
+
+                    [] ->
+                        [ ( line, text ) ]
+
+        groups =
+            List.foldl collect [] lines |> List.reverse
 
         headerRest =
-            String.dropLeft (String.length "type ") firstLine |> String.trim
+            List.head groups |> Maybe.map (Tuple.second >> String.dropLeft 5 >> String.trim) |> Maybe.withDefault ""
     in
     case splitOnce ":" headerRest of
         Nothing ->
@@ -846,11 +869,9 @@ parseIndexedTypeBlock block =
                             (\( indices, resultLevel ) ->
                                 let
                                     ctorLines =
-                                        List.drop 1 nonEmptyLines
-                                            |> List.map String.trim
-                                            |> List.filter (\l -> String.startsWith "=" l || String.startsWith "|" l)
+                                        List.drop 1 groups
                                 in
-                                parseCtorLines block.startLine typeName paramNames ctorLines []
+                                parseCtorLines typeName paramNames ctorLines []
                                     |> Result.map
                                         (\ctors ->
                                             let
@@ -921,13 +942,13 @@ parseIndexSignature lineNum sigStr =
             )
 
 
-parseCtorLines : Int -> String -> List String -> List String -> List SCtor -> Result ParseError (List SCtor)
-parseCtorLines lineNum typeName paramNames lines acc =
+parseCtorLines : String -> List String -> List ( Int, String ) -> List SCtor -> Result ParseError (List SCtor)
+parseCtorLines typeName paramNames lines acc =
     case lines of
         [] ->
             Ok (List.reverse acc)
 
-        line :: rest ->
+        ( lineNum, line ) :: rest ->
             let
                 body =
                     String.dropLeft 1 line |> String.trim
@@ -961,13 +982,18 @@ parseCtorLines lineNum typeName paramNames lines acc =
                                 in
                                 case retHead of
                                     SVar h ->
-                                        if h == typeName then
+                                        if List.take (List.length paramNames) retArgs /= List.map SVar paramNames || List.any (\( _, n, _ ) -> List.member n paramNames) args then
+                                            Err
+                                                { line = lineNum
+                                                , message = "Every constructor must keep the parameters of " ++ String.join " " (typeName :: paramNames) ++ ". To vary a type by constructor, put Type after the colon as an index."
+                                                }
+
+                                        else if h == typeName then
                                             let
                                                 indexArgs =
                                                     List.drop (List.length paramNames) retArgs
                                             in
-                                            parseCtorLines lineNum
-                                                typeName
+                                            parseCtorLines typeName
                                                 paramNames
                                                 rest
                                                 ({ name = ctorName, args = args, indexArgs = indexArgs } :: acc)

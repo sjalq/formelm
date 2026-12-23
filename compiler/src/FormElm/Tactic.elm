@@ -29,6 +29,7 @@ Supported tactics:
 -}
 
 import FormElm.Elab as Elab exposing (ElabCtx)
+import FormElm.Eliminate as Eliminate exposing (abstractTerm)
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
@@ -1156,53 +1157,29 @@ runCases env ctx goalTy varName withIH arms =
 
                             else
                                 let
-                                    numParams =
-                                        List.length indDecl.params
-
-                                    paramTerms =
-                                        List.take numParams allTypeArgs
-
-                                    indexTerms =
-                                        List.drop numParams allTypeArgs
-
-                                    shiftedGoal =
-                                        Elab.shiftCore 0 1 goalTy
-
-                                    motiveBody =
-                                        abstractTerm (Var (varIdx + 1)) 0 shiftedGoal
-
-                                    motive =
-                                        Lam QMany ("_" ++ varName) varTy motiveBody
+                                    split =
+                                        Eliminate.plan env indDecl allTypeArgs (Var varIdx) LProp goalTy
 
                                     wildArm =
                                         findArm "_" arms
 
                                     buildArm ctor =
-                                        case findArm ctor.name arms of
-                                            Just arm ->
-                                                buildInductionMinor env ctx indDecl paramTerms motiveBody ctor arm withIH
+                                        let
+                                            explicit =
+                                                findArm ctor.name arms
 
-                                            Nothing ->
-                                                case wildArm of
-                                                    Just wArm ->
-                                                        buildInductionMinor env ctx indDecl paramTerms motiveBody ctor { wArm | ctorName = ctor.name, binders = [] } withIH
+                                            selected =
+                                                case explicit of
+                                                    Just arm ->
+                                                        Just arm
 
                                                     Nothing ->
-                                                        Err ("induction/cases: missing 'case " ++ ctor.name ++ " -> ...' arm")
+                                                        wildArm
+                                        in
+                                        buildInductionMinor env ctx split ctor selected withIH
                                 in
                                 traverseResult buildArm indDecl.ctors
-                                    |> Result.map
-                                        (\minors ->
-                                            Rec
-                                                { indName = indName
-                                                , motiveLevel = LProp
-                                                , params = paramTerms
-                                                , motive = motive
-                                                , minors = minors
-                                                , indices = indexTerms
-                                                , major = Var varIdx
-                                                }
-                                        )
+                                    |> Result.map (Eliminate.finish split)
 
                 _ ->
                     Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
@@ -1269,31 +1246,14 @@ runDecide budget env ctx goalTy =
 
                                         else
                                             let
-                                                shiftedGoal =
-                                                    Elab.shiftCore 0 1 normGoal
-
-                                                motiveBody =
-                                                    abstractTerm (Var (cand.varIdx + 1)) 0 shiftedGoal
-
-                                                motive =
-                                                    Lam QMany ("_" ++ cand.varName) cand.varTy motiveBody
+                                                split =
+                                                    Eliminate.plan env cand.indDecl cand.paramTerms (Var cand.varIdx) LProp normGoal
 
                                                 buildFiniteMinor ctor =
-                                                    buildInductionMinor env ctx cand.indDecl cand.paramTerms motiveBody ctor { ctorName = ctor.name, binders = [], tactics = [ TDecide ] } False
+                                                    buildInductionMinor env ctx split ctor (Just { ctorName = ctor.name, binders = [], tactics = [ TDecide ] }) False
                                             in
                                             traverseResult buildFiniteMinor cand.indDecl.ctors
-                                                |> Result.map
-                                                    (\minors ->
-                                                        Rec
-                                                            { indName = cand.indDecl.name
-                                                            , motiveLevel = LProp
-                                                            , params = cand.paramTerms
-                                                            , motive = motive
-                                                            , minors = minors
-                                                            , indices = []
-                                                            , major = Var cand.varIdx
-                                                            }
-                                                    )
+                                                |> Result.map (Eliminate.finish split)
 
 
 type alias FiniteSplitCandidate =
@@ -1372,114 +1332,90 @@ hasDupStrings xs =
 buildInductionMinor :
     K.VerifiedEnv
     -> ElabCtx
-    -> K.IndDecl
-    -> List Term
-    -> Term
+    -> Eliminate.Plan
     -> K.CtorDecl
-    -> CaseArm
+    -> Maybe CaseArm
     -> Bool
     -> Result String Term
-buildInductionMinor env ctx indDecl paramTerms motiveBody ctor arm withIH =
+buildInductionMinor env ctx split ctor selected withIH =
     let
-        numFields =
-            List.length ctor.args
+        { fields, hypotheses, assumptions, target } =
+            Eliminate.branch split ctor
 
-        fieldNames =
-            List.indexedMap
-                (\i _ -> listGet i arm.binders |> Maybe.withDefault ("_f" ++ String.fromInt i))
-                ctor.args
+        names =
+            Maybe.map .binders selected |> Maybe.withDefault []
 
-        fieldTys =
-            List.indexedMap
-                (\fIdx ( q, _, rawArgTy ) ->
-                    ( q, K.substitute fIdx paramTerms rawArgTy )
-                )
-                ctor.args
-
-        -- Preserve recursive field's quantity `q` on the corresponding IH binder!
-        recFieldEntries =
-            List.indexedMap
-                (\fIdx ( q, _, rawArgTy ) ->
-                    if isDirectRecApp indDecl.name rawArgTy then
-                        Just ( fIdx, q )
-
-                    else
-                        Nothing
-                )
-                ctor.args
-                |> List.filterMap identity
+        visible =
+            List.length (List.filter (\( q, _, _ ) -> q /= QZero) fields)
 
         numIHs =
-            List.length recFieldEntries
+            if withIH then
+                List.length hypotheses
 
-        ihNames =
-            List.indexedMap
-                (\k _ ->
-                    if withIH then
-                        listGet (numFields + k) arm.binders |> Maybe.withDefault ("_ih" ++ String.fromInt k)
+            else
+                0
+
+        omitErased =
+            List.length names == visible + numIHs
+
+        rename i ( q, _, ty ) ( rest, rev ) =
+            let
+                hidden =
+                    if i < List.length fields then
+                        omitErased && q == QZero
 
                     else
-                        "_unused_ih" ++ String.fromInt k
-                )
-                recFieldEntries
+                        not withIH
 
-        ctxAfterFields =
-            List.foldl
-                (\( fName, ( q, fTy ) ) c -> Elab.extendElabCtx fName q fTy c)
-                ctx
-                (List.map2 Tuple.pair fieldNames fieldTys)
-
-        ihBinders =
-            List.indexedMap
-                (\ihIdx ( ( fieldIdx, fieldQty ), ihName ) ->
-                    let
-                        fieldVar =
-                            Var (ihIdx + (numFields - 1 - fieldIdx))
-
-                        shiftedMotive =
-                            Elab.shiftCore 1 (numFields + ihIdx) motiveBody
-
-                        ihTy =
-                            Elab.substCore0 fieldVar shiftedMotive
-                    in
-                    ( fieldQty, ihName, ihTy )
-                )
-                (List.map2 Tuple.pair recFieldEntries ihNames)
-
-        ctxAfterIHs =
-            List.foldl
-                (\( q, ihName, ihTy ) c -> Elab.extendElabCtx ihName q ihTy c)
-                ctxAfterFields
-                ihBinders
-
-        totalAdded =
-            numFields + numIHs
-
-        ctorAppHere =
-            let
-                pHere =
-                    List.map (Elab.shiftCore 0 totalAdded) paramTerms
-
-                fVars =
-                    List.range 0 (numFields - 1)
-                        |> List.map (\j -> Var (numIHs + (numFields - 1 - j)))
+                anon =
+                    ( q, "$arg" ++ String.fromInt i, ty )
             in
-            List.foldl (\a f -> App f a) (Global ctor.name) (pHere ++ fVars)
+            case ( hidden, rest ) of
+                ( False, name :: more ) ->
+                    ( more, ( q, name, ty ) :: rev )
 
-        armGoal =
-            Elab.substCore0 ctorAppHere (Elab.shiftCore 1 totalAdded motiveBody)
+                _ ->
+                    ( rest, anon :: rev )
+
+        ( extra, reversed ) =
+            List.indexedMap Tuple.pair (fields ++ hypotheses)
+                |> List.foldl (\( i, entry ) -> rename i entry) ( names, [] )
+
+        binders =
+            List.reverse reversed ++ assumptions
+
+        extended =
+            List.foldl (\( q, n, ty ) -> Elab.extendElabCtx n q ty) ctx binders
+
+        missing guards =
+            case guards of
+                [] ->
+                    Err ("induction/cases: missing 'case " ++ Names.local ctor.name ++ " -> ...' arm")
+
+                ( _, n, _ ) :: rest ->
+                    case runDiscriminate env extended target n of
+                        Ok proof ->
+                            Ok proof
+
+                        Err _ ->
+                            missing rest
+
+        result =
+            case selected of
+                Just arm ->
+                    runInCtx env extended target arm.tactics
+
+                Nothing ->
+                    missing assumptions
     in
-    runInCtx env ctxAfterIHs armGoal arm.tactics
-        |> Result.map
-            (\armBody ->
-                let
-                    fieldLams =
-                        List.map2 (\n ( q, t ) -> ( q, n, t )) fieldNames fieldTys
-                in
-                List.foldr (\( q, n, t ) acc -> Lam q n t acc)
-                    (List.foldr (\( q, n, t ) acc -> Lam q n t acc) armBody ihBinders)
-                    fieldLams
-            )
+    if not (List.isEmpty extra) then
+        Err ("Too many names in the " ++ Names.local ctor.name ++ " branch.")
+
+    else if hasDupStrings (List.filter ((/=) "_") names) then
+        Err ("Duplicate name in the " ++ Names.local ctor.name ++ " branch.")
+
+    else
+        result |> Result.map (Eliminate.wrap Lam binders)
 
 
 runDiscriminate : K.VerifiedEnv -> ElabCtx -> Term -> String -> Result String Term
@@ -1798,19 +1734,6 @@ the original syntax. Only the kernel can accept the resulting proof.
 normalizeTerm : K.VerifiedEnv -> ElabCtx -> Term -> Term
 normalizeTerm env ctx term =
     K.normalizeInCtx K.defaultFuel env ctx.locals term |> Result.withDefault term
-
-
-abstractTerm : Term -> Int -> Term -> Term
-abstractTerm needle targetIdx haystack =
-    if haystack == needle then
-        Var targetIdx
-
-    else
-        K.mapChildren
-            (abstractTerm needle targetIdx)
-            (\body -> abstractTerm (K.shiftAbove 0 1 needle) (targetIdx + 1) body)
-            haystack
-
 
 
 -- ====== HELPERS ======

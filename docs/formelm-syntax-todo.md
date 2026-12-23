@@ -118,6 +118,35 @@ A certificate records the predicate, each application and its path facts.
 Replay checks the proof under those hypotheses. Extracting those facts from
 the original program still depends on the compiler.
 
+## Work with indices
+
+```elm
+type Vec a : Nat -> Type
+    = VNil : Vec a Zero
+    | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
+
+
+singleton : (0 a : Type) -> (x : a) -> Vec a (Succ Zero)
+singleton x =
+    VCons x VNil
+
+
+theorem onlyEmpty : (0 a : Type) -> (xs : Vec a Zero) -> xs == VNil
+onlyEmpty xs =
+    by
+        cases xs
+        case VNil -> refl
+```
+
+The parameter `a` remains the same across constructors. The length after
+the colon can change. For a family in which a constructor chooses the type,
+use a type index, as in `type Expr : Type -> Type`. Erased arguments can
+come from a constructor's fields or the expected result. Explicit arguments
+still work. In `onlyEmpty` the compiler constructs a proof that the
+`VCons` case would require a successor to equal zero. Omitting a reachable
+branch fails. In an induction step, each recursive hypothesis has the
+index of the field it describes. A hole shows that specialized goal.
+
 ## Acceptance checks
 
 - [x] Leave ordinary `.elm` syntax, tooling and runtime behaviour unchanged.
