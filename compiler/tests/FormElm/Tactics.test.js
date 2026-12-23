@@ -184,3 +184,90 @@ test("an indented argument leaves a following hole visible", t => {
   assert.match(errors[0].message, /unreachable/);
   assert.equal(errors[0].line, source.split("\n").indexOf("        ?after") + 1);
 });
+
+test("a closing simp rewrites with local equations, induction hypotheses and earlier facts", t => {
+  const source = `module Local exposing (..)
+
+theorem lifted : (x : Nat) -> (y : Nat) -> x == y -> Succ x == Succ y
+lifted x y h =
+    by simp
+
+
+theorem liftedBackwards : (x : Nat) -> (y : Nat) -> y == x -> Succ x == Succ y
+liftedBackwards x y h =
+    by simp
+
+
+theorem shrinking : (f : Nat -> Nat) -> (x : Nat) -> f x == x -> f (f x) == x
+shrinking f x same =
+    by simp
+
+
+theorem viaEarlier : (n : Nat) -> (n + Zero) + Zero == n
+viaEarlier n =
+    by simp
+
+
+theorem smallerChild : (xs : List a) -> xs ++ [] == xs
+smallerChild xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih -> simp`;
+  const { checked } = project(t, { "src/Local.felm": source }).certificate("src/Local.felm");
+  const steps = checked.filter(d => d.name.includes(":Local:value:"));
+  assert.ok(steps.find(d => d.name.endsWith(":viaEarlier")).dependencies.includes("addNatZeroRight"));
+  assert.equal(steps.filter(d => d.kind === "theorem").length, 5);
+});
+
+const flipRule = `theorem twice : (b : Bool) -> turn (turn b) == b
+twice b =
+    by
+        cases b
+        case True -> refl
+        case False -> refl`;
+
+test("simp respects qualified imports, private lemmas and declaration order", t => {
+  const use = "theorem reuse : (b : Bool) -> Just (turn (turn b)) == Just b\nreuse b = by simp";
+  const laws = "module Laws exposing (..)\nimport Switch exposing (turn)\n\nanchor = ()\n\n" + flipRule;
+  const file = "src/Client.felm";
+  const app = project(t, {
+    "src/Switch.elm": "module Switch exposing (turn)\n\nturn b =\n    if b then False else True\n",
+    "src/Laws.felm": laws,
+    [file]: "module Client exposing (..)\nimport Switch exposing (turn)\nimport Laws as L\n\n" + use,
+  });
+  const { checked } = app.certificate(file);
+  assert.ok(checked.at(-1).dependencies.includes("author/project:Laws:value:twice"));
+  app.write("src/Laws.felm", laws.replace("(..)", "(anchor)"));
+  assert.match(app.verify(file)[0].message, /theorem reuse proof error/);
+  app.write(file, "module Client exposing (..)\nimport Switch exposing (turn)\n\n" + use + "\n\n" + flipRule);
+  assert.match(app.verify(file)[0].message, /theorem reuse proof error/);
+});
+
+test("a simp with a following tactic keeps the original local goal", t => {
+  const source = "module Local exposing (..)\n\ntheorem use : (x : Nat) -> (y : Nat) -> x == y -> Succ x == Succ y\n" +
+    "use x y same =\n    by\n        simp\n        ?after";
+  const { errors } = check(t, "Local", source);
+  assert.match(errors[0].message, /Hole \?after/);
+  assert.match(errors[0].message, /Succ x.*==.*Succ y/);
+});
+
+test("opposed explicit simp rules report a cycle", t => {
+  const source = "module Local exposing (..)\n\ntheorem cycle : (x : Nat) -> (y : Nat) -> x == y -> y == x -> x == y\n" +
+    "cycle x y forward backward = by simp [forward, backward]";
+  assert.match(check(t, "Local", source).errors[0].message, /rewrite in a cycle/);
+});
+
+test("the simplifier never captures an unrelated variable under a lambda", t => {
+  const source = `module Local exposing (..)
+
+
+theorem pointwise :
+    (f : Nat -> Nat)
+    -> (x : Nat)
+    -> f x == x
+    -> Eq (Nat -> Nat) (\\z -> f z) (\\z -> z)
+pointwise f x atOnePoint =
+    by simp`;
+  assert.match(check(t, "Local", source).errors[0].message, /theorem pointwise proof error: refl/);
+});

@@ -79,6 +79,7 @@ type alias ElabCtx =
     , levels : List String
     , definition : Maybe Match.Definition
     , motives : List Motive
+    , jointBinders : Int
     , proofFuel : Int
     , decisionBudget : Int
     }
@@ -96,6 +97,7 @@ scoped names =
     , locals = []
     , definition = Nothing
     , motives = []
+    , jointBinders = 0
     , proofFuel = K.defaultFuel
     , decisionBudget = K.defaultFuel
     }

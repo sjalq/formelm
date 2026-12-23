@@ -594,7 +594,11 @@ Use `simp [outer]` to open just the definition `outer`. Other function
 names remain visible. Add an equality to the same list to rewrite with
 it. For example, `simp [outer, once]` can expose an addition and simplify
 it in the same step. Plain `simp` still reduces all transparent definitions.
-An unknown entry or a rewrite cycle is an error.
+As the last step, `simp` can also use local equalities, induction
+hypotheses and earlier visible lemmas to make terms smaller. If another
+tactic follows it, only the requested simplifications run. Give rules
+that expand or reorder terms explicitly. An unknown entry or a rewrite
+cycle is an error.
 
 ## Work with Elm libraries
 

@@ -311,7 +311,7 @@ checkScripts script key env ctx group =
             previous
                 |> Result.andThen
                     (\rev ->
-                        Tactic.runInCtx env { local | motives = companions } goal.ty (script goal)
+                        Tactic.runInCtx env { local | motives = companions, jointBinders = List.length group.goals } goal.ty (script goal)
                             |> Result.mapError (\err -> "theorem " ++ goal.name ++ " proof error: " ++ err)
                             |> Result.map (\proof -> close proof rev)
                     )

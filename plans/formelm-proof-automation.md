@@ -1,0 +1,162 @@
+---
+status: partial
+remaining: "Automatic induction, arithmetic, bounded search, structural proofs and editor suggestions."
+updated: 2026-12-23
+---
+
+# Make routine FormElm proofs disappear
+
+Start with one real compiler proof. Make the following replacement for the
+existing proof in [SequenceProofs](../compiler/proofs/SequenceProofs.felm)
+check, replay and fail when the implementation is broken.
+
+```elm
+theorem appendEmpty : (xs : List a) -> append xs [] == xs
+appendEmpty xs =
+    by induction xs
+```
+
+This is the proposed behavior. The empty branch reduces by computation.
+In the cons branch, rewrite the recursive call using the induction
+hypothesis and finish by reflexivity. Use the same machinery to solve
+`mapIdentity` without a rule specific to either function.
+
+## Why this comes first
+
+Across seven milestones from `58bc464f` to `d834af24`, the proof diff
+added 499 case lines, 337 rewrites and 197 introductions. Foreground
+tool calls occupied about 9 of 137 minutes. Builds often ran alongside
+other work. Those measurements leave the cost of proof design and editing
+unresolved. Test whether eliminating repetitive branches speeds up the
+next [kernel proofs](formelm-proof-priorities.md).
+
+## Implementation order
+
+1. **Reuse local facts in simplification.** Extend the matching and
+   rewriting in [Tactic.elm](../compiler/src/FormElm/Tactic.elm). Start
+   with local equalities, induction hypotheses and explicit `simp [f, law]`
+   entries. Index accessible earlier lemmas by the canonical head of their
+   conclusion. In automatic mode prefer smaller terms, reject rewrites
+   that introduce unknown variables and detect cycles. Keep commutativity
+   and expanding rules explicit. Preserve the meaning of existing scripts
+   with following tactics. Never unfold opaque definitions.
+
+2. **Close routine induction branches.** Reuse [Eliminate](../compiler/src/FormElm/Eliminate.elm)
+   for motives, indices and branch contexts. When an induction has no
+   explicit arms, try introductions, matching local evidence, computation,
+   rewriting and congruence in each branch. Preserve explicit arms and
+   existing syntax. On failure show the first remaining goal, available
+   hypotheses and an editable case skeleton. Ship the two list proofs here.
+
+3. **Extend arithmetic evidence.** Keep the current natural-number
+   `omega` behavior. Add signed linear expressions, equalities and strict
+   and non-strict bounds. Begin with successor, predecessor and transitive
+   inequalities from [IndexProofs](../compiler/proofs/IndexProofs.felm)
+   and [ContextProofs](../compiler/proofs/ContextProofs.felm). Reconstruct
+   each inference using checked arithmetic lemmas. Handle Elm Boolean
+   comparisons explicitly. Mathematical integer reasoning does not
+   discharge executable overflow checks on its own.
+
+4. **Compose these steps as `by auto`.** Add one contextual tactic in
+   [Surface](../compiler/src/FormElm/Surface.elm) and
+   [Parse](../compiler/src/FormElm/Parse.elm). Try cheap closers first,
+   then matching constructors and earlier theorems, arithmetic,
+   contradiction and finally induction on a decreasing argument of a
+   blocked recursive call. Share a finite search budget across branches.
+   Respect reduction fuel separately. Use stable tie-breaking. Failed
+   alternatives must restore locals, substitutions and linear usage.
+   Report exhaustion separately from an unsolved goal.
+
+5. **Derive structural proof steps.** Reuse [Joint](../compiler/src/FormElm/Joint.elm)
+   to pair recursive children with their induction hypotheses, including
+   nested lists and mutual families. Infer repeated constructor arguments
+   from the target and prove side conditions with earlier steps. Exercise
+   `mapScope` and `mapList` in [ScopeProofs](../compiler/proofs/ScopeProofs.felm).
+   Preserve explicit proofs for exceptional branches. Never infer an
+   induction hypothesis for a field without checked descent evidence.
+
+6. **Offer checked suggestions.** Reuse the existing `?hole` syntax.
+   Return the remaining goal, scoped facts, source span and a short
+   replacement through CLI diagnostics and the
+   [editor](../zed-formelm/lsp/formelm-lsp.js). Reparse and check a
+   suggestion in its original context before presenting it as solved.
+   A hole left in the source must still fail verification.
+
+## Keep proof search outside the trust boundary
+
+Every successful path produces an ordinary proof term. The existing
+kernel must check the complete declaration and the independent
+[replay checker](../compiler/scripts/formelm-replay.js) must accept its
+certificate in the strict profile. No new axioms, trusted solver answers,
+unchecked recursion or proof shortcuts. Exclude the current theorem,
+later declarations and hidden imports from search. Preserve indexed
+families, quantity checks, proof erasure and ordinary Elm source.
+
+Add regression cases beside [Tactics.test.js](../compiler/tests/FormElm/Tactics.test.js).
+Test a false conclusion, a missing premise, cyclic rewrites, binder capture,
+duplicate linear use, an impossible index, exhausted search and a changed
+production body. Confirm that corrupted proof terms fail independent replay.
+Keep explicit proofs working and recheck Queue and Multiverse.
+
+## Measure the payoff
+
+Before editing, freeze the baseline revision, theorem names, statements,
+assumptions and budgets. Keep `appendAssociative`, `mapComposition` and
+one new kernel lemma out of the tuning set. Compare explicit and automated
+versions in separate runs, replacing each original proof in place so search
+cannot simply cite it. Keep the reviewed statement inventory intact.
+
+For each milestone report solved goals, handwritten proof lines, failed
+edit/check cycles, authoring time, verification time, replay time and
+certificate size. Count helper lemmas and custom hints. Aim for 75% fewer
+handwritten proof lines on the repetitive sample. Evaluate the larger
+10x goal by elapsed time to a new checked, replayed theorem with its
+negative test. Report the measured gain even when the target is missed.
+
+Commit and push each passing milestone separately. Coordinate shared tactic
+and parser edits with the main kernel work. Keep the first change small
+enough to review through the two list proofs.
+
+## Results
+
+### Frozen comparison
+
+Revision `2372be3f` fixes the 581 claims, their types and their production
+dependencies in [obligations.json](../compiler/proofs/obligations.json).
+Each measurement runs the entire affected suite once in a fresh process
+with `--standalone --strict --proof-fuel=500000` and a second process for
+independent replay. Compare the names and types in the certificate with
+the baseline and require zero assumptions. The search allowance is 512
+steps per automated proof, separate from reduction. Times include startup
+and depend on concurrent builds. Sizes cover the complete certificate.
+
+Count nonblank proof lines from `by` through the last tactic, including
+case headers. Keep the equation and statement unchanged. Record elapsed
+authoring time from starting a change through its first measured result,
+including work on the prover, and count failed edit and check rounds.
+Earlier manual authoring times were never recorded.
+
+- Tune on `appendEmpty` and `mapIdentity`. For arithmetic use `stepBack`,
+  `beforeStep`, `addAfterSubtract`, `lessBoth` and `belowSelf`.
+  For nested recursion use `mapScope` and `mapList`.
+- Reserve `appendAssociative`, `mapComposition` and a new kernel law
+  `lookupMapped` for the final comparison. The third states that
+  `ctxLookupWith previous index (List.map f entries)` equals
+  `resolveIndex previous (\_ -> Nothing) (\x -> Just (f x)) index entries`
+  for every predecessor function, index, list and map function.
+
+### Closing simp
+
+The two list proofs took 13 lines with explicit congruence. Giving each
+cons branch a single `simp` took 8 lines, including the explicit cases.
+Both runs solved all 30 sequence theorems. The original took 939 ms
+to verify and 252 ms to replay, with 322,094 bytes. The intermediate
+version took 507 ms and 151 ms, with 320,636 bytes. No helper lemmas or
+hints were added. The first measured run took 7 min 7 s of development
+including baseline capture, with one failed check round. The faster
+process times alone do not measure a proof authoring speedup.
+
+A closing `simp` first respects the named rules and definitions. It can
+then use smaller rewrites from local facts and visible checked theorems.
+A following tactic still sees the goal produced by the explicit script.
+A provisional signature from a joint proof is excluded from search.

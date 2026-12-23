@@ -31,6 +31,7 @@ Supported tactics:
 
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Eliminate as Eliminate exposing (abstractTerm)
+import FormElm.Facts as Facts
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..), listGet)
@@ -407,6 +408,62 @@ type alias SimpStep =
     }
 
 
+{-| A closing simp can use a checked fact without naming it. Keep the
+declared orientation of lemmas, require a decrease both before and
+after instantiation, and orient local variable aliases by binder order.
+This leaves permutations and expansion to explicit hints.
+-}
+automaticRule : K.VerifiedEnv -> ElabCtx -> Facts.Fact -> Maybe Facts.Fact
+automaticRule env ctx (( proof, ty ) as fact) =
+    let
+        ( binders, result ) =
+            Eliminate.telescope ty
+    in
+    case extractEq result of
+        Just ( _, left, right ) ->
+            if smaller right left then
+                Just fact
+
+            else
+                case ( left, right ) of
+                    ( Var i, Var j ) ->
+                        if List.isEmpty binders && i /= j then
+                            if i > j then
+                                Just fact
+
+                            else
+                                case result of
+                                    App (App ((App _ carrier) as family) _) _ ->
+                                        Just ( buildSymProof env ctx carrier left right proof, App (App family right) left )
+
+                                    _ ->
+                                        Nothing
+
+                        else
+                            Nothing
+
+                    _ ->
+                        Nothing
+
+        Nothing ->
+            Nothing
+
+
+smaller : Term -> Term -> Bool
+smaller right left =
+    List.length (collectSubterms AllScopes right) < List.length (collectSubterms AllScopes left)
+
+
+decreases : SimpStep -> Bool
+decreases step =
+    case ( step.targetTerm, step.replacementTerm ) of
+        ( Var i, Var j ) ->
+            i > j
+
+        _ ->
+            smaller step.replacementTerm step.targetTerm
+
+
 runSimp : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
 runSimp env ctx goalTy entries rest =
     let
@@ -500,8 +557,53 @@ runSimp env ctx goalTy entries rest =
                                         apply False fuel seen base step
 
                                     Nothing ->
-                                        finish normal
+                                        if Set.isEmpty rules.open then
+                                            finish normal
+
+                                        else
+                                            complete False fuel seen normal (\() -> finish normal)
                             )
+
+                -- Give named rules and selective unfolding priority. A
+                -- following tactic must still see exactly their result.
+                complete matchedFields fuel seen goal fallback =
+                    if not (List.isEmpty rest) then
+                        fallback ()
+
+                    else
+                        case runRefl env ctx goal of
+                            Ok proof ->
+                                Ok proof
+
+                            Err _ ->
+                                let
+                                    candidates =
+                                        Facts.locals ctx
+                                            ++ Facts.rewrites (Facts.earlier env ctx) (collectSubterms CurrentScope goal)
+                                            |> List.filterMap (automaticRule env ctx)
+
+                                    improving match base entry =
+                                        match base entry
+                                            |> Maybe.andThen
+                                                (\(( _, step ) as pair) ->
+                                                    if decreases step && not (List.any (Eliminate.sameTerm step.newGoal) seen) then
+                                                        Just pair
+
+                                                    else
+                                                        Nothing
+                                                )
+                                in
+                                case first (improving direct) goal candidates of
+                                    Just ( base, step ) ->
+                                        apply matchedFields fuel seen base step
+
+                                    Nothing ->
+                                        case first (improving field) goal candidates of
+                                            Just ( base, step ) ->
+                                                apply True fuel seen base step
+
+                                            Nothing ->
+                                                fallback ()
 
                 loop matchedFields fuel seen goal =
                     case first direct goal rules.equalities of
@@ -514,13 +616,10 @@ runSimp env ctx goalTy entries rest =
                                     apply True fuel seen base step
 
                                 Nothing ->
-                                    if matchedFields && Set.isEmpty rules.open && List.isEmpty rest then
-                                        -- The constructor is exposed and conversion can
-                                        -- finish it. Unfolding a stuck argument's entire
-                                        -- definition here only obscures a mismatched field.
-                                        runRefl env ctx goal
+                                    if not (List.isEmpty rest) then
+                                        normalized fuel seen goal
 
-                                    else if List.isEmpty rest then
+                                    else if not (Set.isEmpty rules.open) then
                                         case runRefl env ctx goal of
                                             Ok proof ->
                                                 Ok proof
@@ -528,8 +627,11 @@ runSimp env ctx goalTy entries rest =
                                             Err _ ->
                                                 normalized fuel seen goal
 
+                                    else if matchedFields then
+                                        complete True fuel seen goal (\() -> finish goal)
+
                                     else
-                                        normalized fuel seen goal
+                                        complete False fuel seen goal (\() -> normalized fuel seen goal)
 
                 apply matchedFields fuel seen goal step =
                     let
@@ -539,7 +641,7 @@ runSimp env ctx goalTy entries rest =
                     if cost > fuel then
                         Err (reductionError ctx OutOfFuel)
 
-                    else if List.member step.newGoal seen then
+                    else if List.any (Eliminate.sameTerm step.newGoal) seen then
                         Err "The simp lemmas rewrite in a cycle. Pick one direction, or use rewrite for a single step."
 
                     else
