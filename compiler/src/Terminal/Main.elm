@@ -177,6 +177,15 @@ verify =
                 , examples = \_ -> Task.succeed [ "proof.json" ]
                 }
 
+        projectParser : Terminal.Parser
+        projectParser =
+            Terminal.Parser
+                { singular = "project directory"
+                , plural = "project directories"
+                , suggest = \_ -> Task.succeed []
+                , examples = \_ -> Task.succeed [ ".", "../app" ]
+                }
+
         verifyFlags : Terminal.Flags
         verifyFlags =
             Terminal.flags
@@ -184,6 +193,11 @@ verify =
                 |> Terminal.more (Terminal.flag "report" reportTypeParser "Use json for editor diagnostics or evidence for the checked declarations.")
                 |> Terminal.more (Terminal.flag "certificate" certificateParser "Write an ordered JSON proof certificate for independent replay.")
                 |> Terminal.more (Terminal.onOff "strict" "Reject uncertified declarations and quotient assumptions.")
+                |> Terminal.more (Terminal.flag "project" projectParser "Use this Elm project for source directories and packages.")
+                |> Terminal.more (Terminal.onOff "standalone" "Use the supplied files, their directories and built-in core interfaces offline.")
+                |> Terminal.more (Terminal.flag "builddir" Make.buildDir "Use this project cache directory.")
+                |> Terminal.more (Terminal.flag "kernel-package" Make.kernelPackage "Use the same kernel application identity as make.")
+                |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package from a local path as with make. May be repeated.")
     in
     Terminal.Command
         { name = "verify"
@@ -206,12 +220,19 @@ verify =
                     chunks
                     [ Chomp.chompMultiple (Chomp.pure identity) Terminal.elmFile parseFileArg ]
                     (Chomp.pure
-                        (\eraseOut reportMode certificate strict ->
+                        (\eraseOut reportMode certificate strict project standalone buildDir kernelPackage localPackages ->
                             Verify.Flags
                                 { eraseOutput = eraseOut
                                 , reportMode = reportMode
                                 , certificate = certificate
-                                , strict = strict
+                                , options =
+                                    { project = project
+                                    , standalone = standalone
+                                    , localPackages = localPackages
+                                    , kernelPackage = kernelPackage
+                                    , buildDir = buildDir
+                                    , strict = strict
+                                    }
                                 }
                         )
                         |> Chomp.apply (Chomp.chompNormalFlag "erase" eraseParser Just)
@@ -231,6 +252,11 @@ verify =
                             )
                         |> Chomp.apply (Chomp.chompNormalFlag "certificate" certificateParser Just)
                         |> Chomp.apply (Chomp.chompOnOffFlag "strict")
+                        |> Chomp.apply (Chomp.chompNormalFlag "project" projectParser Make.parseConfig)
+                        |> Chomp.apply (Chomp.chompOnOffFlag "standalone")
+                        |> Chomp.apply (Chomp.chompNormalFlag "builddir" Make.buildDir Make.parseBuildDir)
+                        |> Chomp.apply (Chomp.chompNormalFlag "kernel-package" Make.kernelPackage Make.parseKernelPackage)
+                        |> Chomp.apply (Chomp.chompRepeatableFlag "local-package" Make.localPackage Make.parseLocalPackage)
                         |> Chomp.andThen
                             (\value ->
                                 Chomp.checkForUnknownFlags verifyFlags

@@ -2,7 +2,6 @@ module Terminal.Verify exposing
     ( run
     , Flags(..)
     , ReportMode(..)
-    , verifyPathsForMake
     )
 
 {-| The `eco verify` command: checks FormElm `.felm` (and `.elm`) files with
@@ -14,6 +13,7 @@ With `--erase=<path>`, also writes the proof-erased plain `.elm` source to
 -}
 
 import Builder.File as File
+import Builder.FormElm as Project
 import Compiler.Core.Index as Index
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
@@ -23,7 +23,6 @@ import Compiler.IR.Source.Binop as Binop
 import Compiler.Reporting.Doc as D
 import Dict exposing (Dict)
 import FormElm.Certificate as Certificate
-import FormElm.Parse as FParse
 import FormElm.Report as FReport
 import FormElm.Verify as Verify
 import System.Exit as Exit
@@ -41,7 +40,7 @@ type Flags
         { eraseOutput : Maybe FilePath
         , reportMode : Maybe ReportMode
         , certificate : Maybe FilePath
-        , strict : Bool
+        , options : Project.Options
         }
 
 
@@ -53,55 +52,27 @@ run paths (Flags flags) =
                 |> Task.andThen (\_ -> Exit.exitFailure)
 
         _ ->
-            readAllSources paths []
+            Project.verify flags.options coreIfaces paths
                 |> Task.andThen
-                    (\readRes ->
-                        case readRes of
-                            Err err ->
-                                IO.writeLn IO.stderr err
+                    (\result ->
+                        case result of
+                            Err error ->
+                                renderErrors (flags.reportMode /= Nothing) error.sources error.messages
                                     |> Task.andThen (\_ -> Exit.exitFailure)
 
-                            Ok sources ->
+                            Ok verified ->
                                 let
-                                    enforce =
-                                        if flags.strict then
-                                            Verify.requireStrict
+                                    write target contents =
+                                        case target of
+                                            Just path ->
+                                                File.writeUtf8 path (contents ())
 
-                                        else
-                                            Ok
+                                            Nothing ->
+                                                Task.succeed ()
                                 in
-                                case Verify.verifySources Pkg.dummyName coreIfaces sources |> Result.andThen enforce of
-                                    Err errs ->
-                                        renderErrors (flags.reportMode /= Nothing) sources errs
-                                            |> Task.andThen (\_ -> Exit.exitFailure)
-
-                                    Ok reports ->
-                                        let
-                                            erase =
-                                                case ( flags.eraseOutput, List.reverse sources ) of
-                                                    ( Just outPath, ( lastPath, lastSrc ) :: _ ) ->
-                                                        case FParse.parseFile lastPath lastSrc of
-                                                            Ok parsed ->
-                                                                File.writeUtf8 outPath parsed.erasedElm
-
-                                                            Err err ->
-                                                                IO.writeLn IO.stderr (FParse.errorToString err)
-                                                                    |> Task.andThen (\_ -> Exit.exitFailure)
-
-                                                    _ ->
-                                                        Task.succeed ()
-
-                                            certificate =
-                                                case flags.certificate of
-                                                    Just path ->
-                                                        File.writeUtf8 path (Certificate.export reports)
-
-                                                    Nothing ->
-                                                        Task.succeed ()
-                                        in
-                                        erase
-                                            |> Task.andThen (\_ -> certificate)
-                                            |> Task.andThen (\_ -> printReports flags.reportMode reports)
+                                write flags.eraseOutput (\_ -> verified.last)
+                                    |> Task.andThen (\_ -> write flags.certificate (\_ -> Certificate.export verified.reports))
+                                    |> Task.andThen (\_ -> printReports flags.reportMode verified.reports)
                     )
 
 
@@ -154,132 +125,6 @@ renderErrors isJson sources errs =
     else
         D.toAnsi IO.stderr (FReport.renderAllToDoc items)
             |> Task.andThen (\_ -> IO.writeLn IO.stderr "")
-
-
-{-| Called by `eco make` when any entry path is a `.felm` file. Resolves
-sibling `.elm` imports in the same directory, verifies all proofs/refinements,
-and exits with failure if verification fails.
--}
-verifyPathsForMake : List FilePath -> Task Never ()
-verifyPathsForMake paths =
-    let
-        felmPaths =
-            List.filter (String.endsWith ".felm") paths
-    in
-    if List.isEmpty felmPaths then
-        Task.succeed ()
-
-    else
-        readAllSources felmPaths []
-            |> Task.andThen
-                (\res ->
-                    case res of
-                        Err err ->
-                            IO.writeLn IO.stderr err
-                                |> Task.andThen (\_ -> Exit.exitFailure)
-
-                        Ok felmSources ->
-                            loadSiblingElmImports felmSources
-                                |> Task.andThen
-                                    (\allSources ->
-                                        case Verify.verifySources Pkg.dummyName coreIfaces allSources of
-                                            Ok reports ->
-                                                List.foldl
-                                                    (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
-                                                    (Task.succeed ())
-                                                    reports
-
-                                            Err errs ->
-                                                renderErrors False allSources errs
-                                                    |> Task.andThen (\_ -> Exit.exitFailure)
-                                    )
-                )
-
-
-loadSiblingElmImports : List ( FilePath, String ) -> Task Never (List ( FilePath, String ))
-loadSiblingElmImports felmSources =
-    let
-        extractImportedNames src =
-            String.lines src
-                |> List.filter (String.startsWith "import ")
-                |> List.filterMap
-                    (\line ->
-                        String.dropLeft 7 line
-                            |> String.words
-                            |> List.head
-                            |> Maybe.andThen
-                                (\modName ->
-                                    if Dict.member modName coreIfaces || modName == "Html" || modName == "Platform" then
-                                        Nothing
-
-                                    else
-                                        Just modName
-                                )
-                    )
-
-        dirOf path =
-            case List.reverse (String.split "/" path) of
-                _ :: revRest ->
-                    String.join "/" (List.reverse revRest)
-
-                [] ->
-                    ""
-
-        candidatePaths =
-            List.concatMap
-                (\( p, src ) ->
-                    let
-                        dir =
-                            dirOf p
-                    in
-                    List.map
-                        (\m ->
-                            let
-                                rel =
-                                    String.replace "." "/" m ++ ".elm"
-                            in
-                            if String.isEmpty dir then
-                                rel
-
-                            else
-                                dir ++ "/" ++ rel
-                        )
-                        (extractImportedNames src)
-                )
-                felmSources
-
-        tryReadOne path accTask =
-            accTask
-                |> Task.andThen
-                    (\acc ->
-                        File.readUtf8OrError path
-                            |> Task.map (\s -> ( path, s ) :: acc)
-                            |> Task.onError (\_ -> Task.succeed acc)
-                    )
-    in
-    List.foldl tryReadOne (Task.succeed []) candidatePaths
-        |> Task.map (\elmDeps -> List.reverse elmDeps ++ felmSources)
-
-
-readAllSources : List FilePath -> List ( FilePath, String ) -> Task Never (Result String (List ( FilePath, String )))
-readAllSources paths acc =
-    case paths of
-        [] ->
-            Task.succeed (Ok (List.reverse acc))
-
-        path :: rest ->
-            File.readUtf8OrError path
-                |> Task.map Ok
-                |> Task.onError (\_ -> Task.succeed (Err ("Could not read '" ++ path ++ "'")))
-                |> Task.andThen
-                    (\res ->
-                        case res of
-                            Err err ->
-                                Task.succeed (Err err)
-
-                            Ok src ->
-                                readAllSources rest (( path, src ) :: acc)
-                    )
 
 
 {-| Minimal built-in `elm/core` interfaces (`Basics`, `List`, `Maybe`, `Tuple`)

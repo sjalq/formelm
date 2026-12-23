@@ -411,6 +411,24 @@ with optimized JS. These tests cover the identity and privacy work in C003,
 C025 and C026. The JS bootstrap passed all four checks and converged
 byte for byte. Project discovery and proof-only erasure for builds follow.
 
+Project verification (C008, C014, C015) uses the parsed import graph,
+source directories and package interfaces from the build. The standalone
+option preserves the offline gate for explicitly supplied compiler inputs.
+The project build recompiles checked source snapshots without local caches.
+A test primes the ordinary cache, edits a transitive body without changing
+its timestamp or interface, observes the proof failure, updates the theorem
+and runs the new optimized worker. Package exposure, external companions,
+two source directories, cycles, ambiguous names and Zed are covered.
+94 Elm and 94 CLI tests passed. The JS bootstrap converged byte for byte.
+
+Direct verification of `compiler/src/FormElm/Kernel.elm` reaches the real
+type checker and bridge. At this point 41 declarations in `CoreRules` and
+six in `Kernel` are certified, with 118 uncertified in `Kernel`. Most
+depend on machine types, dictionaries, sets, or mutual recursion. Package
+interfaces provide types. A foreign function with no checked definition
+cannot establish a theorem. The self-verification gate still covers the
+reviewed source slices, independently of this partial measurement.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

@@ -125,7 +125,6 @@ import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Terminal.Terminal.Chomp as Chomp
 import Terminal.Terminal.Internal as Internal exposing (Parser(..))
-import Terminal.Verify as Verify
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
@@ -233,22 +232,18 @@ scope, so every cache write has finished, and after the statistics.
 -}
 run : List String -> Flags -> Task Never ()
 run paths ((Flags flagsData) as flags) =
-    Verify.verifyPathsForMake paths
+    FEStats.init flagsData.stats
         |> Task.andThen
-            (\() ->
-                FEStats.init flagsData.stats
+            (\stats ->
+                getStyle flagsData.report flagsData.output
                     |> Task.andThen
-                        (\stats ->
-                            getStyle flagsData.report flagsData.output
+                        (\style ->
+                            runWithStyle paths flags stats style
                                 |> Task.andThen
-                                    (\style ->
-                                        runWithStyle paths flags stats style
-                                            |> Task.andThen
-                                                (\maybeLaunch ->
-                                                    FEStats.finalize stats
-                                                        |> Task.andThen (\_ -> FEStats.prettyPrint stats)
-                                                        |> Task.andThen (\_ -> startProgram style maybeLaunch)
-                                                )
+                                    (\maybeLaunch ->
+                                        FEStats.finalize stats
+                                            |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                                            |> Task.andThen (\_ -> startProgram style maybeLaunch)
                                     )
                         )
             )

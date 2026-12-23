@@ -21,6 +21,7 @@ const ECO_BIN =
 
 const diagnosticsByUri = new Map();
 const openTextByUri = new Map();
+const activeChecks = new Map();
 let buffer = Buffer.alloc(0);
 
 function sendMessage(obj) {
@@ -47,48 +48,34 @@ function readDocText(uri) {
   }
 }
 
-/**
- * Resolves imported `.elm` files for a `.felm` file by searching:
- *   1. Same directory (e.g. `MultiverseCore.elm`)
- *   2. Ancestor `src/` directories (e.g. `compiler/src/FormElm/CoreRules.elm`)
- *   3. `elm.json` `source-directories` if found in an ancestor directory
- */
-function collectImportedElmFiles(felmPath, srcText) {
-  const src = srcText || (() => { try { return fs.readFileSync(felmPath, "utf8"); } catch (_) { return ""; } })();
-  const dir = path.dirname(felmPath);
-  const searchRoots = new Set([dir]);
-
-  // Walk up looking for `src/` or `elm.json`
-  let cur = dir;
-  for (let i = 0; i < 6; i++) {
-    const srcCandidate = path.join(cur, "src");
-    if (fs.existsSync(srcCandidate)) searchRoots.add(srcCandidate);
-    const elmJson = path.join(cur, "elm.json");
-    if (fs.existsSync(elmJson)) {
+// Navigation also works on an unfinished buffer. Verification itself uses
+// the compiler's parser, including for imports in a dependency.
+function importedFiles(file, src, qualifier) {
+  let dir = path.dirname(file);
+  let roots = [dir];
+  for (;;) {
+    const manifest = path.join(dir, "elm.json");
+    if (fs.existsSync(manifest)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(elmJson, "utf8"));
-        for (const sd of parsed["source-directories"] || []) {
-          searchRoots.add(path.resolve(cur, sd));
-        }
-      } catch (_) {}
+        const project = JSON.parse(fs.readFileSync(manifest, "utf8"));
+        roots = (project["source-directories"] || ["src"]).map(d => path.resolve(dir, d));
+      } catch (_) {
+        // The compiler reports malformed project files.
+      }
+      break;
     }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
-
   const found = [];
-  const seen = new Set();
-  for (const line of src.split(/\r?\n/)) {
-    const m = line.match(/^import\s+([A-Z][A-Za-z0-9_.]*)/);
-    if (!m) continue;
-    const modRel = m[1].split(".").join(path.sep) + ".elm";
-    for (const root of searchRoots) {
-      const candidate = path.join(root, modRel);
-      if (fs.existsSync(candidate) && !seen.has(candidate)) {
-        seen.add(candidate);
-        found.push(candidate);
-        break;
+  for (const match of src.matchAll(/^import\s+([A-Z][\w.]*)(?:\s+as\s+([A-Z]\w*))?/gm)) {
+    if (qualifier && (match[2] || match[1]) !== qualifier) continue;
+    const stem = match[1].split(".").join(path.sep);
+    for (const root of roots) {
+      for (const ext of [".elm", ".felm"]) {
+        const candidate = path.join(root, stem + ext);
+        if (fs.existsSync(candidate)) found.push(candidate);
       }
     }
   }
@@ -205,16 +192,17 @@ function wordAtPosition(text, lineNum, charNum) {
   while (start > 0 && isIdent(line[start - 1])) start--;
   while (end < line.length && isIdent(line[end])) end++;
   const word = line.slice(start, end);
-  return word.length > 0 ? word : null;
+  const prefix = line.slice(0, start).match(/(?:^|[^\w.])([A-Z]\w*(?:\.[A-Z]\w*)*)\.$/);
+  return word.length > 0 ? { word, qualifier: prefix?.[1] } : null;
 }
 
-function findDefinitionsForWord(uri, word) {
+function findDefinitionsForWord(uri, { word, qualifier }) {
   const filePath = uriToPath(uri);
   const text = readDocText(uri);
-  const filesToSearch = [{ path: filePath, text }];
-  for (const imp of collectImportedElmFiles(filePath, text)) {
+  const filesToSearch = qualifier ? [] : [{ path: filePath, text }];
+  for (const imp of importedFiles(filePath, text, qualifier)) {
     try {
-      filesToSearch.push({ path: imp, text: fs.readFileSync(imp, "utf8") });
+      filesToSearch.push({ path: imp, text: readDocText(pathToUri(imp)) });
     } catch (_) {}
   }
 
@@ -233,15 +221,12 @@ function verifyDocument(uri) {
   const filePath = uriToPath(uri);
   if (!filePath.endsWith(".felm")) return;
 
-  const args = [
-    ECO_BIN,
-    "verify",
-    ...collectImportedElmFiles(filePath, readDocText(uri)),
-    filePath,
-    "--report=json",
-  ];
-
-  execFile(process.execPath, args, { maxBuffer: 4 * 1024 * 1024 }, (_err, stdout) => {
+  const args = [ECO_BIN, "verify", filePath, "--report=json"];
+  const check = Symbol(uri);
+  activeChecks.set(uri, check);
+  execFile(process.execPath, args, { cwd: path.dirname(filePath), maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    if (activeChecks.get(uri) !== check) return;
+    activeChecks.delete(uri);
     const lines = String(stdout || "").trim().split(/\r?\n/);
     let parsed = [];
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -254,12 +239,15 @@ function verifyDocument(uri) {
       }
     }
 
-    const lspDiags = parsed
-      .filter((d) => !d.path || path.resolve(d.path) === path.resolve(filePath) || filePath.endsWith(d.path))
-      .map((d) => {
-        const line0 = Math.max(0, (d.line || 1) - 1);
-        const col0 = Math.max(0, (d.column || 1) - 1);
-        const msg = d.hint ? `${d.title}: ${d.message}\n\nHint: ${d.hint}` : `${d.title}: ${d.message}`;
+    if (err && !parsed.length) {
+      parsed.push({ title: "Verification failed", message: String(stderr || err.message).trim() });
+    }
+    const lspDiags = parsed.map((d) => {
+        const dependency = d.path && path.resolve(path.dirname(filePath), d.path) !== path.resolve(filePath);
+        const line0 = dependency ? 0 : Math.max(0, (d.line || 1) - 1);
+        const col0 = dependency ? 0 : Math.max(0, (d.column || 1) - 1);
+        const where = dependency ? d.path + ":" + (d.line || 1) + "\n" : "";
+        const msg = where + d.title + ": " + d.message + (d.hint ? "\n\nHint: " + d.hint : "");
         return {
           range: {
             start: { line: line0, character: col0 },
@@ -318,6 +306,15 @@ function handleMessage(msg) {
     if (changes.length > 0 && typeof changes[changes.length - 1].text === "string") {
       openTextByUri.set(msg.params.textDocument.uri, changes[changes.length - 1].text);
     }
+    return;
+  }
+
+  if (msg.method === "textDocument/didClose" && msg.params?.textDocument) {
+    const { uri } = msg.params.textDocument;
+    activeChecks.delete(uri);
+    openTextByUri.delete(uri);
+    diagnosticsByUri.delete(uri);
+    sendMessage({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } });
     return;
   }
 

@@ -37,7 +37,7 @@ module.exports = function project(t, files) {
     const result = run("make", main, "--optimize", "--output=worker.js");
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const worker = path.join(dir, "worker.js");
-    delete require.cache[worker];
+    delete require.cache[require.resolve(worker)];
     const app = require(worker).Elm.Main.init();
     return new Promise(resolve => app.ports.output.subscribe(resolve));
   }

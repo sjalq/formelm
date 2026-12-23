@@ -14,7 +14,9 @@ that compiled it saw.
 
 A build is asked for in one of two ways. `fromExposed` names modules and
 produces their documentation, or nothing; it always uses the erased pipeline
-and always writes caches. `fromPaths` and `fromPathsWith` name `.elm` files and
+and writes caches for ordinary Elm. FormElm builds check each imported body
+and compile the same in-memory snapshot. `fromPaths` and `fromPathsWith` name
+`.elm` or `.felm` files and
 produce `Artifacts` for code generation. A file named this way is a _root_. An
 _inside root_ lies in one of the project's source directories and is the module
 its path there names. An _outside root_ lies outside every source directory: it
@@ -90,6 +92,7 @@ import Builder.Deps.Details as Details
 import Builder.Eco.FEStats as FEStats
 import Builder.Elm.Outline as Outline
 import Builder.File as File
+import Builder.FormElm as FormElm
 import Builder.Reporting as Reporting
 import Builder.Reporting.Exit as Exit
 import Builder.Reporting.ModuleError as ModuleError
@@ -123,7 +126,6 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Data.Set as EverySet
 import Dict exposing (Dict)
-import FormElm.Parse as FormElmParse
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar(..))
 import Task exposing (Task)
@@ -158,6 +160,7 @@ type alias EnvData =
     , needsTypedOpt : Bool
     , stats : FEStats.Handle
     , cacheMode : CacheMode
+    , verified : FormElm.Snapshot
     }
 
 
@@ -186,8 +189,18 @@ source directory is `src`. An application becomes a kernel application, with
 its modules belonging to that package, when `maybeKernelPackage` names one; for
 a package `maybeKernelPackage` is ignored.
 -}
-makeEnv : CacheMode -> Reporting.BKey -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> Bool -> FEStats.Handle -> Task Never Env
-makeEnv cacheMode key root maybeBuildDir maybeKernelPackage (Details.Details detailsData) needsTypedOpt stats =
+makeEnv : FormElm.Snapshot -> CacheMode -> Reporting.BKey -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> Bool -> FEStats.Handle -> Task Never Env
+makeEnv verified requestedMode key root maybeBuildDir maybeKernelPackage (Details.Details detailsData) needsTypedOpt stats =
+    let
+        -- Proofs observe bodies even when the Elm interface is unchanged.
+        -- Compile that snapshot once without reading or populating Elm's cache.
+        ( cacheMode, locals ) =
+            if Dict.isEmpty verified.paths then
+                ( requestedMode, detailsData.locals )
+
+            else
+                ( OneShot, Dict.empty )
+    in
     case detailsData.outline of
         Details.ValidApp givenSrcDirs ->
             Utils.listTraverse (toAbsoluteSrcDir root) (NE.toList givenSrcDirs)
@@ -206,7 +219,8 @@ makeEnv cacheMode key root maybeBuildDir maybeKernelPackage (Details.Details det
                                         Parse.KernelApplication pkg
                             , srcDirs = srcDirs
                             , buildID = detailsData.buildID
-                            , locals = detailsData.locals
+                            , locals = locals
+                            , verified = verified
                             , foreigns = detailsData.foreigns
                             , needsTypedOpt = needsTypedOpt
                             , stats = stats
@@ -225,7 +239,8 @@ makeEnv cacheMode key root maybeBuildDir maybeKernelPackage (Details.Details det
                             , projectType = Parse.Package pkg
                             , srcDirs = [ srcDir ]
                             , buildID = detailsData.buildID
-                            , locals = detailsData.locals
+                            , locals = locals
+                            , verified = verified
                             , foreigns = detailsData.foreigns
                             , needsTypedOpt = needsTypedOpt
                             , stats = stats
@@ -306,17 +321,33 @@ Documentation is generated only for the named modules, and when the goal needs
 it each of them is compiled even if its cached artifacts could be reused. The
 build fails with `BP_MissingExposed` when a named module cannot be found, with
 an import cycle or a dependency loading failure, and otherwise with every
-module that has errors. It always uses the erased pipeline and always writes
-caches.
+module that has errors. It uses the erased pipeline and writes caches for
+ordinary Elm builds.
 
 -}
 fromExposed : Reporting.Style -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> DocsGoal docs -> FEStats.Handle -> NE.Nonempty ModuleName.Raw -> Task Never (Result Exit.BuildProblem docs)
 fromExposed style root maybeBuildDir maybeKernelPackage details docsGoal stats ((NE.Nonempty e es) as exposed) =
-    Reporting.trackBuild style <|
-        \key ->
-            makeEnv WriteCaches key root maybeBuildDir maybeKernelPackage details False stats
-                |> Task.andThen (crawlExposed details docsGoal (e :: es))
-                |> Task.andThen (compileExposed root maybeBuildDir details docsGoal exposed)
+    FormElm.prepareExposed root maybeKernelPackage details (e :: es)
+        |> Task.andThen
+            (withVerification
+                (\sources ->
+                    Reporting.trackBuild style <|
+                        \key ->
+                            makeEnv sources WriteCaches key root maybeBuildDir maybeKernelPackage details False stats
+                                |> Task.andThen (crawlExposed details docsGoal (e :: es))
+                                |> Task.andThen (compileExposed root maybeBuildDir details docsGoal exposed)
+                )
+            )
+
+
+withVerification : (FormElm.Snapshot -> Task Never (Result Exit.BuildProblem a)) -> Result FormElm.Failure FormElm.Snapshot -> Task Never (Result Exit.BuildProblem a)
+withVerification buildSnapshot result =
+    case result of
+        Err failure ->
+            Task.succeed (Err (Exit.BuildProjectProblem (Exit.BP_FormElm failure.messages)))
+
+        Ok snapshot ->
+            buildSnapshot snapshot
 
 
 {-| Starts loading the dependency interfaces and crawls from `modules`, which
@@ -436,7 +467,7 @@ compileAndFinalize : FilePath -> Maybe String -> Details.Details -> Dependencies
 compileAndFinalize root maybeBuildDir details foreigns statuses env =
     Utils.newEmptyMVar
         |> Task.andThen (compileAllModules env foreigns statuses)
-        |> Task.andThen (collectResultsAndWriteDetails root maybeBuildDir details)
+        |> Task.andThen (collectResultsAndWriteDetails (envCacheMode env) root maybeBuildDir details)
 
 
 {-| Forks a check of every crawled module and returns their result MVars,
@@ -452,15 +483,23 @@ compileAllModules env foreigns statuses rmvar =
 {-| Gives the checks the result MVars, waits for every result, drops the MVars,
 then writes the details and returns the results.
 -}
-collectResultsAndWriteDetails : FilePath -> Maybe String -> Details.Details -> ( MVar (Dict ModuleName.Raw (MVar BResult)), Dict ModuleName.Raw (MVar BResult) ) -> Task Never (Dict ModuleName.Raw BResult)
-collectResultsAndWriteDetails root maybeBuildDir details ( rmvar, resultMVars ) =
+collectResultsAndWriteDetails : CacheMode -> FilePath -> Maybe String -> Details.Details -> ( MVar (Dict ModuleName.Raw (MVar BResult)), Dict ModuleName.Raw (MVar BResult) ) -> Task Never (Dict ModuleName.Raw BResult)
+collectResultsAndWriteDetails cacheMode root maybeBuildDir details ( rmvar, resultMVars ) =
     Utils.putMVar dictRawMVarBResultEncoder rmvar resultMVars
         |> Task.andThen (\_ -> Utils.dictTraverse (Utils.readMVar bResultDecoder) resultMVars)
         |> Task.andThen
             (\results ->
                 Utils.dictMapM__ Utils.dropMVar resultMVars
                     |> Task.andThen (\_ -> Utils.dropMVar rmvar)
-                    |> Task.andThen (\_ -> writeDetailsAndReturn root maybeBuildDir details results)
+                    |> Task.andThen
+                        (\_ ->
+                            case cacheMode of
+                                OneShot ->
+                                    Task.succeed results
+
+                                WriteCaches ->
+                                    writeDetailsAndReturn root maybeBuildDir details results
+                        )
             )
 
 
@@ -555,10 +594,16 @@ fromPaths =
 -}
 fromPathsWith : CacheMode -> Reporting.Style -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> Bool -> FEStats.Handle -> NE.Nonempty FilePath -> Task Never (Result Exit.BuildProblem Artifacts)
 fromPathsWith cacheMode style root maybeBuildDir maybeKernelPackage details needsTypedOpt stats paths =
-    Reporting.trackBuild style <|
-        \key ->
-            makeEnv cacheMode key root maybeBuildDir maybeKernelPackage details needsTypedOpt stats
-                |> Task.andThen (findAndBuildFromPaths root maybeBuildDir details paths)
+    FormElm.preparePaths root maybeKernelPackage details (NE.toList paths)
+        |> Task.andThen
+            (withVerification
+                (\sources ->
+                    Reporting.trackBuild style <|
+                        \key ->
+                            makeEnv sources cacheMode key root maybeBuildDir maybeKernelPackage details needsTypedOpt stats
+                                |> Task.andThen (findAndBuildFromPaths root maybeBuildDir details paths)
+                )
+            )
 
 
 {-| Locates the roots at `paths` and, when they are all valid, crawls and
@@ -883,40 +928,48 @@ those imports, is recorded under the crawl stage of `FEStats`.
 crawlModule : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Task Never Status
 crawlModule ((Env envData) as env) mvar ((DocsNeed needsDocs) as docsNeed) name =
     let
-        elmFileName : String
-        elmFileName =
-            ModuleName.toFilePath name ++ ".elm"
+        found =
+            crawlFoundPaths env mvar docsNeed name needsDocs envData.root envData.projectType envData.buildID envData.locals envData.foreigns
 
-        felmFileName : String
-        felmFileName =
-            ModuleName.toFilePath name ++ ".felm"
+        stem =
+            ModuleName.toFilePath name
     in
     FEStats.withModuleStage envData.stats FEStats.Crawl name <|
-        (findModulePaths envData.srcDirs elmFileName
-            |> Task.andThen
-                (\elmPaths ->
-                    if List.isEmpty elmPaths then
-                        findModulePaths envData.srcDirs felmFileName
+        (if Dict.isEmpty envData.verified.paths then
+            Task.map2 Tuple.pair
+                (findModulePaths envData.srcDirs (stem ++ ".elm"))
+                (findModulePaths envData.srcDirs (stem ++ ".felm"))
+                |> Task.andThen
+                    (\( ordinary, companions ) ->
+                        case ( ordinary, companions ) of
+                            ( [], [ _ ] ) ->
+                                Task.succeed (SBadImport Import.Companion)
 
-                    else
-                        Task.succeed elmPaths
-                )
-            |> Task.andThen (crawlFoundPaths env mvar docsNeed name needsDocs envData.root envData.projectType envData.buildID envData.locals envData.foreigns)
+                            _ ->
+                                found (ordinary ++ companions)
+                    )
+
+         else
+            case Dict.get name envData.verified.paths of
+                Nothing ->
+                    found []
+
+                Just path ->
+                    found [ path ]
         )
 
 
-parseElmOrFelm : Parse.ProjectType -> FilePath -> String -> Result Syntax.Error Src.Module
-parseElmOrFelm projectType path source =
-    if String.endsWith ".felm" path then
-        case FormElmParse.parseSource source of
-            Ok parsed ->
-                Parse.fromByteString projectType parsed.erasedElm
+{-| A checked graph already contains the erased text for every local module.
+Only ordinary Elm builds read files here.
+-}
+readLocal : Env -> FilePath -> Task Never String
+readLocal (Env data) path =
+    case Dict.get path data.verified.byPath of
+        Just source ->
+            Task.succeed source
 
-            Err _ ->
-                Parse.fromByteString projectType source
-
-    else
-        Parse.fromByteString projectType source
+        Nothing ->
+            File.readUtf8 path
 
 
 {-| Returns the paths of the source directories' files named `elmFileName` that
@@ -1062,10 +1115,10 @@ not parse or its header names no module or a module other than `expectedName`.
 -}
 crawlFile : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> FilePath -> File.Time -> Details.BuildID -> Task Never Status
 crawlFile ((Env envData) as env) mvar docsNeed expectedName path time lastChange =
-    File.readUtf8 (Utils.fpCombine envData.root path)
+    readLocal env (Utils.fpCombine envData.root path)
         |> Task.andThen
             (\source ->
-                case parseElmOrFelm envData.projectType path source of
+                case Parse.fromByteString envData.projectType source of
                     Err err ->
                         SBadSyntax path time source err |> Task.succeed
 
@@ -1287,7 +1340,7 @@ handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name p
             File.readUtf8 (Utils.fpCombine root path)
                 |> Task.map
                     (\source ->
-                        case parseElmOrFelm projectType path source of
+                        case Parse.fromByteString projectType source of
                             Ok (Src.Module srcData) ->
                                 Error.BadImports (toImportErrors env resultDict srcData.imports problems) |> ModuleError.Module name path time source |> RProblem
 
@@ -1367,7 +1420,7 @@ recompileCachedModule :
     -> String
     -> Task Never BResult
 recompileCachedModule env projectType name path time deps ifaces source =
-    case parseElmOrFelm projectType path source of
+    case Parse.fromByteString projectType source of
         Err err ->
             Error.BadSyntax err |> ModuleError.Module name path time source |> RProblem |> Task.succeed
 
@@ -2657,7 +2710,7 @@ getRootInfo env path =
 
 {-| Decides where a root lies from `absolutePath`, its canonical form.
 
-A path not ending in `.elm` fails with `BP_WithBadExtension`. A file outside
+A path ending in neither `.elm` nor `.felm` fails with `BP_WithBadExtension`. A file outside
 every source directory is an outside root. A file in exactly one is an inside
 root named by its path below that directory, unless a part of that path is not
 a valid module name part (`BP_RootNameInvalid`) or another source directory
@@ -2674,7 +2727,10 @@ getRootInfoHelp (Env envData) path absolutePath =
         ( final, ext ) =
             Utils.fpSplitExtension file
     in
-    if ext == ".elm" || ext == ".felm" then
+    if not (Dict.isEmpty envData.verified.paths) && not (Dict.member path envData.verified.byPath) then
+        Task.succeed (Err (Exit.BP_FormElm [ "Unverified entry point " ++ path ]))
+
+    else if ext == ".elm" || ext == ".felm" then
         let
             absoluteSegments : List String
             absoluteSegments =
@@ -2830,10 +2886,10 @@ crawlRoot ((Env envData) as env) mvar root =
             File.getTime path
                 |> Task.andThen
                     (\time ->
-                        File.readUtf8 path
+                        readLocal env path
                             |> Task.andThen
                                 (\source ->
-                                    case parseElmOrFelm envData.projectType path source of
+                                    case Parse.fromByteString envData.projectType source of
                                         Ok ((Src.Module srcData) as modul) ->
                                             let
                                                 deps : List Name.Name

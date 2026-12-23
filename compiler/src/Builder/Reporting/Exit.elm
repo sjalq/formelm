@@ -2451,6 +2451,7 @@ type BuildProjectProblem
     | BP_MainPathDuplicate FilePath FilePath
     | BP_RootNameDuplicate ModuleName.Raw FilePath FilePath
     | BP_RootNameInvalid FilePath FilePath (List String)
+    | BP_FormElm (List String)
     | BP_CannotLoadDependencies
     | BP_Cycle ModuleName.Raw (List ModuleName.Raw)
     | BP_MissingExposed (NE.Nonempty ( ModuleName.Raw, Import.Problem ))
@@ -2554,6 +2555,9 @@ toProjectProblemReport projectProblem =
                         ++ "If you see a module imported, you know where to look for the corresponding file every time!"
                 ]
 
+        BP_FormElm messages ->
+            Help.docReport "FORMELM VERIFICATION FAILED" Nothing (D.vcat (List.map D.fromChars messages)) []
+
         BP_CannotLoadDependencies ->
             corruptCacheReport
 
@@ -2582,6 +2586,9 @@ toProjectProblemReport projectProblem =
 
         BP_MissingExposed (NE.Nonempty ( name, problem ) _) ->
             case problem of
+                Import.Companion ->
+                    Help.report "PROOF COMPANION" (Just "elm.json") ("An Elm module cannot import " ++ name ++ ".felm.") []
+
                 Import.NotFound ->
                     Help.report "MISSING MODULE"
                         (Just "elm.json")
@@ -3058,6 +3065,9 @@ buildProjectProblemEncoder buildProjectProblem =
                 , BE.list BE.string names
                 ]
 
+        BP_FormElm messages ->
+            Bytes.Encode.sequence [ Bytes.Encode.unsignedInt8 10, BE.list BE.string messages ]
+
         BP_CannotLoadDependencies ->
             Bytes.Encode.unsignedInt8 6
 
@@ -3133,6 +3143,9 @@ buildProjectProblemDecoder =
                             (BD.nonempty
                                 (BD.jsonPair ModuleName.rawDecoder Import.problemDecoder)
                             )
+
+                    10 ->
+                        Bytes.Decode.map BP_FormElm (BD.list BD.string)
 
                     9 ->
                         Bytes.Decode.map3 BP_RootNameAmbiguous

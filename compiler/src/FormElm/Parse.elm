@@ -167,7 +167,7 @@ parseSource src =
                             String.join "\n" (List.reverse erasedBlocksRev)
 
                         finalErased =
-                            ensureHasElmDecl (stripTheoremExports thmNames rawErased)
+                            ensureHasElmDecl rawErased
                     in
                     { erasedElm = finalErased
                     , surface = { decls = List.reverse declsRev }
@@ -384,11 +384,6 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     declsAcc
                     (String.join "\n" block.lines :: erasedAcc)
                     thmNames
-
-
-stripTheoremExports : Set String -> String -> String
-stripTheoremExports _ src =
-    src
 
 
 {-| Elm's parser requires at least one top-level declaration after `module`/`import`

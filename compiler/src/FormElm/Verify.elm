@@ -2,6 +2,9 @@ module FormElm.Verify exposing
     ( VerifyReport
     , verifySource
     , verifySources
+    , verifyProject
+    , parseProject
+    , Input
     , verifyCanonical
     , formatReport
     , requireStrict
@@ -56,6 +59,7 @@ import Data.OneOrMore as OneOrMore
 import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
 import FormElm.Elab as Elab
+import FormElm.Erase as Erase
 import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Parse as FParse
@@ -68,6 +72,7 @@ type alias VerifyReport =
     { moduleName : String
     , home : ModuleName.Canonical
     , recordConstructors : List String
+    , erasedElm : String
     , certifiedDefs : List String
     , uncertifiedDefs : List ( String, String )
     , imports : List String
@@ -167,9 +172,14 @@ verifySource :
     -> String
     -> Result (List String) VerifyReport
 verifySource pkg ifaces source =
-    initialize
-        |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty "<companion>" source)
-        |> Result.map (\r -> r.report)
+    parseProject (defaultProject pkg) "<companion>" source
+        |> Result.mapError List.singleton
+        |> Result.andThen
+            (\input ->
+                initialize
+                    |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty input)
+            )
+        |> Result.map .report
 
 
 {-| Verifies an ordered list of `( label, source )` modules (e.g., pure `.elm`
@@ -184,11 +194,24 @@ verifySources :
     -> Result (List String) (List VerifyReport)
 verifySources pkg initialIfaces modules =
     let
-        step ( label, src ) accRes =
+        parse ( label, source ) acc =
+            Result.map2 (::)
+                (parseProject (defaultProject pkg) label source
+                    |> Result.mapError (\err -> [ label ++ ": " ++ err ])
+                )
+                acc
+    in
+    List.foldr parse (Ok []) modules |> Result.andThen (verifyProject pkg initialIfaces)
+
+
+verifyProject : Pkg.Name -> Dict ModuleName.Raw I.Interface -> List Input -> Result (List String) (List VerifyReport)
+verifyProject pkg initialIfaces modules =
+    let
+        step ({ label } as input) accRes =
             accRes
                 |> Result.andThen
                     (\st ->
-                        verifySourceIn pkg st.ifaces st.scopes st.env st.refines label src
+                        verifySourceIn pkg st.ifaces st.scopes st.env st.refines input
                             |> Result.mapError (List.map (\e -> label ++ ": " ++ e))
                             |> Result.andThen
                                 (\res ->
@@ -218,18 +241,32 @@ verifySourceIn :
     -> Dict ModuleName.Raw Names.Interface
     -> K.VerifiedEnv
     -> Dict String Refine.RefineSpec
-    -> String
-    -> String
+    -> Input
     -> Result (List String) { report : VerifyReport, iface : I.Interface, scope : Names.Interface, refines : Dict String Refine.RefineSpec }
-verifySourceIn pkg ifaces scopes env0 refines0 label source =
-    case parseElm pkg label source of
+verifySourceIn pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
+    let
+        (Src.Module data) =
+            modul
+
+        runtime =
+            Erase.header scopes parsed.surface modul parsed.erasedElm
+                |> Result.andThen
+                    (\text ->
+                        if text == parsed.erasedElm then
+                            Ok ( text, modul )
+
+                        else
+                            parseRuntime projectType text |> Result.map (Tuple.pair text)
+                    )
+    in
+    case runtime of
         Err err ->
             Err [ err ]
 
-        Ok ( parsed, (Src.Module data) as srcMod ) ->
+        Ok ( erasedElm, srcMod ) ->
             let
                 codeSource =
-                    Code.toSource parsed.erasedElm
+                    Code.toSource erasedElm
 
                 imports =
                     List.map Src.getImportName data.imports
@@ -241,7 +278,7 @@ verifySourceIn pkg ifaces scopes env0 refines0 label source =
                 Err [ "Unresolved imports for " ++ Src.getName srcMod ++ ": " ++ String.join ", " missing ]
 
             else
-                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces (Names.runtimeModule scopes parsed.surface srcMod)) of
+                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
                     Err canErrs ->
                         let
                             (NE.Nonempty firstErr restErrs) =
@@ -306,28 +343,49 @@ verifySourceIn pkg ifaces scopes env0 refines0 label source =
                                                 Elab.scoped (Names.scope inProof scopes data.imports self)
                                         in
                                         verifyCanonicalWith env0 refines0 (names False) (names True) (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
-                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports }, iface = iface, scope = self, refines = nextRefines })
+                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports, erasedElm = erasedElm }, iface = iface, scope = self, refines = nextRefines })
 
 
-{-| Read the same parsed import list for dependency discovery and checking. -}
+type alias Input =
+    { projectType : ParseModule.ProjectType
+    , label : String
+    , source : String
+    , parsed : FParse.ParsedSource
+    , modul : Src.Module
+    }
+
+
+defaultProject : Pkg.Name -> ParseModule.ProjectType
+defaultProject pkg =
+    if pkg == Pkg.dummyName then
+        ParseModule.Application
+
+    else
+        ParseModule.Package pkg
+
+
 parseElm : Pkg.Name -> String -> String -> Result String ( FParse.ParsedSource, Src.Module )
 parseElm pkg label source =
+    parseProject (defaultProject pkg) label source |> Result.map (\input -> ( input.parsed, input.modul ))
+
+
+{-| Discover dependencies and verify them from one parsed source snapshot.
+-}
+parseProject : ParseModule.ProjectType -> String -> String -> Result String Input
+parseProject projectType label source =
     FParse.parseFile label source
         |> Result.mapError FParse.errorToString
         |> Result.andThen
             (\parsed ->
-                let
-                    projectType =
-                        if pkg == Pkg.core then
-                            ParseModule.Package pkg
-
-                        else
-                            ParseModule.Application
-                in
-                ParseModule.fromByteString projectType parsed.erasedElm
-                    |> Result.mapError (ParseError.toReport (Code.toSource parsed.erasedElm) >> renderEcoReport)
-                    |> Result.map (Tuple.pair parsed)
+                parseRuntime projectType parsed.erasedElm
+                    |> Result.map (Input projectType label source parsed)
             )
+
+
+parseRuntime : ParseModule.ProjectType -> String -> Result String Src.Module
+parseRuntime projectType text =
+    ParseModule.fromByteString projectType text
+        |> Result.mapError (ParseError.toReport (Code.toSource text) >> renderEcoReport)
 
 
 renderEcoReport : R.Report -> String
@@ -592,6 +650,7 @@ verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) 
                 Ok
                     ( { moduleName = modName
                       , home = moduleData.name
+                      , erasedElm = ""
                       , recordConstructors =
                             Dict.keys moduleData.aliases
                                 |> List.filter (\n -> K.lookupDef (value n) bridgeRes.env /= Nothing)

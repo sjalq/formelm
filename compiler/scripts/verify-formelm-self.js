@@ -47,7 +47,7 @@ function runCompiler(args, files) {
   try {
     const file = path.join(dir, "certificate.json");
     const result = spawnSync(command, [
-      ...prefix, "verify", ...files, "--strict", "--report=evidence", "--certificate=" + file,
+      ...prefix, "verify", ...files, "--standalone", "--strict", "--report=evidence", "--certificate=" + file,
     ], { env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);

@@ -12,14 +12,14 @@ All proofs, refinements, linear definitions, and indexed GADTs live in companion
 
 ## Quick Start
 
-Verify a pure `.elm` module and its companion `.felm` proof suite:
+Pass the companion to `verify`. FormElm follows its local imports using the project’s `elm.json`.
 
 ```bash
 # Check all reviewed compiler obligations during the build
 cmake --build build --target guida
 
 # Inspect one suite and save its checked core declarations
-eco verify compiler/src/FormElm/CoreRules.elm compiler/proofs/UniverseProofs.felm \
+eco verify compiler/proofs/UniverseProofs.felm \
     --strict --report=evidence --certificate=universe.json
 
 # Replay every derivation independently of the compiler
@@ -27,17 +27,19 @@ node compiler/scripts/formelm-replay.js universe.json
 
 # Verify the Multiverse 80/20 security & MITI showcase (19 theorems, 0 axioms)
 cd examples/formelm/multiverse-verified
-eco verify src/MultiverseCore.elm src/VerifiedMultiverse.felm
+eco verify src/VerifiedMultiverse.felm
 eco make src/VerifiedMultiverse.felm --output=dist/multiverse.js
 
 # Verify the persistent two-list FIFO Queue + Vec GADT showcase (9 theorems + refine)
 cd ../verified-queue-app
-eco verify src/Queue.elm src/VerifiedQueue.felm
+eco verify src/VerifiedQueue.felm
 eco make src/VerifiedQueue.felm --output=dist/app.js
 ```
 
-Use `--strict` to reject uncertified declarations in the supplied modules
-and uses of the quotient assumption. Independent replay supports direct
+Use `--strict` to reject uncertified declarations in the local dependency
+graph and uses of the quotient assumption. A package interface makes an
+import available to Elm. A theorem still needs the checked implementation
+of a function it uses. Independent replay supports direct
 recursive fields and rejects quotient terms and partial coverage. Add
 `--report=json` to the replay command for checked signatures and dependencies.
 The default `verify` command allows partial coverage
@@ -45,10 +47,23 @@ and lists any uncertified declarations. Use `--report=evidence` to inspect
 the checked statements and coverage or `--report=json` for editor diagnostics.
 
 ```bash
-eco verify src/Queue.elm src/VerifiedQueue.felm --report=json
+eco verify src/VerifiedQueue.felm --report=json
 ```
 
 ---
+
+Use `--project=../app` for a companion outside its project.
+`--kernel-package`, `--local-package` and `--builddir` work as in `make`.
+For an offline proof with no project, `--standalone` searches beside
+the named inputs and uses a small built-in set of core interfaces.
+A `.felm` module can import another companion and expose its theorems.
+Ordinary Elm imports only Elm. Keep shared executable code in a `.elm`
+module. A local `Foo.Proofs` companion importing `Foo` can refer to
+`Foo.privateHelper` in its theorems.
+
+`make` rechecks the local implementations each time it builds a companion
+and compiles the verified snapshot without reusing cached Elm bodies.
+Ordinary Elm builds keep their incremental cache.
 
 ## Write a companion
 

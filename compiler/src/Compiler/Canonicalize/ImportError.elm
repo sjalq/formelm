@@ -86,7 +86,8 @@ type alias ErrorProps =
 {-| Why a module name did not resolve to exactly one module: it resolved to none,
 or to more than one.
 
-`NotFound` means nothing was found that provides the name.
+`NotFound` means nothing was found that provides the name. `Companion`
+means only a proof companion provides the name.
 
 `Ambiguous` means a file in the project and a package both provide it. It
 carries the file's path, further paths, the package, and further packages.
@@ -101,6 +102,7 @@ names in the same way.
 -}
 type Problem
     = NotFound
+    | Companion
     | Ambiguous String (List String) Pkg.Name (List Pkg.Name)
     | AmbiguousLocal String String (List String)
     | AmbiguousForeign Pkg.Name Pkg.Name (List Pkg.Name)
@@ -128,6 +130,13 @@ and first package for `Ambiguous`.
 toReport : Code.Source -> Error -> Report.Report
 toReport source (Error { region, name, unimportedModules, problem }) =
     case problem of
+        Companion ->
+            Report.report "PROOF COMPANION" region <|
+                Code.toSnippet source region Nothing
+                    ( D.reflow ("Ordinary Elm cannot import " ++ name ++ ".felm.")
+                    , D.reflow "Move the shared code into an Elm module and import that module from its proof companion."
+                    )
+
         NotFound ->
             Report.report "MODULE NOT FOUND" region <|
                 Code.toSnippet source
@@ -269,12 +278,14 @@ toSuggestions name unimportedModules =
 -- ====== ENCODERS and DECODERS ======
 
 
-{-| Builds the binary encoding of `problem`: a tag byte, 0 to 3 in
-constructor order, followed by the constructor's fields.
+{-| Builds the binary encoding of `problem`: a tag byte, 0 to 4, followed by the constructor's fields.
 -}
 problemEncoder : Problem -> Bytes.Encode.Encoder
 problemEncoder problem =
     case problem of
+        Companion ->
+            Bytes.Encode.unsignedInt8 4
+
         NotFound ->
             Bytes.Encode.unsignedInt8 0
 
@@ -305,7 +316,7 @@ problemEncoder problem =
 
 
 {-| A decoder for a `Problem` as `problemEncoder` writes it. It fails on a tag
-byte above 3.
+byte above 4.
 -}
 problemDecoder : Bytes.Decode.Decoder Problem
 problemDecoder =
@@ -313,6 +324,9 @@ problemDecoder =
         |> Bytes.Decode.andThen
             (\idx ->
                 case idx of
+                    4 ->
+                        Bytes.Decode.succeed Companion
+
                     0 ->
                         Bytes.Decode.succeed NotFound
 

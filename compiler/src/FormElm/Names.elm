@@ -8,7 +8,7 @@ module FormElm.Names exposing
     , local
     , matchesBuiltinNat
     , resolve
-    , runtimeModule
+    , proofNames
     , scope
     , typeKey
     , typeName
@@ -388,40 +388,3 @@ resolve names asType spelling =
 
             Nothing ->
                 Dict.get spelling fallback |> Maybe.withDefault (Ok spelling)
-
-
-{-| Keep proof-only exports and imports out of Elm's value interface. An
-unexported proof stays in an import list so Elm reports the bad import.
--}
-runtimeModule : Dict String Interface -> S.Module -> Src.Module -> Src.Module
-runtimeModule dependencies surface (Src.Module data) =
-    let
-        without proofs exposing_ =
-            case exposing_ of
-                Src.Open _ _ ->
-                    exposing_
-
-                Src.Explicit (A.At region items) ->
-                    let
-                        runtime ( _, item ) =
-                            case item of
-                                Src.Lower (A.At _ n) ->
-                                    not (Set.member n proofs)
-
-                                _ ->
-                                    True
-                    in
-                    Src.Explicit (A.At region (List.filter runtime items))
-
-        dropProofs ((Src.Import (( _, A.At _ raw ) as name) alias ( comments, exposed )) as original) =
-            case Dict.get raw dependencies of
-                Nothing ->
-                    original
-
-                Just dep ->
-                    Src.Import name alias ( comments, without dep.proofOnly exposed )
-
-        (A.At exportRegion exports) =
-            data.exports
-    in
-    Src.Module { data | exports = A.At exportRegion (without (Set.fromList (proofNames surface)) exports), imports = List.map dropProofs data.imports }

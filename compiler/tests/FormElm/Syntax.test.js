@@ -17,8 +17,14 @@ function verify(t, source, { imports = [], strict = true, extension = ".felm" } 
   const cert = path.join(dir, "certificate.json");
   const erased = path.join(dir, "Erased.elm");
   fs.writeFileSync(input, source);
+  // Isolate each spelling from the original companion in the source tree.
+  const dependencies = imports.map(file => {
+    const local = path.join(dir, path.basename(file));
+    fs.copyFileSync(file, local);
+    return local;
+  });
   const result = spawnSync(process.execPath, [
-    path.join(compiler, "bin/index.js"), "verify", ...imports, input,
+    path.join(compiler, "bin/index.js"), "verify", "--standalone", ...dependencies, input,
     "--certificate=" + cert, "--erase=" + erased, "--report=json", ...(strict ? ["--strict"] : []),
   ], { encoding: "utf8" });
   if (result.error) throw result.error;
