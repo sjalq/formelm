@@ -104,3 +104,72 @@ test("Elm rejects a shadowing constructor binder before lifting", t => {
   });
   assert.match(JSON.stringify(app.verify("src/Fallback.elm")), /shadow/i);
 });
+
+test("foreign functions and polymorphic builtins use their actual solved type", t => {
+  const app = project(t, {
+    "src/Select.elm": `module Select exposing (Entry, box, flip, value)
+
+import Tuple
+
+
+type alias Entry a =
+    { item : a }
+
+
+box : a -> Entry a
+box a =
+    { item = a }
+
+
+value : Entry t -> t
+value row =
+    row.item
+
+
+flip : z -> a -> ( a, z )
+flip z a =
+    Tuple.pair a z
+`,
+    "src/Use.elm": `module Use exposing (result, reuse)
+
+import Basics exposing (always, identity)
+import Select as S
+import Tuple
+
+
+reuse : b -> a -> b
+reuse x y =
+    Tuple.second (S.flip x y)
+
+
+result : Bool
+result =
+    S.value (S.box (identity (reuse True (always () False))))
+`,
+    "src/UseLaws.felm": `module UseLaws exposing (..)
+
+import Use exposing (result, reuse)
+
+
+theorem answer : result == True =
+    by refl
+
+
+theorem higherOrder : (b : Bool) -> reuse b () == b
+higherOrder b =
+    by refl
+`,
+  });
+  assert.deepEqual(app.verify("src/Select.elm", "src/Use.elm", "src/UseLaws.felm"), []);
+});
+
+test("an unused alias outside the supported fragment prevents strict certification", t => {
+  const app = project(t, {
+    "src/Unsupported.elm": `module Unsupported exposing (..)
+
+type alias Row r =
+    { r | ready : Bool }
+`,
+  });
+  assert.match(JSON.stringify(app.verify("src/Unsupported.elm")), /Row.*extensible records/);
+});

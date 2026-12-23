@@ -33,6 +33,7 @@ module FormElm.Kernel exposing
     , convert
     , convertInCtx
     , normalizeInCtx
+    , occursVar
     , defaultFuel
     , infer
     , errorToString

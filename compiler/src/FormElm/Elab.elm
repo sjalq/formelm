@@ -5,6 +5,7 @@ module FormElm.Elab exposing
     , elabTerm
     , elabTermWithExpected
     , elabIndexedType
+    , instantiateTypes
     , inferCoreInElabCtx
     , shiftCore
     , substCore0
@@ -579,21 +580,21 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
                     inferredFromExpected =
                         case maybeExpected of
                             Just expTy ->
-                                unifyCoreTypeImplicits numImplicits retTemplate expTy []
+                                unifyTypeArgs numImplicits (List.length sArgs) retTemplate expTy []
 
                             Nothing ->
                                 []
 
                     pass1 =
                         List.foldl
-                            (\( sArg, domTemplate ) acc ->
+                            (\( sArg, ( prior, domTemplate ) ) acc ->
                                 if isAmbiguousEmpty sArg then
                                     acc
 
                                 else
                                     case elabTerm env ctx sArg |> Result.andThen (inferCoreInElabCtx env ctx) of
                                         Ok argTy ->
-                                            unifyCoreTypeImplicits numImplicits domTemplate argTy acc
+                                            unifyTypeArgs numImplicits prior domTemplate argTy acc
 
                                         Err _ ->
                                             acc
@@ -670,31 +671,29 @@ maybeInsertImplicitForNullary env _ gName expTy =
             Ok (Global gName)
 
         Just gTy ->
-            let
-                ( leadingImplicits, retTemplate ) =
-                    peelLeadingTypeImplicits gTy
+            Ok (instantiateTypes gName gTy expTy |> Maybe.withDefault (Global gName))
 
-                numImplicits =
-                    List.length leadingImplicits
-            in
-            if numImplicits == 0 then
-                Ok (Global gName)
 
-            else
-                let
-                    inferred =
-                        unifyCoreTypeImplicits numImplicits retTemplate expTy []
+{-| Match the actual function type against the checked declaration. This
+also handles imported definitions whose Elm interface renamed its type
+variables, and functions passed as values.
+-}
+instantiateTypes : String -> Term -> Term -> Maybe Term
+instantiateTypes name signature actual =
+    let
+        ( parameters, template ) =
+            peelLeadingTypeImplicits signature
 
-                    resolved =
-                        List.range 0 (numImplicits - 1)
-                            |> List.map (\k -> lookupAssoc k inferred)
-                in
-                case sequenceMaybes resolved of
-                    Just implTerms ->
-                        Ok (List.foldl (\a f -> App f a) (Global gName) implTerms)
+        count =
+            List.length parameters
 
-                    Nothing ->
-                        Ok (Global gName)
+        inferred =
+            unifyTypeArgs count 0 template actual []
+    in
+    List.range 0 (count - 1)
+        |> List.map (\k -> lookupAssoc k inferred)
+        |> sequenceMaybes
+        |> Maybe.map (List.foldl (\arg fn -> App fn arg) (Global name))
 
 
 elabIndexedType :
@@ -1045,7 +1044,7 @@ countPis ty =
             0
 
 
-peelPiDomains : Int -> Term -> ( List Term, Term )
+peelPiDomains : Int -> Term -> ( List ( Int, Term ), Term )
 peelPiDomains n ty =
     let
         go k depth t acc =
@@ -1055,7 +1054,7 @@ peelPiDomains n ty =
             else
                 case t of
                     Pi _ _ dom cod ->
-                        go (k - 1) (depth + 1) cod (shiftCore 0 (-depth) dom :: acc)
+                        go (k - 1) (depth + 1) cod (( depth, dom ) :: acc)
 
                     _ ->
                         ( List.reverse acc, t )
@@ -1063,36 +1062,43 @@ peelPiDomains n ty =
     go n 0 ty []
 
 
-unifyCoreTypeImplicits : Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
-unifyCoreTypeImplicits numImplicits template actual acc =
-    case ( template, actual ) of
-        ( Var idx, _ ) ->
-            if idx >= 0 && idx < numImplicits then
-                let
-                    k =
-                        (numImplicits - 1) - idx
-                in
-                if lookupAssoc k acc /= Nothing then
+{-| The template may mention earlier arguments of a partially applied
+function. Only variables in its initial type telescope are implicit. When
+matching under further binders a solution cannot depend on those binders.
+-}
+unifyTypeArgs : Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
+unifyTypeArgs count prior =
+    let
+        match depth template actual acc =
+            case ( template, actual ) of
+                ( Var idx, _ ) ->
+                    let
+                        pos =
+                            count - 1 - (idx - prior - depth)
+                    in
+                    if pos < 0 || pos >= count || lookupAssoc pos acc /= Nothing then
+                        acc
+
+                    else if List.any (\i -> K.occursVar i actual) (List.range 0 (depth - 1)) then
+                        acc
+
+                    else
+                        ( pos, shiftCore 0 -depth actual ) :: acc
+
+                ( App f1 a1, App f2 a2 ) ->
+                    match depth a1 a2 (match depth f1 f2 acc)
+
+                ( Pi q1 _ d1 c1, Pi q2 _ d2 c2 ) ->
+                    if q1 == q2 then
+                        match (depth + 1) c1 c2 (match depth d1 d2 acc)
+
+                    else
+                        acc
+
+                _ ->
                     acc
-
-                else
-                    ( k, actual ) :: acc
-
-            else
-                acc
-
-        ( App f1 a1, App f2 a2 ) ->
-            unifyCoreTypeImplicits numImplicits a1 a2 (unifyCoreTypeImplicits numImplicits f1 f2 acc)
-
-        ( Pi q1 _ d1 c1, Pi q2 _ d2 c2 ) ->
-            if q1 == q2 then
-                unifyCoreTypeImplicits numImplicits d1 d2 acc
-
-            else
-                acc
-
-        _ ->
-            acc
+    in
+    match 0
 
 
 extractListElemTy : Term -> Maybe Term

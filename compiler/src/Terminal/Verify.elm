@@ -309,12 +309,26 @@ coreIfaces =
         boolBinopAnnotation =
             Can.Forall Dict.empty (Can.tLambda boolType (Can.tLambda boolType boolType))
 
+        a =
+            Can.TVar "a"
+
+        b =
+            Can.TVar "b"
+
+        binaryVars =
+            Dict.fromList [ ( "a", () ), ( "b", () ) ]
+
+        pair =
+            Can.TTuple a b Nothing
+
         basicsIface =
             I.Interface
                 { home = Pkg.core
                 , values =
                     Dict.fromList
-                        [ ( "not", notAnnotation )
+                        [ ( "identity", Can.Forall (Dict.singleton "a" ()) (Can.tLambda a a) )
+                        , ( "always", Can.Forall binaryVars (Can.tLambda a (Can.tLambda b a)) )
+                        , ( "not", notAnnotation )
                         , ( "and", boolBinopAnnotation )
                         , ( "or", boolBinopAnnotation )
                         ]
@@ -327,8 +341,8 @@ coreIfaces =
                         ]
                 }
 
-        listType a =
-            Can.TType ModuleName.list "List" [ a ]
+        listType item =
+            Can.TType ModuleName.list "List" [ item ]
 
         consAnnotation =
             Can.Forall (Dict.singleton "a" ())
@@ -376,7 +390,12 @@ coreIfaces =
         tupleIface =
             I.Interface
                 { home = Pkg.core
-                , values = Dict.empty
+                , values =
+                    Dict.fromList
+                        [ ( "pair", Can.Forall binaryVars (Can.tLambda a (Can.tLambda b pair)) )
+                        , ( "first", Can.Forall binaryVars (Can.tLambda pair a) )
+                        , ( "second", Can.Forall binaryVars (Can.tLambda pair b) )
+                        ]
                 , unions = Dict.empty
                 , aliases = Dict.empty
                 , binops = Dict.empty

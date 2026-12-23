@@ -90,6 +90,9 @@ certificate must reject the entire certificate.
   Remove duplicate paths or prove equivalence.
 * Apply the same treatment to universe ordering, usage across sequencing and
   alternatives, erasure, recursive parameters, positivity and elimination.
+  An impossible branch can discharge an obligation in its own computation.
+  Returning a closure cannot claim that its suspended body has run. Account
+  separately for the field binders entered by a recursor.
   Test the real entry points with deliberately incorrect implementations in
   isolated copies. Valid deep inputs must remain practical.
 
@@ -113,10 +116,12 @@ Exercise changes against the compiler proofs, queue, Multiverse and Zed.
 
 ## 4. Verify projects and indexed programs
 
-* Resolve globals by package, module and declaration throughout lifting,
+* Resolve globals by package, module, namespace and declaration throughout lifting,
   elaboration, refinement, reporting and replay. Handle imports, aliasing,
   exposure and distinct modules defining the same short name. Reject ambiguous
   or unsupported identities before an obligation can attach to the wrong body.
+  Permit `type Box a = Box a` and closed record alias constructors. Resolve
+  the two uses of `Box` from the type or value position.
 * Resolve the transitive graph using Elm module headers, import identities,
   project roots, source directories and actual package interfaces. Traverse
   dependencies once in order. Diagnose missing, conflicting and cyclic inputs
@@ -126,7 +131,10 @@ Exercise changes against the compiler proofs, queue, Multiverse and Zed.
   even when the Elm interfaces have not changed. A proof cache, if introduced,
   must key on every such body and the checking configuration. Separate
   the proof interface from runtime exports. Respect private definitions,
-  detect dual file extensions and propagate companion parse errors.
+  detect dual file extensions and propagate companion parse errors. For a
+  package-local `Foo.Proofs` companion importing `Foo`, allow qualified
+  references to its internals only inside proofs. Keep ordinary imports,
+  computation and executable exports subject to Elm privacy.
   Cover standalone and offline verification, companions outside the Elm
   source tree, both compiler roots, project and local package options,
   package builds, JSON diagnostics and quiet program execution.
@@ -315,6 +323,15 @@ and erased data remain distinct. Positivity now examines later parameter
 types. All 67 Elm and 50 CLI tests passed, including independent replay of
 a proof-indexed elimination and rejection of a changed data branch.
 
+The bridge and elaborator now use one rule for inferring type arguments
+from an expected type. It uses the checked declaration and the solved
+type at the call site. Imported helpers, bare functions and builtin
+combinators all follow this rule. Record shape errors now enter the
+report. Strict mode already reported errors lifting ordinary aliases.
+The queue's `demoPeek` now certifies. Only the effectful `main` in each
+application is uncertified. All 67 Elm and 52 CLI tests passed and the
+reviewed compiler core slices were unchanged.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with
@@ -340,3 +357,9 @@ The plan now brings cross-module instantiation, conversion and binder
 hygiene forward (C019 to C021) and makes foreign assumptions and strict
 evaluation explicit (C022, C023). These findings need individual regression
 tests on the implementation.
+
+The fourth pass identified three high issues. A suspended impossible
+computation must not discharge the enclosing closure's obligations (C024).
+Section 4 separates the type and value namespaces and specifies a narrow
+proof-only scope for private helpers (C025, C026). The baseline ID above
+is a digest of the frozen input, separate from the repository revision.

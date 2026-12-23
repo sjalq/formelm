@@ -51,7 +51,6 @@ type Certification
 type alias BridgeResult =
     { env : K.VerifiedEnv
     , certifications : Dict String Certification
-    , defParamVars : Dict String (List String)
     }
 
 
@@ -114,7 +113,7 @@ liftWithIndexed :
 liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
     let
         -- 0. Intern every closed record shape referenced in the module
-        envWithRecords =
+        ( envWithRecords, recordIssues ) =
             internModuleRecords env0 modData.unions modData.aliases annotations nodeTypes
 
         -- 1. Lift custom types in dependency order
@@ -153,7 +152,7 @@ liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
                                                 Err err ->
                                                     ( accEnv, Dict.insert uName (Uncertified (NonPositiveType (K.errorToString err))) accCerts )
                 )
-                ( envWithRecords, Dict.empty )
+                ( envWithRecords, recordIssues )
                 unionNames
 
         -- 1.5. Register closed `type alias` definitions as transparent Core type defs
@@ -161,13 +160,10 @@ liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
             liftAliases envAfterUnions unionCerts modData.aliases
 
         -- 2. Lift top-level decls in source/canonical order
-        ( finalEnv, finalCerts, paramVarsMap ) =
-            liftDecls modData.decls annotations nodeTypes envAfterAliases typeCerts Dict.empty
+        ( finalEnv, finalCerts ) =
+            liftDecls modData.decls annotations nodeTypes envAfterAliases typeCerts
     in
-    { env = finalEnv
-    , certifications = finalCerts
-    , defParamVars = paramVarsMap
-    }
+    { env = finalEnv, certifications = finalCerts }
 
 
 
@@ -180,7 +176,7 @@ internModuleRecords :
     -> Dict Name Can.Alias
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
-    -> K.VerifiedEnv
+    -> ( K.VerifiedEnv, Dict String Certification )
 internModuleRecords env0 unions aliases annotations nodeTypes =
     let
         unionTypes =
@@ -202,19 +198,28 @@ internModuleRecords env0 unions aliases annotations nodeTypes =
             List.foldl collectRecordShapes Dict.empty allTypes
     in
     Dict.foldl
-        (\indName sortedFields accEnv ->
-            if K.lookupInd indName accEnv /= Nothing then
-                accEnv
+        (\indName sortedFields ( env, issues ) ->
+            let
+                shape =
+                    buildRecordIndDecl sortedFields
+            in
+            case K.lookupInd indName env of
+                Just existing ->
+                    if existing == shape then
+                        ( env, issues )
 
-            else
-                case K.checkInductive accEnv (buildRecordIndDecl sortedFields) of
-                    Ok nextEnv ->
-                        nextEnv
+                    else
+                        ( env, Dict.insert indName (Uncertified (UnsupportedConstruct "conflicting record shape")) issues )
 
-                    Err _ ->
-                        accEnv
+                Nothing ->
+                    case K.checkInductive env shape of
+                        Ok nextEnv ->
+                            ( nextEnv, issues )
+
+                        Err err ->
+                            ( env, Dict.insert indName (Uncertified (KernelRejected err)) issues )
         )
-        env0
+        ( env0, Dict.empty )
         shapes
 
 
@@ -612,66 +617,41 @@ liftDecls :
     -> Dict Int (Can.Type Name)
     -> K.VerifiedEnv
     -> Dict String Certification
-    -> Dict String (List String)
-    -> ( K.VerifiedEnv, Dict String Certification, Dict String (List String) )
-liftDecls decls annotations nodeTypes env certs paramVarsMap =
+    -> ( K.VerifiedEnv, Dict String Certification )
+liftDecls decls annotations nodeTypes env certs =
+    let
+        declare recursive def rest =
+            let
+                name =
+                    defName def
+
+                checked =
+                    liftOneDef recursive env annotations nodeTypes def
+                        |> Result.andThen (K.checkDef env >> Result.mapError KernelRejected)
+            in
+            case checked of
+                Ok next ->
+                    liftDecls rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
+
+                Err reason ->
+                    liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
+    in
     case decls of
         Can.SaveTheEnvironment ->
-            ( env, certs, paramVarsMap )
+            ( env, certs )
 
         Can.Declare def rest ->
-            let
-                name =
-                    defName def
-            in
-            case liftOneDef False env annotations nodeTypes paramVarsMap def of
-                Err reason ->
-                    liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs) paramVarsMap
-
-                Ok ( coreDef, tvars ) ->
-                    case K.checkDef env coreDef of
-                        Ok nextEnv ->
-                            liftDecls rest
-                                annotations
-                                nodeTypes
-                                nextEnv
-                                (Dict.insert name CertifiedTotal certs)
-                                (Dict.insert name tvars paramVarsMap)
-
-                        Err err ->
-                            liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified (KernelRejected err)) certs) paramVarsMap
+            declare False def rest
 
         Can.DeclareRec def [] rest ->
-            let
-                name =
-                    defName def
-            in
-            case liftOneDef True env annotations nodeTypes paramVarsMap def of
-                Err reason ->
-                    liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs) paramVarsMap
-
-                Ok ( coreDef, tvars ) ->
-                    case K.checkDef env coreDef of
-                        Ok nextEnv ->
-                            liftDecls rest
-                                annotations
-                                nodeTypes
-                                nextEnv
-                                (Dict.insert name CertifiedTotal certs)
-                                (Dict.insert name tvars paramVarsMap)
-
-                        Err err ->
-                            liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified (KernelRejected err)) certs) paramVarsMap
+            declare True def rest
 
         Can.DeclareRec first others rest ->
             let
-                allNames =
-                    defName first :: List.map defName others
-
                 nextCerts =
-                    List.foldl (\n d -> Dict.insert n (Uncertified MutualRecursion) d) certs allNames
+                    List.foldl (\def -> Dict.insert (defName def) (Uncertified MutualRecursion)) certs (first :: others)
             in
-            liftDecls rest annotations nodeTypes env nextCerts paramVarsMap
+            liftDecls rest annotations nodeTypes env nextCerts
 
 
 defName : Can.Def -> Name
@@ -689,10 +669,9 @@ liftOneDef :
     -> K.VerifiedEnv
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
-    -> Dict String (List String)
     -> Can.Def
-    -> Result UncertifiedReason ( K.DefDecl, List String )
-liftOneDef isSelfRec env annotations nodeTypes paramVarsMap def =
+    -> Result UncertifiedReason K.DefDecl
+liftOneDef isSelfRec env annotations nodeTypes def =
     let
         name =
             defName def
@@ -750,9 +729,7 @@ liftOneDef isSelfRec env annotations nodeTypes paramVarsMap def =
                                         lCtx : LiftCtx
                                         lCtx =
                                             { env = env
-                                            , annotations = annotations
                                             , nodeTypes = Dict.union extraNodeTypes nodeTypes
-                                            , paramVarsMap = paramVarsMap
                                             , varEnv = tvarEnv
                                             , recInfo = Nothing
                                             }
@@ -780,14 +757,12 @@ liftOneDef isSelfRec env annotations nodeTypes paramVarsMap def =
                                                         withTvars =
                                                             List.foldr (\tv acc -> Lam QZero tv (Sort (LType 0)) acc) withArgs tvars
                                                     in
-                                                    ( { name = name, ty = coreTy, body = withTvars, transparent = True }
-                                                    , tvars
-                                                    )
+                                                    { name = name, ty = coreTy, body = withTvars, transparent = True }
                                                 )
 
                                     else
                                         liftSelfRecDef lCtx name tvars argNames argCanTys argCoreTys retCoreTy desugaredBody
-                                            |> Result.map (\coreBody -> ( { name = name, ty = coreTy, body = coreBody, transparent = True }, tvars ))
+                                            |> Result.map (\coreBody -> { name = name, ty = coreTy, body = coreBody, transparent = True })
                                 )
                     )
 
@@ -875,9 +850,7 @@ type alias RecInfo =
 
 type alias LiftCtx =
     { env : K.VerifiedEnv
-    , annotations : Dict Name (Can.Annotation Name)
     , nodeTypes : Dict Int (Can.Type Name)
-    , paramVarsMap : Dict String (List String)
     , varEnv : List String
     , recInfo : Maybe RecInfo
     }
@@ -1181,23 +1154,11 @@ liftExpr ctx (A.At _ info) =
             if isSelfRef ctx name then
                 Err NonStructuralRecursion
 
-            else if K.lookupDef name ctx.env /= Nothing then
+            else
                 liftGlobalWithTypeArgs ctx info.id name
 
-            else
-                Err (UsesUncertified name)
-
         Can.VarForeign home name _ ->
-            case mapBuiltinGlobal home name of
-                Just builtinCore ->
-                    Ok (Global builtinCore)
-
-                Nothing ->
-                    if K.lookupDef name ctx.env /= Nothing then
-                        liftGlobalWithTypeArgs ctx info.id name
-
-                    else
-                        Err (UsesUncertified name)
+            liftGlobalWithTypeArgs ctx info.id (mapBuiltinGlobal home name |> Maybe.withDefault name)
 
         Can.VarCtor _ _ ctorName _ _ ->
             liftCtorWithTypeArgs ctx info.id ctorName
@@ -1929,30 +1890,27 @@ liftNormalCall ctx fnExpr args =
 
 liftGlobalWithTypeArgs : LiftCtx -> Int -> String -> Result UncertifiedReason Term
 liftGlobalWithTypeArgs ctx nodeId name =
-    case ( Dict.get name ctx.annotations, Dict.get name ctx.paramVarsMap, Dict.get nodeId ctx.nodeTypes ) of
-        ( Just (Can.Forall _ polyTy), Just tvars, Just actualTy ) ->
-            if List.isEmpty tvars then
-                Ok (Global name)
+    case K.lookupDef name ctx.env of
+        Nothing ->
+            Err (UsesUncertified name)
 
-            else
-                let
-                    subst =
-                        unifyCanTypes polyTy actualTy Dict.empty
-                in
-                traverseResult
-                    (\tv ->
-                        case Dict.get tv subst of
-                            Just instTy ->
-                                liftCanType ctx.env ctx.varEnv instTy
+        Just decl ->
+            case decl.ty of
+                Pi QZero _ (Sort (LType 0)) _ ->
+                    case Dict.get nodeId ctx.nodeTypes of
+                        Nothing ->
+                            Err (UnsupportedConstruct ("missing solved type for '" ++ name ++ "'"))
 
-                            Nothing ->
-                                Err (UnsupportedConstruct ("could not infer type arg '" ++ tv ++ "' for '" ++ name ++ "'"))
-                    )
-                    tvars
-                    |> Result.map (\cTargs -> List.foldl (\a f -> App f a) (Global name) cTargs)
+                        Just actual ->
+                            liftCanType ctx.env ctx.varEnv actual
+                                |> Result.andThen
+                                    (\ty ->
+                                        Elab.instantiateTypes name decl.ty ty
+                                            |> Result.fromMaybe (UnsupportedConstruct ("could not infer type arguments for '" ++ name ++ "'"))
+                                    )
 
-        _ ->
-            Ok (Global name)
+                _ ->
+                    Ok (Global name)
 
 
 liftCtorWithTypeArgs : LiftCtx -> Int -> String -> Result UncertifiedReason Term
@@ -2573,42 +2531,6 @@ extractInductiveFromCanType env ty =
 
         _ ->
             Nothing
-
-
-unifyCanTypes : Can.Type Name -> Can.Type Name -> Dict Name (Can.Type Name) -> Dict Name (Can.Type Name)
-unifyCanTypes poly actual acc =
-    case ( poly, actual ) of
-        ( Can.TVar v, _ ) ->
-            if Dict.member v acc then
-                acc
-
-            else
-                Dict.insert v actual acc
-
-        ( Can.TLambda _ p1 p2, Can.TLambda _ a1 a2 ) ->
-            unifyCanTypes p2 a2 (unifyCanTypes p1 a1 acc)
-
-        ( Can.TType _ _ pArgs, Can.TType _ _ aArgs ) ->
-            List.foldl (\( p, a ) d -> unifyCanTypes p a d) acc (List.map2 Tuple.pair pArgs aArgs)
-
-        ( Can.TTuple p1 p2 _, Can.TTuple a1 a2 _ ) ->
-            unifyCanTypes p2 a2 (unifyCanTypes p1 a1 acc)
-
-        ( Can.TRecord pf _, Can.TRecord af _ ) ->
-            Dict.foldl
-                (\fn (Can.FieldType _ pt) d ->
-                    case Dict.get fn af of
-                        Just (Can.FieldType _ at) ->
-                            unifyCanTypes pt at d
-
-                        Nothing ->
-                            d
-                )
-                acc
-                pf
-
-        _ ->
-            acc
 
 
 isSelfRef : LiftCtx -> String -> Bool
