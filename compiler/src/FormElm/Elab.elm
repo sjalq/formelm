@@ -87,6 +87,9 @@ elabTermWithExpected env ctx maybeExpected sterm =
         SSort lvl ->
             Ok (Sort lvl)
 
+        SVar "_" ->
+            Err "An underscore discards its argument. Give it a name to use it here."
+
         SVar name ->
             case findLocal name ctx of
                 Just idx ->
@@ -95,7 +98,7 @@ elabTermWithExpected env ctx maybeExpected sterm =
                 Nothing ->
                     let
                         coreName =
-                            mapSurfaceGlobal name
+                            mapSurfaceGlobal env name
                     in
                     case maybeExpected of
                         Just expTy ->
@@ -112,11 +115,28 @@ elabTermWithExpected env ctx maybeExpected sterm =
                             |> Result.map (\cCod -> Pi q name cDom cCod)
                     )
 
+        SFunction names body ->
+            case maybeExpected of
+                Just ty ->
+                    elabFunction env ctx names ty body
+
+                Nothing ->
+                    Err "A function with untyped arguments needs a signature. Add a type annotation or write a typed lambda."
+
         SLam q name ty body ->
             elabTerm env ctx ty
                 |> Result.andThen
                     (\cTy ->
-                        elabTerm env (extendElabCtx name q cTy ctx) body
+                        let
+                            expectedBody =
+                                case maybeExpected of
+                                    Just (Pi _ _ _ codomain) ->
+                                        Just codomain
+
+                                    _ ->
+                                        Nothing
+                        in
+                        elabTermWithExpected env (extendElabCtx name q cTy ctx) expectedBody body
                             |> Result.map (\cBody -> Lam q name cTy cBody)
                     )
 
@@ -423,11 +443,11 @@ elabTermWithExpected env ctx maybeExpected sterm =
                 SVar fnName ->
                     case findLocal fnName ctx of
                         Just idx ->
-                            traverseResult (elabTerm env ctx) args
-                                |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Var idx) cArgs)
+                            inferCoreInElabCtx env ctx (Var idx)
+                                |> Result.andThen (\ty -> elabArguments env ctx (Var idx) ty args)
 
                         Nothing ->
-                            elabGlobalApp env ctx maybeExpected (mapSurfaceGlobal fnName) args
+                            elabGlobalApp env ctx maybeExpected (mapSurfaceGlobal env fnName) args
 
                 _ ->
                     elabTerm env ctx head
@@ -436,6 +456,26 @@ elabTermWithExpected env ctx maybeExpected sterm =
                                 traverseResult (elabTerm env ctx) args
                                     |> Result.map (\cArgs -> List.foldl (\a f -> App f a) cHead cArgs)
                             )
+
+
+{-| A signature has already bound its dependencies to de Bruijn indices.
+Read domains and quantities from it in order, so equation names are free to
+differ from the names in the signature without capturing a type variable.
+-}
+elabFunction : K.VerifiedEnv -> ElabCtx -> List String -> Term -> STerm -> Result String Term
+elabFunction env ctx names ty body =
+    case names of
+        [] ->
+            elabTermWithExpected env ctx (Just ty) body
+
+        name :: rest ->
+            case ty of
+                Pi q _ domain codomain ->
+                    elabFunction env (extendElabCtx name q domain ctx) rest codomain body
+                        |> Result.map (Lam q name domain)
+
+                _ ->
+                    Err ("Unexpected argument '" ++ name ++ "'. The signature has no more arrows.")
 
 
 elabListRest : K.VerifiedEnv -> ElabCtx -> Term -> List STerm -> Result String Term
@@ -529,8 +569,7 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
                     countPis bodyTy
             in
             if numImplicits == 0 || List.length sArgs > totalPiArgs then
-                traverseResult (elabTerm env ctx) sArgs
-                    |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global gName) cArgs)
+                elabArguments env ctx (Global gName) gTy sArgs
 
             else
                 let
@@ -583,18 +622,45 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
                 case sequenceMaybes resolvedImplicits of
                     Just implTerms ->
                         let
-                            instDom domTemplate =
-                                substImplicits implTerms domTemplate
+                            applyImplicit arg fnTy =
+                                case fnTy of
+                                    Pi _ _ _ cod ->
+                                        substCore0 arg cod
 
-                            elabOneArg ( sArg, domTemplate ) =
-                                elabTermWithExpected env ctx (Just (instDom domTemplate)) sArg
+                                    _ ->
+                                        fnTy
+
+                            fn =
+                                List.foldl (\arg acc -> App acc arg) (Global gName) implTerms
                         in
-                        traverseResult elabOneArg (List.map2 Tuple.pair sArgs paramDomTys)
-                            |> Result.map (\cValArgs -> List.foldl (\a f -> App f a) (Global gName) (implTerms ++ cValArgs))
+                        elabArguments env ctx fn (List.foldl applyImplicit gTy implTerms) sArgs
 
                     Nothing ->
                         traverseResult (elabTerm env ctx) sArgs
                             |> Result.map (\cArgs -> List.foldl (\a f -> App f a) (Global gName) cArgs)
+
+
+{-| Use each checked argument to specialize the remaining signature. This
+also gives a lambda, [] or Nothing its expected type at the call site.
+-}
+elabArguments : K.VerifiedEnv -> ElabCtx -> Term -> Term -> List STerm -> Result String Term
+elabArguments env ctx fn ty args =
+    case args of
+        [] ->
+            Ok fn
+
+        arg :: rest ->
+            case ty of
+                Pi _ _ dom cod ->
+                    elabTermWithExpected env ctx (Just dom) arg
+                        |> Result.andThen
+                            (\value ->
+                                elabArguments env ctx (App fn value) (substCore0 value cod) rest
+                            )
+
+                _ ->
+                    traverseResult (elabTerm env ctx) args
+                        |> Result.map (\values -> List.foldl (\a f -> App f a) fn values)
 
 
 maybeInsertImplicitForNullary : K.VerifiedEnv -> ElabCtx -> String -> Term -> Result String Term
@@ -1059,44 +1125,8 @@ isAmbiguousEmpty t =
             False
 
 
-substImplicits : List Term -> Term -> Term
-substImplicits implTerms template =
-    let
-        numImpl =
-            List.length implTerms
-
-        go depth t =
-            case t of
-                Var i ->
-                    if i >= depth && i < depth + numImpl then
-                        let
-                            k =
-                                (numImpl - 1) - (i - depth)
-                        in
-                        listGet k implTerms
-                            |> Maybe.map (shiftCore 0 depth)
-                            |> Maybe.withDefault (Var i)
-
-                    else
-                        Var i
-
-                App f a ->
-                    App (go depth f) (go depth a)
-
-                Pi q n d c ->
-                    Pi q n (go depth d) (go (depth + 1) c)
-
-                Lam q n ty b ->
-                    Lam q n (go depth ty) (go (depth + 1) b)
-
-                _ ->
-                    t
-    in
-    go 0 template
-
-
-mapSurfaceGlobal : String -> String
-mapSurfaceGlobal name =
+mapSurfaceGlobal : K.VerifiedEnv -> String -> String
+mapSurfaceGlobal env name =
     case name of
         "Never" ->
             "Empty"
@@ -1107,8 +1137,24 @@ mapSurfaceGlobal name =
         "not" ->
             "notBool"
 
+        "identity" ->
+            defaultImport env name
+
+        "always" ->
+            defaultImport env name
+
         other ->
             other
+
+
+defaultImport : K.VerifiedEnv -> String -> String
+defaultImport env name =
+    case K.lookupDef name env of
+        Just _ ->
+            name
+
+        Nothing ->
+            "Basics." ++ name
 
 
 unrollSApp : STerm -> ( STerm, List STerm )

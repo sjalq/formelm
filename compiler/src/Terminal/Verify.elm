@@ -79,8 +79,8 @@ run paths (Flags flags) =
                                         let
                                             erase =
                                                 case ( flags.eraseOutput, List.reverse sources ) of
-                                                    ( Just outPath, ( _, lastSrc ) :: _ ) ->
-                                                        case FParse.parseSource lastSrc of
+                                                    ( Just outPath, ( lastPath, lastSrc ) :: _ ) ->
+                                                        case FParse.parseFile lastPath lastSrc of
                                                             Ok parsed ->
                                                                 File.writeUtf8 outPath parsed.erasedElm
 

@@ -78,10 +78,17 @@ theorem delegatedIdempotent : (p : Permission) -> delegatedPermission { grant = 
 -- =============================================================================
 
 
-theorem viewPermissionFailsClosed : (cred : Bool) -> (bulk : Bool) -> (des : Bool) -> resolveModelAccess { permission = ViewPermission, isCredential = cred, fullBulk = bulk, designer = des } == View =
-    by
-        intro cred bulk des
-        refl
+theorem viewPermissionFailsClosed :
+    (cred : Bool) -> (bulk : Bool) -> (des : Bool) ->
+    resolveModelAccess
+        { permission = ViewPermission
+        , isCredential = cred
+        , fullBulk = bulk
+        , designer = des
+        }
+        == View
+viewPermissionFailsClosed cred bulk des =
+    by refl
 
 
 theorem apiCredentialCannotDesign : (perm : Permission) -> (bulk : Bool) -> (des : Bool) -> canDesign (resolveModelAccess { permission = perm, isCredential = True, fullBulk = bulk, designer = des }) == False =

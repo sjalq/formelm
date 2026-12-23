@@ -1570,10 +1570,10 @@ mapBuiltinGlobal home name =
                 Just "orBool"
 
             "identity" ->
-                Just "identity"
+                Just "Basics.identity"
 
             "always" ->
-                Just "always"
+                Just "Basics.always"
 
             _ ->
                 Nothing

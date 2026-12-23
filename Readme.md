@@ -44,6 +44,26 @@ eco verify src/Queue.elm src/VerifiedQueue.felm --report=json
 
 ---
 
+## Write a companion
+
+Put the extra information in the signature. The equation can read like Elm.
+
+```elm
+keep : (0 a : Type) -> (1 x : a) -> a
+keep x =
+    x
+
+
+theorem keepsValue : (b : Bool) -> keep b == b
+keepsValue b =
+    by refl
+```
+
+The compiler checks that `x` is used once. The type parameter `a` is erased.
+Explicit `def` and direct proof terms still work. See the
+[syntax examples](docs/formelm-syntax-todo.md) and
+[verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm).
+
 ## Core Architecture
 
 - **Trusted Kernel (`compiler/src/FormElm/Kernel.elm` + `compiler/src/FormElm/CoreRules.elm`)**:

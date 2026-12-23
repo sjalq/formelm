@@ -70,6 +70,7 @@ type STerm
     | SSort K.Level
     | SPi K.Quantity String STerm STerm
     | SLam K.Quantity String STerm STerm
+    | SFunction (List String) STerm
     | SApp STerm STerm
     | SLet String STerm STerm STerm
     | SList (List STerm)

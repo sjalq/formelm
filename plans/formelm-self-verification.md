@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Independent replay, production binding and kernel proofs, Elm-like syntax, projects, checked erasure and compilation semantics."
+remaining: "Independent replay, production binding and kernel proofs, projects, checked erasure and compilation semantics."
 updated: 2026-12-23
 ---
 
@@ -255,6 +255,16 @@ Seven new tests include capture, exhaustion, malformed neutrals and a
 property over open terms. All 60 Elm tests and the compiler, queue and
 Multiverse proofs passed. This does not establish a global cost bound or
 a proof of normalization.
+
+Elm equations now reuse checked binders and types. The compiler's QTT
+suite and the two companion applications have identical checked terms in
+both spellings. Compiling each original and migrated application in a fresh
+directory with optimization produced byte-identical JavaScript and both
+workers initialized. The examples still report their effectful entry points
+as uncertified. The queue also reports `demoPeek` pending cross-module
+type argument handling. The editor indexes multiline signatures.
+Equations of the proof language still erase like `def`. Runtime lowering
+and semantic contracts remain open.
 
 ## Review decisions
 

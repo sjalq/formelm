@@ -135,13 +135,17 @@ theorem nonSubsingletonPropForbidsLargeElim : allowLargeElimRule True False Fals
         refl
 
 
--- 4. Top-level QTT Linear Functions Verified by Kernel's Own Linearity Checker
+-- The signature alone decides how many times each argument may be used.
 
 
-def consumeLinearBool : (1 b : Bool) -> Bool = \(1 b : Bool) -> b
+consumeLinearBool : (1 b : Bool) -> Bool
+consumeLinearBool b =
+    b
 
 
-def linearPipe : (1 x : Bool) -> (f : (1 y : Bool) -> Bool) -> Bool = \(1 x : Bool) (f : (1 y : Bool) -> Bool) -> f x
+linearPipe : (1 x : Bool) -> ((1 y : Bool) -> Bool) -> Bool
+linearPipe x f =
+    f x
 
 
 theorem linearDefPreservesValue : (b : Bool) -> consumeLinearBool b == b =

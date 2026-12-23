@@ -65,7 +65,7 @@ classifyError path source rawMsg =
             else if String.startsWith "FormElm parse error" msg then
                 ( "FORMELM SYNTAX ERROR"
                 , "error"
-                , Just "Check your FormElm declaration syntax (`theorem name : Type = by ...`, `refine fn : ...`, `total fn : ...`, or `def name : (1 x : A) -> B = ...`)."
+                , Just "Put the signature above the equation. For example, write `keep : (1 x : Bool) -> Bool` and then `keep x = x` on the next line."
                 )
 
             else if String.startsWith "FormElm totality error" msg then
@@ -80,10 +80,22 @@ classifyError path source rawMsg =
                 , Just "Prove the function's precondition at this call site (for example, via a `case` branch or constructor like `push`) and avoid passing refined functions unapplied."
                 )
 
+            else if String.contains "erased (0-quantity)" msg then
+                ( "ERASED ARGUMENT"
+                , "error"
+                , Just "An argument marked 0 disappears at runtime. Use it in a type or proof, or remove the 0 if the program needs its value."
+                )
+
             else if String.contains "linear (1-quantity)" msg then
                 ( "LINEARITY ERROR"
                 , "error"
-                , Just "Variables marked `(1 x : T)` must be consumed exactly once in computational positions, cannot be duplicated or dropped, and cannot be captured inside recursive loops."
+                , Just "Use each argument marked 1 exactly once on every path. A function that accepts it must also use it exactly once."
+                )
+
+            else if String.startsWith "def " msg && String.contains "body error" msg then
+                ( "DEFINITION ERROR"
+                , "error"
+                , Just "Check the equation against its signature. Use a name for each argument or put ?goal where the result belongs."
                 )
 
             else if String.contains "kernel rejected" msg || String.contains "KernelError:" msg then
@@ -196,8 +208,10 @@ findDeclLine source kw name =
                 trimmed =
                     String.trimLeft line
             in
-            if kw == "any" then
-                String.startsWith ("total " ++ name) line
+            if kw == "any" || kw == "def" then
+                String.startsWith ("def " ++ name ++ " ") line
+                    || String.startsWith ("def " ++ name ++ ":") line
+                    || String.startsWith ("total " ++ name) line
                     || String.startsWith (name ++ " ") line
                     || String.startsWith (name ++ ":") line
 

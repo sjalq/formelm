@@ -99,6 +99,23 @@ function collectImportedElmFiles(felmPath, srcText) {
  * Indexes all top-level definitions (theorem, def, refine, total, type, type alias,
  * constructors, and Elm value definitions) in a source string.
  */
+function signatureAt(lines, start) {
+  const parts = [lines[start].trimEnd()];
+  if (/\s=(?!=)/.test(parts[0])) return parts[0].trim();
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/^\s+\S/.test(line) || /^\s*(?:by\b|--|\{-|=(?!=))/.test(line)) break;
+    parts.push(line.trimEnd());
+    if (/\s=(?!=)/.test(line)) break;
+  }
+  return parts.join("\n").trim();
+}
+
+function signatureEnd(definition) {
+  const lines = definition.detail.split("\n");
+  return { line: definition.line + lines.length - 1, character: lines[lines.length - 1].length };
+}
+
 function indexDefinitions(filePath, text) {
   const defs = [];
   const lines = text.split(/\r?\n/);
@@ -110,11 +127,11 @@ function indexDefinitions(filePath, text) {
     if (m) {
       defs.push({
         name: m[2],
-        kind: m[1] === "theorem" ? 12 : m[1] === "refine" ? 11 : 12,
-        detail: line.trim(),
+        kind: m[1] === "refine" ? 11 : 12,
+        detail: signatureAt(lines, i),
         filePath,
         line: i,
-        col: line.indexOf(m[2]),
+        col: line.indexOf(m[2], m[1].length),
       });
       continue;
     }
@@ -167,7 +184,7 @@ function indexDefinitions(filePath, text) {
       defs.push({
         name: m[1],
         kind: 12,
-        detail: line.trim(),
+        detail: signatureAt(lines, i),
         filePath,
         line: i,
         col: 0,
@@ -341,7 +358,7 @@ function handleMessage(msg) {
       kind: d.kind,
       range: {
         start: { line: d.line, character: 0 },
-        end: { line: d.line, character: d.detail.length },
+        end: signatureEnd(d),
       },
       selectionRange: {
         start: { line: d.line, character: d.col },

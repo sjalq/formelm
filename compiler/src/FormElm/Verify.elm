@@ -164,7 +164,7 @@ verifySource :
     -> Result (List String) VerifyReport
 verifySource pkg ifaces source =
     initialize
-        |> Result.andThen (\env -> verifySourceIn pkg ifaces env Dict.empty source)
+        |> Result.andThen (\env -> verifySourceIn pkg ifaces env Dict.empty "<companion>" source)
         |> Result.map (\r -> r.report)
 
 
@@ -184,7 +184,7 @@ verifySources pkg initialIfaces modules =
             accRes
                 |> Result.andThen
                     (\st ->
-                        verifySourceIn pkg st.ifaces st.env st.refines src
+                        verifySourceIn pkg st.ifaces st.env st.refines label src
                             |> Result.mapError (List.map (\e -> label ++ ": " ++ e))
                             |> Result.andThen
                                 (\res ->
@@ -213,9 +213,10 @@ verifySourceIn :
     -> K.VerifiedEnv
     -> Dict String Refine.RefineSpec
     -> String
+    -> String
     -> Result (List String) { report : VerifyReport, iface : I.Interface, refines : Dict String Refine.RefineSpec }
-verifySourceIn pkg ifaces env0 refines0 source =
-    case parseElm pkg source of
+verifySourceIn pkg ifaces env0 refines0 label source =
+    case parseElm pkg label source of
         Err err ->
             Err [ err ]
 
@@ -293,9 +294,9 @@ verifySourceIn pkg ifaces env0 refines0 source =
 
 
 {-| Read the same parsed import list for dependency discovery and checking. -}
-parseElm : Pkg.Name -> String -> Result String ( FParse.ParsedSource, Src.Module )
-parseElm pkg source =
-    FParse.parseSource source
+parseElm : Pkg.Name -> String -> String -> Result String ( FParse.ParsedSource, Src.Module )
+parseElm pkg label source =
+    FParse.parseFile label source
         |> Result.mapError FParse.errorToString
         |> Result.andThen
             (\parsed ->

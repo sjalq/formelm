@@ -104,9 +104,11 @@ theorem reverseInvolutive : (0 a : Type) -> (xs : List a) -> reverse (reverse xs
             refl
 
 
-theorem pushCorrect : (0 a : Type) -> (x : a) -> (q : Queue a) -> contents (push x q) == append (contents q) [ x ] =
+theorem pushCorrect :
+    (0 a : Type) -> (x : a) -> (q : Queue a) ->
+    contents (push x q) == append (contents q) [ x ]
+pushCorrect x q =
     by
-        intro a x q
         cases q
         case Q front back ->
             rewrite (reverseCons a x back)

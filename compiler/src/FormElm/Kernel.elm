@@ -1339,13 +1339,13 @@ initEnv =
         |> addBuiltinOpaque { name = "JsonValue", params = [], resultLevel = LType 0 }
         -- Core Elm combinators
         |> addBuiltinDef
-            { name = "identity"
+            { name = "Basics.identity"
             , ty = Pi QZero "a" (Sort (LType 0)) (Pi QMany "x" (Var 0) (Var 1))
             , body = Lam QZero "a" (Sort (LType 0)) (Lam QMany "x" (Var 0) (Var 0))
             , transparent = True
             }
         |> addBuiltinDef
-            { name = "always"
+            { name = "Basics.always"
             , ty = Pi QZero "a" (Sort (LType 0)) (Pi QZero "b" (Sort (LType 0)) (Pi QMany "x" (Var 1) (Pi QMany "_" (Var 1) (Var 3))))
             , body = Lam QZero "a" (Sort (LType 0)) (Lam QZero "b" (Sort (LType 0)) (Lam QMany "x" (Var 1) (Lam QMany "_" (Var 1) (Var 1))))
             , transparent = True

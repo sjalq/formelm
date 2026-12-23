@@ -2,23 +2,16 @@ module FormElm.Parse exposing
     ( ParsedSource
     , ParseError
     , parseSource
+    , parseFile
     , parseTermString
     , parseTacticsString
     , hasFormElmSyntax
     , errorToString
     )
 
-{-| Zero-blast-radius native FormElm parser and line-number-preserving eraser.
-
-Parses first-class FormElm declarations (`theorem`, `refine`, `total`, indexed
-GADT `type <U> <params> : <indices> -> Type`) out of `.felm` / `.elm` source
-while leaving `Compiler.Parse` and every existing Elm file 100% untouched.
-
-Erasing FormElm constructs produces 100% valid ordinary Elm with exact line
-numbers preserved (replacing `theorem`/`refine` blocks with blank lines,
-stripping `total`, lowering indexed GADTs to plain Elm unions, and stripping
-theorem names from `exposing`).
-
+{-| Parse companion declarations and their ordinary Elm projection.
+Signatures with named binders supply the types and quantities for Elm-style
+equations. Ordinary Elm files bypass this grammar entirely.
 -}
 
 import FormElm.Kernel as K
@@ -45,22 +38,46 @@ errorToString err =
     "FormElm parse error (line " ++ String.fromInt err.line ++ "): " ++ err.message
 
 
-{-| Fast check for whether a source string contains any top-level FormElm
-declarations at column 0 (`theorem <l> :`, `refine <l> :`, `total <l> :`,
-or indexed `type <U> ... :`).
--}
 hasFormElmSyntax : String -> Bool
 hasFormElmSyntax src =
-    splitTopLevelBlocks src
-        |> List.any
-            (\b ->
-                case b.lines of
-                    first :: _ ->
-                        isFormElmHeaderLine first
+    List.any isProofBlock (Tuple.first (splitTopLevelBlocks src))
 
-                    [] ->
-                        False
-            )
+
+isProofBlock : RawBlock -> Bool
+isProofBlock block =
+    isFormElmHeaderLine (List.head block.lines |> Maybe.withDefault "")
+        || hasDependentSignature block
+
+
+{-| A parenthesized named binder cannot appear in an ordinary Elm type.
+Inspect tokens so a record field, comment or identifier like Type cannot
+switch an Elm declaration into the proof language.
+-}
+hasDependentSignature : RawBlock -> Bool
+hasDependentSignature block =
+    let
+        containsBinder tokens =
+            case tokens of
+                [] ->
+                    False
+
+                _ :: rest ->
+                    tryParsePiBinder block.startLine tokens /= Nothing || containsBinder rest
+    in
+    case splitOnce ":" (String.join "\n" block.lines) of
+        Just ( name, ty ) ->
+            isValueName (String.trim name)
+                && String.contains ":" ty
+                && String.contains "(" ty
+                && (tokenize block.startLine (stripComments ty) |> Result.map containsBinder |> Result.withDefault False)
+
+        Nothing ->
+            False
+
+
+isValueName : String -> Bool
+isValueName name =
+    isLowerIdent name && String.all (isIdentContinue False) name
 
 
 isFormElmHeaderLine : String -> Bool
@@ -111,24 +128,37 @@ isIndexedTypeHeader line =
         False
 
 
-{-| Splits `src` into FormElm declarations + a line-number-preserving erased
-plain-Elm source string. Plain Elm files take the zero-cost fast path.
--}
-parseSource : String -> Result ParseError ParsedSource
-parseSource src =
-    if not (hasFormElmSyntax src) then
-        Ok
-            { erasedElm = src
-            , surface = S.emptyModule
-            , theoremNames = Set.empty
-            , hasFormElm = False
-            }
+parseFile : String -> String -> Result ParseError ParsedSource
+parseFile path src =
+    if String.endsWith ".elm" path then
+        Ok (plainSource src)
 
     else
-        let
-            blocks =
-                splitTopLevelBlocks src
-        in
+        parseSource src
+
+
+plainSource : String -> ParsedSource
+plainSource src =
+    { erasedElm = src
+    , surface = S.emptyModule
+    , theoremNames = Set.empty
+    , hasFormElm = False
+    }
+
+
+parseSource : String -> Result ParseError ParsedSource
+parseSource src =
+    let
+        ( blocks, finalState ) =
+            splitTopLevelBlocks src
+    in
+    if finalState /= LexNormal then
+        Err { line = 1 + newlineCount src, message = "I reached the end of the file inside a comment or a multiline string." }
+
+    else if not (List.any isProofBlock blocks) then
+        Ok (plainSource src)
+
+    else
         processBlocks blocks [] [] Set.empty
             |> Result.map
                 (\( declsRev, erasedBlocksRev, thmNames ) ->
@@ -231,7 +261,7 @@ advanceLexLine state line =
     go state (String.toList line)
 
 
-splitTopLevelBlocks : String -> List RawBlock
+splitTopLevelBlocks : String -> ( List RawBlock, LexState )
 splitTopLevelBlocks src =
     let
         indexedLines =
@@ -243,10 +273,10 @@ splitTopLevelBlocks src =
                 [] ->
                     case current of
                         Just b ->
-                            List.reverse ({ b | lines = List.reverse b.lines } :: acc)
+                            ( List.reverse ({ b | lines = List.reverse b.lines } :: acc), lexSt )
 
                         Nothing ->
-                            List.reverse acc
+                            ( List.reverse acc, lexSt )
 
                 ( lineNum, line ) :: rest ->
                     let
@@ -305,14 +335,7 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     List.head block.lines |> Maybe.withDefault ""
             in
             if isKeywordDeclHeader "theorem" firstLine then
-                parseTheoremBlock block
-                    |> Result.andThen
-                        (\( thmName, decl ) ->
-                            processBlocks rest
-                                (decl :: declsAcc)
-                                (blankLinesFor block.lines :: erasedAcc)
-                                (Set.insert thmName thmNames)
-                        )
+                processEquation Claim block rest declsAcc erasedAcc thmNames
 
             else if isKeywordDeclHeader "refine" firstLine then
                 parseRefineBlock block
@@ -341,14 +364,10 @@ processBlocks blocks declsAcc erasedAcc thmNames =
                     thmNames
 
             else if isKeywordDeclHeader "def" firstLine then
-                parseDepDefBlock block
-                    |> Result.andThen
-                        (\decl ->
-                            processBlocks rest
-                                (decl :: declsAcc)
-                                (blankLinesFor block.lines :: erasedAcc)
-                                thmNames
-                        )
+                processEquation ExplicitDefinition block rest declsAcc erasedAcc thmNames
+
+            else if hasDependentSignature block then
+                processEquation Equation block rest declsAcc erasedAcc thmNames
 
             else if isIndexedTypeHeader firstLine then
                 parseIndexedTypeBlock block
@@ -411,54 +430,280 @@ ensureHasElmDecl src =
         src ++ "\nformelmProofModule__ : ()\nformelmProofModule__ = ()\n"
 
 
-parseTheoremBlock : RawBlock -> Result ParseError ( String, Decl )
-parseTheoremBlock block =
-    let
-        fullText =
-            String.join "\n" block.lines
+type EquationKind
+    = Claim
+    | ExplicitDefinition
+    | Equation
 
-        withoutKw =
-            String.dropLeft (String.length "theorem ") fullText |> String.trimLeft
+
+type alias EquationBody =
+    { args : List String
+    , source : String
+    , line : Int
+    , rest : List RawBlock
+    , erased : String
+    }
+
+
+processEquation :
+    EquationKind
+    -> RawBlock
+    -> List RawBlock
+    -> List Decl
+    -> List String
+    -> Set String
+    -> Result ParseError ( List Decl, List String, Set String )
+processEquation kind block rest declsAcc erasedAcc thmNames =
+    let
+        text =
+            stripComments (String.join "\n" block.lines)
+
+        signature =
+            case kind of
+                Claim ->
+                    String.dropLeft 8 text
+
+                ExplicitDefinition ->
+                    String.dropLeft 4 text
+
+                Equation ->
+                    text
+
+        line =
+            block.startLine
     in
-    case splitOnce ":" withoutKw of
+    case splitOnce ":" signature of
         Nothing ->
-            Err { line = block.startLine, message = "Expected ':' in theorem declaration" }
+            Err { line = line, message = "A signature needs a name and a type separated by ':'." }
 
         Just ( rawName, afterColon ) ->
             let
                 name =
                     String.trim rawName
-            in
-            case splitTopLevelEquals afterColon of
-                Nothing ->
-                    Err { line = block.startLine, message = "Expected '=' in theorem '" ++ name ++ "'" }
 
-                Just ( tyStr, bodyStr ) ->
-                    parseTermString block.startLine tyStr
-                        |> Result.andThen
-                            (\tyTerm ->
-                                let
-                                    trimmedBody =
-                                        String.trim bodyStr
-                                in
-                                if String.startsWith "by" trimmedBody && (String.length trimmedBody == 2 || isWhitespaceChar (String.slice 2 3 trimmedBody)) then
-                                    parseTacticsString block.startLine (String.dropLeft 2 trimmedBody)
-                                        |> Result.map
-                                            (\tactics ->
-                                                ( name
-                                                , TheoremDecl { name = name, ty = tyTerm, proof = TacticProof tactics }
-                                                )
-                                            )
-
-                                else
-                                    parseTermString block.startLine trimmedBody
-                                        |> Result.map
-                                            (\proofTerm ->
-                                                ( name
-                                                , TheoremDecl { name = name, ty = tyTerm, proof = TermProof proofTerm }
-                                                )
-                                            )
+                ( tySource, equation ) =
+                    case splitTopLevelEquals afterColon of
+                        Just ( ty, body ) ->
+                            ( ty
+                            , Ok
+                                { args = []
+                                , source = body
+                                , line = line + newlineCount ty
+                                , rest = rest
+                                , erased = blankLinesFor block.lines
+                                }
                             )
+
+                        Nothing ->
+                            ( afterColon, equationAfter name block rest )
+            in
+            Result.map2 Tuple.pair (parseTermString line tySource) equation
+                |> Result.andThen
+                    (\( ty, eq ) ->
+                        checkArguments eq.line (equationArguments ty eq.args)
+                            |> Result.andThen (\_ -> parseEquationBody kind name ty eq)
+                            |> Result.andThen
+                                (\decl ->
+                                    processBlocks eq.rest
+                                        (decl :: declsAcc)
+                                        (eq.erased :: erasedAcc)
+                                        (if kind == Claim then
+                                            Set.insert name thmNames
+
+                                         else
+                                            thmNames
+                                        )
+                                )
+                    )
+
+
+{-| Keep line breaks so a comment can never supply a binder, an equation
+separator or a proof step. Block comments nest as in Elm.
+-}
+stripComments : String -> String
+stripComments input =
+    let
+        go depth chars acc =
+            case chars of
+                [] ->
+                    String.fromList (List.reverse acc)
+
+                '\n' :: rest ->
+                    go depth rest ('\n' :: acc)
+
+                '{' :: '-' :: rest ->
+                    go (depth + 1) rest (' ' :: acc)
+
+                '-' :: '}' :: rest ->
+                    if depth > 0 then
+                        go (depth - 1) rest acc
+
+                    else
+                        go depth rest ('}' :: '-' :: acc)
+
+                '-' :: '-' :: rest ->
+                    if depth == 0 then
+                        go depth (dropUntilNewline rest) ('\n' :: acc)
+
+                    else
+                        go depth ('-' :: rest) acc
+
+                c :: rest ->
+                    if depth == 0 then
+                        go depth rest (c :: acc)
+
+                    else
+                        go depth rest acc
+    in
+    go 0 (String.toList input) []
+
+
+newlineCount : String -> Int
+newlineCount s =
+    List.length (String.indexes "\n" s)
+
+
+equationAfter : String -> RawBlock -> List RawBlock -> Result ParseError EquationBody
+equationAfter name signature rest =
+    let
+        missing =
+            Err
+                { line = signature.startLine
+                , message = "I expected an equation for '" ++ name ++ "' directly below its signature. Start the next line with " ++ name ++ "."
+                }
+    in
+    case rest of
+        [] ->
+            missing
+
+        block :: remaining ->
+            case splitTopLevelEquals (stripComments (String.join "\n" block.lines)) of
+                Nothing ->
+                    missing
+
+                Just ( lhs, body ) ->
+                    case String.words lhs of
+                        [] ->
+                            missing
+
+                        actual :: args ->
+                            if actual /= name then
+                                Err
+                                    { line = block.startLine
+                                    , message = "The signature names '" ++ name ++ "' but the equation starts with '" ++ actual ++ "'. Use the same name on both lines."
+                                    }
+
+                            else
+                                Ok
+                                    { args = args
+                                    , source = body
+                                    , line = block.startLine + newlineCount lhs
+                                    , rest = remaining
+                                    , erased = blankLinesFor (signature.lines ++ block.lines)
+                                    }
+
+
+checkArguments : Int -> List String -> Result ParseError ()
+checkArguments line args =
+    case args of
+        [] ->
+            Ok ()
+
+        name :: rest ->
+            if name == "_" then
+                checkArguments line rest
+
+            else if not (isValueName name) then
+                Err { line = line, message = "Use a name or '_' for each argument in a dependent equation. I found '" ++ name ++ "'." }
+
+            else if List.member name rest then
+                Err { line = line, message = "Two arguments are called '" ++ name ++ "'. Give each one a different name." }
+
+            else
+                checkArguments line rest
+
+
+parseEquationBody : EquationKind -> String -> STerm -> EquationBody -> Result ParseError Decl
+parseEquationBody kind name ty eq =
+    let
+        body =
+            String.trimLeft eq.source
+
+        line =
+            eq.line + newlineCount eq.source - newlineCount body
+
+        args =
+            equationArguments ty eq.args
+
+        withArguments term =
+            if List.isEmpty args then
+                term
+
+            else
+                SFunction args term
+
+        isBy =
+            String.startsWith "by" body
+                && (String.length body == 2 || isWhitespaceChar (String.slice 2 3 body))
+    in
+    if kind == Claim && isBy then
+        parseTacticsString line (String.dropLeft 2 body)
+            |> Result.map
+                (\script ->
+                    let
+                        tactics =
+                            if List.isEmpty args then
+                                script
+
+                            else
+                                TIntro args :: script
+                    in
+                    TheoremDecl { name = name, ty = ty, proof = TacticProof tactics }
+                )
+
+    else
+        parseTermString line body
+            |> Result.map
+                (\term ->
+                    if kind == Claim then
+                        TheoremDecl { name = name, ty = ty, proof = TermProof (withArguments term) }
+
+                    else
+                        DepDefDecl { name = name, ty = ty, body = withArguments term }
+                )
+
+
+{-| An equation may name all the binders, or just the runtime arguments
+when all of the omitted parameters are leading erased binders. Keep the
+erased names in scope for dependent annotations and proofs.
+-}
+equationArguments : STerm -> List String -> List String
+equationArguments ty args =
+    let
+        leading term acc =
+            case term of
+                SPi K.QZero n _ cod ->
+                    leading cod (n :: acc)
+
+                _ ->
+                    ( List.reverse acc, term )
+
+        arity term =
+            case term of
+                SPi _ _ _ cod ->
+                    1 + arity cod
+
+                _ ->
+                    0
+
+        ( erased, remaining ) =
+            leading ty []
+    in
+    if not (List.isEmpty args) && List.length args == arity remaining && not (List.any (\a -> a /= "_" && List.member a args) erased) then
+        erased ++ args
+
+    else
+        args
 
 
 parseRefineBlock : RawBlock -> Result ParseError Decl
@@ -481,35 +726,6 @@ parseRefineBlock block =
             in
             parseTermString block.startLine tyStr
                 |> Result.map (\tyTerm -> RefineDecl { name = name, ty = tyTerm })
-
-
-parseDepDefBlock : RawBlock -> Result ParseError Decl
-parseDepDefBlock block =
-    let
-        fullText =
-            String.join "\n" block.lines
-
-        withoutKw =
-            String.dropLeft (String.length "def ") fullText |> String.trimLeft
-    in
-    case splitOnce ":" withoutKw of
-        Nothing ->
-            Err { line = block.startLine, message = "Expected ':' in def declaration" }
-
-        Just ( rawName, afterColon ) ->
-            let
-                name =
-                    String.trim rawName
-            in
-            case splitTopLevelEquals afterColon of
-                Nothing ->
-                    Err { line = block.startLine, message = "Expected '=' in def '" ++ name ++ "'" }
-
-                Just ( tyStr, bodyStr ) ->
-                    Result.map2
-                        (\tyTerm bodyTerm -> DepDefDecl { name = name, ty = tyTerm, body = bodyTerm })
-                        (parseTermString block.startLine tyStr)
-                        (parseTermString block.startLine bodyStr)
 
 
 {-| Parses an indexed GADT declaration like:
@@ -1024,6 +1240,33 @@ parseTerm lineNum toks =
 
 parseLambda : Int -> List Tok -> Result ParseError ( STerm, List Tok )
 parseLambda lineNum toks =
+    let
+        untyped names remaining =
+            case remaining of
+                TIdent name :: rest ->
+                    untyped (name :: names) rest
+
+                TArrow :: rest ->
+                    checkArguments lineNum names
+                        |> Result.andThen (\_ -> parseTerm lineNum rest)
+                        |> Result.map (\( body, after ) -> ( SFunction (List.reverse names) body, after ))
+
+                _ ->
+                    Err { line = lineNum, message = "Expected '->' after the function arguments." }
+    in
+    case toks of
+        TIdent name :: rest ->
+            untyped [ name ] rest
+
+        TLParen :: _ ->
+            parseTypedLambda lineNum toks
+
+        _ ->
+            Err { line = lineNum, message = "A lambda needs at least one argument." }
+
+
+parseTypedLambda : Int -> List Tok -> Result ParseError ( STerm, List Tok )
+parseTypedLambda lineNum toks =
     case parseBinderList lineNum toks [] of
         Err err ->
             Err err
