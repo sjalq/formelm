@@ -1,0 +1,706 @@
+module BinderProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow)
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Quotation exposing (Quote)
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import MeaningProofs exposing (..)
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (extend, parallel, single)
+import PushProofs exposing (push)
+import ReadbackProofs as Readback exposing (BinderRules(..), ReadBelow, reads)
+import ReductionProofs as Root exposing (Step, Steps)
+import SortProofs exposing (propHasType, smallProduct)
+import TypingProofs as Typed exposing (Derives)
+
+
+-- The compatible, reflexive, transitive closure of root beta and zeta.
+-- Contexts cover the ordinary term constructors. No rule descends into
+-- a quotient or chooses a recursor branch.
+
+
+type Reduction : Term -> Term -> Prop
+    = Keep :
+        (term : Term)
+        -> Reduction term term
+    | Contract :
+        (term : Term) -> (next : Term)
+        -> Step term next
+        -> Reduction term next
+    | Compose :
+        (term : Term) -> (next : Term) -> (result : Term)
+        -> Reduction term next
+        -> Reduction next result
+        -> Reduction term result
+    | ApplyBoth :
+        (fn : Term) -> (head : Term) -> (arg : Term) -> (x : Term)
+        -> Reduction fn head
+        -> Reduction arg x
+        -> Reduction (App fn arg) (App head x)
+    | Abstraction :
+        (q : Quantity) -> (name : String)
+        -> (a : Term) -> (b : Term) -> (body : Term) -> (term : Term)
+        -> Reduction a b
+        -> Reduction body term
+        -> Reduction (Lam q name a body) (Lam q name b term)
+    | Function :
+        (q : Quantity) -> (name : String)
+        -> (a : Term) -> (b : Term) -> (body : Term) -> (term : Term)
+        -> Reduction a b
+        -> Reduction body term
+        -> Reduction (Pi q name a body) (Pi q name b term)
+    | Local :
+        (name : String)
+        -> (a : Term) -> (b : Term) -> (value : Term) -> (x : Term) -> (body : Term) -> (term : Term)
+        -> Reduction a b
+        -> Reduction value x
+        -> Reduction body term
+        -> Reduction (Let name a value body) (Let name b x term)
+    | Eliminate :
+        (r : RecApp)
+        -> (ps : List Term) -> (m : Term) -> (ms : List Term) -> (ix : List Term) -> (t : Term)
+        -> Reductions r.params ps
+        -> Reduction r.motive m
+        -> Reductions r.minors ms
+        -> Reductions r.indices ix
+        -> Reduction r.major t
+        -> Reduction (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+
+
+type Reductions : List Term -> List Term -> Prop
+    = NilTerms : Reductions [] []
+    | MoreTerms :
+        (x : Term) -> (xs : List Term) -> (y : Term) -> (ys : List Term)
+        -> Reduction x y
+        -> Reductions xs ys
+        -> Reductions (x :: xs) (y :: ys)
+
+
+theorem rootSteps :
+    Steps term result
+    -> Reduction term result
+rootSteps steps =
+    by
+        induction steps
+        case Root.Done term -> auto
+        case Root.Then term next result step rest ih ->
+            exact (Compose term next result (Contract term next step) ih)
+
+
+-- A computation may use further reductions supplied by its caller.
+-- Every such reduction must itself be justified in the chosen syntax.
+
+
+theorem flatten :
+    Computes step term result
+    -> (0 include : (x : Term) -> (y : Term) -> step x y -> Reduction x y)
+    -> Reduction term result
+flatten computation =
+    by
+        induction computation
+        case Same rule x -> auto
+        case Further rule x y extra ->
+            intro include
+            exact (include x y extra)
+
+        case Beta rule q name a body x ->
+            intro _
+            exact
+                Contract (App (Lam q name a body) x) (parallel (single x) body)
+                    (Root.Beta q name a body x)
+
+        case Zeta rule name a value x body evaluated ih ->
+            intro include
+            exact
+                Compose (Let name a value body) (Let name a x body) (parallel (single x) body)
+                    (Local name a a value x body body (Keep a) (ih include) (Keep body))
+                    (Contract (Let name a x body) (parallel (single x) body) (Root.Zeta name a x body))
+
+        case Application rule fn head arg x first second left right ->
+            intro include
+            exact (ApplyBoth fn head arg x (left include) (right include))
+
+        case LambdaDomain rule q name a b body domain ih ->
+            intro include
+            exact (Abstraction q name a b body body (ih include) (Keep body))
+
+        case ProductDomain rule q name a b body domain ih ->
+            intro include
+            exact (Function q name a b body body (ih include) (Keep body))
+
+        case Then rule a b c first second left right ->
+            intro include
+            exact (Compose a b c (left include) (right include))
+
+
+contextual : (source : Term) -> Term -> Prop
+contextual source target =
+    Reduction source target
+
+
+theorem reduction :
+    Computes contextual source target
+    -> Reduction source target
+reduction computation =
+    flatten computation (\a b step -> step)
+
+
+theorem computation :
+    Reduction source target
+    -> Computes contextual source target
+computation proof =
+    Further contextual source target proof
+
+
+theorem binderRules :
+    BinderRules contextual
+binderRules =
+    UnderBinders contextual
+        (\q name a body term inner ->
+            MkAnd
+                (computation (Abstraction q name a a body term (Keep a) (reduction inner)))
+                (computation (Function q name a a body term (Keep a) (reduction inner)))
+        )
+
+
+theorem quoteBinders :
+    (0 quote : Quote Value) -> (0 under : Quote Value) -> (0 d : Int) -> (0 fuel : Int)
+    -> (0 <= d) == True
+    -> (d < 9007199254740991) == True
+    -> ReadBelow Value quote (reads contextual d) fuel
+    -> SoundBelow run (\env term v -> Body contextual (d + 1) env term v) fuel
+    -> ReadBelow Value under (reads contextual (d + 1)) fuel
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (env : List Value) -> (body : Term)
+    -> (initial : Int) -> (b : Term) -> (available : Int)
+    -> (value : Value) -> (remaining : Int) -> (term : Term) -> (left : Int)
+    -> (initial <= fuel - 1) == True
+    -> quote initial domain == Ok ( b, available )
+    -> openClosure run available (Closure env body) (VNeutral (NVar d)) == Ok ( value, remaining )
+    -> under remaining value == Ok ( term, left )
+    -> reads contextual d (VLam q name domain (Closure env body)) (Lam q name b term)
+        /\ reads contextual d (VPi q name domain (Closure env body)) (Pi q name b term)
+        /\ (left < initial) == True
+quoteBinders =
+    by
+        intro quote under d fuel
+        exact (Readback.binderSound run quote under contextual d fuel binderRules)
+
+
+-- Reading a sort or a level determines its syntax. In the variable
+-- case the successful kernel lookup supplies the range evidence.
+
+
+theorem sortTerm :
+    Means d value term
+    -> (u : Level) -> value == VSort u
+    -> term == Sort u
+sortTerm meaning =
+    by
+        cases meaning
+        case Universe depth level ->
+            intro u same
+            injection same as actual
+            rewrite <- actual
+            refl
+
+        case _ -> auto
+
+
+theorem readSort :
+    (d : Int) -> (u : Level) -> (source : Term)
+    -> Means d (VSort u) source
+    -> Computes contextual source (Sort u)
+readSort d u source meaning =
+    by
+        rewrite sortTerm meaning u (Refl Value (VSort u))
+        exact (Same contextual (Sort u))
+
+
+theorem neutralLevel :
+    NeutralMeans d neu term
+    -> (level : Int) -> neu == NVar level
+    -> term == Var (reverseIndex d level)
+neutralLevel meaning =
+    by
+        cases meaning
+        case LevelIndex depth i valid below fits ->
+            intro level same
+            injection same as actual
+            rewrite <- actual
+            refl
+
+        case _ -> auto
+
+
+theorem levelTerm :
+    Means d value term
+    -> (level : Int) -> value == VNeutral (NVar level)
+    -> term == Var (reverseIndex d level)
+levelTerm meaning =
+    by
+        cases meaning
+        case Stuck depth neu t stuck ->
+            intro level same
+            injection same as actual
+            exact (neutralLevel stuck level actual)
+
+        case _ -> auto
+
+
+theorem readLevel :
+    (d : Int) -> (level : Int) -> (fuel : Int) -> (target : Term)
+    -> (d <= 9007199254740991) == True
+    -> Variable.quote fuel d level == Ok target
+    -> (source : Term) -> Means d (VNeutral (NVar level)) source
+    -> Computes contextual source target
+readLevel d level fuel target fits success source meaning =
+    by
+        let
+            quoted =
+                Readback.variable d level fuel target fits success
+        in
+        rewrite levelTerm meaning level (Refl Value (VNeutral (NVar level)))
+        rewrite neutralLevel quoted level (Refl Neutral (NVar level))
+        exact (Same contextual (Var (reverseIndex d level)))
+
+
+-- The inner lambda ignores its argument and returns a captured value.
+-- There are two saved variables, so the fresh argument and the newest
+-- capture are both distinct from the selected slot.
+
+
+capturing : (slot : Int) -> Term
+capturing slot =
+    App (Lam QMany "y" (Sort LProp) (Var slot)) (Var 0)
+
+
+free : (level : Int) -> Value
+free level =
+    VNeutral (NVar level)
+
+
+theorem evaluateCapture :
+    (d : Int) -> (x : Value) -> (recent : Value) -> (older : Value)
+    -> Body contextual d [ x, recent, older ] (capturing 3) older
+evaluateCapture d x recent older =
+    by
+        let
+            function =
+                lambdaBody (sortBody contextual d [ x, recent, older ] LProp) QMany "y" (Var 3)
+
+            argument =
+                variableBody contextual d [ x, recent, older ] 0 1 x 1
+                    (Refl (Result KernelError (Pair Value Int)) (Ok ( x, 1 )))
+
+            inner =
+                variableBody contextual d [ x, x, recent, older ] 3 1 older 1
+                    (Refl (Result KernelError (Pair Value Int)) (Ok ( older, 1 )))
+
+            applied =
+                ApplicationProofs.Lambda (\values term v -> Body contextual d values term v)
+                    QMany "y" (VSort LProp) [ x, recent, older ] (Var 3) x older inner
+        in
+        exact
+            InEnvironment contextual d [ x, recent, older ] (capturing 3) older
+                (\f saved ->
+                    eagerApplication (evaluatesBody function saved) (evaluatesBody argument saved) applied
+                )
+
+
+-- At depth three, levels two and zero read as indices zero and two.
+-- Under x and y, the older capture therefore reads as index four.
+-- Contracting the redex removes y, making that same level index three.
+
+
+theorem savedPair :
+    Saved 3 [ free 2, free 0 ] (push (Var 0) (push (Var 2) Var))
+savedPair =
+    by
+        let
+            oldest =
+                neutral (LevelIndex 3 0 (Refl Bool True) (Refl Bool True) (Refl Bool True))
+
+            previous =
+                Capture 3 [] Var (free 0) (Var 2) (Vacant 3 Var) oldest
+        in
+        exact
+            Capture 3 [ free 0 ] (push (Var 2) Var) (free 2) (Var 0)
+                previous (fresh 2 (Refl Bool True) (Refl Bool True))
+
+
+theorem capturedSource :
+    Means 3 (VLam QMany "x" (VSort LProp) (Closure [ free 2, free 0 ] (capturing 3)))
+        (Lam QMany "x" (Sort LProp) (capturing 4))
+capturedSource =
+    Lambda 3 QMany "x" (VSort LProp) (Sort LProp) [ free 2, free 0 ]
+        (push (Var 0) (push (Var 2) Var)) (capturing 3) (Universe 3 LProp) savedPair
+
+
+theorem capturedBody :
+    (f : Int -> Term)
+    -> Saved 3 [ free 2, free 0 ] f
+    -> Computes contextual (parallel (extend f) (capturing 3)) (Var 3)
+capturedBody f saved =
+    by
+        let
+            evaluated =
+                evaluateCapture 4 (free 3) (free 2) (free 0)
+
+            opened =
+                Readback.freshBody saved (Refl Bool True) (Refl Bool True) evaluated
+
+            quoted =
+                readLevel 4 0 1 (Var 3) (Refl Bool True)
+                    (Refl (Result KernelError Term) (Ok (Var 3)))
+        in
+        exact (Readback.finish opened (Var 3) quoted)
+
+
+theorem capturedLambda :
+    (source : Term)
+    -> Means 3 (VLam QMany "x" (VSort LProp) (Closure [ free 2, free 0 ] (capturing 3))) source
+    -> Computes contextual source (Lam QMany "x" (Sort LProp) (Var 3))
+capturedLambda source meaning =
+    Readback.fromLambda meaning QMany "x" (VSort LProp) [ free 2, free 0 ] (capturing 3)
+        (Refl Value (VLam QMany "x" (VSort LProp) (Closure [ free 2, free 0 ] (capturing 3))))
+        contextual binderRules (Sort LProp) (Var 3) (readSort 3 LProp) capturedBody
+
+
+theorem betaUnderLambda :
+    Reduction
+        (Lam QMany "x" (Sort LProp) (App (Lam QMany "y" (Sort LProp) (Var 4)) (Var 0)))
+        (Lam QMany "x" (Sort LProp) (Var 3))
+betaUnderLambda =
+    reduction (capturedLambda (Lam QMany "x" (Sort LProp) (capturing 4)) capturedSource)
+
+
+theorem betaUnderProduct :
+    Reduction
+        (Pi QMany "x" (Sort LProp) (capturing 4))
+        (Pi QMany "x" (Sort LProp) (Var 3))
+betaUnderProduct =
+    by
+        let
+            source =
+                Product 3 QMany "x" (VSort LProp) (Sort LProp) [ free 2, free 0 ]
+                    (push (Var 0) (push (Var 2) Var)) (capturing 3) (Universe 3 LProp) savedPair
+        in
+        exact
+            reduction
+                (Readback.fromProduct source QMany "x" (VSort LProp) [ free 2, free 0 ] (capturing 3)
+                    (Refl Value (VPi QMany "x" (VSort LProp) (Closure [ free 2, free 0 ] (capturing 3))))
+                    contextual binderRules (Sort LProp) (Var 3) (readSort 3 LProp) capturedBody
+                )
+
+
+-- A change of binder or a different variable cannot be smuggled in
+-- through transitivity. Invert each contextual step before composing.
+
+
+theorem fixedVariable :
+    Reduction source target
+    -> (i : Int) -> source == Var i
+    -> target == Var i
+fixedVariable proof =
+    by
+        induction proof
+        case Keep term -> auto
+        case Contract term next step ->
+            cases step
+            case _ -> auto
+
+        case Compose term next result one two first second ->
+            intro i same
+            exact (second i (first i same))
+
+        case _ -> auto
+
+
+theorem lambdaParts :
+    Reduction source target
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> source == Lam q name a body
+    -> (goal : Prop)
+    -> ((b : Term) -> (term : Term)
+        -> target == Lam q name b term
+        -> Reduction a b
+        -> Reduction body term
+        -> goal
+       )
+    -> goal
+lambdaParts proof =
+    by
+        induction proof
+        case Keep term ->
+            intro q name a body same goal use
+            exact (use a body same (Keep a) (Keep body))
+
+        case Contract term next step ->
+            cases step
+            case _ -> auto
+
+        case Compose term next result one two first second ->
+            intro q name a body same goal use
+            apply first q name a body same goal
+            intro b inner middle begin start
+            apply second q name b inner middle goal
+            intro c final last finish end
+            exact (use c final last (Compose a b c begin finish) (Compose body inner final start end))
+
+        case Abstraction qty label a b body term domain inner _ _ ->
+            intro q name sourceTy sourceBody same
+            injection same as quantity binder annotation expression
+            rewrite <- quantity
+            rewrite <- binder
+            rewrite <- annotation
+            rewrite <- expression
+            intro goal use
+            exact (use b term (Refl Term (Lam qty label b term)) domain inner)
+
+        case _ -> auto
+
+
+theorem rootProjection :
+    Step source target
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (i : Int) -> (j : Int)
+    -> source == App (Lam q name a (Var i)) (Var j)
+    -> target == single (Var j) i
+rootProjection step =
+    by
+        cases step
+        case Root.Beta qty label domain body arg ->
+            intro q name a i j same
+            injection same as lambda value
+            injection lambda as quantity binder annotation expression
+            rewrite expression
+            rewrite value
+            refl
+
+        case Root.Zeta name a value body -> auto
+
+
+-- A variable projection either remains an application (possibly with
+-- a reduced domain) or returns exactly the variable selected by beta.
+
+
+theorem projection :
+    Reduction source target
+    -> (q : Quantity) -> (name : String) -> (a : Term)
+    -> (i : Int) -> (j : Int) -> (k : Int)
+    -> source == App (Lam q name a (Var i)) (Var j)
+    -> single (Var j) i == Var k
+    -> (goal : Prop)
+    -> ((b : Term) -> target == App (Lam q name b (Var i)) (Var j) -> goal)
+    -> (target == Var k -> goal)
+    -> goal
+projection proof =
+    by
+        induction proof
+        case Keep term ->
+            intro q name a i j k same selected goal waiting done
+            exact (waiting a same)
+
+        case Contract term next step ->
+            intro q name a i j k same selected goal waiting done
+            apply done
+            rewrite rootProjection step q name a i j same
+            exact selected
+
+        case Compose term next result one two first second ->
+            intro q name a i j k same selected goal waiting done
+            exact
+                first q name a i j k same selected goal
+                    (\b partial -> second q name b i j k partial selected goal waiting done)
+                    (\fixed -> done (fixedVariable two k fixed))
+
+        case ApplyBoth fn head arg x function argument _ _ ->
+            intro q name a i j k same selected goal waiting done
+            injection same as lambda variable
+            apply lambdaParts function q name a (Var i) lambda goal
+            intro b term rebuilt domain inner
+            apply waiting b
+            rewrite rebuilt
+            rewrite fixedVariable inner i (Refl Term (Var i))
+            rewrite fixedVariable argument j variable
+            refl
+
+        case _ -> auto
+
+
+theorem onlyOlder :
+    (q : Quantity) -> (name : String) -> (a : Term) -> (i : Int)
+    -> Reduction (Lam QMany "x" (Sort LProp) (capturing 4)) (Lam q name a (Var i))
+    -> i == 3
+onlyOlder q name a i proof =
+    by
+        apply
+            lambdaParts proof QMany "x" (Sort LProp) (capturing 4)
+                (Refl Term (Lam QMany "x" (Sort LProp) (capturing 4))) (i == 3)
+        intro b term same domain inner
+        injection same as quantity binder annotation result
+        let
+            waiting : (c : Term) -> term == App (Lam QMany "y" c (Var 4)) (Var 0) -> i == 3
+            waiting c partial =
+                by
+                    let
+                        impossible : Var i == App (Lam QMany "y" c (Var 4)) (Var 0)
+                        impossible =
+                            by
+                                rewrite result
+                                exact partial
+                    in
+                    discriminate impossible
+
+            done : term == Var 3 -> i == 3
+            done returned =
+                by
+                    let
+                        sameIndex : Var i == Var 3
+                        sameIndex =
+                            by
+                                rewrite result
+                                exact returned
+                    in
+                    injection sameIndex as selected
+                    exact selected
+        in
+        exact
+            projection inner QMany "y" (Sort LProp) 4 0 3
+                (Refl Term (capturing 4)) (Refl Term (Var 3)) (i == 3) waiting done
+
+
+-- Root contractions in a body keep its original typing context when
+-- the binder's domain stays fixed. Changing that domain would need an
+-- additional context conversion argument.
+
+
+theorem preserveLambda :
+    Derives sig ctx term ty
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> term == Lam q name a body
+    -> (result : Term) -> Steps body result
+    -> Derives sig ctx (Lam q name a result) ty
+preserveLambda typed =
+    by
+        induction typed
+        case Typed.Abstract s source qty label input output inner u v w domain family forms checked _ _ _ ->
+            intro q name a body same
+            injection same as quantity binder annotation expression
+            rewrite <- quantity
+            rewrite <- binder
+            rewrite <- annotation
+            rewrite <- expression
+            intro result steps
+            exact
+                Typed.Abstract s source qty label input output result u v w
+                    domain family forms (Root.preserveSteps steps checked)
+
+        case Typed.Cumulative s source t u v _ below prior ->
+            intro q name a body same result steps
+            exact
+                Typed.Cumulative s source (Lam q name a result) u v
+                    (prior q name a body same result steps) below
+
+        case _ -> auto
+
+
+theorem preserveProduct :
+    Derives sig ctx term ty
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> term == Pi q name a body
+    -> (result : Term) -> Steps body result
+    -> Derives sig ctx (Pi q name a result) ty
+preserveProduct typed =
+    by
+        induction typed
+        case Typed.Product s source qty label input inner u v w domain checked forms _ _ ->
+            intro q name a body same
+            injection same as quantity binder annotation expression
+            rewrite <- quantity
+            rewrite <- binder
+            rewrite <- annotation
+            rewrite <- expression
+            intro result steps
+            exact
+                Typed.Product s source qty label input result u v w
+                    domain (Root.preserveSteps steps checked) forms
+
+        case Typed.Cumulative s source t u v _ below prior ->
+            intro q name a body same result steps
+            exact
+                Typed.Cumulative s source (Pi q name a result) u v
+                    (prior q name a body same result steps) below
+
+        case _ -> auto
+
+
+theorem propositionLambda :
+    (ctx : List Term) -> (name : String) -> (body : Term)
+    -> Derives [] (Sort LProp :: ctx) body (Sort LProp)
+    -> Derives [] ctx (Lam QMany name (Sort LProp) body) (Pi QMany name (Sort LProp) (Sort LProp))
+propositionLambda ctx name body typed =
+    Typed.Abstract [] ctx QMany name (Sort LProp) (Sort LProp) body
+        (LType 0) (LType 0) (LType 0)
+        (Typed.Universe [] ctx LProp (LType 0) propHasType)
+        (Typed.Universe [] (Sort LProp :: ctx) LProp (LType 0) propHasType)
+        smallProduct typed
+
+
+theorem capturedTyped :
+    Derives [] [ Sort LProp, Sort LProp, Sort LProp ]
+        (Lam QMany "x" (Sort LProp) (capturing 4))
+        (Pi QMany "x" (Sort LProp) (Sort LProp))
+capturedTyped =
+    by
+        let
+            oldest =
+                Typed.Variable [] [ Sort LProp ] 0 (Sort LProp) (Newest [] (Sort LProp))
+
+            older =
+                Typed.weaken (Sort LProp) (Typed.weaken (Sort LProp) oldest)
+
+            captured =
+                Typed.weaken (Sort LProp) (Typed.weaken (Sort LProp) older)
+
+            inner =
+                propositionLambda [ Sort LProp, Sort LProp, Sort LProp, Sort LProp ] "y" (Var 4) captured
+
+            argument =
+                Typed.Variable [] [ Sort LProp, Sort LProp, Sort LProp, Sort LProp ] 0 (Sort LProp)
+                    (Newest [ Sort LProp, Sort LProp, Sort LProp ] (Sort LProp))
+
+            applied =
+                Typed.Apply [] [ Sort LProp, Sort LProp, Sort LProp, Sort LProp ]
+                    QMany "y" (Sort LProp) (Sort LProp)
+                    (Lam QMany "y" (Sort LProp) (Var 4)) (Var 0) inner argument
+        in
+        exact
+            propositionLambda [ Sort LProp, Sort LProp, Sort LProp ] "x" (capturing 4) applied
+
+
+theorem projectionTyped :
+    (i : Int)
+    -> Reduction (Lam QMany "x" (Sort LProp) (capturing 4)) (Lam QMany "x" (Sort LProp) (Var i))
+    -> Derives [] [ Sort LProp, Sort LProp, Sort LProp ]
+        (Lam QMany "x" (Sort LProp) (Var i))
+        (Pi QMany "x" (Sort LProp) (Sort LProp))
+projectionTyped i proof =
+    by
+        rewrite onlyOlder QMany "x" (Sort LProp) i proof
+        exact
+            preserveLambda capturedTyped QMany "x" (Sort LProp) (capturing 4)
+                (Refl Term (Lam QMany "x" (Sort LProp) (capturing 4))) (Var 3)
+                (Root.Then (capturing 4) (Var 3) (Var 3)
+                    (Root.Beta QMany "y" (Sort LProp) (Var 4) (Var 0)) (Root.Done (Var 3))
+                )
+
+
+theorem resultTyped :
+    Derives [] [ Sort LProp, Sort LProp, Sort LProp ]
+        (Lam QMany "x" (Sort LProp) (Var 3))
+        (Pi QMany "x" (Sort LProp) (Sort LProp))
+resultTyped =
+    projectionTyped 3 betaUnderLambda

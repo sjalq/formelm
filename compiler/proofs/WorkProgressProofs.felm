@@ -1,19 +1,18 @@
 module WorkProgressProofs exposing (..)
 
-import FormElm.Kernel.Context exposing (Value)
 import FormElm.Kernel.Error exposing (KernelError)
 import FormElm.Kernel.Work exposing (Instruction(..), Resume, Run, State(..), next)
 import WorkProofs exposing (Answers(..), Frames(..), Waiting(..), expects, failed, returned)
 
 
 theorem instruction :
-    (dispatch : Int -> input -> Instruction input)
-    -> Answers input evaluate request reply
+    (dispatch : Int -> input -> Instruction input output)
+    -> Answers input output evaluate request reply
     -> ((fuel : Int) -> (job : input)
-        -> Answers input evaluate (dispatch fuel job) (evaluate fuel job)
+        -> Answers input output evaluate (dispatch fuel job) (evaluate fuel job)
        )
-    -> (rest : List (Resume input)) -> (answer : Result KernelError ( Value, Int ))
-    -> Frames input evaluate rest reply answer
+    -> (rest : List (Resume input output)) -> (answer : Result KernelError ( output, Int ))
+    -> Frames input output evaluate rest reply answer
     -> expects evaluate (next dispatch rest request) answer
 instruction dispatch plan =
     by
@@ -32,9 +31,9 @@ instruction dispatch plan =
 
         case Failed run fuel job resume reason failure ->
             intro computes rest answer frames
-            rewrite failed frames reason (Refl (Result KernelError ( Value, Int )) (Err reason))
+            rewrite failed frames reason (Refl (Result KernelError ( output, Int )) (Err reason))
             let
-                first : Answers input run (dispatch fuel job) (Err reason)
+                first : Answers input output run (dispatch fuel job) (Err reason)
                 first =
                     by
                         rewrite <- failure
@@ -45,7 +44,7 @@ instruction dispatch plan =
         case Resumed run fuel job resume value left result success later ->
             intro computes rest answer frames
             let
-                first : Answers input run (dispatch fuel job) (Ok ( value, left ))
+                first : Answers input output run (dispatch fuel job) (Ok ( value, left ))
                 first =
                     by
                         rewrite <- success
@@ -58,26 +57,26 @@ instruction dispatch plan =
 -- the kernel's loop. No fuel or evaluator property is assumed by Runs.
 
 
-type Runs input :
-    (Int -> input -> Instruction input)
-    -> State input -> Result KernelError ( Value, Int ) -> Prop
+type Runs input output :
+    (Int -> input -> Instruction input output)
+    -> State input output -> Result KernelError ( output, Int ) -> Prop
     = Stop :
-        (0 dispatch : Int -> input -> Instruction input)
-        -> (outcome : Result KernelError ( Value, Int ))
-        -> Runs input dispatch (Finished outcome) outcome
+        (0 dispatch : Int -> input -> Instruction input output)
+        -> (outcome : Result KernelError ( output, Int ))
+        -> Runs input output dispatch (Finished outcome) outcome
     | Advance :
-        (0 dispatch : Int -> input -> Instruction input)
-        -> (rest : List (Resume input)) -> (request : Instruction input)
-        -> (0 outcome : Result KernelError ( Value, Int ))
-        -> Runs input dispatch (next dispatch rest request) outcome
-        -> Runs input dispatch (Pending rest request) outcome
+        (0 dispatch : Int -> input -> Instruction input output)
+        -> (rest : List (Resume input output)) -> (request : Instruction input output)
+        -> (0 outcome : Result KernelError ( output, Int ))
+        -> Runs input output dispatch (next dispatch rest request) outcome
+        -> Runs input output dispatch (Pending rest request) outcome
 
 
 theorem progress :
-    (dispatch : Int -> input -> Instruction input)
-    -> Waiting input evaluate rest request answer
+    (dispatch : Int -> input -> Instruction input output)
+    -> Waiting input output evaluate rest request answer
     -> ((fuel : Int) -> (job : input)
-        -> Answers input evaluate (dispatch fuel job) (evaluate fuel job)
+        -> Answers input output evaluate (dispatch fuel job) (evaluate fuel job)
        )
     -> expects evaluate (next dispatch rest request) answer
 progress dispatch waiting =
@@ -89,12 +88,12 @@ progress dispatch waiting =
 
 
 theorem preserves :
-    Runs input dispatch state outcome
-    -> (evaluate : Run input)
+    Runs input output dispatch state outcome
+    -> (evaluate : Run input output)
     -> ((fuel : Int) -> (job : input)
-        -> Answers input evaluate (dispatch fuel job) (evaluate fuel job)
+        -> Answers input output evaluate (dispatch fuel job) (evaluate fuel job)
        )
-    -> (answer : Result KernelError ( Value, Int ))
+    -> (answer : Result KernelError ( output, Int ))
     -> expects evaluate state answer
     -> outcome == answer
 preserves run =
@@ -107,14 +106,14 @@ preserves run =
 
 
 theorem result :
-    (dispatch : Int -> input -> Instruction input)
-    -> (evaluate : Run input)
+    (dispatch : Int -> input -> Instruction input output)
+    -> (evaluate : Run input output)
     -> ((fuel : Int) -> (job : input)
-        -> Answers input evaluate (dispatch fuel job) (evaluate fuel job)
+        -> Answers input output evaluate (dispatch fuel job) (evaluate fuel job)
        )
     -> (fuel : Int) -> (job : input)
-    -> (outcome : Result KernelError ( Value, Int ))
-    -> Runs input dispatch (Pending [] (dispatch fuel job)) outcome
+    -> (outcome : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (Pending [] (dispatch fuel job)) outcome
     -> outcome == evaluate fuel job
 result dispatch evaluate computes fuel job outcome run =
     by
@@ -123,19 +122,19 @@ result dispatch evaluate computes fuel job outcome run =
 
 
 unroll :
-    (dispatch : Int -> input -> Instruction input)
-    -> (state : State input) -> (outcome : Result KernelError ( Value, Int )) -> Prop
+    (dispatch : Int -> input -> Instruction input output)
+    -> (state : State input output) -> (outcome : Result KernelError ( output, Int )) -> Prop
 unroll dispatch state outcome =
     case state of
         Finished answer ->
             answer == outcome
 
         Pending rest request ->
-            Runs input dispatch (next dispatch rest request) outcome
+            Runs input output dispatch (next dispatch rest request) outcome
 
 
 theorem first :
-    Runs input dispatch state outcome
+    Runs input output dispatch state outcome
     -> unroll dispatch state outcome
 first run =
     by
@@ -145,9 +144,9 @@ first run =
 
 
 theorem unique :
-    Runs input dispatch state outcome
-    -> (answer : Result KernelError ( Value, Int ))
-    -> Runs input dispatch state answer
+    Runs input output dispatch state outcome
+    -> (answer : Result KernelError ( output, Int ))
+    -> Runs input output dispatch state answer
     -> outcome == answer
 unique run =
     by
@@ -161,7 +160,7 @@ unique run =
             exact (later answer (first other))
 
 
-attach : State input -> List (Resume input) -> State input
+attach : State input output -> List (Resume input output) -> State input output
 attach state more =
     case state of
         Finished result ->
@@ -172,12 +171,12 @@ attach state more =
 
 
 theorem stop :
-    (dispatch : Int -> input -> Instruction input)
-    -> (outcome : Result KernelError ( Value, Int ))
-    -> Runs input dispatch (Pending [] (Return outcome)) outcome
+    (dispatch : Int -> input -> Instruction input output)
+    -> (outcome : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (Pending [] (Return outcome)) outcome
 stop dispatch outcome =
     by
-        apply Advance input dispatch [] (Return outcome) outcome
+        apply Advance input output dispatch [] (Return outcome) outcome
         cases outcome
         case Err reason -> exact (Stop dispatch (Err reason))
         case Ok pair ->
@@ -186,35 +185,35 @@ stop dispatch outcome =
 
 
 theorem push :
-    (dispatch : Int -> input -> Instruction input)
-    -> (rest : List (Resume input)) -> (request : Instruction input)
-    -> (suffix : List (Resume input))
-    -> (answer : Result KernelError ( Value, Int ))
-    -> Runs input dispatch (attach (next dispatch rest request) suffix) answer
-    -> Runs input dispatch (Pending (rest ++ suffix) request) answer
+    (dispatch : Int -> input -> Instruction input output)
+    -> (rest : List (Resume input output)) -> (request : Instruction input output)
+    -> (suffix : List (Resume input output))
+    -> (answer : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (attach (next dispatch rest request) suffix) answer
+    -> Runs input output dispatch (Pending (rest ++ suffix) request) answer
 push dispatch rest request suffix answer =
     by
         cases request
         case Enter fuel job ->
             intro tail
-            apply Advance input dispatch (rest ++ suffix) (Enter fuel job) answer
+            apply Advance input output dispatch (rest ++ suffix) (Enter fuel job) answer
             exact tail
 
         case Continue resume ->
             intro tail
-            apply Advance input dispatch (rest ++ suffix) (Continue resume) answer
+            apply Advance input output dispatch (rest ++ suffix) (Continue resume) answer
             exact tail
 
         case Child fuel job resume ->
             intro tail
-            apply Advance input dispatch (rest ++ suffix) (Child fuel job resume) answer
+            apply Advance input output dispatch (rest ++ suffix) (Child fuel job resume) answer
             exact tail
 
         case Return reply ->
             cases reply
             case Err reason ->
                 intro tail
-                apply Advance input dispatch (rest ++ suffix) (Return (Err reason)) answer
+                apply Advance input output dispatch (rest ++ suffix) (Return (Err reason)) answer
                 exact (first tail)
 
             case Ok pair ->
@@ -223,16 +222,16 @@ push dispatch rest request suffix answer =
                 case Nil -> auto
                 case Cons resume remaining ->
                     intro tail
-                    apply Advance input dispatch ((resume :: remaining) ++ suffix) (Return (Ok ( value, left ))) answer
+                    apply Advance input output dispatch ((resume :: remaining) ++ suffix) (Return (Ok ( value, left ))) answer
                     exact tail
 
 
 theorem attachRun :
-    Runs input dispatch state reply
-    -> (suffix : List (Resume input))
-    -> (answer : Result KernelError ( Value, Int ))
-    -> Runs input dispatch (Pending suffix (Return reply)) answer
-    -> Runs input dispatch (attach state suffix) answer
+    Runs input output dispatch state reply
+    -> (suffix : List (Resume input output))
+    -> (answer : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (Pending suffix (Return reply)) answer
+    -> Runs input output dispatch (attach state suffix) answer
 attachRun run =
     by
         induction run
@@ -247,55 +246,55 @@ attachRun run =
 
 
 theorem schedule :
-    Answers input evaluate request reply
-    -> (dispatch : Int -> input -> Instruction input)
+    Answers input output evaluate request reply
+    -> (dispatch : Int -> input -> Instruction input output)
     -> ((fuel : Int) -> (job : input)
-        -> Runs input dispatch (Pending [] (dispatch fuel job)) (evaluate fuel job)
+        -> Runs input output dispatch (Pending [] (dispatch fuel job)) (evaluate fuel job)
        )
-    -> (rest : List (Resume input))
-    -> (answer : Result KernelError ( Value, Int ))
-    -> Runs input dispatch (Pending rest (Return reply)) answer
-    -> Runs input dispatch (Pending rest request) answer
+    -> (rest : List (Resume input output))
+    -> (answer : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (Pending rest (Return reply)) answer
+    -> Runs input output dispatch (Pending rest request) answer
 schedule plan =
     by
         induction plan
         case Returned _ _ -> auto
         case Entered _ fuel job ->
             intro dispatch executes rest answer tail
-            apply Advance input dispatch rest (Enter fuel job) answer
+            apply Advance input output dispatch rest (Enter fuel job) answer
             exact (attachRun (executes fuel job) rest answer tail)
 
         case Continued _ resume _ _ later ->
             intro dispatch executes rest answer tail
-            apply Advance input dispatch rest (Continue resume) answer
+            apply Advance input output dispatch rest (Continue resume) answer
             exact (later dispatch executes rest answer tail)
 
         case Failed run fuel job resume reason failure ->
             intro dispatch executes rest answer tail
-            apply Advance input dispatch rest (Child fuel job resume) answer
+            apply Advance input output dispatch rest (Child fuel job resume) answer
             apply attachRun (executes fuel job) (resume :: rest) answer
             rewrite failure
-            apply Advance input dispatch (resume :: rest) (Return (Err reason)) answer
+            apply Advance input output dispatch (resume :: rest) (Return (Err reason)) answer
             exact (first tail)
 
         case Resumed run fuel job resume value left result success _ later ->
             intro dispatch executes rest answer tail
-            apply Advance input dispatch rest (Child fuel job resume) answer
+            apply Advance input output dispatch rest (Child fuel job resume) answer
             apply attachRun (executes fuel job) (resume :: rest) answer
             rewrite success
-            apply Advance input dispatch (resume :: rest) (Return (Ok ( value, left ))) answer
+            apply Advance input output dispatch (resume :: rest) (Return (Ok ( value, left ))) answer
             exact (later dispatch executes rest answer tail)
 
 
 theorem equation :
-    (dispatch : Int -> input -> Instruction input)
-    -> (evaluate : Run input)
+    (dispatch : Int -> input -> Instruction input output)
+    -> (evaluate : Run input output)
     -> ((fuel : Int) -> (job : input)
-        -> Runs input dispatch (Pending [] (dispatch fuel job)) (evaluate fuel job)
+        -> Runs input output dispatch (Pending [] (dispatch fuel job)) (evaluate fuel job)
        )
     -> (fuel : Int) -> (job : input)
-    -> (reply : Result KernelError ( Value, Int ))
-    -> Answers input evaluate (dispatch fuel job) reply
+    -> (reply : Result KernelError ( output, Int ))
+    -> Answers input output evaluate (dispatch fuel job) reply
     -> evaluate fuel job == reply
 equation dispatch evaluate executes fuel job reply plan =
     by

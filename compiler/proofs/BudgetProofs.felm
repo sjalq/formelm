@@ -1,0 +1,46 @@
+module BudgetProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError)
+
+
+-- Spending at most the input budget and returning a nonnegative
+-- remainder are separate properties. The second is independent of
+-- how we interpret the value returned by a successful computation.
+
+
+good : (result : Result KernelError ( a, Int )) -> Prop
+good result =
+    (value : a) -> (left : Int) -> result == Ok ( value, left ) -> (0 <= left) == True
+
+
+keeps : (run : Int -> a -> Result KernelError ( Value, Int )) -> Prop
+keeps run =
+    (fuel : Int) -> (input : a) -> good (run fuel input)
+
+
+theorem failure : (0 a : Type) -> (reason : KernelError) -> good a (Err reason)
+failure a reason =
+    by
+        intro value left impossible
+        discriminate impossible
+
+
+theorem returned :
+    (value : a) -> (left : Int) -> (0 <= left) == True -> good (Ok ( value, left ))
+returned value left bound =
+    by
+        intro other fuel success
+        injection success as pair
+        injection pair as same remaining
+        rewrite <- remaining
+        exact bound
+
+
+theorem spend :
+    (run : Int -> a -> Result KernelError ( Value, Int ))
+    -> keeps run
+    -> (fuel : Int) -> (input : a) -> (value : Value) -> (left : Int)
+    -> run fuel input == Ok ( value, left ) -> (0 <= left) == True
+spend run safe fuel input value left success =
+    by exact (safe fuel input value left success)

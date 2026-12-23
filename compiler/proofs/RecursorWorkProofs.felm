@@ -1,0 +1,337 @@
+module RecursorWorkProofs exposing (..)
+
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Constructor as Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Closure(..), Value(..))
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList as EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Fields as Fields
+import FormElm.Kernel.Hypothesis as Hypothesis
+import FormElm.Kernel.Minor as Minor exposing (Branch)
+import FormElm.Kernel.Occurrence exposing (occurs)
+import FormElm.Kernel.Recursor as Recursor exposing (Call, Compute, ComputeMinor)
+import FormElm.Kernel.RecursorWork exposing (after, begin, step)
+import FormElm.Kernel.Selected as Selected
+import FormElm.Kernel.Spine as Spine
+import FormElm.Kernel.Term exposing (Quantity, Term, listGet, shiftAbove)
+import FormElm.Kernel.Work exposing (Instruction(..), Run, State(..))
+import WorkProgressProofs exposing (Runs, equation)
+import WorkProofs exposing (Answers(..))
+
+
+-- Deferring a successful field preserves the rest of the computation.
+-- On failure neither version calls the continuation.
+
+
+theorem finish :
+    (reduce : Run Call Value)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (direct : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((current : ( Value, Int )) -> Answers Call Value reduce (resume current) (direct current))
+    -> (reply : Result KernelError ( Value, Int ))
+    -> Answers Call Value reduce (after resume reply) (Result.andThen direct reply)
+finish reduce resume direct later reply =
+    by
+        cases reply
+        case Err reason -> exact (Returned Call Value reduce (Err reason))
+        case Ok current ->
+            exact (Continued Call Value reduce (\_ -> resume current) (direct current) (later current))
+
+
+theorem request :
+    (reduce : Run Call Value)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (direct : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((current : ( Value, Int )) -> Answers Call Value reduce (resume current) (direct current))
+    -> (fuel : Int) -> (call : Call)
+    -> (apply : Value -> Int -> Result KernelError ( Value, Int ))
+    -> Answers Call Value reduce
+        (Child Call Value fuel call (\value left -> after resume (apply value left)))
+        (Result.andThen direct (Hypothesis.advance reduce fuel call apply))
+request reduce resume direct later fuel call apply =
+    by
+        cases reduce fuel call as outcome
+        case Err reason ->
+            simp [Hypothesis.advance, outcome]
+            exact (Failed Call Value reduce fuel call (\v n -> after resume (apply v n)) reason outcome)
+
+        case Ok pair ->
+            destruct pair as value left
+            simp [Hypothesis.advance, outcome]
+            exact
+                Resumed Call Value reduce fuel call (\v n -> after resume (apply v n))
+                    value left (Result.andThen direct (apply value left))
+                    outcome (finish reduce resume direct later (apply value left))
+
+
+theorem use :
+    (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (direct : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((current : ( Value, Int )) -> Answers Call Value reduce (resume current) (direct current))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int)
+    -> Answers Call Value reduce
+        (Hypothesis.useWith (after resume) (Child Call Value) evaluate call scope field indices fn fuel)
+        (Result.andThen direct (Hypothesis.use evaluate reduce call scope field indices fn fuel))
+use evaluate reduce resume direct later call scope field indices fn fuel =
+    by
+        cases EvaluationList.evaluate evaluate fuel scope indices as outcome
+        case Err reason ->
+            simp [Hypothesis.use, Hypothesis.useWith, outcome]
+            exact (Returned Call Value reduce (Err reason))
+
+        case Ok pair ->
+            destruct pair as values left
+            simp [Hypothesis.use, Hypothesis.useWith, outcome]
+            exact
+                request reduce resume direct later left { call | indices = values, major = field }
+                    (\hypothesis remaining -> Application.apply evaluate remaining fn hypothesis)
+
+
+-- A lambda that ignores this argument has no recursive work to push.
+-- Every other field uses the demand proved above.
+
+
+theorem choose :
+    (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (direct : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((current : ( Value, Int )) -> Answers Call Value reduce (resume current) (direct current))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int)
+    -> Answers Call Value reduce
+        (Hypothesis.useWith (after resume) (Child Call Value) evaluate call scope field indices fn fuel)
+        (Result.andThen direct (Hypothesis.use evaluate reduce call scope field indices fn fuel))
+    -> Answers Call Value reduce
+        (step evaluate call resume scope field indices ( fn, fuel ))
+        (Fields.advance (Hypothesis.apply evaluate reduce (occurs 0) call) direct scope field indices ( fn, fuel ))
+choose evaluate reduce resume direct later call scope field indices fn fuel =
+    by
+        cases fn
+        case VLam q name domain closure ->
+            destruct closure as outer body
+            intro demand
+            cases (occurs 0 body) as needed
+            case True ->
+                simp [step, Fields.advance, Hypothesis.apply, Hypothesis.applyWith, needed]
+                exact demand
+
+            case False ->
+                cases (fuel <= 0) as empty
+                case True ->
+                    simp [step, Fields.advance, Hypothesis.apply, Hypothesis.applyWith, needed, empty]
+                    exact (Returned Call Value reduce (Err OutOfFuel))
+
+                case False ->
+                    simp [step, Fields.advance, Hypothesis.apply, Hypothesis.applyWith, needed, empty]
+                    exact (finish reduce resume direct later (evaluate (fuel - 1) outer (shiftAbove 1 (-1) body)))
+
+        case _ ->
+            intro demand
+            exact demand
+
+
+theorem field :
+    (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (direct : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((current : ( Value, Int )) -> Answers Call Value reduce (resume current) (direct current))
+    -> (call : Call) -> (scope : List Value) -> (value : Value) -> (indices : List Term)
+    -> (current : ( Value, Int ))
+    -> Answers Call Value reduce
+        (step evaluate call resume scope value indices current)
+        (Fields.advance (Hypothesis.apply evaluate reduce (occurs 0) call) direct scope value indices current)
+field evaluate reduce resume direct later call scope value indices current =
+    by
+        destruct current as fn fuel
+        exact
+            choose evaluate reduce resume direct later call scope value indices fn fuel
+                (use evaluate reduce resume direct later call scope value indices fn fuel)
+
+
+theorem fields :
+    (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (classify : Term -> Maybe (List Term)) -> (family : String) -> (call : Call)
+    -> (args : List ( Quantity, String, Term )) -> (values : List Value) -> (scope : List Value)
+    -> (current : ( Value, Int ))
+    -> Answers Call Value reduce
+        (Fields.applyWith (Return Call Value) classify (step evaluate call) family args values scope current)
+        (Fields.apply classify (Hypothesis.apply evaluate reduce (occurs 0) call) family args values scope current)
+fields evaluate reduce classify family call args =
+    by
+        induction args
+        case Nil ->
+            intro values
+            cases values
+            case _ -> auto
+
+        case Cons arg more ih ->
+            destruct arg as q name domain
+            intro values
+            cases values
+            case Nil -> auto
+            case Cons value rest ->
+                intro scope current
+                cases classify domain as tested
+                case Nothing ->
+                    simp [Fields.apply, Fields.applyWith, tested]
+                    exact (ih rest (value :: scope) current)
+
+                case Just indices ->
+                    simp [Fields.apply, Fields.applyWith, tested]
+                    exact
+                        field evaluate reduce
+                            (Fields.applyWith (Return Call Value) classify (step evaluate call) family more rest (value :: scope))
+                            (Fields.apply classify (Hypothesis.apply evaluate reduce (occurs 0) call)
+                                family more rest (value :: scope)
+                            )
+                            (ih rest (value :: scope)) call scope value indices current
+
+
+sameName : String -> String -> Bool
+sameName x y =
+    x == y
+
+
+-- Selection and the initial application run before any deferred work.
+-- A bad family, missing branch or failed application returns its exact
+-- diagnostic without entering the fields.
+
+
+theorem minor :
+    (reduce : Run Call Value)
+    -> (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> ( Value, Int ) -> Instruction Call Value)
+    -> (direct : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((values : List Value) -> (current : ( Value, Int ))
+        -> Answers Call Value reduce (resume values current) (direct values current))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Answers Call Value reduce
+        (Minor.computeWith (Return Call Value) applyMany resume branch fuel call name args)
+        (Minor.compute applyMany direct branch fuel call name args)
+minor reduce applyMany resume direct continue branch fuel call name args =
+    by
+        cases sameName branch.family call.indName as belongs
+        case False ->
+            rewrite belongs
+            auto
+
+        case True ->
+            rewrite belongs
+            cases listGet branch.index call.minors as lookup
+            case Nothing ->
+                rewrite lookup
+                auto
+
+            case Just fn ->
+                rewrite lookup
+                cases applyMany fuel fn (List.drop branch.parameters args) as first
+                case Err reason ->
+                    rewrite first
+                    exact (Returned Call Value reduce (Err reason))
+
+                case Ok current ->
+                    rewrite first
+                    exact (continue (List.drop branch.parameters args) current)
+
+
+theorem select :
+    (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (branch : Branch) -> (family : String) -> (arguments : List ( Quantity, String, Term ))
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Answers Call Value reduce
+        (Selected.computeWith (Return Call Value) evaluate (step evaluate) branch family arguments fuel call name args)
+        (Selected.compute evaluate reduce branch family arguments fuel call name args)
+select evaluate reduce branch family arguments fuel call name args =
+    minor reduce (Spine.applyMany (Application.apply evaluate))
+        (\values ->
+            Fields.applyWith (Return Call Value) (Direct.classify family branch.parameters)
+                (step evaluate call) family arguments values (List.reverse call.params)
+        )
+        (\values ->
+            Fields.apply (Direct.classify family branch.parameters)
+                (Hypothesis.apply evaluate reduce (occurs 0) call) family arguments values (List.reverse call.params)
+        )
+        (\values ->
+            fields evaluate reduce (Direct.classify family branch.parameters) family call
+                arguments values (List.reverse call.params)
+        )
+        branch fuel call name args
+
+
+theorem compute :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Answers Call Value reduce
+        (Constructor.computeWith (Return Call Value) (Selected.computeWith (Return Call Value) evaluate (step evaluate))
+            resolve fuel call name args)
+        (Constructor.compute resolve evaluate reduce fuel call name args)
+compute resolve evaluate reduce fuel call name args =
+    by
+        cases resolve call.indName name as found
+        case Nothing ->
+            simp [Constructor.compute, Constructor.computeWith, found]
+            exact (Returned Call Value reduce (Err (UnknownGlobal name)))
+
+        case Just info ->
+            simp [Constructor.compute, Constructor.computeWith, found]
+            exact (select evaluate reduce info.branch info.family info.arguments fuel call name args)
+
+
+theorem dispatch :
+    (reduce : Run Call Value)
+    -> (scheduled : Compute (Instruction Call Value)) -> (direct : ComputeMinor)
+    -> ((fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+        -> Answers Call Value reduce (scheduled fuel call name args) (direct fuel call name args))
+    -> (fuel : Int) -> (call : Call)
+    -> Answers Call Value reduce
+        (Recursor.dispatch (Return Call Value) scheduled fuel call)
+        (Recursor.reduce direct fuel call)
+dispatch reduce scheduled direct later fuel call =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            simp [Recursor.reduce, Recursor.dispatch, empty]
+            exact (Returned Call Value reduce (Err OutOfFuel))
+
+        case False ->
+            simp [Recursor.reduce, Recursor.dispatch, empty]
+            cases call.major as major
+            case VCtor name args ->
+                rewrite major
+                exact (later (fuel - 1) call name args)
+
+            case _ ->
+                rewrite major
+                auto
+
+
+theorem answers :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> (fuel : Int) -> (call : Call)
+    -> Answers Call Value reduce (begin resolve evaluate fuel call)
+        (Constructor.reduce resolve evaluate reduce fuel call)
+answers resolve evaluate reduce =
+    dispatch reduce
+        (Constructor.computeWith (Return Call Value) (Selected.computeWith (Return Call Value) evaluate (step evaluate)) resolve)
+        (Constructor.compute resolve evaluate reduce)
+        (compute resolve evaluate reduce)
+
+
+-- The work loop's finite execution graph is enough to recover the
+-- direct recursive equation, on errors as well as successes.
+
+
+theorem executes :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator) -> (reduce : Run Call Value)
+    -> ((fuel : Int) -> (call : Call)
+        -> Runs Call Value (begin resolve evaluate)
+            (Pending [] (begin resolve evaluate fuel call)) (reduce fuel call))
+    -> (fuel : Int) -> (call : Call)
+    -> reduce fuel call == Constructor.reduce resolve evaluate reduce fuel call
+executes resolve evaluate reduce trace fuel call =
+    equation (begin resolve evaluate) reduce trace fuel call
+        (Constructor.reduce resolve evaluate reduce fuel call)
+        (answers resolve evaluate reduce fuel call)

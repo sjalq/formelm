@@ -1,82 +1,81 @@
 module WorkProofs exposing (..)
 
-import FormElm.Kernel.Context exposing (Value)
 import FormElm.Kernel.Error exposing (KernelError)
 import FormElm.Kernel.Work exposing (Deferred, Instruction(..), Resume, Run, State(..), next)
 
 
-type Answers input : Run input -> Instruction input -> Result KernelError ( Value, Int ) -> Prop
+type Answers input output : Run input output -> Instruction input output -> Result KernelError ( output, Int ) -> Prop
     = Returned :
-        (0 evaluate : Run input) -> (result : Result KernelError ( Value, Int ))
-        -> Answers input evaluate (Return result) result
+        (0 evaluate : Run input output) -> (result : Result KernelError ( output, Int ))
+        -> Answers input output evaluate (Return result) result
     | Entered :
-        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
-        -> Answers input evaluate (Enter fuel job) (evaluate fuel job)
+        (0 evaluate : Run input output) -> (fuel : Int) -> (job : input)
+        -> Answers input output evaluate (Enter fuel job) (evaluate fuel job)
     | Continued :
-        (0 evaluate : Run input) -> (resume : Deferred input)
-        -> (result : Result KernelError ( Value, Int ))
-        -> Answers input evaluate (resume ()) result
-        -> Answers input evaluate (Continue resume) result
+        (0 evaluate : Run input output) -> (resume : Deferred input output)
+        -> (result : Result KernelError ( output, Int ))
+        -> Answers input output evaluate (resume ()) result
+        -> Answers input output evaluate (Continue resume) result
     | Failed :
-        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
-        -> (resume : Resume input) -> (reason : KernelError)
+        (0 evaluate : Run input output) -> (fuel : Int) -> (job : input)
+        -> (resume : Resume input output) -> (reason : KernelError)
         -> (0 failure : evaluate fuel job == Err reason)
-        -> Answers input evaluate (Child fuel job resume) (Err reason)
+        -> Answers input output evaluate (Child fuel job resume) (Err reason)
     | Resumed :
-        (0 evaluate : Run input) -> (fuel : Int) -> (job : input)
-        -> (resume : Resume input) -> (value : Value) -> (left : Int)
-        -> (result : Result KernelError ( Value, Int ))
+        (0 evaluate : Run input output) -> (fuel : Int) -> (job : input)
+        -> (resume : Resume input output) -> (value : output) -> (left : Int)
+        -> (result : Result KernelError ( output, Int ))
         -> (0 success : evaluate fuel job == Ok ( value, left ))
-        -> Answers input evaluate (resume value left) result
-        -> Answers input evaluate (Child fuel job resume) result
+        -> Answers input output evaluate (resume value left) result
+        -> Answers input output evaluate (Child fuel job resume) result
 
 
 -- The pending frames are read from the innermost parent outwards.
 -- A failed child skips the entire stack.
 
 
-type Frames input : Run input -> List (Resume input) -> Result KernelError ( Value, Int ) -> Result KernelError ( Value, Int ) -> Prop
+type Frames input output : Run input output -> List (Resume input output) -> Result KernelError ( output, Int ) -> Result KernelError ( output, Int ) -> Prop
     = Done :
-        (0 evaluate : Run input)
-        -> (reply : Result KernelError ( Value, Int ))
-        -> Frames input evaluate [] reply reply
+        (0 evaluate : Run input output)
+        -> (reply : Result KernelError ( output, Int ))
+        -> Frames input output evaluate [] reply reply
     | Discard :
-        (0 evaluate : Run input)
-        -> (resume : Resume input) -> (rest : List (Resume input)) -> (reason : KernelError)
-        -> Frames input evaluate (resume :: rest) (Err reason) (Err reason)
+        (0 evaluate : Run input output)
+        -> (resume : Resume input output) -> (rest : List (Resume input output)) -> (reason : KernelError)
+        -> Frames input output evaluate (resume :: rest) (Err reason) (Err reason)
     | Parent :
-        (0 evaluate : Run input)
-        -> (resume : Resume input) -> (rest : List (Resume input)) -> (value : Value) -> (left : Int)
-        -> (reply : Result KernelError ( Value, Int ))
-        -> (answer : Result KernelError ( Value, Int ))
-        -> (0 plan : Answers input evaluate (resume value left) reply)
-        -> Frames input evaluate rest reply answer
-        -> Frames input evaluate (resume :: rest) (Ok ( value, left )) answer
+        (0 evaluate : Run input output)
+        -> (resume : Resume input output) -> (rest : List (Resume input output)) -> (value : output) -> (left : Int)
+        -> (reply : Result KernelError ( output, Int ))
+        -> (answer : Result KernelError ( output, Int ))
+        -> (0 plan : Answers input output evaluate (resume value left) reply)
+        -> Frames input output evaluate rest reply answer
+        -> Frames input output evaluate (resume :: rest) (Ok ( value, left )) answer
 
 
-type Waiting input : Run input -> List (Resume input) -> Instruction input -> Result KernelError ( Value, Int ) -> Prop
+type Waiting input output : Run input output -> List (Resume input output) -> Instruction input output -> Result KernelError ( output, Int ) -> Prop
     = Then :
-        (0 evaluate : Run input) -> (0 rest : List (Resume input)) -> (0 request : Instruction input)
-        -> (0 reply : Result KernelError ( Value, Int ))
-        -> (0 answer : Result KernelError ( Value, Int ))
-        -> (0 plan : Answers input evaluate request reply)
-        -> Frames input evaluate rest reply answer
-        -> Waiting input evaluate rest request answer
+        (0 evaluate : Run input output) -> (0 rest : List (Resume input output)) -> (0 request : Instruction input output)
+        -> (0 reply : Result KernelError ( output, Int ))
+        -> (0 answer : Result KernelError ( output, Int ))
+        -> (0 plan : Answers input output evaluate request reply)
+        -> Frames input output evaluate rest reply answer
+        -> Waiting input output evaluate rest request answer
 
 
-expects : (evaluate : Run input) -> (state : State input) -> (answer : Result KernelError ( Value, Int )) -> Prop
+expects : (evaluate : Run input output) -> (state : State input output) -> (answer : Result KernelError ( output, Int )) -> Prop
 expects evaluate state answer =
     case state of
         Finished outcome ->
             outcome == answer
 
         Pending rest request ->
-            Waiting input evaluate rest request answer
+            Waiting input output evaluate rest request answer
 
 
 theorem returned :
-    (dispatch : Int -> input -> Instruction input)
-    -> Frames input evaluate rest reply answer
+    (dispatch : Int -> input -> Instruction input output)
+    -> Frames input output evaluate rest reply answer
     -> expects evaluate (next dispatch rest (Return reply)) answer
 returned dispatch frames =
     by
@@ -94,7 +93,7 @@ returned dispatch frames =
 
 
 theorem failed :
-    Frames input evaluate rest reply answer
+    Frames input output evaluate rest reply answer
     -> (reason : KernelError) -> reply == Err reason -> answer == Err reason
 failed frames =
     by induction frames

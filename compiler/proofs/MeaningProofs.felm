@@ -18,8 +18,8 @@ import SpineProofs exposing (AppliedMany, applyManySound)
 
 
 -- Reading back a closure substitutes its saved environment under the
--- binder. The argument at index zero stays bound. These judgments cover
--- the ordinary fragment, including neutral recursors.
+-- binder. Quotient data and suspended operations retain all fields,
+-- including proof terms.
 
 
 type Means : Int -> Value -> Term -> Prop
@@ -54,6 +54,15 @@ type Means : Int -> Value -> Term -> Prop
         (d : Int) -> (neu : Neutral) -> (term : Term)
         -> NeutralMeans d neu term
         -> Means d (VNeutral neu) term
+    | Quotient :
+        (d : Int) -> (domain : Value) -> (relation : Value) -> (a : Term) -> (r : Term)
+        -> Means d domain a -> Means d relation r
+        -> Means d (VQuotType domain relation) (QuotType a r)
+    | Representative :
+        (d : Int) -> (domain : Value) -> (relation : Value) -> (value : Value)
+        -> (a : Term) -> (r : Term) -> (x : Term)
+        -> Means d domain a -> Means d relation r -> Means d value x
+        -> Means d (VQuotMk domain relation value) (QuotMk a r x)
 
 
 type Meanings : Int -> List Value -> List Term -> Prop
@@ -113,6 +122,24 @@ type NeutralMeans : Int -> Neutral -> Term -> Prop
                 }
             )
             (Rec (RecApp name u ps m ms ix t))
+    | SuspendedLift :
+        (d : Int) -> (domain : Value) -> (relation : Value) -> (target : Value)
+        -> (fn : Value) -> (proof : Value) -> (source : Neutral)
+        -> (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+        -> Means d domain a -> Means d relation r -> Means d target b
+        -> Means d fn f -> Means d proof h -> NeutralMeans d source q
+        -> NeutralMeans d
+            (NQuotLift { a = domain, r = relation, b = target, f = fn, h = proof, q = source })
+            (QuotLift a r b f h q)
+    | SuspendedSound :
+        (d : Int) -> (domain : Value) -> (relation : Value)
+        -> (first : Value) -> (second : Value) -> (proof : Value)
+        -> (a : Term) -> (r : Term) -> (x : Term) -> (y : Term) -> (p : Term)
+        -> Means d domain a -> Means d relation r
+        -> Means d first x -> Means d second y -> Means d proof p
+        -> NeutralMeans d
+            (NQuotSound { a = domain, r = relation, x = first, y = second, rxy = proof })
+            (QuotSound a r x y p)
 
 
 theorem savedEnvironment :

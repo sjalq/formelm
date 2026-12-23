@@ -1,0 +1,498 @@
+module IrrelevanceProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Irrelevance exposing (Callbacks, classify, convert, inspect, propSort)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..))
+
+
+theorem exhausted :
+    (cb : Callbacks) -> (fuel : Int) -> (ty : Value)
+    -> (fuel <= 0) == True -> classify cb fuel ty == Err OutOfFuel
+exhausted cb fuel =
+    by induction fuel
+
+
+theorem exhaustedComparison :
+    (decide : Int -> Value -> Result KernelError Bool)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int) -> (expected : Value) -> (x : Value) -> (y : Value)
+    -> (fuel <= 0) == True -> convert decide compare fuel expected x y == Err OutOfFuel
+exhaustedComparison decide compare fuel =
+    by induction fuel
+
+
+theorem onlyProp :
+    (v : Value) -> propSort v == True -> v == VSort LProp
+onlyProp v =
+    by
+        cases v
+        case VSort level ->
+            induction level
+        case _ -> auto
+
+
+-- These judgments give a meaning to each callback. Under refers to
+-- the context extended by the actual name, quantity and domain.
+-- No callback has to spend fuel in order to return successfully.
+
+
+type Check
+    = Exposed Value Value
+    | Family String Bool
+    | Opened Closure Value Value
+    | Under String Quantity Value Value Bool
+    | Inferred Neutral Value
+
+
+type Safe : Callbacks -> (Check -> Prop) -> Int -> Prop
+    = Within :
+        (0 cb : Callbacks) -> (0 valid : Check -> Prop) -> (0 limit : Int)
+        -> (0 expose :
+            (n : Int) -> (n <= limit) == True -> (ty : Value) -> (head : Value) -> (left : Int)
+            -> cb.expose n ty == Ok ( head, left )
+            -> valid (Exposed ty head) /\ (left <= n) == True
+           )
+        -> (0 family : (name : String) -> valid (Family name (cb.isProp name)))
+        -> (0 open :
+            (n : Int) -> (n <= limit) == True -> (cod : Closure) -> (arg : Value)
+            -> (body : Value) -> (left : Int)
+            -> cb.open n cod arg == Ok ( body, left )
+            -> valid (Opened cod arg body) /\ (left <= n) == True
+           )
+        -> (0 under :
+            (n : Int) -> (n <= limit) == True
+            -> (name : String) -> (qty : Quantity) -> (dom : Value) -> (body : Value)
+            -> (answer : Bool)
+            -> cb.under name qty dom n body == Ok answer
+            -> valid (Under name qty dom body answer)
+           )
+        -> (0 infer :
+            (n : Int) -> (n <= limit) == True -> (neu : Neutral) -> (ty : Value) -> (left : Int)
+            -> cb.inferNeutral n neu == Ok ( ty, left )
+            -> valid (Inferred neu ty) /\ (left <= n) == True
+           )
+        -> Safe cb valid limit
+
+
+type Other : Value -> Prop
+    = Universe : (l : Level) -> Other (VSort l)
+    | Lambda : (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure)
+        -> Other (VLam q name dom body)
+    | Constructor : (name : String) -> (fields : List Value) -> Other (VCtor name fields)
+    | Quotient : (a : Value) -> (r : Value) -> Other (VQuotType a r)
+    | Representative : (a : Value) -> (r : Value) -> (x : Value) -> Other (VQuotMk a r x)
+
+
+type Sort : Value -> Bool -> Prop
+    = PropSort : Sort (VSort LProp) True
+    | Different : (v : Value) -> (0 distinct : v /= VSort LProp) -> Sort v False
+
+
+type Reason : (Check -> Prop) -> Int -> Value -> Bool -> Prop
+    = Declared :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (name : String) -> (args : List Value) -> (answer : Bool)
+        -> (0 family : valid (Family name answer))
+        -> Reason valid depth (VInd name args) answer
+    | Function :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> (body : Value) -> (answer : Bool)
+        -> (0 opened : valid (Opened cod (VNeutral (NVar depth)) body))
+        -> (0 checked : valid (Under name qty dom body answer))
+        -> Reason valid depth (VPi qty name dom cod) answer
+    | NeutralHead :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (neu : Neutral) -> (ty : Value) -> (sort : Value) -> (answer : Bool)
+        -> (0 inferred : valid (Inferred neu ty))
+        -> (0 exposed : valid (Exposed ty sort))
+        -> Sort sort answer
+        -> Reason valid depth (VNeutral neu) answer
+    | Default :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (v : Value) -> Other v
+        -> Reason valid depth v False
+
+
+type Classified : (Check -> Prop) -> Int -> Value -> Bool -> Prop
+    = Reduced :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (ty : Value) -> (head : Value) -> (answer : Bool)
+        -> (0 exposed : valid (Exposed ty head))
+        -> Reason valid depth head answer
+        -> Classified valid depth ty answer
+
+
+theorem cannotReject :
+    (v : Value) -> v == VSort LProp -> propSort v /= False
+cannotReject v same =
+    by
+        rewrite same
+        intro impossible
+        discriminate impossible
+
+
+theorem sorted :
+    (v : Value) -> (answer : Bool) -> propSort v == answer -> Sort v answer
+sorted v answer =
+    by
+        cases answer
+        case True ->
+            intro yes
+            rewrite onlyProp v yes
+            exact PropSort
+
+        case False ->
+            intro no
+            apply Different v
+            intro same
+            exact (cannotReject v same no)
+
+
+theorem within :
+    (left : Int) -> (n : Int) -> (limit : Int)
+    -> (left <= n) == True -> (n <= limit) == True -> (left <= limit) == True
+within left n limit used enough =
+    by omega
+
+
+theorem inspected :
+    Safe cb valid limit
+    -> (n : Int) -> (n <= limit) == True
+    -> (head : Value) -> (answer : Bool)
+    -> inspect cb ( head, n ) == Ok answer
+    -> Reason valid cb.depth head answer
+inspected safe =
+    by
+        cases safe
+        case Within args spec bound expose family open under infer ->
+            intro n enough head answer
+            cases head
+            case VInd name params ->
+                intro result
+                injection result as same
+                rewrite <- same
+                exact (Declared name params (args.isProp name) (family name))
+
+            case VPi qty name dom cod ->
+                cases args.open n cod (VNeutral (NVar args.depth)) as entered
+                case Err _ ->
+                    rewrite entered
+                    auto
+
+                case Ok output ->
+                    destruct output as body left
+                    rewrite entered
+                    intro success
+                    destruct open n enough cod (VNeutral (NVar args.depth)) body left entered as opened used
+                    exact
+                        Function qty name dom cod body answer opened
+                            (under left (within left n bound used enough) name qty dom body answer success)
+
+            case VNeutral neu ->
+                cases args.inferNeutral n neu as inferred
+                case Err _ ->
+                    rewrite inferred
+                    auto
+
+                case Ok output ->
+                    destruct output as ty left
+                    rewrite inferred
+                    destruct infer n enough neu ty left inferred as typed used
+                    cases args.expose left ty as found
+                    case Err _ ->
+                        rewrite found
+                        auto
+
+                    case Ok result ->
+                        destruct result as sort remaining
+                        rewrite found
+                        intro success
+                        injection success as same
+                        destruct expose left (within left n bound used enough) ty sort remaining found as exposed _
+                        exact (NeutralHead neu ty sort answer typed exposed (sorted sort answer same))
+
+            case _ ->
+                intro success
+                injection success as same
+                rewrite <- same
+                auto
+
+
+theorem classified :
+    Safe cb valid limit
+    -> (fuel : Int) -> (fuel <= limit) == True
+    -> (ty : Value) -> (answer : Bool)
+    -> classify cb fuel ty == Ok answer
+    -> Classified valid cb.depth ty answer
+classified safe =
+    by
+        cases safe
+        case Within args spec bound expose family open under infer ->
+            intro fuel enough ty answer
+            cases (fuel <= 0) as spent
+            case True ->
+                rewrite spent
+                auto
+
+            case False ->
+                rewrite spent
+                cases args.expose fuel ty as found
+                case Err _ ->
+                    rewrite found
+                    auto
+
+                case Ok result ->
+                    destruct result as head left
+                    rewrite found
+                    intro success
+                    destruct expose fuel enough ty head left found as exposed used
+                    let
+                        scope : Safe args spec bound
+                        scope =
+                            Within args spec bound expose family open under infer
+                    in
+                    exact
+                        Reduced ty head answer exposed
+                            (inspected scope left (within left fuel bound used enough) head answer success)
+
+
+-- A positive classification gives a derivation independent of the
+-- executable test. A neutral needs an inferred type reducing to Prop.
+-- A function needs a propositional body under the fresh variable.
+
+
+type Proposition : (Check -> Prop) -> Int -> Value -> Prop
+    = Expansion :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (ty : Value) -> (head : Value)
+        -> (0 exposed : valid (Exposed ty head))
+        -> Proposition valid depth head
+        -> Proposition valid depth ty
+    | Inductive :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (name : String) -> (params : List Value)
+        -> (0 declared : valid (Family name True))
+        -> Proposition valid depth (VInd name params)
+    | Product :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure) -> (body : Value)
+        -> (0 opened : valid (Opened cod (VNeutral (NVar depth)) body))
+        -> (0 proof : valid (Under name qty dom body True))
+        -> Proposition valid depth (VPi qty name dom cod)
+    | Stuck :
+        (0 valid : Check -> Prop) -> (0 depth : Int)
+        -> (neu : Neutral) -> (ty : Value)
+        -> (0 inferred : valid (Inferred neu ty))
+        -> (0 exposed : valid (Exposed ty (VSort LProp)))
+        -> Proposition valid depth (VNeutral neu)
+
+
+theorem sortIsProp :
+    Sort sort answer -> answer == True -> sort == VSort LProp
+sortIsProp reason =
+    by induction reason
+
+
+theorem headIsProp :
+    Reason valid depth head answer -> answer == True -> Proposition valid depth head
+headIsProp reason =
+    by
+        cases reason
+        case Declared spec d name params answer known ->
+            intro yes
+            apply Inductive spec d name params
+            rewrite <- yes
+            exact known
+
+        case Function spec d qty name dom cod body answer opened checked ->
+            intro yes
+            apply Product spec d qty name dom cod body opened
+            rewrite <- yes
+            exact checked
+
+        case NeutralHead spec d neu ty sort answer inferred exposed checked ->
+            intro yes
+            apply Stuck spec d neu ty inferred
+            rewrite <- sortIsProp checked yes
+            exact exposed
+
+        case Default _ _ _ _ -> auto
+
+
+theorem positive :
+    Classified valid depth ty answer -> answer == True -> Proposition valid depth ty
+positive checked =
+    by
+        cases checked
+        case Reduced _ _ input head result exposed reason ->
+            intro yes
+            exact (Expansion input head exposed (headIsProp reason yes))
+
+
+theorem proposition :
+    Safe cb valid fuel
+    -> (ty : Value)
+    -> classify cb fuel ty == Ok True
+    -> Proposition valid cb.depth ty
+proposition safe ty success =
+    by
+        let
+            enough : (fuel <= fuel) == True
+            enough =
+                by omega
+        in
+        exact (positive (classified safe fuel enough ty True success) (Refl Bool True))
+
+
+-- Typed conversion either has evidence for the expected proposition
+-- or it compared both values. A negative classification alone does
+-- not say whether the values agree.
+
+
+type Convertible :
+    (Value -> Prop) -> (Value -> Value -> Prop) -> Value -> Value -> Value -> Prop
+    = Irrelevant :
+        (0 prop : Value -> Prop) -> (0 compares : Value -> Value -> Prop)
+        -> (expected : Value) -> (x : Value) -> (y : Value)
+        -> (0 proof : prop expected)
+        -> Convertible prop compares expected x y
+    | Compared :
+        (0 prop : Value -> Prop) -> (0 compares : Value -> Value -> Prop)
+        -> (expected : Value) -> (x : Value) -> (y : Value)
+        -> (0 checked : compares x y)
+        -> Convertible prop compares expected x y
+
+
+theorem comparison :
+    (0 prop : Value -> Prop) -> (0 compares : Value -> Value -> Prop)
+    -> (decide : Int -> Value -> Result KernelError Bool)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int)
+    -> ((ty : Value) -> decide fuel ty == Ok True -> prop ty)
+    -> ((a : Value) -> (b : Value) -> compare fuel a b == Ok () -> compares a b)
+    -> (expected : Value) -> (x : Value) -> (y : Value)
+    -> convert decide compare fuel expected x y == Ok ()
+    -> Convertible prop compares expected x y
+comparison prop compares decide compare fuel proof checked expected x y =
+    by
+        cases (fuel <= 0) as spent
+        case True ->
+            rewrite spent
+            auto
+
+        case False ->
+            rewrite spent
+            cases decide fuel expected as decided
+            case Err _ ->
+                rewrite decided
+                auto
+
+            case Ok result ->
+                rewrite decided
+                cases result
+                case True ->
+                    intro success
+                    exact (Irrelevant expected x y (proof expected decided))
+
+                case False ->
+                    intro success
+                    exact (Compared expected x y (checked x y success))
+
+
+theorem sound :
+    Safe cb valid fuel
+    -> (0 compares : Value -> Value -> Prop)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> ((a : Value) -> (b : Value) -> compare fuel a b == Ok () -> compares a b)
+    -> (expected : Value) -> (x : Value) -> (y : Value)
+    -> convert (classify cb) compare fuel expected x y == Ok ()
+    -> Convertible (\(ty : Value) -> Proposition valid cb.depth ty) compares expected x y
+sound safe compares compare checked =
+    comparison (\(ty : Value) -> Proposition valid cb.depth ty) compares
+        (classify cb) compare fuel (proposition safe) checked
+
+
+-- Comparing after classification starts again at the original budget.
+-- The checker never converts a classification error to a success.
+
+
+theorem available :
+    (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+available fuel positive =
+    by omega
+
+
+theorem failed :
+    (decide : Int -> Value -> Result KernelError Bool)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> (ty : Value) -> (x : Value) -> (y : Value) -> (error : KernelError)
+    -> decide fuel ty == Err error
+    -> convert decide compare fuel ty x y == Err error
+failed decide compare fuel enough ty x y error failure =
+    by
+        rewrite available fuel enough
+        rewrite failure
+        refl
+
+
+theorem skip :
+    (decide : Int -> Value -> Result KernelError Bool)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> decide fuel ty == Ok True
+    -> convert decide compare fuel ty x y == Ok ()
+skip decide compare fuel enough ty x y yes =
+    by
+        rewrite available fuel enough
+        rewrite yes
+        refl
+
+
+theorem fallback :
+    (decide : Int -> Value -> Result KernelError Bool)
+    -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> decide fuel ty == Ok False
+    -> convert decide compare fuel ty x y == compare fuel x y
+fallback decide compare fuel enough ty x y no =
+    by
+        rewrite available fuel enough
+        rewrite no
+        refl
+
+
+theorem underBinder :
+    (cb : Callbacks) -> (fuel : Int) -> (0 < fuel) == True
+    -> (ty : Value) -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+    -> (remaining : Int) -> (body : Value) -> (left : Int)
+    -> cb.expose fuel ty == Ok ( VPi qty name dom cod, remaining )
+    -> cb.open remaining cod (VNeutral (NVar cb.depth)) == Ok ( body, left )
+    -> classify cb fuel ty == cb.under name qty dom left body
+underBinder cb fuel enough ty qty name dom cod remaining body left exposed opened =
+    by
+        rewrite available fuel enough
+        rewrite exposed
+        rewrite opened
+        refl
+
+
+theorem erasedStillCompares :
+    (cb : Callbacks) -> (compare : Int -> Value -> Value -> Result KernelError Unit)
+    -> (fuel : Int) -> (0 < fuel) == True -> (ty : Value)
+    -> (name : String) -> (dom : Value) -> (cod : Closure)
+    -> (remaining : Int) -> (body : Value) -> (left : Int)
+    -> (x : Value) -> (y : Value)
+    -> cb.expose fuel ty == Ok ( VPi QZero name dom cod, remaining )
+    -> cb.open remaining cod (VNeutral (NVar cb.depth)) == Ok ( body, left )
+    -> cb.under name QZero dom left body == Ok False
+    -> convert (classify cb) compare fuel ty x y == compare fuel x y
+erasedStillCompares cb compare fuel enough ty name dom cod remaining body left x y exposed opened no =
+    by
+        apply fallback (classify cb) compare fuel enough ty x y
+        rewrite underBinder cb fuel enough ty QZero name dom cod remaining body left exposed opened
+        exact no

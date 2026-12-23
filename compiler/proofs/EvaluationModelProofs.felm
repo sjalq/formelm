@@ -1,0 +1,160 @@
+module EvaluationModelProofs exposing (..)
+
+import ConstructorProofs exposing (Dispatched)
+import EvaluationMeaningProofs exposing (Interpretation(..), closed, dispatch, underSaved)
+import ExecutionWorkProofs exposing (RunsBoth, termStep)
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..))
+import MeaningProofs exposing (Computes(..), NeutralMeans(..), Represents, Saved, neutral)
+import ParallelProofs exposing (parallel)
+import QuotientMeaningProofs as Quotient
+import RecursorMeaningProofs exposing (Congruence(..), ConstructorLaw(..), Each, unitComputation, unitRule, unitSelection)
+
+
+-- An open signature can leave every name neutral. No constructor has
+-- metadata, so lookup never selects a branch. The syntax still admits
+-- the ordinary unit rule as well as computations in fields.
+
+
+type OpenStep : Term -> Term -> Prop
+    = InRecursor :
+        (0 step : Term -> Term -> Prop)
+        -> (0 embed : (a : Term) -> (b : Term) -> step a b -> OpenStep a b)
+        -> (r : RecApp) -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+        -> (ix : List Term) -> (t : Term)
+        -> Each step r.params ps
+        -> Computes step r.motive m
+        -> Each step r.minors ms
+        -> Each step r.indices ix
+        -> Computes step r.major t
+        -> OpenStep (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+    | InQuotient :
+        (0 step : Term -> Term -> Prop)
+        -> (0 embed : (a : Term) -> (b : Term) -> step a b -> OpenStep a b)
+        -> (a : Term) -> (b : Term)
+        -> Quotient.Syntax step a b
+        -> OpenStep a b
+    | UnitBranch :
+        (r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term)
+        -> (0 active : r.major == List.foldl (\x fn -> App fn x) (Global name) xs)
+        -> (0 rule : unitRule r name xs rhs)
+        -> OpenStep (Rec r) rhs
+
+
+syntax : (a : Term) -> (b : Term) -> Prop
+syntax a b =
+    OpenStep a b
+
+
+theorem recursors : Congruence syntax
+recursors =
+    UnderRec syntax
+        (\r ps m ms ix t params motive minors indices major ->
+            Further syntax (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+                (InRecursor syntax (\a b proof -> proof) r ps m ms ix t
+                    params motive minors indices major
+                )
+        )
+
+
+theorem quotients : Quotient.rules syntax
+quotients =
+    by
+        intro a b fields
+        exact (Further syntax a b (InQuotient syntax (\x y proof -> proof) a b fields))
+
+
+theorem constructors :
+    (d : Int) -> ConstructorLaw syntax d unitComputation
+constructors d =
+    Branches syntax d unitComputation unitRule
+        (\r name xs rhs active rule -> UnitBranch r name xs rhs active rule)
+        (\call name args value active child ->
+            unitSelection call name args value child syntax d
+        )
+
+
+symbolic : String -> Value
+symbolic name =
+    VNeutral (NGlobal name)
+
+
+unresolved : String -> String -> Maybe Metadata
+unresolved _ _ =
+    Nothing
+
+
+theorem notSelected :
+    Dispatched resolve evaluates reduces request name args value
+    -> resolve request.indName name == Nothing
+    -> unitComputation request name args value
+notSelected selected =
+    by
+        cases selected
+        case ConstructorProofs.Found _ _ _ _ _ _ _ _ found _ ->
+            rewrite found
+            auto
+
+
+theorem noDispatch :
+    (d : Int) -> dispatch unresolved syntax d unitComputation
+noDispatch d =
+    by
+        intro request name args value selected
+        exact (notSelected selected (Refl (Maybe Metadata) Nothing))
+
+
+theorem openModel :
+    (d : Int) -> Interpretation symbolic unresolved syntax d
+openModel d =
+    Model symbolic unresolved syntax d unitComputation
+        recursors (constructors d) quotients (noDispatch d)
+        (\name -> neutral (Named d name))
+
+
+theorem savedResult :
+    RunsBoth symbolic unresolved evaluate reduce
+    -> Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> Represents syntax d value (parallel f term) /\ (left <= fuel) == True
+savedResult loops saved =
+    underSaved (openModel d) loops saved
+
+
+theorem closedResult :
+    RunsBoth symbolic unresolved evaluate reduce
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel [] term == Ok ( value, left )
+    -> Represents syntax 0 value term /\ (left <= fuel) == True
+closedResult loops =
+    closed (openModel 0) loops
+
+
+-- The lambda returns its bound type. A concrete execution spends one
+-- step on the application, one on the lambda and one opening its body.
+
+
+sample : Term
+sample =
+    App (Lam QMany "A" (Sort (LType 0)) (Var 0)) (Sort LProp)
+
+
+theorem sampleRun :
+    RunsBoth symbolic unresolved evaluate reduce
+    -> evaluate 4 [] sample == Ok ( VSort LProp, 1 )
+sampleRun loops =
+    by
+        rewrite termStep loops 4 [] sample
+        rewrite termStep loops 3 [] (Lam QMany "A" (Sort (LType 0)) (Var 0))
+        rewrite termStep loops 2 [] (Sort (LType 0))
+        rewrite termStep loops 2 [] (Sort LProp)
+        exact (termStep loops 1 [ VSort LProp ] (Var 0))
+
+
+theorem sampleMeaning :
+    RunsBoth symbolic unresolved evaluate reduce
+    -> Represents syntax 0 (VSort LProp) sample /\ (1 <= 4) == True
+sampleMeaning loops =
+    closedResult loops 4 sample (VSort LProp) 1 (sampleRun loops)

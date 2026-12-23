@@ -1,0 +1,118 @@
+module BranchMeaningProofs exposing (..)
+
+import ContextProofs exposing (lookupFurther)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Term exposing (Term(..), listGet)
+import LinearProofs as Linear
+import MeaningProofs exposing (Meanings(..), Means, Saved(..), emptyArguments, splitArguments)
+import MinorProofs exposing (At(..), Fields(..), nonnegative)
+import PushProofs exposing (push)
+
+
+-- The same ordinal selects the minor in both lists, even when
+-- additional minors are present after the one that was used.
+
+
+theorem select :
+    At i values value
+    -> (d : Int) -> (xs : List Term) -> Meanings d values xs
+    -> (goal : Prop)
+    -> ((term : Term) -> listGet i xs == Just term -> Means d value term -> goal)
+    -> goal
+select at =
+    by
+        induction at
+        case First fn rest ->
+            intro d xs meanings goal
+            apply
+                splitArguments meanings fn rest (Refl (List Value) (fn :: rest))
+                    (\terms ->
+                        ((term : Term) -> listGet 0 terms == Just term -> Means d fn term -> goal)
+                            -> goal
+                    )
+            intro head tail known _ finish
+            exact (finish head (Refl (Maybe Term) (Just head)) known)
+
+        case Later i skip rest fn atRest ih ->
+            intro d xs meanings goal
+            apply
+                splitArguments meanings skip rest (Refl (List Value) (skip :: rest))
+                    (\terms ->
+                        ((term : Term) -> listGet (i + 1) terms == Just term -> Means d fn term -> goal)
+                            -> goal
+                    )
+            intro head tail _ others
+            rewrite lookupFurther i head tail (nonnegative atRest)
+            exact (ih d tail others goal)
+
+
+-- Dropping the parameter prefix is total. A short spine has no
+-- fields left, so it can succeed only at a nullary declaration.
+
+
+theorem dropNone :
+    (n : Int) -> (xs : List Term) -> (n <= 0) == True -> List.drop n xs == xs
+dropNone n xs =
+    by
+        cases xs
+        case Nil -> auto
+        case Cons _ _ ->
+            cases n
+            case _ -> auto
+
+
+theorem dropOne :
+    (n : Int) -> (x : Term) -> (xs : List Term)
+    -> (0 < n) == True -> List.drop n (x :: xs) == List.drop (n - 1) xs
+dropOne n x xs =
+    by
+        rewrite Linear.minusOne n
+        cases n
+        case _ -> auto
+
+
+theorem fields :
+    Fields n args rest
+    -> (d : Int) -> (xs : List Term) -> Meanings d args xs
+    -> Meanings d rest (List.drop n xs)
+fields dropped =
+    by
+        induction dropped
+        case MinorProofs.Empty n ->
+            intro d xs arguments
+            rewrite emptyArguments arguments (Refl (List Value) [])
+            exact (End d)
+
+        case Keep n args done ->
+            intro d xs arguments
+            rewrite dropNone n xs done
+            exact arguments
+
+        case Skip n x rest tail positive _ ih ->
+            intro d xs arguments
+            apply
+                splitArguments arguments x rest (Refl (List Value) (x :: rest))
+                    (\terms -> Meanings d tail (List.drop n terms))
+            intro head terms _ others
+            rewrite dropOne n head terms positive
+            exact (ih d terms others)
+
+
+-- Values are read from nearest to furthest. The parameters arrive
+-- in declaration order. Each following field extends this same scope.
+
+
+theorem save :
+    Meanings d values xs
+    -> (rest : List Value) -> (env : Int -> Term)
+    -> Saved d rest env
+    -> Saved d (List.foldl (\value acc -> value :: acc) rest values) (List.foldl push env xs)
+save meanings =
+    by induction meanings
+
+
+theorem parameters :
+    Meanings d values xs
+    -> Saved d (List.reverse values) (List.foldl push Var xs)
+parameters meanings =
+    save meanings [] Var (Vacant d Var)

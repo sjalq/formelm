@@ -1,0 +1,126 @@
+module NeutralMeaningProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.NeutralConversion exposing (Callbacks, convert)
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Term exposing (Level(..), Quantity)
+import NeutralConversionProofs as Neutral
+
+
+-- A proof-valued motive is the only reason to skip the minors.
+-- It says nothing about whether the recursor's major is a proof.
+
+
+theorem minors :
+    Neutral.Branches valid level xs ys
+    -> (0 claim : Prop)
+    -> (level == LProp -> claim)
+    -> (level /= LProp -> valid (Neutral.Listed xs ys) -> claim)
+    -> claim
+minors evidence =
+    by induction evidence
+
+
+theorem components :
+    Neutral.Components valid r s
+    -> (0 claim : Prop)
+    -> (r.indName == s.indName
+        -> r.motiveLevel == s.motiveLevel
+        -> valid (Neutral.Spine r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+        -> valid (Neutral.Compared r.motive s.motive)
+        -> Neutral.Branches valid r.motiveLevel r.minors s.minors
+        -> claim)
+    -> claim
+components evidence =
+    by induction evidence
+
+
+-- These are rules of the target semantics. For typed conversion the
+-- client must justify the skipped proof arguments, including the
+-- major of a proposition and the witnesses h and rxy. A successful
+-- comparison supplies no typing evidence for a skipped argument.
+
+
+theorem structural :
+    Neutral.Converts valid left right
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> (0 variable : (i : Int) -> equivalent (VNeutral (NVar i)) (VNeutral (NVar i)))
+    -> (0 global : (name : String) -> equivalent (VNeutral (NGlobal name)) (VNeutral (NGlobal name)))
+    -> (0 application :
+            (f : Neutral) -> (x : Value) -> (g : Neutral) -> (y : Value)
+            -> (ty : Value) -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure)
+            -> equivalent (VNeutral f) (VNeutral g)
+            -> valid (Neutral.Inferred f ty)
+            -> valid (Neutral.Exposed ty (VPi q name dom body))
+            -> valid (Neutral.Typed dom x y)
+            -> equivalent (VNeutral (NApp f x)) (VNeutral (NApp g y))
+       )
+    -> (0 proofMajor :
+            (r : Stuck) -> (s : Stuck)
+            -> Neutral.Components valid r s -> valid (Neutral.Family r.indName True)
+            -> equivalent (VNeutral (NRec r)) (VNeutral (NRec s))
+       )
+    -> (0 dataMajor :
+            (r : Stuck) -> (s : Stuck)
+            -> Neutral.Components valid r s -> valid (Neutral.Family r.indName False)
+            -> equivalent (VNeutral r.major) (VNeutral s.major)
+            -> equivalent (VNeutral (NRec r)) (VNeutral (NRec s))
+       )
+    -> (0 lift :
+            (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Neutral)
+            -> (aa : Value) -> (rr : Value) -> (bb : Value) -> (ff : Value) -> (hh : Value) -> (qq : Neutral)
+            -> valid (Neutral.Compared a aa) -> valid (Neutral.Compared r rr)
+            -> valid (Neutral.Compared b bb) -> valid (Neutral.Compared f ff)
+            -> equivalent (VNeutral q) (VNeutral qq)
+            -> equivalent
+                (VNeutral (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }))
+                (VNeutral (NQuotLift { a = aa, r = rr, b = bb, f = ff, h = hh, q = qq }))
+       )
+    -> (0 sound :
+            (a : Value) -> (r : Value) -> (x : Value) -> (y : Value) -> (p : Value)
+            -> (aa : Value) -> (rr : Value) -> (xx : Value) -> (yy : Value) -> (pp : Value)
+            -> valid (Neutral.Compared a aa) -> valid (Neutral.Compared r rr)
+            -> valid (Neutral.Compared x xx) -> valid (Neutral.Compared y yy)
+            -> equivalent
+                (VNeutral (NQuotSound { a = a, r = r, x = x, y = y, rxy = p }))
+                (VNeutral (NQuotSound { a = aa, r = rr, x = xx, y = yy, rxy = pp }))
+       )
+    -> equivalent (VNeutral left) (VNeutral right)
+structural evidence =
+    by
+        induction evidence
+        case Neutral.Application _ f x g y ty qty name dom body _ inferred exposed arguments ih ->
+            intro equivalent variable global application proofMajor dataMajor lift sound
+            exact
+                application f x g y ty qty name dom body
+                    (ih equivalent variable global application proofMajor dataMajor lift sound)
+                    inferred exposed arguments
+
+        case Neutral.DataMajor _ r s parts computational _ ih ->
+            intro equivalent variable global application proofMajor dataMajor lift sound
+            exact
+                dataMajor r s parts computational
+                    (ih equivalent variable global application proofMajor dataMajor lift sound)
+
+        case Neutral.Lift _ a r b f h q aa rr bb ff hh qq dom relation range fn _ ih ->
+            intro equivalent variable global application proofMajor dataMajor lift sound
+            exact
+                lift a r b f h q aa rr bb ff hh qq dom relation range fn
+                    (ih equivalent variable global application proofMajor dataMajor lift sound)
+
+        case _ -> auto
+
+
+theorem neutralSound :
+    Neutral.Safe callbacks valid fuel
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> (0 congruence :
+            (x : Neutral) -> (y : Neutral)
+            -> Neutral.Converts valid x y
+            -> equivalent (VNeutral x) (VNeutral y)
+       )
+    -> (x : Neutral) -> (y : Neutral)
+    -> convert callbacks fuel x y == Ok ()
+    -> equivalent (VNeutral x) (VNeutral y)
+neutralSound safe equivalent congruence x y success =
+    congruence x y (Neutral.sound safe x y success)

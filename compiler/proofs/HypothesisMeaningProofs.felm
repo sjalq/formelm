@@ -1,0 +1,214 @@
+module HypothesisMeaningProofs exposing (..)
+
+import ApplicationProofs exposing (Applied)
+import EvaluateListProofs exposing (EvaluatesList)
+import FormElm.Kernel.Context exposing (Closure(..), Value(..))
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Level, Quantity, RecApp, Term(..), shiftAbove)
+import HypothesisProofs exposing (AppliedHypothesis(..))
+import MeaningProofs exposing (..)
+import OccurrenceProofs exposing (Absent)
+import ParallelProofs exposing (extend, parallel)
+import RecursorMeaningProofs exposing (Congruence(..), ConstructorLaw, Each(..), listReading, reductionMeaning)
+import RecursorProofs exposing (Reduces)
+
+
+-- Elision is the evaluator's syntactic rule for a lambda which does
+-- not use its argument. It opens the closure without evaluating the
+-- recursive call, even on input which has not yet passed scope checks.
+
+
+type Elision : Term -> Term -> Prop
+    = Discard :
+        (q : Quantity) -> (name : String) -> (a : Term) -> (f : Int -> Term)
+        -> (body : Term) -> (x : Term)
+        -> Absent 0 body
+        -> Elision (App (Lam q name a (parallel (extend f) body)) x)
+            (parallel f (shiftAbove 1 (-1) body))
+
+
+theorem omit :
+    Means d fn term
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term)
+    -> fn == VLam q name domain (Closure outer body)
+    -> (step : Term -> Term -> Prop)
+    -> ((a : Term) -> (b : Term) -> Elision a b -> Computes step a b)
+    -> (result : Value) -> (x : Term)
+    -> Absent 0 body
+    -> Body step d outer (shiftAbove 1 (-1) body) result
+    -> Represents step d result (App term x)
+omit head =
+    by
+        cases head
+        case Lambda depth qty label input a saved f inner formed env ->
+            intro q name domain outer body same
+            injection same as quantity binder annotation closure
+            injection closure as values expression
+            rewrite <- values
+            rewrite <- expression
+            intro step discard result x unused weakened
+            let
+                pass =
+                    discard (App (Lam qty label a (parallel (extend f) inner)) x)
+                        (parallel f (shiftAbove 1 (-1) inner))
+                        (Discard qty label a f inner x unused)
+            in
+            exact (earlier (evaluatesBody weakened env) pass)
+
+        case _ ->
+            intro q name domain outer body same
+            discriminate same
+
+
+
+theorem ignored :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> ((a : Term) -> (b : Term) -> Elision a b -> Computes step a b)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (result : Value)
+    -> Absent 0 body -> Body step d outer (shiftAbove 1 (-1) body) result
+    -> (function : Term) -> (x : Term)
+    -> Represents step d (VLam q name domain (Closure outer body)) function
+    -> Represents step d result (App function x)
+ignored step d discard q name domain outer body result unused weakened function x head =
+    by
+        apply resultOf head (Represents step d result (App function x))
+        intro term reduced meaning
+        let
+            final =
+                omit meaning q name domain outer body (Refl Value (VLam q name domain (Closure outer body)))
+                    step discard result x unused weakened
+        in
+        exact (earlier final (Application function term x x reduced (Same step x)))
+
+
+theorem unchanged :
+    (step : Term -> Term -> Prop) -> (xs : List Term) -> Each step xs xs
+unchanged step xs =
+    by induction xs
+
+
+theorem reduceIndices :
+    Congruence step
+    -> (family : String) -> (level : Level)
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term) -> (x : Term)
+    -> (ix : List Term) -> (ys : List Term)
+    -> Each step ix ys
+    -> Computes step
+        (Rec (RecApp family level ps m ms ix x))
+        (Rec (RecApp family level ps m ms ys x))
+reduceIndices congruence =
+    by
+        cases congruence
+        case UnderRec step lift ->
+            intro family level ps m ms x ix ys indices
+            exact
+                lift (RecApp family level ps m ms ix x) ps m ms ys x
+                    (unchanged step ps) (Same step m) (unchanged step ms) indices (Same step x)
+
+
+-- A demanded child keeps the parameters, motive and minors. Only its
+-- indices and major change. The former are evaluated in the scope of
+-- the parameters followed by the preceding constructor fields.
+
+
+theorem child :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> Congruence step -> ConstructorLaw step d computes
+    -> (0 relates : List Value -> Term -> Value -> Prop)
+    -> ((env : List Value) -> (term : Term) -> (value : Value)
+        -> relates env term value -> Body step d env term value)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (values : List Value) -> (hypothesis : Value)
+    -> EvaluatesList relates scope indices values
+    -> Reduces computes { call | indices = values, major = field } hypothesis
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term) -> (f : Int -> Term) -> (x : Term)
+    -> Meanings d call.params ps -> Means d call.motive m -> Meanings d call.minors ms
+    -> Saved d scope f -> Means d field x
+    -> Represents step d hypothesis
+        (Rec (RecApp call.indName call.motiveLevel ps m ms (List.map (parallel f) indices) x))
+child step d computes congruence law relates read call scope field indices values hypothesis =
+    by
+        destruct call as family _ _ _ _ level _
+        intro evaluated recurses ps m ms f x params motive minors saved major
+        apply
+            listReading evaluated step d read f saved
+                (Represents step d hypothesis
+                    (Rec (RecApp family level ps m ms (List.map (parallel f) indices) x))
+                )
+        intro ys reduced readings
+        let
+            result =
+                reductionMeaning recurses step d law ps m ms ys x params motive minors readings major
+
+            advance =
+                reduceIndices congruence family level ps m ms x
+                    (List.map (parallel f) indices) ys reduced
+        in
+        exact (earlier result advance)
+
+
+theorem applyResult :
+    Applied relates fn arg result
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> ((env : List Value) -> (term : Term) -> (value : Value)
+        -> relates env term value -> Body step d env term value)
+    -> (function : Term) -> (x : Term)
+    -> Represents step d fn function
+    -> Represents step d arg x
+    -> Represents step d result (App function x)
+applyResult applied step d read function x head argument =
+    by
+        apply resultOf head (Represents step d result (App function x))
+        intro fnTerm first readable
+        apply resultOf argument (Represents step d result (App function x))
+        intro argTerm second supplied
+        let
+            final =
+                appliedMeaning applied step d read fnTerm argTerm readable supplied
+        in
+        exact (earlier final (Application function fnTerm x argTerm first second))
+
+
+theorem supply :
+    AppliedHypothesis relates reductions observed call scope field indices fn result
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> Congruence step -> ConstructorLaw step d computes
+    -> ((a : Term) -> (b : Term) -> Elision a b -> Computes step a b)
+    -> ((env : List Value) -> (term : Term) -> (value : Value)
+        -> relates env term value -> Body step d env term value)
+    -> ((request : Call) -> (value : Value)
+        -> reductions request value -> Reduces computes request value)
+    -> ((body : Term) -> observed body False -> Absent 0 body)
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (f : Int -> Term) -> (x : Term) -> (function : Term)
+    -> Meanings d call.params ps -> Means d call.motive m -> Meanings d call.minors ms
+    -> Saved d scope f -> Means d field x -> Represents step d fn function
+    -> Represents step d result
+        (App function (Rec (RecApp call.indName call.motiveLevel ps m ms (List.map (parallel f) indices) x)))
+supply applied =
+    by
+        cases applied
+        case Omitted relates _ _ call scope field indices q name domain outer body result unused weakened ->
+            intro step d _ _ _ discard read _ absent ps m ms f x function _ _ _ _ _ head
+            exact
+                ignored step d discard q name domain outer body result (absent body unused)
+                    (read outer (shiftAbove 1 (-1) body) result weakened)
+                    function (Rec (RecApp call.indName call.motiveLevel ps m ms (List.map (parallel f) indices) x))
+                    head
+
+        case Supplied relates _ _ call scope field indices fn values hypothesis result _ evaluated recurses appliedFn ->
+            intro step d computes congruence law _ read reduce _ ps m ms f x function params motive minors saved major head
+            let
+                resultOfChild =
+                    child step d computes congruence law relates read call scope field indices values hypothesis
+                        evaluated (reduce { call | indices = values, major = field } hypothesis recurses)
+                        ps m ms f x params motive minors saved major
+            in
+            exact
+                applyResult appliedFn step d read function
+                    (Rec (RecApp call.indName call.motiveLevel ps m ms (List.map (parallel f) indices) x))
+                    head resultOfChild

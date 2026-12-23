@@ -1,0 +1,830 @@
+module ReadbackProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow, openingSound)
+import ContextProofs exposing (newestIndex, nextIndex)
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Quotation as Quotation exposing (Quote, quoteList, quoteRec)
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Kernel.Variable as Variable
+import IndexProofs exposing (complement)
+import MeaningProofs exposing (..)
+import ParallelProofs exposing (..)
+import PushProofs exposing (push, pushOlder)
+import QuotationProofs exposing (QuotesList, QuotesRec, quoteListSound, quoteRecSound)
+import SpineProofs exposing (restrict)
+
+
+-- An exact reading preserves variables, names and application order.
+-- A free level can be reflected only inside the current context.
+
+
+theorem variable :
+    (d : Int) -> (level : Int) -> (fuel : Int) -> (term : Term)
+    -> (d <= 9007199254740991) == True
+    -> Variable.quote fuel d level == Ok term
+    -> NeutralMeans d (NVar level) term
+variable d level fuel term fits =
+    by
+        cases fuel
+        case Int.Positive n ->
+            let
+                check :
+                    (negative : Bool) -> (inside : Bool)
+                    -> (level < 0) == negative
+                    -> (level < d) == inside
+                    -> Variable.quote (Int.Positive n) d level == Ok term
+                    -> NeutralMeans d (NVar level) term
+                check negative inside =
+                    by
+                        cases negative
+                        case True ->
+                            intro invalid _
+                            rewrite invalid
+                            auto
+
+                        case False ->
+                            intro safe
+                            cases inside
+                            case False ->
+                                intro outside
+                                rewrite safe
+                                rewrite complement d level
+                                rewrite outside
+                                auto
+
+                            case True ->
+                                intro below
+                                let
+                                    valid : (0 <= level) == True
+                                    valid =
+                                        by omega
+                                in
+                                exact (quotedLevel d level (Int.Positive n) term valid below fits (Refl Bool True))
+            in
+            exact
+                check (level < 0) (level < d)
+                    (Refl Bool (level < 0)) (Refl Bool (level < d))
+
+        case _ -> auto
+
+
+theorem global :
+    (d : Int) -> (name : String)
+    -> NeutralMeans d (NGlobal name) (Global name)
+global d name =
+    by auto
+
+
+theorem application :
+    NeutralMeans d fn head
+    -> Means d arg x
+    -> NeutralMeans d (NApp fn arg) (App head x)
+application function argument =
+    by auto
+
+
+theorem listMeaning :
+    QuotesList relates values terms
+    -> (d : Int)
+    -> (0 read : (v : Value) -> (t : Term) -> relates v t -> Means d v t)
+    -> Meanings d values terms
+listMeaning quoted =
+    by
+        induction quoted
+        case QuotationProofs.NoTerms relation -> auto
+        case QuotationProofs.NextTerm relation v values t terms first rest ih ->
+            intro d read
+            exact (Add d v t values terms (read v t first) (ih d read))
+
+
+theorem stuckRecord :
+    (r : Quotation.Stuck)
+    -> r == Quotation.Stuck r.indName r.motiveLevel r.params r.motive r.minors r.indices r.major
+stuckRecord r =
+    by induction r
+
+
+theorem recursorMeaning :
+    QuotesRec relates stuck neu term
+    -> (d : Int)
+    -> (0 read : (v : Value) -> (t : Term) -> relates v t -> Means d v t)
+    -> (0 head : (n : Neutral) -> (t : Term) -> stuck n t -> NeutralMeans d n t)
+    -> NeutralMeans d neu term
+recursorMeaning quoted =
+    by
+        cases quoted
+        case QuotationProofs.StuckAt _ _ r ps m ms ix t params motive minors indices major ->
+            intro d read head
+            rewrite stuckRecord r
+            exact
+                Recurse d r.indName r.motiveLevel r.params r.motive r.minors r.indices r.major
+                    ps m ms ix t
+                    (listMeaning params d read)
+                    (read r.motive m motive)
+                    (listMeaning minors d read)
+                    (listMeaning indices d read)
+                    (head r.major t major)
+
+
+-- The caller pays once for the outer node. Subsequent siblings inherit
+-- the fuel remaining after each child.
+
+
+type ReadBelow a : Quote a -> (a -> Term -> Prop) -> Int -> Prop
+    = Children :
+        (0 quote : Quote a) -> (0 relates : a -> Term -> Prop) -> (0 fuel : Int)
+        -> (0 sound :
+            (available : Int) -> (v : a) -> (t : Term) -> (left : Int)
+            -> (available < fuel) == True
+            -> quote available v == Ok ( t, left )
+            -> relates v t /\ (left <= available) == True
+           )
+        -> ReadBelow a quote relates fuel
+
+
+theorem readChild :
+    (0 a : Type) -> (0 quote : Quote a)
+    -> (0 relates : a -> Term -> Prop) -> (0 fuel : Int)
+    -> ReadBelow a quote relates fuel
+    -> (available : Int) -> (v : a) -> (t : Term) -> (left : Int)
+    -> (available <= fuel - 1) == True
+    -> quote available v == Ok ( t, left )
+    -> relates v t /\ (left <= available) == True
+readChild =
+    by
+        intro a quote relates fuel smaller
+        cases smaller
+        case Children run relation limit sound ->
+            intro available v t left enough
+            let
+                below : (available < limit) == True
+                below =
+                    by omega
+            in
+            exact (sound available v t left below)
+
+
+theorem listSound :
+    (0 quote : Quote Value) -> (0 d : Int) -> (0 fuel : Int)
+    -> ReadBelow Value quote (\v t -> Means d v t) fuel
+    -> (values : List Value) -> (terms : List Term) -> (left : Int)
+    -> quoteList quote (fuel - 1) values == Ok ( terms, left )
+    -> Meanings d values terms /\ (left < fuel) == True
+listSound smaller values terms left success =
+    by
+        destruct
+            quoteListSound quote (fuel - 1) (\v t -> Means d v t) (readChild smaller)
+                values terms left success
+            as quoted bound
+        split
+        case Left -> exact (listMeaning quoted d (\v t proof -> proof))
+        case Right -> omega
+
+
+theorem readSpine :
+    (0 quote : Quote Value) -> (0 d : Int) -> (0 fuel : Int)
+    -> ReadBelow Value quote (\v t -> Means d v t) fuel
+    -> (name : String) -> (values : List Value) -> (terms : List Term) -> (left : Int)
+    -> quoteList quote (fuel - 1) values == Ok ( terms, left )
+    -> Means d (VInd name values) (List.foldl (\x fn -> App fn x) (Global name) terms)
+        /\ Means d (VCtor name values) (List.foldl (\x fn -> App fn x) (Global name) terms)
+        /\ (left < fuel) == True
+readSpine smaller name values terms left success =
+    by
+        destruct listSound quote d fuel smaller values terms left success as readings bound
+        auto
+
+
+theorem readApplication :
+    (0 head : Quote Neutral) -> (0 quote : Quote Value) -> (0 d : Int) -> (0 fuel : Int)
+    -> ReadBelow Neutral head (\n t -> NeutralMeans d n t) fuel
+    -> ReadBelow Value quote (\v t -> Means d v t) fuel
+    -> (fn : Neutral) -> (arg : Value)
+    -> (function : Term) -> (available : Int) -> (x : Term) -> (left : Int)
+    -> head (fuel - 1) fn == Ok ( function, available )
+    -> quote available arg == Ok ( x, left )
+    -> NeutralMeans d (NApp fn arg) (App function x) /\ (left < fuel) == True
+readApplication neutrals values fn arg function available x left first second =
+    by
+        let
+            enough : (fuel - 1 <= fuel - 1) == True
+            enough =
+                by omega
+        in
+        destruct readChild neutrals (fuel - 1) fn function available enough first as open bound
+        destruct readChild values available arg x left bound second as supplied spent
+        split
+        case Left -> exact (application open supplied)
+        case Right -> omega
+
+
+theorem recursorSound :
+    (0 head : Quote Neutral) -> (0 quote : Quote Value) -> (0 d : Int) -> (0 fuel : Int)
+    -> ReadBelow Value quote (\v t -> Means d v t) fuel
+    -> ReadBelow Neutral head (\n t -> NeutralMeans d n t) fuel
+    -> (r : Quotation.Stuck) -> (term : Term) -> (left : Int)
+    -> quoteRec quote head (fuel - 1) r == Ok ( term, left )
+    -> NeutralMeans d (NRec r) term /\ (left < fuel) == True
+recursorSound values neutrals r term left success =
+    by
+        destruct
+            quoteRecSound quote head (fuel - 1)
+                (\v t -> Means d v t) (\n t -> NeutralMeans d n t)
+                (readChild values) (readChild neutrals) r term left success
+            as quoted bound
+        split
+        case Left -> exact (recursorMeaning quoted d (\v t proof -> proof) (\n t proof -> proof))
+        case Right -> omega
+
+
+-- A weakened substitution need only agree at each index. Captures
+-- retain their order, and every saved term moves under one binder.
+
+
+theorem shiftPush :
+    (f : Int -> Term) -> (g : Int -> Term)
+    -> ((i : Int) -> rename skip (f i) == g i)
+    -> (x : Term) -> (i : Int)
+    -> rename skip (push x f i) == push (rename skip x) g i
+shiftPush f g same x =
+    by
+        let
+            older : (j : Int) -> rename skip (push x f (skip j)) == push (rename skip x) g (skip j)
+            older =
+                by
+                    intro j
+                    rewrite pushOlder x f j
+                    rewrite pushOlder (rename skip x) g j
+                    exact (same j)
+        in
+        exact
+            byPosition (\i -> rename skip (push x f i) == push (rename skip x) g i)
+                (Refl Term (rename skip x)) older
+
+
+theorem shiftSpine :
+    (xs : List Term) -> (fn : Term)
+    -> rename skip (List.foldl (\x head -> App head x) fn xs)
+        == List.foldl (\x head -> App head x) (rename skip fn) (List.map (rename skip) xs)
+shiftSpine xs =
+    by
+        induction xs
+        case Nil -> auto
+        case Cons x rest ih ->
+            intro fn
+            exact (ih (App fn x))
+
+
+theorem shiftBody :
+    (f : Int -> Term) -> (g : Int -> Term)
+    -> ((i : Int) -> rename skip (f i) == g i)
+    -> (body : Term)
+    -> rename (lift skip) (parallel (extend f) body) == parallel (extend g) body
+shiftBody f g same =
+    renameAfterSub (extend f) (lift skip) (extend g) (liftExtend f skip g same)
+
+
+theorem weakenValue :
+    Means d value term
+    -> (d < 9007199254740991) == True
+    -> Means (d + 1) value (rename skip term)
+weakenValue meaning =
+    by
+        induction meaning
+        case Product depth q name domain a env f body formed saved outer inner ->
+            intro room
+            apply
+                inner room
+                    (Means (depth + 1) (VPi q name domain (Closure env body))
+                        (Pi q name (rename skip a) (rename (lift skip) (parallel (extend f) body)))
+                    )
+            intro g values same
+            rewrite shiftBody f g same body
+            exact (Product (depth + 1) q name domain (rename skip a) env g body (outer room) values)
+
+        case Lambda depth q name domain a env f body formed saved outer inner ->
+            intro room
+            apply
+                inner room
+                    (Means (depth + 1) (VLam q name domain (Closure env body))
+                        (Lam q name (rename skip a) (rename (lift skip) (parallel (extend f) body)))
+                    )
+            intro g values same
+            rewrite shiftBody f g same body
+            exact (Lambda (depth + 1) q name domain (rename skip a) env g body (outer room) values)
+
+        case Family depth name args xs readings ih ->
+            intro room
+            rewrite shiftSpine xs (Global name)
+            exact (Family (depth + 1) name args (List.map (rename skip) xs) (ih room))
+
+        case Construct depth name args xs readings ih ->
+            intro room
+            rewrite shiftSpine xs (Global name)
+            exact (Construct (depth + 1) name args (List.map (rename skip) xs) (ih room))
+
+        case Stuck depth neu t stuck ih ->
+            intro room
+            exact (Stuck (depth + 1) neu (rename skip t) (ih room))
+
+        case Universe depth u -> auto
+
+        case Quotient depth domain relation a r _ _ first second ->
+            intro room
+            exact
+                Quotient (depth + 1) domain relation (rename skip a) (rename skip r)
+                    (first room) (second room)
+
+        case Representative depth domain relation value a r x _ _ _ first second third ->
+            intro room
+            exact
+                Representative (depth + 1) domain relation value
+                    (rename skip a) (rename skip r) (rename skip x)
+                    (first room) (second room) (third room)
+
+
+theorem weakenValues :
+    Meanings d values terms
+    -> (d < 9007199254740991) == True
+    -> Meanings (d + 1) values (List.map (rename skip) terms)
+weakenValues meanings =
+    by
+        induction meanings
+        case End depth -> auto
+        case Add depth v t rest terms first others head tail ->
+            intro room
+            exact
+                Add (depth + 1) v (rename skip t) rest (List.map (rename skip) terms)
+                    (head room) (tail room)
+
+
+theorem weakenSaved :
+    Saved d values f
+    -> (d < 9007199254740991) == True
+    -> (goal : Prop)
+    -> ((g : Int -> Term)
+        -> Saved (d + 1) values g
+        -> ((i : Int) -> rename skip (f i) == g i)
+        -> goal
+       )
+    -> goal
+weakenSaved saved =
+    by
+        induction saved
+        case Vacant depth f ->
+            intro room goal use
+            exact
+                use (\i -> rename skip (f i))
+                    (Vacant (depth + 1) (\i -> rename skip (f i)))
+                    (\i -> Refl Term (rename skip (f i)))
+
+        case Capture depth env f v x before meaning previous shifted ->
+            intro room goal use
+            apply previous room goal
+            intro g values same
+            exact
+                use (push (rename skip x) g)
+                    (Capture (depth + 1) env g v (rename skip x) values (shifted room))
+                    (shiftPush f g same x)
+
+
+theorem weakenNeutral :
+    NeutralMeans d neu term
+    -> (d < 9007199254740991) == True
+    -> NeutralMeans (d + 1) neu (rename skip term)
+weakenNeutral meaning =
+    by
+        induction meaning
+        case LevelIndex depth level valid below fits ->
+            intro room
+            let
+                validDepth : (0 <= depth) == True
+                validDepth =
+                    by omega
+
+                belowNext : (level < depth + 1) == True
+                belowNext =
+                    by omega
+
+                fitsNext : (depth + 1 <= 9007199254740991) == True
+                fitsNext =
+                    by omega
+            in
+            rewrite skipPositive (reverseIndex depth level) (levelInBounds depth level valid below)
+            rewrite <- nextIndex depth level validDepth valid below
+            exact (LevelIndex (depth + 1) level valid belowNext fitsNext)
+
+        case Recurse d name u params motive minors indices major ps m ms ix t _ _ _ _ _ p b c i x ->
+            intro room
+            exact
+                Recurse (d + 1) name u params motive minors indices major
+                    (List.map (rename skip) ps)
+                    (rename skip m)
+                    (List.map (rename skip) ms)
+                    (List.map (rename skip) ix)
+                    (rename skip t)
+                    (p room) (b room) (c room) (i room) (x room)
+
+        case Named depth name -> auto
+
+        case Apply depth fn arg head x function argument left right ->
+            intro room
+            exact
+                Apply (depth + 1) fn arg (rename skip head) (rename skip x)
+                    (left room) (right room)
+
+        case SuspendedLift d domain relation target fn proof source a r b f h q _ _ _ _ _ _ ia ir ib iff ih iq ->
+            intro room
+            exact
+                SuspendedLift (d + 1) domain relation target fn proof source
+                    (rename skip a) (rename skip r) (rename skip b)
+                    (rename skip f) (rename skip h) (rename skip q)
+                    (ia room) (ir room) (ib room) (iff room) (ih room) (iq room)
+
+        case SuspendedSound d domain relation first second proof a r x y p _ _ _ _ _ ia ir ix iy ip ->
+            intro room
+            exact
+                SuspendedSound (d + 1) domain relation first second proof
+                    (rename skip a) (rename skip r) (rename skip x) (rename skip y) (rename skip p)
+                    (ia room) (ir room) (ix room) (iy room) (ip room)
+
+
+theorem opening :
+    (f : Int -> Term) -> (g : Int -> Term)
+    -> ((i : Int) -> rename skip (f i) == g i)
+    -> (body : Term)
+    -> parallel (extend f) body == parallel (push (Var 0) g) body
+opening f g same body =
+    by
+        let
+            older : (j : Int) -> extend f (skip j) == push (Var 0) g (skip j)
+            older =
+                by
+                    intro j
+                    rewrite extendOlder f j
+                    rewrite pushOlder (Var 0) g j
+                    exact (same j)
+
+            agrees : (i : Int) -> parallel Var (extend f i) == push (Var 0) g i
+            agrees =
+                by
+                    intro i
+                    rewrite parallelIdentity Var (\j -> Refl Term (Var j)) (extend f i)
+                    exact
+                        byPosition (\j -> extend f j == push (Var 0) g j)
+                            (Refl Term (Var 0)) older i
+        in
+        rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) (parallel (extend f) body)
+        exact (parallelTwice (extend f) Var (push (Var 0) g) agrees body)
+
+
+theorem freshBody :
+    Saved d values f
+    -> (0 <= d) == True
+    -> (d < 9007199254740991) == True
+    -> Body step (d + 1) (VNeutral (NVar d) :: values) body value
+    -> Represents step (d + 1) value (parallel (extend f) body)
+freshBody saved valid room evaluated =
+    by
+        apply weakenSaved saved room (Represents step (d + 1) value (parallel (extend f) body))
+        intro g previous same
+        rewrite opening f g same body
+        exact
+            evaluatesBody evaluated
+                (Capture (d + 1) values g (VNeutral (NVar d)) (Var 0)
+                    previous (fresh d valid room)
+                )
+
+
+-- Normalizing a closure can compute inside its body. Relate the
+-- resulting term to a supplied meaning of the value. No uniqueness of
+-- substitutions on unused indices is required.
+
+
+reads : (step : Term -> Term -> Prop) -> Int -> Value -> Term -> Prop
+reads step d value target =
+    (source : Term) -> Means d value source -> Computes step source target
+
+
+theorem finish :
+    Represents step d value source
+    -> (target : Term)
+    -> reads step d value target
+    -> Computes step source target
+finish represented =
+    by
+        cases represented
+        case ByComputation step d value start normal computed meaning ->
+            intro target read
+            exact (Then start normal target computed (read normal meaning))
+
+
+theorem freshSound :
+    (0 quote : Quote Value) -> (0 step : Term -> Term -> Prop)
+    -> (0 d : Int) -> (0 fuel : Int)
+    -> (0 <= d) == True
+    -> (d < 9007199254740991) == True
+    -> SoundBelow run (\context term v -> Body step (d + 1) context term v) fuel
+    -> ReadBelow Value quote (reads step (d + 1)) fuel
+    -> (available : Int) -> (env : List Value) -> (body : Term)
+    -> (value : Value) -> (remaining : Int) -> (term : Term) -> (left : Int)
+    -> (available <= fuel - 1) == True
+    -> openClosure run available (Closure env body) (VNeutral (NVar d)) == Ok ( value, remaining )
+    -> quote remaining value == Ok ( term, left )
+    -> ((f : Int -> Term) -> Saved d env f -> Computes step (parallel (extend f) body) term)
+        /\ (left < available) == True
+freshSound valid room children smaller available env body value remaining term left enough opened quoted =
+    by
+        let
+            bound : (available <= fuel) == True
+            bound =
+                by omega
+        in
+        destruct
+            openingSound (restrict children available bound)
+                env body (VNeutral (NVar d)) value remaining opened
+            as evaluated spent
+        let
+            rest : (remaining <= fuel - 1) == True
+            rest =
+                by omega
+        in
+        destruct readChild smaller remaining value term left rest quoted as read within
+        split
+        case Left ->
+            intro f saved
+            exact (finish (freshBody saved valid room evaluated) term read)
+
+        case Right -> omega
+
+
+-- Computation already includes changing a binder's domain. To quote a
+-- normal form we additionally need congruence beneath the binder.
+
+
+type BinderRules : (Term -> Term -> Prop) -> Prop
+    = UnderBinders :
+        (0 step : Term -> Term -> Prop)
+        -> (0 inside :
+            (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (term : Term)
+            -> Computes step body term
+            -> Computes step (Lam q name a body) (Lam q name a term)
+                /\ Computes step (Pi q name a body) (Pi q name a term)
+           )
+        -> BinderRules step
+
+
+theorem binders :
+    BinderRules step
+    -> (q : Quantity) -> (name : String)
+    -> (a : Term) -> (b : Term) -> (body : Term) -> (term : Term)
+    -> Computes step a b
+    -> Computes step body term
+    -> Computes step (Lam q name a body) (Lam q name b term)
+        /\ Computes step (Pi q name a body) (Pi q name b term)
+binders rules =
+    by
+        cases rules
+        case UnderBinders step inside ->
+            intro q name a b body term outer inner
+            destruct inside q name b body term inner as lambda product
+            split
+            case Left ->
+                exact
+                    Then (Lam q name a body) (Lam q name b body) (Lam q name b term)
+                        (LambdaDomain q name a b body outer) lambda
+
+            case Right ->
+                exact
+                    Then (Pi q name a body) (Pi q name b body) (Pi q name b term)
+                        (ProductDomain q name a b body outer) product
+
+
+theorem fromLambda :
+    Means d value source
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (env : List Value) -> (body : Term)
+    -> value == VLam q name domain (Closure env body)
+    -> (step : Term -> Term -> Prop) -> BinderRules step
+    -> (b : Term) -> (term : Term)
+    -> reads step d domain b
+    -> ((f : Int -> Term) -> Saved d env f -> Computes step (parallel (extend f) body) term)
+    -> Computes step source (Lam q name b term)
+fromLambda meaning =
+    by
+        cases meaning
+        case Lambda depth qty label input a values f inner formed saved ->
+            intro q name domain env body same
+            injection same as quantity binder annotation closure
+            injection closure as captures expression
+            rewrite <- quantity
+            rewrite <- binder
+            rewrite <- annotation
+            rewrite <- captures
+            rewrite <- expression
+            intro step rules b term read opened
+            destruct
+                binders rules qty label a b (parallel (extend f) inner) term
+                    (read a formed) (opened f saved)
+                as result _
+            exact result
+
+        case _ -> auto
+
+
+theorem fromProduct :
+    Means d value source
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (env : List Value) -> (body : Term)
+    -> value == VPi q name domain (Closure env body)
+    -> (step : Term -> Term -> Prop) -> BinderRules step
+    -> (b : Term) -> (term : Term)
+    -> reads step d domain b
+    -> ((f : Int -> Term) -> Saved d env f -> Computes step (parallel (extend f) body) term)
+    -> Computes step source (Pi q name b term)
+fromProduct meaning =
+    by
+        cases meaning
+        case Product depth qty label input a values f inner formed saved ->
+            intro q name domain env body same
+            injection same as quantity binder annotation closure
+            injection closure as captures expression
+            rewrite <- quantity
+            rewrite <- binder
+            rewrite <- annotation
+            rewrite <- captures
+            rewrite <- expression
+            intro step rules b term read opened
+            destruct
+                binders rules qty label a b (parallel (extend f) inner) term
+                    (read a formed) (opened f saved)
+                as _ result
+            exact result
+
+        case _ -> auto
+
+
+theorem binderSound :
+    (0 quote : Quote Value) -> (0 under : Quote Value)
+    -> (0 step : Term -> Term -> Prop) -> (0 d : Int) -> (0 fuel : Int)
+    -> BinderRules step
+    -> (0 <= d) == True
+    -> (d < 9007199254740991) == True
+    -> ReadBelow Value quote (reads step d) fuel
+    -> SoundBelow run (\context term v -> Body step (d + 1) context term v) fuel
+    -> ReadBelow Value under (reads step (d + 1)) fuel
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (env : List Value) -> (body : Term)
+    -> (initial : Int) -> (b : Term) -> (available : Int)
+    -> (value : Value) -> (remaining : Int) -> (term : Term) -> (left : Int)
+    -> (initial <= fuel - 1) == True
+    -> quote initial domain == Ok ( b, available )
+    -> openClosure run available (Closure env body) (VNeutral (NVar d)) == Ok ( value, remaining )
+    -> under remaining value == Ok ( term, left )
+    -> reads step d (VLam q name domain (Closure env body)) (Lam q name b term)
+        /\ reads step d (VPi q name domain (Closure env body)) (Pi q name b term)
+        /\ (left < initial) == True
+binderSound =
+    by
+        intro quote under step d fuel
+        intro rules valid room outside children inside q name domain env body
+        intro initial b available value remaining term left enough first opened quoted
+        destruct readChild outside initial domain b available enough first as annotation spent
+        let
+            rest : (available <= fuel - 1) == True
+            rest =
+                by omega
+        in
+        destruct
+            freshSound valid room children inside available env body
+                value remaining term left rest opened quoted
+            as inner bound
+        let
+            lambda :
+                (source : Term)
+                -> Means d (VLam q name domain (Closure env body)) source
+                -> Computes step source (Lam q name b term)
+            lambda source meaning =
+                fromLambda meaning q name domain env body
+                    (Refl Value (VLam q name domain (Closure env body)))
+                    step rules b term annotation inner
+
+            product :
+                (source : Term)
+                -> Means d (VPi q name domain (Closure env body)) source
+                -> Computes step source (Pi q name b term)
+            product source meaning =
+                fromProduct meaning q name domain env body
+                    (Refl Value (VPi q name domain (Closure env body)))
+                    step rules b term annotation inner
+
+            decreased : (left < initial) == True
+            decreased =
+                by omega
+        in
+        exact (MkAnd lambda (MkAnd product decreased))
+
+
+-- One syntax that satisfies the binder rules. A step under a binder
+-- may use only body steps that already have a derivation here.
+
+
+type Strong : (Term -> Term -> Prop) -> Term -> Term -> Prop
+    = Original :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (b : Term)
+        -> (0 rule : step a b)
+        -> Strong step a b
+    | InLambda :
+        (0 step : Term -> Term -> Prop) -> (0 child : Term -> Term -> Prop)
+        -> (0 include : (a : Term) -> (b : Term) -> child a b -> Strong step a b)
+        -> (q : Quantity) -> (name : String) -> (a : Term)
+        -> (body : Term) -> (term : Term)
+        -> Computes child body term
+        -> Strong step (Lam q name a body) (Lam q name a term)
+    | InProduct :
+        (0 step : Term -> Term -> Prop) -> (0 child : Term -> Term -> Prop)
+        -> (0 include : (a : Term) -> (b : Term) -> child a b -> Strong step a b)
+        -> (q : Quantity) -> (name : String) -> (a : Term)
+        -> (body : Term) -> (term : Term)
+        -> Computes child body term
+        -> Strong step (Pi q name a body) (Pi q name a term)
+
+
+theorem strongRules :
+    (step : Term -> Term -> Prop)
+    -> BinderRules (\a b -> Strong step a b)
+strongRules step =
+    UnderBinders (\a b -> Strong step a b)
+        (\q name a body term inner ->
+            MkAnd
+                (Further (\x y -> Strong step x y) (Lam q name a body) (Lam q name a term)
+                    (InLambda step (\x y -> Strong step x y) (\x y proof -> proof)
+                        q name a body term inner
+                    )
+                )
+                (Further (\x y -> Strong step x y) (Pi q name a body) (Pi q name a term)
+                    (InProduct step (\x y -> Strong step x y) (\x y proof -> proof)
+                        q name a body term inner
+                    )
+                )
+        )
+
+
+theorem betaUnderBinder :
+    (step : Term -> Term -> Prop)
+    -> (a : Term) -> (body : Term)
+    -> Computes (\x y -> Strong step x y)
+        (Lam QMany "x" a (App (Lam QMany "y" a body) (Var 0)))
+        (Lam QMany "x" a (parallel (single (Var 0)) body))
+betaUnderBinder step a body =
+    by
+        destruct
+            binders (strongRules step) QMany "x" a a
+                (App (Lam QMany "y" a body) (Var 0))
+                (parallel (single (Var 0)) body)
+                (Same (\x y -> Strong step x y) a)
+                (Beta (\x y -> Strong step x y) QMany "y" a body (Var 0))
+            as lambda product
+        exact lambda
+
+
+-- The saved variable was at index zero. After opening another binder,
+-- evaluating index one and quoting the saved level agree on Var 1.
+
+
+theorem capturedLevel :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 <= d) == True
+    -> (d + 1 < 9007199254740991) == True
+    -> Represents step ((d + 1) + 1) (VNeutral (NVar d)) (Var 1)
+        /\ Variable.quote 1 ((d + 1) + 1) d == Ok (Var 1)
+capturedLevel step d valid room =
+    by
+        let
+            before : (d < 9007199254740991) == True
+            before =
+                by omega
+
+            next : (0 <= d + 1) == True
+            next =
+                by omega
+
+            lower : (d < d + 1) == True
+            lower =
+                by omega
+
+            saved =
+                Capture (d + 1) [] Var (VNeutral (NVar d)) (Var 0)
+                    (Vacant (d + 1) Var) (fresh d valid before)
+
+            evaluated =
+                variableBody step ((d + 1) + 1) [ VNeutral (NVar (d + 1)), VNeutral (NVar d) ]
+                    1 1 (VNeutral (NVar d)) 1
+                    (Refl (Result KernelError (Pair Value Int)) (Ok ( VNeutral (NVar d), 1 )))
+        in
+        split
+        case Left -> exact (freshBody saved next room evaluated)
+        case Right ->
+            rewrite nextIndex (d + 1) d next valid lower
+            rewrite newestIndex d valid
+            refl

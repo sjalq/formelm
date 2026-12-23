@@ -1,0 +1,35 @@
+module IterationProofs exposing (..)
+
+import FormElm.Kernel.Iteration exposing (Layer, branch, close, grow, width)
+
+
+-- Each call must justify its answer using only earlier answers. The
+-- argument holds for arbitrary predicates, including partial correctness
+-- and bounds on successful results. Nothing can depend on a chosen width.
+
+
+theorem preserve :
+    (0 property : (a -> b) -> Prop)
+    -> (layer : Layer a b)
+    -> ((run : a -> b) -> property run -> property (layer run))
+    -> (levels : List Int)
+    -> (rest : a -> b) -> property rest -> property (branch levels layer rest)
+preserve property layer advance levels =
+    by
+        induction levels
+        case Nil -> auto
+        case Cons level smaller prior ->
+            intro rest known
+            exact
+                advance
+                    (branch smaller layer (branch smaller layer rest))
+                    (prior (branch smaller layer rest) (prior rest known))
+
+
+theorem closed :
+    (0 property : (a -> b) -> Prop)
+    -> (layer : Layer a b)
+    -> ((run : a -> b) -> property run -> property (layer run))
+    -> (rest : a -> b) -> property rest -> property (close layer rest)
+closed property layer advance =
+    by exact (preserve property layer advance width)

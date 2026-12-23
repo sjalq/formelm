@@ -1,0 +1,143 @@
+module DispatchModelProofs exposing (..)
+
+import ConstructorMeaningProofs exposing (branches, choose, selection)
+import EvaluationMeaningProofs exposing (Interpretation(..), closed, underSaved)
+import ExecutionWorkProofs exposing (RunsBoth)
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.Term exposing (Quantity, RecApp, Term(..))
+import GlobalMeaningProofs
+import HypothesisMeaningProofs exposing (Elision)
+import MeaningProofs exposing (Computes(..), Represents, Saved)
+import MinorSyntaxProofs exposing (Iota)
+import ParallelProofs exposing (parallel)
+import QuotientMeaningProofs as Quotient
+import RecursorMeaningProofs exposing (Congruence(..), ConstructorLaw, Each)
+
+
+-- Raw computation and readback use the same syntax. Constructor lookup
+-- is the sole signature parameter. Every step mentions terms alone,
+-- including the case where a recursive result is unused.
+
+
+type RawStep : (String -> String -> Maybe Metadata) -> Term -> Term -> Prop
+    = UnderRecursor :
+        (0 resolve : String -> String -> Maybe Metadata) -> (0 child : Term -> Term -> Prop)
+        -> (0 embed : (x : Term) -> (y : Term) -> child x y -> RawStep resolve x y)
+        -> (r : RecApp) -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+        -> (ix : List Term) -> (t : Term)
+        -> Each child r.params ps
+        -> Computes child r.motive m
+        -> Each child r.minors ms
+        -> Each child r.indices ix
+        -> Computes child r.major t
+        -> RawStep resolve (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+    | InQuotient :
+        (0 resolve : String -> String -> Maybe Metadata) -> (0 child : Term -> Term -> Prop)
+        -> (0 embed : (x : Term) -> (y : Term) -> child x y -> RawStep resolve x y)
+        -> (x : Term) -> (y : Term)
+        -> Quotient.Syntax child x y
+        -> RawStep resolve x y
+    | InLambda :
+        (0 resolve : String -> String -> Maybe Metadata) -> (0 child : Term -> Term -> Prop)
+        -> (0 embed : (x : Term) -> (y : Term) -> child x y -> RawStep resolve x y)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (term : Term)
+        -> Computes child body term
+        -> RawStep resolve (Lam q name a body) (Lam q name a term)
+    | InProduct :
+        (0 resolve : String -> String -> Maybe Metadata) -> (0 child : Term -> Term -> Prop)
+        -> (0 embed : (x : Term) -> (y : Term) -> child x y -> RawStep resolve x y)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term) -> (term : Term)
+        -> Computes child body term
+        -> RawStep resolve (Pi q name a body) (Pi q name a term)
+    | Select :
+        (0 resolve : String -> String -> Maybe Metadata) -> (r : RecApp) -> (name : String) -> (args : List Term) -> (rhs : Term)
+        -> (0 active : r.major == List.foldl (\x fn -> App fn x) (Global name) args)
+        -> Iota resolve r name args rhs
+        -> RawStep resolve (Rec r) rhs
+    | Elide :
+        (0 resolve : String -> String -> Maybe Metadata) -> (x : Term) -> (y : Term)
+        -> Elision x y -> RawStep resolve x y
+
+
+syntax : (resolve : String -> String -> Maybe Metadata) -> (x : Term) -> (y : Term) -> Prop
+syntax resolve x y =
+    RawStep resolve x y
+
+
+theorem recursors :
+    (resolve : String -> String -> Maybe Metadata) -> Congruence (syntax resolve)
+recursors resolve =
+    UnderRec (syntax resolve)
+        (\r ps m ms ix t params motive minors indices major ->
+            Further (syntax resolve) (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+                (UnderRecursor resolve (syntax resolve) (\a b proof -> proof) r ps m ms ix t
+                    params motive minors indices major
+                )
+        )
+
+
+theorem quotients :
+    (resolve : String -> String -> Maybe Metadata) -> Quotient.rules (syntax resolve)
+quotients resolve =
+    by
+        intro a b fields
+        exact
+            Further (syntax resolve) a b
+                (InQuotient resolve (syntax resolve) (\x y proof -> proof) a b fields)
+
+
+theorem constructors :
+    (resolve : String -> String -> Maybe Metadata) -> (d : Int)
+    -> ConstructorLaw (syntax resolve) d (selection resolve (syntax resolve) d)
+constructors resolve d =
+    branches resolve (syntax resolve) d
+        (\r name xs rhs active proof -> Select resolve r name xs rhs active proof)
+
+
+theorem elision :
+    (resolve : String -> String -> Maybe Metadata) -> (x : Term) -> (y : Term)
+    -> Elision x y -> Computes (syntax resolve) x y
+elision resolve x y proof =
+    Further (syntax resolve) x y (Elide resolve x y proof)
+
+
+theorem interpretation :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (resolve : String -> String -> Maybe Metadata) -> (d : Int)
+    -> Interpretation (Evaluation.lookup family constructor) resolve (syntax resolve) d
+interpretation family constructor resolve d =
+    Model (Evaluation.lookup family constructor) resolve (syntax resolve) d
+        (selection resolve (syntax resolve) d)
+        (recursors resolve) (constructors resolve d) (quotients resolve)
+        (choose resolve (syntax resolve) d (recursors resolve) (constructors resolve d) (elision resolve))
+        (GlobalMeaningProofs.known family constructor d)
+
+
+-- No validity property is assumed about metadata or about the source
+-- term. Interpreting a nonempty environment requires one reading of
+-- its saved values. The empty environment discharges even that premise.
+
+
+theorem savedResult :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (resolve : String -> String -> Maybe Metadata)
+    -> RunsBoth (Evaluation.lookup family constructor) resolve evaluate reduce
+    -> Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> Represents (syntax resolve) d value (parallel f term) /\ (left <= fuel) == True
+savedResult family constructor resolve loops =
+    underSaved (interpretation family constructor resolve d) loops
+
+
+theorem closedResult :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (resolve : String -> String -> Maybe Metadata)
+    -> RunsBoth (Evaluation.lookup family constructor) resolve evaluate reduce
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel [] term == Ok ( value, left )
+    -> Represents (syntax resolve) 0 value term /\ (left <= fuel) == True
+closedResult family constructor resolve loops =
+    closed (interpretation family constructor resolve 0) loops

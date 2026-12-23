@@ -359,3 +359,10 @@ mutation("WorkProgressProofs", "Pending (resume :: rest)", "Pending rest",
   "instruction", "src/FormElm/Kernel/Work.elm");
 mutation("EvaluationWorkProofs", "Enter remaining ( env, term )", "Enter remaining ( [], term )",
   "interpret", "src/FormElm/Kernel/EvaluationWork.elm");
+
+mutation("RecursorWorkProofs", "Continue (\\_ -> resume current)", "Return result",
+  "finish", "src/FormElm/Kernel/RecursorWork.elm");
+mutation("ValueQuotationProofs", "open available closure (VNeutral (NVar depth))",
+  "open available closure (VNeutral (NVar (depth + 1)))", "binders", "src/FormElm/Kernel/ValueQuotation.elm");
+mutation("ConversionWorkProofs", "Pending (resume :: rest) first", "Pending rest first",
+  "instruction", "src/FormElm/Kernel/ConversionWork.elm");

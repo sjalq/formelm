@@ -1,0 +1,233 @@
+module TypeSpineProofs exposing (..)
+
+import BinderConversionProofs as Binder
+import FormElm.Kernel.BinderConversion exposing (applyType, argument)
+import FormElm.Kernel.Context exposing (Closure, Value(..))
+import FormElm.Kernel.ConversionSpine exposing (Open)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (Quantity)
+import FormElm.Kernel.Unfold exposing (Expose)
+
+
+theorem singleton :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (state : ( Value, Int ))
+    -> applyType expose open [ arg ] state == argument expose open state arg
+singleton expose open arg state =
+    by
+        cases argument expose open state arg as result
+        case Err reason ->
+            rewrite result
+            exact (Binder.failedArgument expose open arg [] state reason result)
+
+        case Ok next ->
+            rewrite result
+            exact (Binder.nextArgument expose open arg [] state next result)
+
+
+theorem exposureFailed :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (ty : Value) -> (fuel : Int)
+    -> (error : KernelError)
+    -> expose fuel ty == Err error
+    -> argument expose open ( ty, fuel ) arg == Err error
+exposureFailed expose open arg ty fuel error failure =
+    Binder.exposureFailure expose (ExpectedPi "application on non-Pi") ty fuel
+        (\_ _ cod remaining -> open remaining cod arg) error failure
+
+
+theorem notFunction :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (ty : Value) -> (fuel : Int)
+    -> (head : Value) -> (left : Int)
+    -> expose fuel ty == Ok ( head, left )
+    -> ((qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> head /= VPi qty name dom cod)
+    -> argument expose open ( ty, fuel ) arg == Err (ExpectedPi "application on non-Pi")
+notFunction expose open arg ty fuel head left found =
+    Binder.notPi expose (ExpectedPi "application on non-Pi") ty fuel
+        (\_ _ cod remaining -> open remaining cod arg) head left found
+
+
+theorem opening :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (ty : Value) -> (fuel : Int)
+    -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure) -> (left : Int)
+    -> expose fuel ty == Ok ( VPi qty name dom cod, left )
+    -> argument expose open ( ty, fuel ) arg == open left cod arg
+opening expose open arg ty fuel qty name dom cod left found =
+    Binder.supply (Binder.Observed expose ty fuel qty name dom cod left found) open arg
+
+
+theorem viewed :
+    Binder.Viewed expose state qty dom cod remaining
+    -> (ty : Value) -> (fuel : Int) -> state == ( ty, fuel )
+    -> (0 claim : Prop)
+    -> ((name : String) -> expose fuel ty == Ok ( VPi qty name dom cod, remaining ) -> claim)
+    -> claim
+viewed path =
+    by
+        cases path
+        case Binder.Observed seek source start q binder domain body budget seen ->
+            intro ty fuel pair claim finish
+            injection pair as same kept
+            apply finish binder
+            rewrite <- same
+            rewrite <- kept
+            exact seen
+
+
+theorem instantiate :
+    (expose : Expose) -> (open : Open) -> (ty : Value) -> (fuel : Int)
+    -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> argument expose open ( ty, fuel ) arg == Ok ( result, left )
+    -> (0 claim : Prop)
+    -> ((qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure) -> (remaining : Int)
+        -> expose fuel ty == Ok ( VPi qty name dom cod, remaining )
+        -> open remaining cod arg == Ok ( result, left )
+        -> claim)
+    -> claim
+instantiate expose open ty fuel arg result left success claim finish =
+    by
+        apply
+            Binder.inspect expose (ExpectedPi "application on non-Pi") ( ty, fuel )
+                (\_ _ cod remaining -> open remaining cod arg) ( result, left ) success claim
+        intro qty dom cod remaining view opened
+        apply viewed view ty fuel (Refl ( Value, Int ) ( ty, fuel )) claim
+        intro name exposed
+        exact (finish qty name dom cod remaining exposed opened)
+
+
+-- Each step exposes a dependent product and opens its codomain
+-- at precisely the argument in the source spine.
+
+
+type AppliedType :
+    (Value -> Value -> Prop) -> (Closure -> Value -> Value -> Prop)
+    -> Value -> Value -> Value -> Prop
+    = Specialize :
+        (0 exposes : Value -> Value -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (ty : Value) -> (arg : Value) -> (result : Value)
+        -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> (0 function : exposes ty (VPi qty name dom cod))
+        -> (0 body : opens cod arg result)
+        -> AppliedType exposes opens ty arg result
+
+
+type Applied :
+    (Value -> Value -> Prop) -> (Closure -> Value -> Value -> Prop)
+    -> Value -> List Value -> Value -> Prop
+    = Done :
+        (0 exposes : Value -> Value -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (ty : Value) -> Applied exposes opens ty [] ty
+    | More :
+        (0 exposes : Value -> Value -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (ty : Value) -> (arg : Value) -> (rest : List Value) -> (next : Value) -> (result : Value)
+        -> AppliedType exposes opens ty arg next
+        -> Applied exposes opens next rest result
+        -> Applied exposes opens ty (arg :: rest) result
+
+
+type Safe :
+    Expose -> Open -> (Value -> Value -> Prop) -> (Closure -> Value -> Value -> Prop)
+    -> Int -> Prop
+    = Within :
+        (0 expose : Expose) -> (0 open : Open)
+        -> (0 exposes : Value -> Value -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 limit : Int)
+        -> (0 head :
+            (n : Int) -> (n <= limit) == True -> (ty : Value) -> (value : Value) -> (left : Int)
+            -> expose n ty == Ok ( value, left )
+            -> exposes ty value /\ (left <= n) == True
+           )
+        -> (0 body :
+            (n : Int) -> (n <= limit) == True -> (cod : Closure) -> (arg : Value)
+            -> (value : Value) -> (left : Int)
+            -> open n cod arg == Ok ( value, left )
+            -> opens cod arg value /\ (left <= n) == True
+           )
+        -> Safe expose open exposes opens limit
+
+
+theorem within :
+    (left : Int) -> (remaining : Int) -> (fuel : Int)
+    -> (left <= remaining) == True -> (remaining <= fuel) == True -> (left <= fuel) == True
+within left remaining fuel used spent =
+    by omega
+
+
+theorem one :
+    Safe expose open exposes opens limit
+    -> (fuel : Int) -> (fuel <= limit) == True -> (ty : Value) -> (arg : Value)
+    -> (result : Value) -> (left : Int)
+    -> argument expose open ( ty, fuel ) arg == Ok ( result, left )
+    -> AppliedType exposes opens ty arg result /\ (left <= fuel) == True
+one safe =
+    by
+        cases safe
+        case Within force enter reveals opensAt bound head body ->
+            intro fuel enough ty arg result left success
+            apply
+                instantiate force enter ty fuel arg result left success
+                    (AppliedType reveals opensAt ty arg result /\ (left <= fuel) == True)
+            intro qty name dom cod remaining exposed opened
+            destruct head fuel enough ty (VPi qty name dom cod) remaining exposed as function spent
+            let
+                room =
+                    within remaining fuel bound spent enough
+            in
+            destruct body remaining room cod arg result left opened as applied used
+            split
+            case Left -> exact (Specialize ty arg result qty name dom cod function applied)
+            case Right -> exact (within left remaining fuel used spent)
+
+
+theorem sound :
+    Safe expose open exposes opens limit
+    -> (args : List Value) -> (fuel : Int) -> (fuel <= limit) == True
+    -> (ty : Value) -> (result : Value) -> (left : Int)
+    -> applyType expose open args ( ty, fuel ) == Ok ( result, left )
+    -> Applied exposes opens ty args result /\ (left <= fuel) == True
+sound safe args =
+    by
+        induction args
+        case Nil ->
+            intro fuel enough ty result left success
+            injection success as pair
+            injection pair as same kept
+            rewrite <- same
+            split
+            case Left -> exact (Done ty)
+            case Right -> omega
+
+        case Cons arg rest ih ->
+            intro fuel enough ty result left
+            cases argument expose open ( ty, fuel ) arg as first
+            case Err reason ->
+                rewrite Binder.failedArgument expose open arg rest ( ty, fuel ) reason first
+                auto
+
+            case Ok pair ->
+                destruct pair as next remaining
+                rewrite Binder.nextArgument expose open arg rest ( ty, fuel ) ( next, remaining ) first
+                intro success
+                destruct one safe fuel enough ty arg next remaining first as specialized spent
+                let
+                    room =
+                        within remaining fuel limit spent enough
+                in
+                destruct ih remaining room next result left success as later used
+                split
+                case Left -> exact (More ty arg rest next result specialized later)
+                case Right -> exact (within left remaining fuel used spent)
+
+
+-- Neutral inference supplies a single argument to the type spine.
+
+
+theorem single :
+    Safe expose open exposes opens limit
+    -> (fuel : Int) -> (fuel <= limit) == True -> (ty : Value) -> (arg : Value)
+    -> (result : Value) -> (left : Int)
+    -> applyType expose open [ arg ] ( ty, fuel ) == Ok ( result, left )
+    -> AppliedType exposes opens ty arg result /\ (left <= fuel) == True
+single safe fuel enough ty arg result left =
+    by
+        rewrite singleton expose open arg ( ty, fuel )
+        exact (one safe fuel enough ty arg result left)

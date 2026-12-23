@@ -1,0 +1,92 @@
+module ExecutorMeaningProofs exposing (..)
+
+import DispatchModelProofs exposing (interpretation, syntax)
+import EvaluationMeaningProofs exposing (Interpretation(..), closedRules, lookup, meaning, reduction)
+import ExecutionProofs
+import ExecutorProofs
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.Executor as Executor exposing (Resolve)
+import FormElm.Kernel.Term exposing (Term(..))
+import MeaningProofs exposing (Body, Represents, Saved(..), evaluatesBody)
+import ParallelProofs exposing (parallel, parallelIdentity)
+
+
+-- The bounded reference interpreter discharges both callback
+-- obligations by iteration. The stack has its own operational proof.
+
+
+theorem evaluatedBody :
+    Interpretation global resolve step d
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run global resolve fuel env term == Ok ( value, left )
+    -> Body step d env term value /\ (left <= fuel) == True
+evaluatedBody model =
+    by
+        cases model
+        case Model names metadata rule depth computes congruence law quotient accept known ->
+            intro fuel
+            let
+                closed =
+                    closedRules metadata rule depth computes congruence law quotient accept
+
+                both :
+                    (n : Int) -> ExecutionProofs.Checks
+                        (Executor.term Executor.run names metadata)
+                        (Executor.call Executor.run names metadata)
+                        (meaning rule depth) (reduction computes) n
+                both =
+                    ExecutorProofs.sound names metadata (lookup depth) (meaning rule depth)
+                        (reduction computes) closed known
+            in
+            exact (ExecutionProofs.termResult (both fuel))
+
+
+theorem underSaved :
+    Interpretation global resolve step d
+    -> Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run global resolve fuel env term == Ok ( value, left )
+    -> Represents step d value (parallel f term) /\ (left <= fuel) == True
+underSaved model saved fuel term value left success =
+    by
+        destruct evaluatedBody model fuel env term value left success as body room
+        split
+        case Left -> exact (evaluatesBody body saved)
+        case Right -> exact room
+
+
+theorem closed :
+    Interpretation global resolve step d
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run global resolve fuel [] term == Ok ( value, left )
+    -> Represents step d value term /\ (left <= fuel) == True
+closed model fuel term value left success =
+    by
+        destruct underSaved model (Vacant d Var) fuel term value left success as reading room
+        split
+        case Left ->
+            rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) term
+            exact reading
+        case Right -> exact room
+
+
+theorem savedResult :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (resolve : Resolve) -> Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run (Evaluation.lookup family constructor) resolve fuel env term == Ok ( value, left )
+    -> Represents (syntax resolve) d value (parallel f term) /\ (left <= fuel) == True
+savedResult family constructor resolve =
+    underSaved (interpretation family constructor resolve d)
+
+
+theorem closedResult :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b)
+    -> (resolve : Resolve)
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run (Evaluation.lookup family constructor) resolve fuel [] term == Ok ( value, left )
+    -> Represents (syntax resolve) 0 value term /\ (left <= fuel) == True
+closedResult family constructor resolve =
+    closed (interpretation family constructor resolve 0)

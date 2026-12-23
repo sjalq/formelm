@@ -1,0 +1,190 @@
+module ConstructorProofs exposing (..)
+
+import FormElm.Kernel.Constructor exposing (Metadata, compute, computeWith, reduce)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Selected as Selected
+import FormElm.Kernel.Term exposing (Term)
+import MinorProofs exposing (Computed)
+import MinorSoundnessProofs exposing (hypotheses)
+import RecursorProofs exposing (ComputesBelow, Reduces)
+import SpineProofs exposing (AppliedMany)
+
+
+-- Resolve the declared family and constructor only for an active
+-- constructor. The selected minor receives the paid budget and the
+-- constructor's original arguments, including its parameters.
+
+
+theorem exhausted :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> (call : Call) -> (fuel <= 0) == True
+    -> reduce resolve evaluate recurse fuel call == Err OutOfFuel
+exhausted resolve evaluate recurse =
+    by exact (RecursorProofs.exhausted (compute resolve evaluate recurse))
+
+
+theorem suspended :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> (call : Call) -> (neu : Neutral)
+    -> (0 < fuel) == True -> call.major == VNeutral neu
+    -> reduce resolve evaluate recurse fuel call
+        == Ok
+            ( VNeutral
+                (NRec
+                    { indName = call.indName
+                    , motiveLevel = call.motiveLevel
+                    , params = call.params
+                    , motive = call.motive
+                    , minors = call.minors
+                    , indices = call.indices
+                    , major = neu
+                    }
+                )
+            , fuel
+            )
+suspended resolve evaluate recurse =
+    by exact (RecursorProofs.suspended (compute resolve evaluate recurse))
+
+
+theorem missing :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (0 < fuel) == True -> call.major == VCtor name args
+    -> resolve call.indName name == Nothing
+    -> reduce resolve evaluate recurse fuel call == Err (UnknownGlobal name)
+missing resolve evaluate recurse fuel call name args positive active absent =
+    by
+        rewrite RecursorProofs.selects (compute resolve evaluate recurse) fuel call name args positive active
+        simp [compute, computeWith, absent]
+
+
+theorem selected :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (metadata : Metadata)
+    -> (0 < fuel) == True -> call.major == VCtor name args
+    -> resolve call.indName name == Just metadata
+    -> reduce resolve evaluate recurse fuel call
+        == Selected.compute evaluate recurse metadata.branch metadata.family metadata.arguments
+            (fuel - 1) call name args
+selected resolve evaluate recurse fuel call name args metadata positive active found =
+    by
+        rewrite RecursorProofs.selects (compute resolve evaluate recurse) fuel call name args positive active
+        simp [compute, computeWith, found]
+
+
+-- A successful lookup records the very metadata used for both the
+-- spine of constructor fields and the recursive hypotheses.
+
+
+type Dispatched :
+    (String -> String -> Maybe Metadata)
+    -> (List Value -> Term -> Value -> Prop)
+    -> (Call -> Value -> Prop)
+    -> Call -> String -> List Value -> Value -> Prop
+    = Found :
+        (0 resolve : String -> String -> Maybe Metadata)
+        -> (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (call : Call) -> (name : String) -> (args : List Value) -> (result : Value)
+        -> (metadata : Metadata)
+        -> (0 found : resolve call.indName name == Just metadata)
+        -> (0 computed : Computed
+            (\fn fields value -> AppliedMany evaluates fn fields value)
+            (hypotheses evaluates reduces metadata.family metadata.branch.parameters metadata.arguments call)
+            metadata.branch call args result
+           )
+        -> Dispatched resolve evaluates reduces call name args result
+
+
+theorem computeSound :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (initial : Int)
+    -> ((available : Int) -> (available < initial) == True
+        -> (env : List Value) -> (term : Term) -> (result : Value) -> (left : Int)
+        -> evaluate available env term == Ok ( result, left )
+        -> evaluates env term result /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (available < initial) == True
+        -> (child : Call) -> (result : Value) -> (left : Int)
+        -> recurse available child == Ok ( result, left )
+        -> reduces child result /\ (left <= available) == True
+       )
+    -> (fuel : Int) -> (fuel < initial) == True
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (result : Value) -> (left : Int)
+    -> compute resolve evaluate recurse fuel call name args == Ok ( result, left )
+    -> Dispatched resolve evaluates reduces call name args result /\ (left <= fuel) == True
+computeSound resolve evaluate recurse evaluates reduces initial evalIH recIH fuel smaller call name args result left =
+    by
+        cases resolve call.indName name as lookup
+        case Nothing ->
+            simp [compute, computeWith, lookup]
+            auto
+
+        case Just metadata ->
+            simp [compute, computeWith, lookup]
+            intro success
+            let
+                checked =
+                    MinorSoundnessProofs.computeSound evaluate recurse evaluates reduces initial evalIH recIH
+                        metadata.branch metadata.family metadata.arguments fuel smaller
+                        call name args result left success
+            in
+            destruct checked as computed bound
+            split
+            case Left -> exact (Found call name args result metadata lookup computed)
+            case Right -> exact bound
+
+
+theorem reduceSound :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator)
+    -> (recurse : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (initial : Int)
+    -> ((available : Int) -> (available < initial) == True
+        -> (env : List Value) -> (term : Term) -> (result : Value) -> (left : Int)
+        -> evaluate available env term == Ok ( result, left )
+        -> evaluates env term result /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (available < initial) == True
+        -> (child : Call) -> (result : Value) -> (left : Int)
+        -> recurse available child == Ok ( result, left )
+        -> reduces child result /\ (left <= available) == True
+       )
+    -> (call : Call) -> (value : Value) -> (left : Int)
+    -> reduce resolve evaluate recurse initial call == Ok ( value, left )
+    -> Reduces
+        (\request name args result -> Dispatched resolve evaluates reduces request name args result)
+        call value
+        /\ (left <= initial) == True
+reduceSound resolve evaluate recurse evaluates reduces initial evalIH recIH =
+    by
+        let
+            below =
+                RecursorProofs.Smaller (compute resolve evaluate recurse)
+                    (\request name args result -> Dispatched resolve evaluates reduces request name args result)
+                    initial
+                    (\fuel smaller call name args _ ->
+                        computeSound resolve evaluate recurse evaluates reduces initial evalIH recIH
+                            fuel smaller call name args
+                    )
+        in
+        exact (RecursorProofs.reduceSound below)

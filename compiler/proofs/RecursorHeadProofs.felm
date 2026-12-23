@@ -1,0 +1,857 @@
+module RecursorHeadProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorHead exposing (Convert, Run, candidate, head, mismatch, resume)
+import FormElm.Kernel.Term exposing (addIndex)
+import RecursorProofs exposing (InvalidMajor(..))
+
+
+-- Both decrements are exact, including a child returning zero.
+-- The caller's positive fuel and nonnegative child balances supply
+-- the lower bound required by the checked integer operation.
+
+
+theorem spent :
+    (available : Int)
+    -> (0 <= available) == True
+    -> addIndex available (-1) == available - 1
+spent available =
+    by induction available
+
+
+-- The shape test admits exactly the equality family with a type and
+-- a left endpoint, a right index, and a single minor.
+
+
+type Eligible : Bool -> List Value -> List Value -> List Value -> Value -> Value -> Value -> Prop
+    = Endpoints :
+        (domain : Value) -> (x : Value) -> (y : Value) -> (minor : Value)
+        -> Eligible True [ domain, x ] [ y ] [ minor ] x y minor
+
+
+theorem candidateSound :
+    (eq : Bool) -> (r : Stuck) -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> candidate eq r == Just ( x, y, minor )
+    -> Eligible eq r.params r.indices r.minors x y minor
+candidateSound eq r x y minor =
+    by
+        cases eq
+        case False -> auto
+        case True ->
+            simp [candidate]
+            cases r.params as params
+            case Nil ->
+                rewrite params
+                auto
+
+            case Cons domain rest ->
+                rewrite params
+                cases rest
+                case Nil -> auto
+                case Cons left more ->
+                    cases more
+                    case Cons _ _ -> auto
+                    case Nil ->
+                        cases r.indices as indices
+                        case Nil ->
+                            rewrite indices
+                            auto
+
+                        case Cons right others ->
+                            rewrite indices
+                            cases others
+                            case Cons _ _ -> auto
+                            case Nil ->
+                                cases r.minors as minors
+                                case Nil ->
+                                    rewrite minors
+                                    auto
+
+                                case Cons value tail ->
+                                    rewrite minors
+                                    cases tail
+                                    case Cons _ _ -> auto
+                                    case Nil ->
+                                        intro selected
+                                        injection selected as triple
+                                        injection triple as first second result
+                                        rewrite <- first
+                                        rewrite <- second
+                                        rewrite <- result
+                                        auto
+
+
+theorem candidateComplete :
+    Eligible eq params indices minors x y minor
+    -> (r : Stuck) -> r.params == params -> r.indices == indices -> r.minors == minors
+    -> candidate eq r == Just ( x, y, minor )
+candidateComplete eligible =
+    by
+        cases eligible
+        case Endpoints domain left right result ->
+            intro r params indices minors
+            simp [candidate]
+            rewrite params
+            rewrite indices
+            rewrite minors
+            refl
+
+
+theorem missing :
+    (choice : Maybe ( Value, Value, Value )) -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> choice == Nothing -> choice == Just ( x, y, minor ) -> Empty
+missing choice x y minor skipped =
+    by
+        rewrite skipped
+        auto
+
+
+theorem excluded :
+    (eq : Bool) -> (r : Stuck) -> candidate eq r == Nothing
+    -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> Eligible eq r.params r.indices r.minors x y minor
+    -> Empty
+excluded eq r skipped x y minor eligible =
+    by
+        let
+            ready =
+                candidateComplete eligible r
+                    (Refl (List Value) r.params) (Refl (List Value) r.indices) (Refl (List Value) r.minors)
+        in
+        exact (missing (candidate eq r) x y minor skipped ready)
+
+
+type Mismatch : KernelError -> Prop
+    = Types : (message : String) -> Mismatch (TypeMismatch message)
+    | Quantities : (message : String) -> Mismatch (QuantityMismatch message)
+
+
+theorem onlyMismatch :
+    (reason : KernelError)
+    -> mismatch reason == True
+    -> Mismatch reason
+onlyMismatch reason =
+    by
+        cases reason
+        case _ -> auto
+
+
+theorem bothMismatch :
+    Mismatch reason
+    -> mismatch reason == True
+bothMismatch problem =
+    by induction problem
+
+
+-- These constructions spell out all fields of the rebuilt call.
+-- Only the major premise changes after inspection.
+
+
+resumed : (r : Stuck) -> Value -> Call
+resumed r major =
+    Call r.indName r.motiveLevel r.params r.motive r.minors r.indices major
+
+
+suspended : (r : Stuck) -> Neutral -> Value
+suspended r neu =
+    VNeutral (NRec (Stuck r.indName r.motiveLevel r.params r.motive r.minors r.indices neu))
+
+
+theorem first :
+    (fuel : Int) -> (0 < fuel) == True
+    -> addIndex fuel (-1) == fuel - 1
+first fuel positive =
+    by
+        apply spent fuel
+        omega
+
+
+theorem majorFails :
+    (inspect : Run Neutral) -> (reduce : Run Call) -> (finish : Run Value)
+    -> (convert : Convert) -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (reason : KernelError)
+    -> (0 < fuel) == True
+    -> inspect (fuel - 1) r.major == Err reason
+    -> head inspect reduce finish convert eq fuel r == Err reason
+majorFails inspect reduce finish convert eq fuel r reason positive failed =
+    by
+        simp [head]
+        rewrite first fuel positive
+        rewrite failed
+        refl
+
+
+theorem afterInspection :
+    (inspect : Run Neutral) -> (reduce : Run Call) -> (finish : Run Value)
+    -> (convert : Convert) -> (eq : Bool) -> (fuel : Int) -> (r : Stuck)
+    -> (major : Value) -> (available : Int)
+    -> (0 < fuel) == True
+    -> inspect (fuel - 1) r.major == Ok ( major, available )
+    -> head inspect reduce finish convert eq fuel r == resume reduce finish convert eq r major available
+afterInspection inspect reduce finish convert eq fuel r major available positive inspected =
+    by
+        simp [head]
+        rewrite first fuel positive
+        rewrite inspected
+        refl
+
+
+-- These equations also propagate errors from either call to finish.
+
+
+theorem constructor :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (name : String) -> (args : List Value) -> (available : Int) -> (result : Value) -> (remaining : Int)
+    -> reduce available (resumed r (VCtor name args)) == Ok ( result, remaining )
+    -> resume reduce finish convert eq r (VCtor name args) available == finish remaining result
+constructor reduce finish convert eq r name args available result remaining reduced =
+    by
+        simp [resume]
+        rewrite reduced
+        refl
+
+
+theorem constructorFails :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (name : String) -> (args : List Value) -> (available : Int) -> (reason : KernelError)
+    -> reduce available (resumed r (VCtor name args)) == Err reason
+    -> resume reduce finish convert eq r (VCtor name args) available == Err reason
+constructorFails reduce finish convert eq r name args available reason failed =
+    by
+        simp [resume]
+        rewrite failed
+        refl
+
+
+theorem kept :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (neu : Neutral) -> (available : Int)
+    -> candidate eq r == Nothing
+    -> resume reduce finish convert eq r (VNeutral neu) available == Ok ( suspended r neu, available )
+kept reduce finish convert eq r neu available skipped =
+    by
+        simp [resume]
+        rewrite skipped
+        refl
+
+
+theorem shortcut :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (neu : Neutral) -> (available : Int) -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> (0 <= available) == True
+    -> candidate eq r == Just ( x, y, minor )
+    -> convert (available - 1) x y == Ok ()
+    -> resume reduce finish convert eq r (VNeutral neu) available == finish (available - 1) minor
+shortcut reduce finish convert eq r neu available x y minor valid ready equal =
+    by
+        simp [resume]
+        rewrite ready
+        rewrite spent available valid
+        rewrite equal
+        refl
+
+
+theorem unequal :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (neu : Neutral) -> (available : Int) -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> (reason : KernelError) -> (0 <= available) == True
+    -> candidate eq r == Just ( x, y, minor )
+    -> convert (available - 1) x y == Err reason
+    -> Mismatch reason
+    -> resume reduce finish convert eq r (VNeutral neu) available == Ok ( suspended r neu, available )
+unequal reduce finish convert eq r neu available x y minor reason valid ready failed problem =
+    by
+        simp [resume]
+        rewrite ready
+        rewrite spent available valid
+        rewrite failed
+        rewrite bothMismatch problem
+        refl
+
+
+theorem conversionFails :
+    (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (eq : Bool) -> (r : Stuck)
+    -> (neu : Neutral) -> (available : Int) -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> (reason : KernelError) -> (0 <= available) == True
+    -> candidate eq r == Just ( x, y, minor )
+    -> convert (available - 1) x y == Err reason
+    -> mismatch reason == False
+    -> resume reduce finish convert eq r (VNeutral neu) available == Err reason
+conversionFails reduce finish convert eq r neu available x y minor reason valid ready failed other =
+    by
+        simp [resume]
+        rewrite ready
+        rewrite spent available valid
+        rewrite failed
+        rewrite other
+        refl
+
+
+theorem otherError :
+    (reason : KernelError) -> (Mismatch reason -> Empty)
+    -> mismatch reason == False
+otherError reason other =
+    by
+        cases mismatch reason as checked
+        case False -> exact checked
+        case True ->
+            let
+                impossible =
+                    other (onlyMismatch reason checked)
+            in
+            cases impossible
+
+
+-- This equation needs no soundness hypothesis on conversion. It
+-- records exactly which responses let evaluation continue, return
+-- the rebuilt neutral, or fail with the original error.
+
+
+theorem equalityCase :
+    (inspect : Run Neutral) -> (reduce : Run Call) -> (finish : Run Value)
+    -> (convert : Convert) -> (eq : Bool) -> (fuel : Int) -> (r : Stuck)
+    -> (neu : Neutral) -> (available : Int)
+    -> (x : Value) -> (y : Value) -> (minor : Value)
+    -> (0 < fuel) == True -> (0 <= available) == True
+    -> inspect (fuel - 1) r.major == Ok ( VNeutral neu, available )
+    -> Eligible eq r.params r.indices r.minors x y minor
+    -> (convert (available - 1) x y == Ok ()
+        -> head inspect reduce finish convert eq fuel r == finish (available - 1) minor
+       )
+        /\ ((reason : KernelError) -> convert (available - 1) x y == Err reason
+            -> (Mismatch reason
+                -> head inspect reduce finish convert eq fuel r == Ok ( suspended r neu, available )
+               )
+                /\ ((Mismatch reason -> Empty) -> head inspect reduce finish convert eq fuel r == Err reason)
+           )
+equalityCase inspect reduce finish convert eq fuel r neu available x y minor positive valid inspected eligible =
+    by
+        rewrite afterInspection inspect reduce finish convert eq fuel r (VNeutral neu) available positive inspected
+        let
+            ready =
+                candidateComplete eligible r
+                    (Refl (List Value) r.params) (Refl (List Value) r.indices) (Refl (List Value) r.minors)
+        in
+        split
+        case Left ->
+            exact (shortcut reduce finish convert eq r neu available x y minor valid ready)
+
+        case Right ->
+            intro reason failed
+            split
+            case Left ->
+                exact (unequal reduce finish convert eq r neu available x y minor reason valid ready failed)
+
+            case Right ->
+                intro other
+                exact
+                    conversionFails reduce finish convert eq r neu available x y minor reason
+                        valid ready failed (otherError reason other)
+
+
+-- The initial and constructor budgets are nonnegative. Conversion
+-- and its continuation can start at -1 if inspection returns zero.
+-- The induction hypotheses only cover budgets in this window. Each
+-- successful child must return a nonnegative balance within budget.
+
+
+theorem priorBudget :
+    (available : Int) -> (0 <= available) == True
+    -> (-1 <= available - 1) == True
+priorBudget available valid =
+    by omega
+
+
+theorem usable :
+    (available : Int) -> (0 <= available) == True
+    -> (-1 <= available) == True
+usable available valid =
+    by omega
+
+
+type Below a : Run a -> (a -> Value -> Prop) -> Int -> Prop
+    = Smaller :
+        (0 run : Run a) -> (0 means : a -> Value -> Prop) -> (0 fuel : Int)
+        -> (0 sound :
+            (budget : Int) -> (-1 <= budget) == True -> (budget < fuel) == True
+            -> (input : a) -> (value : Value) -> (left : Int)
+            -> run budget input == Ok ( value, left )
+            -> means input value /\ (0 <= left) == True /\ (left <= budget) == True
+           )
+        -> Below a run means fuel
+
+
+type Child a : (a -> Value -> Prop) -> Int -> Int -> a -> Value -> Int -> Prop
+    = Checked :
+        (0 means : a -> Value -> Prop) -> (fuel : Int) -> (budget : Int)
+        -> (input : a) -> (value : Value) -> (left : Int)
+        -> (0 less : (budget < fuel) == True)
+        -> (0 proof : means input value)
+        -> (0 valid : (0 <= left) == True)
+        -> (0 kept : (left <= budget) == True)
+        -> Child a means fuel budget input value left
+
+
+theorem child :
+    (0 a : Type) -> (0 run : Run a) -> (0 means : a -> Value -> Prop) -> (0 fuel : Int)
+    -> Below a run means fuel
+    -> (budget : Int) -> (-1 <= budget) == True -> (budget < fuel) == True
+    -> (input : a) -> (value : Value) -> (left : Int)
+    -> run budget input == Ok ( value, left )
+    -> Child a means fuel budget input value left
+child =
+    by
+        intro a run means fuel below
+        cases below
+        case Smaller check relation limit sound ->
+            intro budget floor less input value left ok
+            destruct sound budget floor less input value left ok as result bounds
+            destruct bounds as valid kept
+            exact (Checked relation limit budget input value left less result valid kept)
+
+
+theorem balance :
+    (0 a : Type) -> (0 means : a -> Value -> Prop) -> (0 fuel : Int) -> (0 budget : Int)
+    -> (0 input : a) -> (0 value : Value) -> (0 left : Int)
+    -> Child a means fuel budget input value left
+    -> (0 <= left) == True /\ (left < fuel) == True
+balance =
+    by
+        intro a means fuel budget input value left checked
+        cases checked
+        case Checked _ _ _ _ _ _ less _ valid kept -> auto
+
+
+type ComparesBelow : Convert -> (Value -> Value -> Prop) -> Int -> Prop
+    = Converts :
+        (0 convert : Convert) -> (0 same : Value -> Value -> Prop) -> (0 fuel : Int)
+        -> (0 sound :
+            (budget : Int) -> (-1 <= budget) == True -> (budget < fuel) == True
+            -> (x : Value) -> (y : Value) -> convert budget x y == Ok ()
+            -> same x y
+           )
+        -> ComparesBelow convert same fuel
+
+
+theorem compared :
+    ComparesBelow convert same fuel
+    -> (available : Int) -> (0 <= available) == True -> (available < fuel) == True
+    -> (x : Value) -> (y : Value) -> convert (available - 1) x y == Ok ()
+    -> same x y
+compared smaller =
+    by
+        cases smaller
+        case Converts check relation limit sound ->
+            intro available valid less x y ok
+            let
+                smallerBudget : (available - 1 < limit) == True
+                smallerBudget =
+                    by omega
+            in
+            exact (sound (available - 1) (priorBudget available valid) smallerBudget x y ok)
+
+
+-- The family predicate is supplied by the caller. The only way past
+-- a neutral major is an eligible equality whose endpoints convert.
+-- A mismatch keeps the newly inspected major, even if it has changed.
+
+
+type Held : Convert -> Bool -> Int -> Stuck -> Int -> Prop
+    = Ineligible :
+        (0 convert : Convert) -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (available : Int)
+        -> (0 excluded :
+            (x : Value) -> (y : Value) -> (minor : Value)
+            -> Eligible eq r.params r.indices r.minors x y minor -> Empty
+           )
+        -> Held convert eq fuel r available
+    | Different :
+        (0 convert : Convert) -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (available : Int)
+        -> (x : Value) -> (y : Value) -> (minor : Value) -> (reason : KernelError)
+        -> Eligible eq r.params r.indices r.minors x y minor
+        -> (0 less : (available - 1 < fuel) == True)
+        -> (0 failed : convert (available - 1) x y == Err reason)
+        -> Mismatch reason
+        -> Held convert eq fuel r available
+
+
+type Step :
+    (Neutral -> Value -> Prop) -> (Call -> Value -> Prop) -> (Value -> Value -> Prop)
+    -> Convert -> (Value -> Value -> Prop)
+    -> Bool -> Int -> Stuck -> Value -> Int -> Prop
+    = Compute :
+        (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+        -> (0 finishes : Value -> Value -> Prop) -> (0 convert : Convert) -> (0 same : Value -> Value -> Prop)
+        -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (name : String) -> (args : List Value)
+        -> (available : Int) -> (result : Value) -> (remaining : Int) -> (value : Value) -> (left : Int)
+        -> Child Neutral looks fuel (fuel - 1) r.major (VCtor name args) available
+        -> (0 computed :
+            reduces (Call r.indName r.motiveLevel r.params r.motive r.minors r.indices (VCtor name args)) result
+           )
+        -> (0 bound : (remaining <= available) == True)
+        -> Child Value finishes fuel remaining result value left
+        -> Step looks reduces finishes convert same eq fuel r value left
+    | Equal :
+        (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+        -> (0 finishes : Value -> Value -> Prop) -> (0 convert : Convert) -> (0 same : Value -> Value -> Prop)
+        -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (neu : Neutral) -> (available : Int)
+        -> (x : Value) -> (y : Value) -> (minor : Value) -> (value : Value) -> (left : Int)
+        -> Child Neutral looks fuel (fuel - 1) r.major (VNeutral neu) available
+        -> Eligible eq r.params r.indices r.minors x y minor
+        -> (0 success : convert (available - 1) x y == Ok ())
+        -> (0 equal : same x y)
+        -> Child Value finishes fuel (available - 1) minor value left
+        -> Step looks reduces finishes convert same eq fuel r value left
+    | Wait :
+        (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+        -> (0 finishes : Value -> Value -> Prop) -> (0 convert : Convert) -> (0 same : Value -> Value -> Prop)
+        -> (eq : Bool) -> (fuel : Int) -> (r : Stuck) -> (neu : Neutral) -> (available : Int)
+        -> Child Neutral looks fuel (fuel - 1) r.major (VNeutral neu) available
+        -> Held convert eq fuel r available
+        -> Step looks reduces finishes convert same eq fuel r
+            (VNeutral (NRec (Stuck r.indName r.motiveLevel r.params r.motive r.minors r.indices neu)))
+            available
+
+
+theorem decreases :
+    Step looks reduces finishes convert same eq fuel r value left
+    -> (0 <= left) == True /\ (left < fuel) == True
+decreases step =
+    by
+        cases step
+        case Compute _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ final ->
+            exact (balance final)
+
+        case Equal _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ final ->
+            exact (balance final)
+
+        case Wait _ _ _ _ _ _ _ _ _ _ major _ ->
+            exact (balance major)
+
+
+theorem invalid :
+    InvalidMajor major
+    -> (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert)
+    -> (eq : Bool) -> (r : Stuck) -> (available : Int)
+    -> resume reduce finish convert eq r major available
+        == Err (InvalidRecursorArity ("major premise of '" ++ r.indName ++ ".rec' is not a constructor or neutral"))
+invalid wrong =
+    by
+        cases wrong
+        case _ ->
+            intro reduce finish convert eq r available
+            refl
+
+
+theorem reductionBelow :
+    (0 reduce : Run Call) -> (0 reduces : Call -> Value -> Prop) -> (0 fuel : Int)
+    -> Below Call reduce reduces fuel
+    -> (available : Int) -> (0 <= available) == True -> (available < fuel) == True
+    -> (call : Call) -> (result : Value) -> (remaining : Int)
+    -> reduce available call == Ok ( result, remaining )
+    -> reduces call result /\ (0 <= remaining) == True /\ (remaining <= available) == True
+reductionBelow =
+    by
+        intro reduce reduces fuel smaller
+        cases smaller
+        case Smaller run describes limit sound ->
+            intro available valid less
+            exact (sound available (usable available valid) less)
+
+
+theorem constructed :
+    (0 reduce : Run Call) -> (0 finish : Run Value) -> (0 fuel : Int)
+    -> (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop)
+    -> Below Call reduce reduces fuel
+    -> Below Value finish finishes fuel
+    -> (convert : Convert) -> (same : Value -> Value -> Prop)
+    -> (eq : Bool) -> (r : Stuck) -> (name : String) -> (args : List Value)
+    -> (available : Int) -> (value : Value) -> (left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major (VCtor name args) available
+    -> (pair : ( Value, Int ))
+    -> reduce available (resumed r (VCtor name args)) == Ok pair
+    -> resume reduce finish convert eq r (VCtor name args) available == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+constructed =
+    by
+        intro reduce finish fuel looks reduces finishes lower final convert same eq r
+        intro name args available value left inspected pair
+        destruct pair as result remaining
+        intro reduced
+        destruct balance inspected as valid less
+        rewrite constructor reduce finish convert eq r name args available result remaining reduced
+        intro success
+        destruct
+            reductionBelow lower available valid less (resumed r (VCtor name args)) result remaining reduced
+            as branch bounds
+        destruct bounds as nonnegative kept
+        let
+            smallerBudget : (remaining < fuel) == True
+            smallerBudget =
+                by omega
+
+            done =
+                child final remaining (usable remaining nonnegative) smallerBudget result value left success
+        in
+        exact
+            Compute looks reduces finishes convert same eq fuel r name args
+                available result remaining value left inspected branch kept done
+
+
+theorem constructorSound :
+    (0 reduce : Run Call) -> (0 finish : Run Value) -> (0 fuel : Int)
+    -> (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop)
+    -> Below Call reduce reduces fuel
+    -> Below Value finish finishes fuel
+    -> (convert : Convert) -> (same : Value -> Value -> Prop)
+    -> (eq : Bool) -> (r : Stuck) -> (name : String) -> (args : List Value)
+    -> (available : Int) -> (value : Value) -> (left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major (VCtor name args) available
+    -> resume reduce finish convert eq r (VCtor name args) available == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+constructorSound =
+    by
+        intro reduce finish fuel looks reduces finishes lower final convert same eq r
+        intro name args available value left inspected
+        cases reduce available (resumed r (VCtor name args)) as reduced
+        case Err reason ->
+            rewrite constructorFails reduce finish convert eq r name args available reason reduced
+            auto
+
+        case Ok pair ->
+            exact
+                constructed lower final convert same eq r name args available value left
+                    inspected pair reduced
+
+
+theorem waiting :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 convert : Convert) -> (0 same : Value -> Value -> Prop)
+    -> (0 eq : Bool) -> (0 fuel : Int) -> (0 r : Stuck) -> (0 neu : Neutral) -> (0 available : Int)
+    -> (0 value : Value) -> (0 left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major (VNeutral neu) available
+    -> Held convert eq fuel r available
+    -> (actual : Result KernelError ( Value, Int ))
+    -> actual == Ok ( suspended r neu, available )
+    -> actual == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+waiting =
+    by
+        intro looks reduces finishes convert same eq fuel r neu available value left inspected held actual known
+        rewrite known
+        intro success
+        injection success as pair
+        injection pair as result kept
+        rewrite <- result
+        rewrite <- kept
+        exact (Wait looks reduces finishes convert same eq fuel r neu available inspected held)
+
+
+theorem accepted :
+    (outcome : Result KernelError Unit) -> (unit : Unit)
+    -> outcome == Ok unit
+    -> outcome == Ok ()
+accepted outcome unit =
+    by induction unit
+
+
+theorem eligibleSound :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 fuel : Int)
+    -> (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (same : Value -> Value -> Prop)
+    -> Below Value finish finishes fuel
+    -> ComparesBelow convert same fuel
+    -> (eq : Bool) -> (r : Stuck) -> (neu : Neutral) -> (available : Int)
+    -> (value : Value) -> (left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major (VNeutral neu) available
+    -> (triple : ( Value, Value, Value )) -> candidate eq r == Just triple
+    -> resume reduce finish convert eq r (VNeutral neu) available == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+eligibleSound =
+    by
+        intro looks reduces finishes fuel reduce finish convert same final comparison eq r
+        intro neu available value left inspected triple
+        destruct triple as x y minor
+        intro ready
+        destruct balance inspected as valid less
+        let
+            eligible =
+                candidateSound eq r x y minor ready
+
+            smallerBudget : (available - 1 < fuel) == True
+            smallerBudget =
+                by omega
+        in
+        cases convert (available - 1) x y as tested
+        case Ok unit ->
+            let
+                passed =
+                    accepted (convert (available - 1) x y) unit tested
+
+                equivalent =
+                    compared comparison available valid less x y passed
+            in
+            rewrite shortcut reduce finish convert eq r neu available x y minor valid ready passed
+            intro success
+            exact
+                Equal looks reduces finishes convert same eq fuel r neu available x y minor value left
+                    inspected eligible passed equivalent
+                    (child final (available - 1) (priorBudget available valid) smallerBudget minor value left success)
+
+        case Err reason ->
+            cases mismatch reason as miss
+            case False ->
+                rewrite conversionFails reduce finish convert eq r neu available x y minor reason valid ready tested miss
+                auto
+
+            case True ->
+                let
+                    problem =
+                        onlyMismatch reason miss
+
+                    held =
+                        Different convert eq fuel r available x y minor reason eligible smallerBudget tested problem
+
+                    stayed =
+                        unequal reduce finish convert eq r neu available x y minor reason valid ready tested problem
+                in
+                exact
+                    waiting inspected held (resume reduce finish convert eq r (VNeutral neu) available) stayed
+
+
+theorem neutralSound :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 fuel : Int)
+    -> (reduce : Run Call) -> (finish : Run Value) -> (convert : Convert) -> (same : Value -> Value -> Prop)
+    -> Below Value finish finishes fuel
+    -> ComparesBelow convert same fuel
+    -> (eq : Bool) -> (r : Stuck) -> (neu : Neutral) -> (available : Int)
+    -> (value : Value) -> (left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major (VNeutral neu) available
+    -> resume reduce finish convert eq r (VNeutral neu) available == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+neutralSound =
+    by
+        intro looks reduces finishes fuel reduce finish convert same final comparison eq r
+        intro neu available value left inspected
+        cases candidate eq r as selected
+        case Nothing ->
+            let
+                held =
+                    Ineligible convert eq fuel r available (excluded eq r selected)
+
+                stayed =
+                    kept reduce finish convert eq r neu available selected
+            in
+            exact
+                waiting inspected held (resume reduce finish convert eq r (VNeutral neu) available) stayed
+
+        case Just triple ->
+            exact
+                eligibleSound reduce finish convert same final comparison eq r neu available value left
+                    inspected triple selected
+
+
+theorem resumeSound :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 same : Value -> Value -> Prop)
+    -> (0 reduce : Run Call) -> (0 finish : Run Value) -> (0 convert : Convert) -> (0 fuel : Int)
+    -> Below Call reduce reduces fuel
+    -> Below Value finish finishes fuel
+    -> ComparesBelow convert same fuel
+    -> (eq : Bool) -> (r : Stuck) -> (major : Value) -> (available : Int)
+    -> (value : Value) -> (left : Int)
+    -> Child Neutral looks fuel (fuel - 1) r.major major available
+    -> resume reduce finish convert eq r major available == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+resumeSound =
+    by
+        intro looks reduces finishes same reduce finish convert fuel lower final comparison eq r major
+        cases major
+        case VCtor name args ->
+            exact (constructorSound lower final convert same eq r name args)
+
+        case VNeutral neu ->
+            exact (neutralSound reduce finish convert same final comparison eq r neu)
+
+        case _ ->
+            intro available value left _
+            simp [resume]
+            intro impossible
+            discriminate impossible
+
+
+theorem inspectedHead :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 same : Value -> Value -> Prop)
+    -> (0 inspect : Run Neutral) -> (0 reduce : Run Call) -> (0 finish : Run Value)
+    -> (0 convert : Convert) -> (0 fuel : Int)
+    -> Below Neutral inspect looks fuel
+    -> Below Call reduce reduces fuel
+    -> Below Value finish finishes fuel
+    -> ComparesBelow convert same fuel
+    -> (0 < fuel) == True
+    -> (eq : Bool) -> (r : Stuck) -> (value : Value) -> (left : Int)
+    -> (pair : ( Value, Int ))
+    -> inspect (fuel - 1) r.major == Ok pair
+    -> head inspect reduce finish convert eq fuel r == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+inspectedHead =
+    by
+        intro looks reduces finishes same inspect reduce finish convert fuel
+        intro initial lower final comparison positive eq r value left pair
+        destruct pair as major available
+        intro success
+        rewrite afterInspection inspect reduce finish convert eq fuel r major available positive success
+        let
+            less : (fuel - 1 < fuel) == True
+            less =
+                by omega
+
+            floor : (-1 <= fuel - 1) == True
+            floor =
+                by omega
+
+            checked =
+                child initial (fuel - 1) floor less r.major major available success
+        in
+        exact (resumeSound lower final comparison eq r major available value left checked)
+
+
+-- whnfNeutralWith checks positivity before calling this branch. The
+-- inspection always spends one, including the path that stays stuck.
+
+
+theorem headSound :
+    (0 looks : Neutral -> Value -> Prop) -> (0 reduces : Call -> Value -> Prop)
+    -> (0 finishes : Value -> Value -> Prop) -> (0 same : Value -> Value -> Prop)
+    -> (0 inspect : Run Neutral) -> (0 reduce : Run Call) -> (0 finish : Run Value)
+    -> (0 convert : Convert) -> (0 fuel : Int)
+    -> Below Neutral inspect looks fuel
+    -> Below Call reduce reduces fuel
+    -> Below Value finish finishes fuel
+    -> ComparesBelow convert same fuel
+    -> (0 < fuel) == True
+    -> (eq : Bool) -> (r : Stuck) -> (value : Value) -> (left : Int)
+    -> head inspect reduce finish convert eq fuel r == Ok ( value, left )
+    -> Step looks reduces finishes convert same eq fuel r value left
+        /\ (0 <= left) == True /\ (left < fuel) == True
+headSound =
+    by
+        intro looks reduces finishes same inspect reduce finish convert fuel
+        intro initial lower final comparison positive eq r value left
+        cases inspect (fuel - 1) r.major as inspected
+        case Err reason ->
+            rewrite majorFails inspect reduce finish convert eq fuel r reason positive inspected
+            auto
+
+        case Ok pair ->
+            intro success
+            let
+                step =
+                    inspectedHead initial lower final comparison positive eq r value left pair inspected success
+            in
+            exact (MkAnd step (decreases step))

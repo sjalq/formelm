@@ -1,0 +1,424 @@
+module HypothesisProofs exposing (..)
+
+import ApplicationProofs exposing (Applied, SoundBelow(..))
+import EvaluateListProofs exposing (EvaluatesList, evaluateSound, inspect)
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Context exposing (Closure(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList as EvaluationList
+import FormElm.Kernel.Hypothesis exposing (apply, applyWith, use)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Quantity, Term, shiftAbove)
+import LinearProofs exposing (flip)
+
+
+theorem skips :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (fuel : Int)
+    -> occurs body == False
+    -> (fuel <= 0) == False
+    -> apply evaluate reduce occurs call scope field indices
+        ( VLam q name domain (Closure outer body), fuel )
+        == evaluate (fuel - 1) outer (shiftAbove 1 (-1) body)
+skips evaluate reduce occurs call scope field indices q name domain outer body fuel unused safe =
+    by
+        simp [apply, applyWith, unused, safe]
+
+
+theorem exhausted :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (fuel : Int)
+    -> occurs body == False
+    -> (fuel <= 0) == True
+    -> apply evaluate reduce occurs call scope field indices
+        ( VLam q name domain (Closure outer body), fuel )
+        == Err OutOfFuel
+exhausted evaluate reduce occurs call scope field indices q name domain outer body fuel unused empty =
+    by
+        simp [apply, applyWith, unused, empty]
+
+
+-- The evaluator rejects nonpositive budgets. Checking first preserves
+-- its answer and keeps the decrement inside Elm's exact integer range.
+
+
+theorem sameBypass :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (fuel : Int)
+    -> occurs body == False
+    -> ((available : Int) -> (available <= 0) == True
+        -> evaluate available outer (shiftAbove 1 (-1) body) == Err OutOfFuel
+       )
+    -> apply evaluate reduce occurs call scope field indices
+        ( VLam q name domain (Closure outer body), fuel )
+        == evaluate (fuel - 1) outer (shiftAbove 1 (-1) body)
+sameBypass evaluate reduce occurs call scope field indices q name domain outer body fuel unused empty =
+    by
+        simp [apply, applyWith, unused]
+        cases fuel
+        case Int.Positive _ -> refl
+        case Int.ZeroInt ->
+            exact
+                flip (evaluate (0 - 1) outer (shiftAbove 1 (-1) body))
+                    (Err OutOfFuel) (empty (0 - 1) (Refl Bool True))
+
+        case Int.Negative d ->
+            exact
+                flip (evaluate (Int.Negative d - 1) outer (shiftAbove 1 (-1) body))
+                    (Err OutOfFuel) (empty (Int.Negative d - 1) (Refl Bool True))
+
+
+theorem demands :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (fuel : Int)
+    -> occurs body == True
+    -> apply evaluate reduce occurs call scope field indices
+        ( VLam q name domain (Closure outer body), fuel )
+        == use evaluate reduce call scope field indices
+            (VLam q name domain (Closure outer body)) fuel
+demands evaluate reduce occurs call scope field indices q name domain outer body fuel needed =
+    by
+        simp [apply, applyWith, needed]
+
+
+theorem continues :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int)
+    -> (values : List Value) -> (afterIndices : Int)
+    -> (hypothesis : Value) -> (afterRecursion : Int)
+    -> EvaluationList.evaluate evaluate fuel scope indices == Ok ( values, afterIndices )
+    -> reduce afterIndices { call | indices = values, major = field }
+        == Ok ( hypothesis, afterRecursion )
+    -> use evaluate reduce call scope field indices fn fuel
+        == Application.apply evaluate afterRecursion fn hypothesis
+continues evaluate reduce call scope field indices fn fuel values afterIndices hypothesis afterRecursion first second =
+    by
+        rewrite first
+        rewrite second
+        refl
+
+
+theorem indicesFailed :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> (error : KernelError)
+    -> EvaluationList.evaluate evaluate fuel scope indices == Err error
+    -> use evaluate reduce call scope field indices fn fuel == Err error
+indicesFailed evaluate reduce call scope field indices fn fuel error failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem reductionFailed :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int)
+    -> (values : List Value) -> (afterIndices : Int) -> (error : KernelError)
+    -> EvaluationList.evaluate evaluate fuel scope indices == Ok ( values, afterIndices )
+    -> reduce afterIndices { call | indices = values, major = field } == Err error
+    -> use evaluate reduce call scope field indices fn fuel == Err error
+reductionFailed evaluate reduce call scope field indices fn fuel values afterIndices error first failure =
+    by
+        rewrite first
+        rewrite failure
+        refl
+
+
+-- Only a lambda can discard an induction hypothesis. Its body decides
+-- whether the binder is used. Other functions always take the argument.
+
+
+required : (occurrence : Term -> Bool -> Prop) -> Value -> Prop
+required occurrence fn =
+    case fn of
+        VLam _ _ _ closure ->
+            case closure of
+                Closure _ body ->
+                    occurrence body True
+
+        _ ->
+            TrueProp
+
+
+type AppliedHypothesis :
+    (List Value -> Term -> Value -> Prop)
+    -> (Call -> Value -> Prop)
+    -> (Term -> Bool -> Prop)
+    -> Call -> List Value -> Value -> List Term -> Value -> Value -> Prop
+    = Omitted :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (0 occurrence : Term -> Bool -> Prop)
+        -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+        -> (q : Quantity) -> (name : String) -> (domain : Value)
+        -> (outer : List Value) -> (body : Term) -> (result : Value)
+        -> (0 unused : occurrence body False)
+        -> (0 weakened : evaluates outer (shiftAbove 1 (-1) body) result)
+        -> AppliedHypothesis evaluates reduces occurrence call scope field indices
+            (VLam q name domain (Closure outer body)) result
+    | Supplied :
+        (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (0 occurrence : Term -> Bool -> Prop)
+        -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+        -> (fn : Value) -> (values : List Value) -> (hypothesis : Value) -> (result : Value)
+        -> (0 needs :
+            (q : Quantity) -> (name : String) -> (domain : Value)
+            -> (outer : List Value) -> (body : Term)
+            -> fn == VLam q name domain (Closure outer body)
+            -> occurrence body True
+           )
+        -> EvaluatesList evaluates scope indices values
+        -> (0 recurses : reduces { call | indices = values, major = field } hypothesis)
+        -> Applied evaluates fn hypothesis result
+        -> AppliedHypothesis evaluates reduces occurrence call scope field indices fn result
+
+
+theorem needsBody :
+    (0 occurrence : Term -> Bool -> Prop)
+    -> (fn : Value)
+    -> required occurrence fn
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term)
+    -> fn == VLam q name domain (Closure outer body)
+    -> occurrence body True
+needsBody occurrence fn needed q name domain outer body same =
+    by
+        let
+            transport :
+                (f : Value)
+                -> f == VLam q name domain (Closure outer body)
+                -> required occurrence f
+                -> occurrence body True
+            transport f equal =
+                by
+                    rewrite equal
+                    auto
+        in
+        exact (transport fn same needed)
+
+
+-- Index evaluation, reduction and application share the initial
+-- allowance. Every transition passes on the amount actually left.
+
+
+theorem useSound :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (0 occurrence : Term -> Bool -> Prop)
+    -> (initial : Int)
+    -> ((available : Int) -> (available <= initial) == True
+        -> (env : List Value) -> (term : Term) -> (result : Value) -> (left : Int)
+        -> evaluate available env term == Ok ( result, left )
+        -> evaluates env term result /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (available <= initial) == True
+        -> (child : Call) -> (result : Value) -> (left : Int)
+        -> reduce available child == Ok ( result, left )
+        -> reduces child result /\ (left <= available) == True
+       )
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fuel : Int) -> (fuel <= initial) == True
+    -> (fn : Value) -> required occurrence fn
+    -> (result : Value) -> (left : Int)
+    -> use evaluate reduce call scope field indices fn fuel == Ok ( result, left )
+    -> AppliedHypothesis evaluates reduces occurrence call scope field indices fn result /\ (left <= fuel) == True
+useSound evaluate reduce evaluates reduces occurrence initial child recurse call scope field indices fuel within fn needed result left =
+    by
+        apply
+            inspect (EvaluationList.evaluate evaluate fuel scope indices)
+                (use evaluate reduce call scope field indices fn fuel == Ok ( result, left )
+                    -> AppliedHypothesis evaluates reduces occurrence call scope field indices fn result
+                        /\ (left <= fuel) == True
+                )
+        intro first
+        cases first
+        case Err error ->
+            intro failed
+            rewrite indicesFailed evaluate reduce call scope field indices fn fuel error failed
+            auto
+
+        case Ok pair ->
+            destruct pair as values afterIndices
+            intro evaluated
+            apply
+                inspect (reduce afterIndices { call | indices = values, major = field })
+                    (use evaluate reduce call scope field indices fn fuel == Ok ( result, left )
+                        -> AppliedHypothesis evaluates reduces occurrence call scope field indices fn result
+                            /\ (left <= fuel) == True
+                    )
+            intro second
+            cases second
+            case Err error ->
+                intro failed
+                rewrite reductionFailed evaluate reduce call scope field indices fn fuel values afterIndices error evaluated failed
+                auto
+
+            case Ok answer ->
+                destruct answer as hypothesis afterRecursion
+                intro reduced
+                rewrite continues evaluate reduce call scope field indices fn fuel values afterIndices hypothesis afterRecursion evaluated reduced
+                intro applied
+                let
+                    covered : (n : Int) -> (n <= fuel) == True -> (n <= initial) == True
+                    covered n bound =
+                        by omega
+
+                    checked =
+                        evaluateSound evaluate fuel scope indices evaluates
+                            (\n term value rest enough -> child n (covered n enough) scope term value rest)
+                            values afterIndices evaluated
+                in
+                destruct checked as indexed spent
+                let
+                    recursive =
+                        recurse afterIndices (covered afterIndices spent)
+                            { call | indices = values, major = field } hypothesis afterRecursion reduced
+                in
+                destruct recursive as major bounded
+                let
+                    earlier : (n : Int) -> (n < afterRecursion) == True -> (n <= initial) == True
+                    earlier n smaller =
+                        by omega
+
+                    smaller =
+                        Smaller evaluate evaluates afterRecursion
+                            (\n less -> child n (earlier n less))
+                in
+                destruct ApplicationProofs.applySound smaller fn hypothesis result left applied as application final
+                split
+                case Left ->
+                    exact
+                        Supplied call scope field indices fn values hypothesis result
+                            (needsBody occurrence fn needed) indexed major application
+
+                case Right -> omega
+
+
+theorem skippedResult :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value)
+    -> (outer : List Value) -> (body : Term) -> (fuel : Int)
+    -> (result : Value) -> (left : Int)
+    -> occurs body == False
+    -> apply evaluate reduce occurs call scope field indices
+        ( VLam q name domain (Closure outer body), fuel ) == Ok ( result, left )
+    -> evaluate (fuel - 1) outer (shiftAbove 1 (-1) body) == Ok ( result, left )
+skippedResult evaluate reduce occurs call scope field indices q name domain outer body fuel result left unused =
+    by
+        simp [apply, applyWith, unused]
+        induction fuel
+
+
+-- This is the field callback expected by FieldsProofs.applySound.
+-- The occurrence proof supplies the meaning of the Boolean test. No
+-- recursive evaluation is needed when the binder is absent.
+
+
+theorem applySound :
+    (evaluate : Int -> List Value -> Term -> Result KernelError ( Value, Int ))
+    -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (occurs : Term -> Bool)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (0 occurrence : Term -> Bool -> Prop)
+    -> (initial : Int)
+    -> ((available : Int) -> (available <= initial) == True
+        -> (env : List Value) -> (term : Term) -> (result : Value) -> (left : Int)
+        -> evaluate available env term == Ok ( result, left )
+        -> evaluates env term result /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (available <= initial) == True
+        -> (child : Call) -> (result : Value) -> (left : Int)
+        -> reduce available child == Ok ( result, left )
+        -> reduces child result /\ (left <= available) == True
+       )
+    -> ((body : Term) -> occurrence body (occurs body))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> (fuel <= initial) == True
+    -> (result : Value) -> (left : Int)
+    -> apply evaluate reduce occurs call scope field indices ( fn, fuel ) == Ok ( result, left )
+    -> AppliedHypothesis evaluates reduces occurrence call scope field indices fn result /\ (left <= fuel) == True
+applySound evaluate reduce occurs evaluates reduces occurrence initial child recurse valid call scope field indices fn fuel within result left =
+    by
+        let
+            follow =
+                useSound evaluate reduce evaluates reduces occurrence initial child recurse
+                    call scope field indices fuel within
+        in
+        cases fn
+        case VLam q name domain closure ->
+            destruct closure as outer body
+            apply
+                inspect (occurs body)
+                    (apply evaluate reduce occurs call scope field indices
+                        ( VLam q name domain (Closure outer body), fuel ) == Ok ( result, left )
+                        -> AppliedHypothesis evaluates reduces occurrence call scope field indices
+                            (VLam q name domain (Closure outer body)) result /\ (left <= fuel) == True
+                    )
+            intro choice
+            cases choice
+            case True ->
+                intro needed
+                rewrite demands evaluate reduce occurs call scope field indices q name domain outer body fuel needed
+                let
+                    live : occurrence body True
+                    live =
+                        by
+                            rewrite <- needed
+                            exact (valid body)
+                in
+                exact (follow (VLam q name domain (Closure outer body)) live result left)
+
+            case False ->
+                intro skipped success
+                let
+                    unused : occurrence body False
+                    unused =
+                        by
+                            rewrite <- skipped
+                            exact (valid body)
+
+                    computed =
+                        skippedResult evaluate reduce occurs call scope field indices
+                            q name domain outer body fuel result left skipped success
+
+                    enough : (fuel - 1 <= initial) == True
+                    enough =
+                        by omega
+                in
+                destruct child (fuel - 1) enough outer (shiftAbove 1 (-1) body) result left computed as weakened bound
+                split
+                case Left ->
+                    exact
+                        Omitted call scope field indices q name domain outer body result unused weakened
+
+                case Right -> omega
+
+        case _ -> auto

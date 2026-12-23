@@ -1,0 +1,914 @@
+module ReadbackModeProofs exposing (..)
+
+import ContextProofs exposing (extension)
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.NeutralQuotation as N
+import FormElm.Kernel.Quotation exposing (Quote)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..), quote, stuck)
+import FormElm.Kernel.Term exposing (Quantity, Term)
+import FormElm.Kernel.ValueQuotation as V exposing (Open)
+import FormElm.Kernel.Variable as Variable
+import FuelProofs exposing (strong)
+import LookupProofs exposing (Aligned, extendedAligned)
+import NeutralQuotationProofs as NQ
+import ValueQuotationProofs as VQ
+import VariableProofs
+
+
+-- A successful unfolding spends at least one unit. Preserving a
+-- global returns the original budget even if the child spent fuel.
+
+
+type Debit : QuoteMode -> Int -> Int -> Prop
+    = Restored :
+        (fuel : Int)
+        -> Debit PreserveGlobals fuel fuel
+    | Spent :
+        (fuel : Int) -> (left : Int)
+        -> (0 less : (left < fuel) == True)
+        -> Debit UnfoldDefinitions fuel left
+
+
+theorem balance :
+    Debit mode fuel left
+    -> (left <= fuel) == True
+balance debit =
+    by induction debit
+
+
+theorem available :
+    (fuel : Int)
+    -> (0 < fuel) == True
+    -> (fuel <= 0) == False
+available fuel positive =
+    by omega
+
+
+theorem exhausted :
+    (mode : QuoteMode) -> (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (fuel <= 0) == True
+    -> quote mode expose head fuel value == Err OutOfFuel
+exhausted mode expose head fuel value =
+    by induction fuel
+
+
+theorem preserve :
+    (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (term : Term) -> (left : Int)
+    -> (0 < fuel) == True
+    -> head (fuel - 1) value == Ok ( term, left )
+    -> quote PreserveGlobals expose head fuel value == Ok ( term, fuel )
+preserve expose head fuel value term left positive success =
+    by
+        rewrite available fuel positive
+        rewrite success
+        refl
+
+
+theorem preserveFails :
+    (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (reason : KernelError)
+    -> (0 < fuel) == True
+    -> head (fuel - 1) value == Err reason
+    -> quote PreserveGlobals expose head fuel value == Err reason
+preserveFails expose head fuel value reason positive failed =
+    by
+        rewrite available fuel positive
+        rewrite failed
+        refl
+
+
+theorem exposeFails :
+    (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (reason : KernelError)
+    -> (0 < fuel) == True
+    -> expose fuel value == Err reason
+    -> quote UnfoldDefinitions expose head fuel value == Err reason
+exposeFails expose head fuel value reason positive failed =
+    by
+        rewrite available fuel positive
+        rewrite failed
+        refl
+
+
+theorem drained :
+    (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (result : Value) -> (remaining : Int)
+    -> (0 < fuel) == True
+    -> expose fuel value == Ok ( result, remaining )
+    -> (remaining <= 0) == True
+    -> quote UnfoldDefinitions expose head fuel value == Err OutOfFuel
+drained expose head fuel value result remaining positive exposed empty =
+    by
+        rewrite available fuel positive
+        rewrite exposed
+        rewrite empty
+        refl
+
+
+theorem unfold :
+    (expose : Expose) -> (head : Quote Value) -> (fuel : Int) -> (value : Value)
+    -> (result : Value) -> (remaining : Int)
+    -> (0 < fuel) == True
+    -> expose fuel value == Ok ( result, remaining )
+    -> (0 < remaining) == True
+    -> quote UnfoldDefinitions expose head fuel value == head (remaining - 1) result
+unfold expose head fuel value result remaining positive exposed enough =
+    by
+        rewrite available fuel positive
+        rewrite exposed
+        rewrite available remaining enough
+        refl
+
+
+theorem blocked :
+    (neutral : Quote Neutral) -> (fuel : Int) -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> neutral fuel neu == Ok ( term, left )
+    -> stuck PreserveGlobals neutral fuel neu == Ok ( term, fuel )
+blocked neutral fuel neu term left success =
+    by
+        rewrite success
+        refl
+
+
+theorem resume :
+    (neutral : Quote Neutral) -> (fuel : Int) -> (neu : Neutral)
+    -> stuck UnfoldDefinitions neutral fuel neu == neutral fuel neu
+resume neutral fuel neu =
+    by refl
+
+
+theorem stuckFails :
+    (mode : QuoteMode) -> (neutral : Quote Neutral) -> (fuel : Int) -> (neu : Neutral)
+    -> (reason : KernelError)
+    -> neutral fuel neu == Err reason
+    -> stuck mode neutral fuel neu == Err reason
+stuckFails mode neutral fuel neu reason failed =
+    by
+        cases mode
+        case PreserveGlobals ->
+            rewrite failed
+            refl
+
+        case UnfoldDefinitions -> exact failed
+
+
+type Read :
+    QuoteMode -> (Value -> Value -> Prop) -> (Value -> Term -> Prop) -> Value -> Term -> Prop
+    = AsIs :
+        (0 exposes : Value -> Value -> Prop) -> (0 reads : Value -> Term -> Prop)
+        -> (value : Value) -> (term : Term)
+        -> (0 direct : reads value term)
+        -> Read PreserveGlobals exposes reads value term
+    | Expanded :
+        (0 exposes : Value -> Value -> Prop) -> (0 reads : Value -> Term -> Prop)
+        -> (value : Value) -> (result : Value) -> (term : Term)
+        -> (0 exposed : exposes value result)
+        -> (0 quoted : reads result term)
+        -> Read UnfoldDefinitions exposes reads value term
+
+
+theorem stuckSound :
+    (mode : QuoteMode) -> (neutral : Quote Neutral) -> (fuel : Int) -> (neu : Neutral)
+    -> (0 relates : Neutral -> Term -> Prop)
+    -> ((t : Term) -> (remaining : Int)
+        -> neutral fuel neu == Ok ( t, remaining )
+        -> relates neu t /\ (remaining < fuel) == True
+       )
+    -> (term : Term) -> (left : Int)
+    -> stuck mode neutral fuel neu == Ok ( term, left )
+    -> relates neu term /\ Debit mode fuel left
+stuckSound mode neutral fuel neu relates sound term left =
+    by
+        cases mode
+        case PreserveGlobals ->
+            cases neutral fuel neu as called
+            case Err reason ->
+                rewrite stuckFails PreserveGlobals neutral fuel neu reason called
+                auto
+
+            case Ok output ->
+                destruct output as result remaining
+                rewrite blocked neutral fuel neu result remaining called
+                intro success
+                injection success as pair
+                injection pair as same kept
+                rewrite <- same
+                rewrite <- kept
+                destruct sound result remaining called as valid less
+                exact (MkAnd valid (Restored fuel))
+
+        case UnfoldDefinitions ->
+            intro success
+            destruct sound term left success as valid less
+            exact (MkAnd valid (Spent fuel left less))
+
+
+theorem quoteUsing :
+    (mode : QuoteMode) -> (expose : Expose) -> (head : Quote Value) -> (fuel : Int)
+    -> (0 exposes : Value -> Value -> Prop) -> (0 reads : Value -> Term -> Prop)
+    -> (mode == UnfoldDefinitions -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose fuel v == Ok ( result, remaining )
+        -> exposes v result /\ (remaining <= fuel) == True
+       )
+    -> ((budget : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+        -> (budget < fuel) == True
+        -> head budget v == Ok ( t, remaining )
+        -> reads v t /\ (remaining <= budget) == True
+       )
+    -> (value : Value) -> (term : Term) -> (left : Int)
+    -> quote mode expose head fuel value == Ok ( term, left )
+    -> Read mode exposes reads value term /\ Debit mode fuel left
+quoteUsing mode expose head fuel exposes reads exposeSound headSound value term left =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite exhausted mode expose head fuel value empty
+            auto
+
+        case False ->
+            let
+                positive : (0 < fuel) == True
+                positive =
+                    by omega
+            in
+            cases mode
+            case PreserveGlobals ->
+                cases head (fuel - 1) value as called
+                case Err reason ->
+                    rewrite preserveFails expose head fuel value reason positive called
+                    auto
+
+                case Ok output ->
+                    destruct output as result remaining
+                    rewrite preserve expose head fuel value result remaining positive called
+                    intro success
+                    injection success as pair
+                    injection pair as same kept
+                    rewrite <- same
+                    rewrite <- kept
+                    let
+                        smaller : (fuel - 1 < fuel) == True
+                        smaller =
+                            by omega
+                    in
+                    destruct headSound (fuel - 1) value result remaining smaller called as valid bound
+                    exact (MkAnd (AsIs exposes reads value result valid) (Restored fuel))
+
+            case UnfoldDefinitions ->
+                cases expose fuel value as called
+                case Err reason ->
+                    rewrite exposeFails expose head fuel value reason positive called
+                    auto
+
+                case Ok output ->
+                    destruct output as result remaining
+                    cases (remaining <= 0) as stopped
+                    case True ->
+                        rewrite drained expose head fuel value result remaining positive called stopped
+                        auto
+
+                    case False ->
+                        destruct exposeSound (Refl QuoteMode UnfoldDefinitions) value result remaining called as seen bound
+                        let
+                            enough : (0 < remaining) == True
+                            enough =
+                                by omega
+
+                            smaller : (remaining - 1 < fuel) == True
+                            smaller =
+                                by omega
+                        in
+                        rewrite unfold expose head fuel value result remaining positive called enough
+                        intro success
+                        destruct headSound (remaining - 1) result term left smaller success as valid kept
+                        let
+                            less : (left < fuel) == True
+                            less =
+                                by omega
+                        in
+                        exact (MkAnd (Expanded exposes reads value result term seen valid) (Spent fuel left less))
+
+
+-- Reserve at most one new level per step. At the machine limit
+-- extendCtx saturates, so alignment alone cannot justify opening
+-- another binder.
+
+
+type Fits : Ctx -> Int -> Prop
+    = Room :
+        (ctx : Ctx) -> (fuel : Int)
+        -> Aligned ctx
+        -> (0 capacity : (fuel <= 9007199254740991 - ctx.depth) == True)
+        -> Fits ctx fuel
+
+
+theorem restrict :
+    (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel
+    -> (budget : Int) -> (budget < fuel) == True
+    -> Fits ctx budget
+restrict ctx fuel fit =
+    by
+        cases fit
+        case Room scope amount aligned capacity ->
+            intro budget less
+            apply Room scope budget aligned
+            omega
+
+
+theorem capacityUnder :
+    (depth : Int) -> (limit : Int) -> (fuel : Int) -> (budget : Int)
+    -> (fuel <= limit - depth) == True
+    -> (0 < fuel) == True
+    -> (budget < fuel) == True
+    -> (depth < limit) == True /\ (budget <= limit - (depth + 1)) == True
+capacityUnder depth limit fuel budget fits positive less =
+    by auto
+
+
+theorem under :
+    (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel
+    -> (0 < fuel) == True
+    -> (name : String) -> (q : Quantity) -> (domain : Value)
+    -> (budget : Int) -> (budget < fuel) == True
+    -> Fits (extendCtx name q domain Nothing ctx) budget
+under ctx fuel fit =
+    by
+        cases fit
+        case Room scope amount aligned capacity ->
+            intro positive name q domain budget less
+            destruct
+                capacityUnder scope.depth 9007199254740991 amount budget capacity positive less
+                as room enough
+            apply
+                Room (extendCtx name q domain Nothing scope) budget
+                    (extendedAligned name q domain Nothing scope room aligned)
+            rewrite extension name q domain Nothing scope room
+            exact enough
+
+
+theorem variable :
+    (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel
+    -> (level : Int) -> (term : Term)
+    -> Variable.quote fuel ctx.depth level == Ok term
+    -> VariableProofs.Quotes ctx level term
+variable ctx fuel fit =
+    by
+        cases fit
+        case Room scope amount aligned _ ->
+            intro level
+            exact (VariableProofs.quoteSound aligned level amount)
+
+
+-- Both callbacks are proved at the same fuel for all admissible
+-- contexts. A raw neutral step always spends fuel. Its stuck wrapper
+-- may restore that budget when quoting a path without unfolding.
+
+
+type AtFuel :
+    QuoteMode -> (Ctx -> Int -> Prop)
+    -> (Ctx -> Quote Value) -> (Ctx -> Quote Neutral)
+    -> (Ctx -> Value -> Term -> Prop) -> (Ctx -> Neutral -> Term -> Prop)
+    -> Int -> Prop
+    = Together :
+        (0 mode : QuoteMode) -> (0 safe : Ctx -> Int -> Prop)
+        -> (0 read : Ctx -> Quote Value) -> (0 neutral : Ctx -> Quote Neutral)
+        -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+        -> (0 fuel : Int)
+        -> (0 onValue :
+            (ctx : Ctx) -> safe ctx fuel -> (value : Value) -> (term : Term) -> (left : Int)
+            -> read ctx fuel value == Ok ( term, left )
+            -> values ctx value term /\ Debit mode fuel left
+           )
+        -> (0 onNeutral :
+            (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+            -> neutral ctx fuel neu == Ok ( term, left )
+            -> neutrals ctx neu term /\ (left < fuel) == True
+           )
+        -> AtFuel mode safe read neutral values neutrals fuel
+
+
+theorem valueAt :
+    AtFuel mode safe read neutral values neutrals fuel
+    -> (ctx : Ctx) -> safe ctx fuel -> (value : Value) -> (term : Term) -> (left : Int)
+    -> read ctx fuel value == Ok ( term, left )
+    -> values ctx value term /\ Debit mode fuel left
+valueAt both =
+    by
+        cases both
+        case Together _ _ _ _ _ _ _ onValue _ -> exact onValue
+
+
+theorem neutralAt :
+    AtFuel mode safe read neutral values neutrals fuel
+    -> (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> neutral ctx fuel neu == Ok ( term, left )
+    -> neutrals ctx neu term /\ (left < fuel) == True
+neutralAt both =
+    by
+        cases both
+        case Together _ _ _ _ _ _ _ _ onNeutral -> exact onNeutral
+
+
+theorem valueChild :
+    AtFuel mode safe read neutral values neutrals fuel
+    -> (ctx : Ctx) -> safe ctx fuel -> (value : Value) -> (term : Term) -> (left : Int)
+    -> read ctx fuel value == Ok ( term, left )
+    -> values ctx value term /\ (left <= fuel) == True
+valueChild both ctx ok value term left success =
+    by
+        destruct valueAt both ctx ok value term left success as valid debit
+        exact (MkAnd valid (balance debit))
+
+
+theorem neutralChild :
+    AtFuel mode safe read neutral values neutrals fuel
+    -> (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> neutral ctx fuel neu == Ok ( term, left )
+    -> neutrals ctx neu term /\ (left <= fuel) == True
+neutralChild both ctx ok neu term left success =
+    by
+        destruct neutralAt both ctx ok neu term left success as valid less
+        auto
+
+
+theorem stuckChild :
+    AtFuel mode safe read neutral values neutrals fuel
+    -> (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> stuck mode (neutral ctx) fuel neu == Ok ( term, left )
+    -> neutrals ctx neu term /\ (left <= fuel) == True
+stuckChild both ctx ok neu term left success =
+    by
+        destruct
+            stuckSound mode (neutral ctx) fuel neu (neutrals ctx)
+                (neutralAt both ctx ok neu) term left success
+            as valid debit
+        exact (MkAnd valid (balance debit))
+
+
+-- Entering a binder changes the context for the recursive value
+-- callback. Reading a neutral keeps the current one.
+
+
+readHead : (Ctx -> Quote Value) -> Open -> (Ctx -> Quote Neutral) -> Ctx -> Quote Value
+readHead read open neutral ctx =
+    V.quote (read ctx) open
+        (\name q domain -> read (extendCtx name q domain Nothing ctx))
+        (neutral ctx) ctx.depth
+
+
+headReading :
+    (values : Ctx -> Value -> Term -> Prop)
+    -> (opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> Ctx -> Value -> Term -> Prop
+headReading values opens neutrals ctx value term =
+    VQ.Quoted (values ctx) (opens ctx)
+        (\name q domain -> values (extendCtx name q domain Nothing ctx))
+        (neutrals ctx) ctx.depth value term
+
+
+theorem earlier :
+    (0 child : Int) -> (0 budget : Int) -> (0 fuel : Int)
+    -> (child <= budget) == True -> (budget < fuel) == True
+    -> (child < fuel) == True
+earlier fits less =
+    by omega
+
+
+theorem headStep :
+    (mode : QuoteMode) -> (read : Ctx -> Quote Value) -> (open : Open) -> (neutral : Ctx -> Quote Neutral)
+    -> (ctx : Ctx) -> (fuel : Int)
+    -> (0 safe : Ctx -> Int -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop)
+    -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> ((k : Int) -> (k < fuel) == True -> AtFuel mode safe read neutral values neutrals k)
+    -> ((k : Int) -> (k < fuel) == True -> safe ctx k)
+    -> ((name : String) -> (q : Quantity) -> (domain : Value)
+        -> (k : Int) -> (k < fuel) == True -> safe (extendCtx name q domain Nothing ctx) k
+       )
+    -> ((k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens ctx closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> (budget : Int) -> (value : Value) -> (term : Term) -> (left : Int)
+    -> (budget < fuel) == True
+    -> readHead read open neutral ctx budget value == Ok ( term, left )
+    -> headReading values opens neutrals ctx value term /\ (left <= budget) == True
+headStep mode read open neutral ctx fuel safe values opens neutrals prior here extend opening budget value term left less =
+    VQ.quoteSound (read ctx) open
+        (\name q domain -> read (extendCtx name q domain Nothing ctx))
+        (neutral ctx) ctx.depth budget
+        (values ctx) (opens ctx)
+        (\name q domain -> values (extendCtx name q domain Nothing ctx))
+        (neutrals ctx)
+        (\k v t remaining room ->
+            valueChild (prior k (earlier room less)) ctx (here k (earlier room less)) v t remaining
+        )
+        (\k closure body remaining room ->
+            opening k closure body remaining (earlier room less)
+        )
+        (\name q domain k body t remaining room ->
+            valueChild (prior k (earlier room less)) (extendCtx name q domain Nothing ctx)
+                (extend name q domain k (earlier room less)) body t remaining
+        )
+        (\k n t remaining room ->
+            neutralChild (prior k (earlier room less)) ctx (here k (earlier room less)) n t remaining
+        )
+        value term left
+
+
+theorem neutralStep :
+    (mode : QuoteMode) -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> (ctx : Ctx) -> (fuel : Int)
+    -> (0 safe : Ctx -> Int -> Prop)
+    -> (0 locate : Ctx -> Int -> Term -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> ((k : Int) -> (k < fuel) == True -> AtFuel mode safe read neutral values neutrals k)
+    -> ((k : Int) -> (k < fuel) == True -> safe ctx k)
+    -> ((level : Int) -> (t : Term)
+        -> Variable.quote fuel ctx.depth level == Ok t
+        -> locate ctx level t
+       )
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu == Ok ( term, left )
+    -> NQ.Quoted (locate ctx) (values ctx) (neutrals ctx) neu term /\ (left < fuel) == True
+neutralStep mode read neutral ctx fuel safe locate values neutrals prior here variableSound =
+    NQ.quoteUsing (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel
+        (locate ctx) (values ctx) (neutrals ctx) variableSound
+        (\k v t remaining less ->
+            valueChild (prior k less) ctx (here k less) v t remaining
+        )
+        (\k n t remaining less ->
+            stuckChild (prior k less) ctx (here k less) n t remaining
+        )
+
+
+-- The two equations below state only the recursive call graph. They
+-- do not assume a successful read or any bound on the result.
+
+
+theorem guarded :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> (0 safe : Ctx -> Int -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (value : Value)
+        -> read ctx fuel value == quote mode (expose ctx) (readHead read open neutral ctx) fuel value
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+        -> neutral ctx fuel neu == N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu
+       )
+    -> (fuel : Int) -> (fuel <= 0) == True
+    -> AtFuel mode safe read neutral values neutrals fuel
+guarded mode expose open read neutral safe values neutrals onValue onNeutral fuel empty =
+    by
+        let
+            valueCase :
+                (ctx : Ctx) -> safe ctx fuel -> (value : Value) -> (term : Term) -> (left : Int)
+                -> read ctx fuel value == Ok ( term, left )
+                -> values ctx value term /\ Debit mode fuel left
+            valueCase ctx _ value term left =
+                by
+                    rewrite onValue ctx fuel value
+                    rewrite exhausted mode (expose ctx) (readHead read open neutral ctx) fuel value empty
+                    auto
+
+            neutralCase :
+                (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+                -> neutral ctx fuel neu == Ok ( term, left )
+                -> neutrals ctx neu term /\ (left < fuel) == True
+            neutralCase ctx _ neu term left =
+                by
+                    rewrite onNeutral ctx fuel neu
+                    rewrite NQ.exhausted (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu empty
+                    auto
+        in
+        exact (Together mode safe read neutral values neutrals fuel valueCase neutralCase)
+
+
+-- Any pair of judgments closed under the two syntax rules can be
+-- proved simultaneously. In particular the body reader may use the
+-- induction hypothesis in a different context at a smaller budget.
+
+
+theorem mutual :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> (0 safe : Ctx -> Int -> Prop) -> (0 locate : Ctx -> Int -> Term -> Prop)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (value : Value)
+        -> read ctx fuel value == quote mode (expose ctx) (readHead read open neutral ctx) fuel value
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+        -> neutral ctx fuel neu == N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu
+       )
+    -> (mode == UnfoldDefinitions
+        -> (ctx : Ctx) -> (fuel : Int) -> safe ctx fuel -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose ctx fuel v == Ok ( result, remaining )
+        -> exposes ctx v result /\ (remaining <= fuel) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel -> (0 < fuel) == True
+        -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens ctx closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel
+        -> (k : Int) -> (k < fuel) == True -> safe ctx k
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel -> (0 < fuel) == True
+        -> (name : String) -> (q : Quantity) -> (domain : Value)
+        -> (k : Int) -> (k < fuel) == True -> safe (extendCtx name q domain Nothing ctx) k
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel
+        -> (level : Int) -> (t : Term)
+        -> Variable.quote fuel ctx.depth level == Ok t
+        -> locate ctx level t
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel -> (0 < fuel) == True
+        -> (value : Value) -> (term : Term)
+        -> Read mode (exposes ctx) (headReading values opens neutrals ctx) value term
+        -> values ctx value term
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> safe ctx fuel -> (0 < fuel) == True
+        -> (neu : Neutral) -> (term : Term)
+        -> NQ.Quoted (locate ctx) (values ctx) (neutrals ctx) neu term
+        -> neutrals ctx neu term
+       )
+    -> (fuel : Int)
+    -> AtFuel mode safe read neutral values neutrals fuel
+mutual mode expose open read neutral safe locate exposes opens values neutrals =
+    by
+        intro onValue onNeutral exposure opening down extend find acceptValue acceptNeutral
+        apply
+            strong (\n -> AtFuel mode safe read neutral values neutrals n)
+                (guarded mode expose open read neutral safe values neutrals onValue onNeutral)
+        intro fuel positive prior
+        let
+            valueCase :
+                (ctx : Ctx) -> safe ctx fuel -> (value : Value) -> (term : Term) -> (left : Int)
+                -> read ctx fuel value == Ok ( term, left )
+                -> values ctx value term /\ Debit mode fuel left
+            valueCase ctx fit value term left =
+                by
+                    rewrite onValue ctx fuel value
+                    intro success
+                    let
+                        child =
+                            headStep mode read open neutral ctx fuel safe values opens neutrals prior
+                                (down ctx fuel fit) (extend ctx fuel fit positive) (opening ctx fuel fit positive)
+                    in
+                    destruct
+                        quoteUsing mode (expose ctx) (readHead read open neutral ctx) fuel
+                            (exposes ctx) (headReading values opens neutrals ctx)
+                            (\selected -> exposure selected ctx fuel fit positive)
+                            child value term left success
+                        as viewed debit
+                    exact (MkAnd (acceptValue ctx fuel fit positive value term viewed) debit)
+
+            neutralCase :
+                (ctx : Ctx) -> safe ctx fuel -> (neu : Neutral) -> (term : Term) -> (left : Int)
+                -> neutral ctx fuel neu == Ok ( term, left )
+                -> neutrals ctx neu term /\ (left < fuel) == True
+            neutralCase ctx fit neu term left =
+                by
+                    rewrite onNeutral ctx fuel neu
+                    intro success
+                    destruct
+                        neutralStep mode read neutral ctx fuel safe locate values neutrals prior
+                            (down ctx fuel fit) (find ctx fuel fit) neu term left success
+                        as viewed less
+                    exact (MkAnd (acceptNeutral ctx fuel fit positive neu term viewed) less)
+        in
+        exact (Together mode safe read neutral values neutrals fuel valueCase neutralCase)
+
+
+-- At an aligned context with enough room for fresh levels, variable
+-- quotation identifies the declaration at the corresponding index.
+
+
+theorem aligned :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (value : Value)
+        -> read ctx fuel value == quote mode (expose ctx) (readHead read open neutral ctx) fuel value
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+        -> neutral ctx fuel neu == N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu
+       )
+    -> (mode == UnfoldDefinitions
+        -> (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose ctx fuel v == Ok ( result, remaining )
+        -> exposes ctx v result /\ (remaining <= fuel) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens ctx closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (value : Value) -> (term : Term)
+        -> Read mode (exposes ctx) (headReading values opens neutrals ctx) value term
+        -> values ctx value term
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (neu : Neutral) -> (term : Term)
+        -> NQ.Quoted (\level t -> VariableProofs.Quotes ctx level t) (values ctx) (neutrals ctx) neu term
+        -> neutrals ctx neu term
+       )
+    -> (fuel : Int)
+    -> AtFuel mode (\ctx n -> Fits ctx n) read neutral values neutrals fuel
+aligned mode expose open read neutral exposes opens values neutrals onValue onNeutral exposure opening =
+    mutual mode expose open read neutral
+        (\ctx n -> Fits ctx n) (\ctx level t -> VariableProofs.Quotes ctx level t)
+        exposes opens values neutrals onValue onNeutral exposure opening
+        restrict under variable
+
+
+-- A concrete derivation tree. The two step fields embed the child
+-- judgments back into the tree, including those under a fresh binder.
+
+
+type ValueRead :
+    QuoteMode -> (Ctx -> Value -> Value -> Prop) -> (Ctx -> Closure -> Value -> Value -> Prop)
+    -> Ctx -> Value -> Term -> Prop
+    = ValueRule :
+        (0 mode : QuoteMode)
+        -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+        -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+        -> (0 valueStep :
+            (scope : Ctx) -> (v : Value) -> (t : Term)
+            -> values scope v t -> ValueRead mode exposes opens scope v t
+           )
+        -> (0 neutralStep :
+            (scope : Ctx) -> (n : Neutral) -> (t : Term)
+            -> neutrals scope n t -> NeutralRead mode exposes opens scope n t
+           )
+        -> (ctx : Ctx) -> (value : Value) -> (term : Term)
+        -> (0 viewed : Read mode (exposes ctx)
+            (\(v : Value) -> \(t : Term) ->
+                VQ.Quoted (values ctx) (opens ctx)
+                    (\(name : String) -> \(q : Quantity) -> \(domain : Value) -> values (extendCtx name q domain Nothing ctx))
+                    (neutrals ctx) ctx.depth v t
+            )
+            value term
+           )
+        -> ValueRead mode exposes opens ctx value term
+
+
+type NeutralRead :
+    QuoteMode -> (Ctx -> Value -> Value -> Prop) -> (Ctx -> Closure -> Value -> Value -> Prop)
+    -> Ctx -> Neutral -> Term -> Prop
+    = NeutralRule :
+        (0 mode : QuoteMode)
+        -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+        -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+        -> (0 valueStep :
+            (scope : Ctx) -> (v : Value) -> (t : Term)
+            -> values scope v t -> ValueRead mode exposes opens scope v t
+           )
+        -> (0 neutralStep :
+            (scope : Ctx) -> (n : Neutral) -> (t : Term)
+            -> neutrals scope n t -> NeutralRead mode exposes opens scope n t
+           )
+        -> (ctx : Ctx) -> (neu : Neutral) -> (term : Term)
+        -> (0 viewed : NQ.Quoted (\(level : Int) -> \(t : Term) -> VariableProofs.Quotes ctx level t) (values ctx) (neutrals ctx) neu term)
+        -> NeutralRead mode exposes opens ctx neu term
+
+
+theorem readback :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (value : Value)
+        -> read ctx fuel value == quote mode (expose ctx) (readHead read open neutral ctx) fuel value
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+        -> neutral ctx fuel neu == N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu
+       )
+    -> (mode == UnfoldDefinitions
+        -> (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose ctx fuel v == Ok ( result, remaining )
+        -> exposes ctx v result /\ (remaining <= fuel) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (0 < fuel) == True
+        -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens ctx closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> (fuel : Int)
+    -> AtFuel mode (\ctx n -> Fits ctx n) read neutral
+        (\ctx v t -> ValueRead mode exposes opens ctx v t)
+        (\ctx n t -> NeutralRead mode exposes opens ctx n t)
+        fuel
+readback mode expose open read neutral exposes opens onValue onNeutral exposure opening =
+    aligned mode expose open read neutral exposes opens
+        (\ctx v t -> ValueRead mode exposes opens ctx v t)
+        (\ctx n t -> NeutralRead mode exposes opens ctx n t)
+        onValue onNeutral exposure opening
+        (\ctx _ _ _ v t viewed ->
+            ValueRule mode exposes opens
+                (\scope x y -> ValueRead mode exposes opens scope x y)
+                (\scope n y -> NeutralRead mode exposes opens scope n y)
+                (\_ _ _ prior -> prior) (\_ _ _ prior -> prior)
+                ctx v t viewed
+        )
+        (\ctx _ _ _ n t viewed ->
+            NeutralRule mode exposes opens
+                (\scope x y -> ValueRead mode exposes opens scope x y)
+                (\scope x y -> NeutralRead mode exposes opens scope x y)
+                (\_ _ _ prior -> prior) (\_ _ _ prior -> prior)
+                ctx n t viewed
+        )
+
+
+-- Fuel accounting is independent of context alignment or depth.
+-- Ignore the syntactic result in each rule of the joint induction.
+
+
+theorem budgets :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (read : Ctx -> Quote Value) -> (neutral : Ctx -> Quote Neutral)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (value : Value)
+        -> read ctx fuel value == quote mode (expose ctx) (readHead read open neutral ctx) fuel value
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+        -> neutral ctx fuel neu == N.quote (read ctx) (stuck mode (neutral ctx)) ctx.depth fuel neu
+       )
+    -> (mode == UnfoldDefinitions
+        -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose ctx fuel v == Ok ( result, remaining )
+        -> (remaining <= fuel) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+        -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> (remaining <= k) == True
+       )
+    -> (fuel : Int) -> (ctx : Ctx)
+    -> ((v : Value) -> (t : Term) -> (left : Int)
+        -> read ctx fuel v == Ok ( t, left )
+        -> Debit mode fuel left
+       )
+        /\ ((n : Neutral) -> (t : Term) -> (left : Int)
+            -> neutral ctx fuel n == Ok ( t, left )
+            -> (left < fuel) == True
+           )
+budgets mode expose open read neutral onValue onNeutral exposure opening fuel ctx =
+    by
+        let
+            trivial =
+                Refl Bool True
+
+            both =
+                mutual mode expose open read neutral
+                    (\_ _ -> True == True) (\_ _ _ -> True == True)
+                    (\_ _ _ -> True == True) (\_ _ _ _ -> True == True)
+                    (\_ _ _ -> True == True) (\_ _ _ -> True == True)
+                    onValue onNeutral
+                    (\selected scope amount _ positive v result left success ->
+                        MkAnd trivial (exposure selected scope amount positive v result left success)
+                    )
+                    (\scope amount _ positive k closure body left smaller success ->
+                        MkAnd trivial (opening scope amount positive k closure body left smaller success)
+                    )
+                    (\_ _ _ _ _ -> trivial)
+                    (\_ _ _ _ _ _ _ _ _ -> trivial)
+                    (\_ _ _ _ _ _ -> trivial)
+                    (\_ _ _ _ _ _ _ -> trivial)
+                    (\_ _ _ _ _ _ _ -> trivial)
+                    fuel
+
+            valueBudget :
+                (v : Value) -> (t : Term) -> (left : Int)
+                -> read ctx fuel v == Ok ( t, left )
+                -> Debit mode fuel left
+            valueBudget v t left success =
+                by
+                    destruct valueAt both ctx trivial v t left success as _ debit
+                    exact debit
+
+            neutralBudget :
+                (n : Neutral) -> (t : Term) -> (left : Int)
+                -> neutral ctx fuel n == Ok ( t, left )
+                -> (left < fuel) == True
+            neutralBudget n t left success =
+                by
+                    destruct neutralAt both ctx trivial n t left success as _ less
+                    exact less
+        in
+        exact (MkAnd valueBudget neutralBudget)

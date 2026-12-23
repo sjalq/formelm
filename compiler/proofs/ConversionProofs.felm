@@ -1,0 +1,659 @@
+module ConversionProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral, Value(..))
+import FormElm.Kernel.Conversion exposing (CompareNeutral, CompareValue, compare, fast, slow)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.RecursorHead exposing (mismatch)
+import FormElm.Kernel.Unfold exposing (Expose)
+import LinearProofs as Linear
+
+
+theorem exhausted :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (fuel <= 0) == True
+    -> compare neutral expose heads fuel left right == Err OutOfFuel
+exhausted neutral expose heads fuel left right empty =
+    by simp [compare, empty]
+
+
+theorem neutrals :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> (fuel <= 0) == False
+    -> compare neutral expose heads fuel (VNeutral x) (VNeutral y)
+        == fast neutral expose heads (fuel - 1) x y
+neutrals neutral expose heads fuel x y positive =
+    by simp [compare, positive]
+
+
+theorem ordinary :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (fuel <= 0) == False
+    -> ((x : Neutral) -> (y : Neutral) -> left == VNeutral x -> right == VNeutral y -> Empty)
+    -> compare neutral expose heads fuel left right == slow expose heads (fuel - 1) left right
+ordinary neutral expose heads fuel left right positive =
+    by
+        cases left
+        case VNeutral x ->
+            cases right
+            case VNeutral y ->
+                intro excluded
+                let
+                    impossible =
+                        excluded x y (Refl Value (VNeutral x)) (Refl Value (VNeutral y))
+                in
+                contradiction
+
+            case _ ->
+                intro _
+                simp [compare, positive]
+
+        case _ ->
+            intro _
+            simp [compare, positive]
+
+
+-- A successful neutral comparison commits immediately. Only the
+-- two kinds of mismatch below permit another attempt.
+
+
+theorem immediate :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (available : Int) -> (x : Neutral) -> (y : Neutral)
+    -> neutral available x y == Ok ()
+    -> fast neutral expose heads available x y == Ok ()
+immediate neutral expose heads available x y success =
+    by simp [fast, success]
+
+
+theorem retry :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (available : Int) -> (x : Neutral) -> (y : Neutral) -> (reason : KernelError)
+    -> neutral available x y == Err reason
+    -> mismatch reason == True
+    -> fast neutral expose heads available x y == slow expose heads available (VNeutral x) (VNeutral y)
+retry neutral expose heads available x y reason failed recoverable =
+    by simp [fast, failed, recoverable]
+
+
+theorem propagate :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (available : Int) -> (x : Neutral) -> (y : Neutral) -> (reason : KernelError)
+    -> neutral available x y == Err reason
+    -> mismatch reason == False
+    -> fast neutral expose heads available x y == Err reason
+propagate neutral expose heads available x y reason failed fatal =
+    by simp [fast, failed, fatal]
+
+
+theorem retryType :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (available : Int) -> (x : Neutral) -> (y : Neutral) -> (message : String)
+    -> neutral available x y == Err (TypeMismatch message)
+    -> fast neutral expose heads available x y == slow expose heads available (VNeutral x) (VNeutral y)
+retryType neutral expose heads available x y message failed =
+    retry neutral expose heads available x y (TypeMismatch message) failed (Refl Bool True)
+
+
+theorem retryQuantity :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (available : Int) -> (x : Neutral) -> (y : Neutral) -> (message : String)
+    -> neutral available x y == Err (QuantityMismatch message)
+    -> fast neutral expose heads available x y == slow expose heads available (VNeutral x) (VNeutral y)
+retryQuantity neutral expose heads available x y message failed =
+    retry neutral expose heads available x y (QuantityMismatch message) failed (Refl Bool True)
+
+
+theorem onlyMismatches :
+    (reason : KernelError) -> mismatch reason == True
+    -> (0 claim : Prop)
+    -> ((message : String) -> reason == TypeMismatch message -> claim)
+    -> ((message : String) -> reason == QuantityMismatch message -> claim)
+    -> claim
+onlyMismatches reason =
+    by
+        cases reason
+        case TypeMismatch message ->
+            intro _ claim types quantities
+            exact (types message (Refl KernelError (TypeMismatch message)))
+
+        case QuantityMismatch message ->
+            intro _ claim types quantities
+            exact (quantities message (Refl KernelError (QuantityMismatch message)))
+
+        case _ ->
+            intro impossible
+            discriminate impossible
+
+
+theorem firstFailure :
+    (expose : Expose) -> (heads : CompareValue) -> (available : Int) -> (left : Value) -> (right : Value)
+    -> (reason : KernelError) -> expose available left == Err reason
+    -> slow expose heads available left right == Err reason
+firstFailure expose heads available left right reason failed =
+    by simp [slow, Result.andThen, failed]
+
+
+theorem secondFailure :
+    (expose : Expose) -> (heads : CompareValue) -> (available : Int) -> (left : Value) -> (right : Value)
+    -> (first : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> expose available left == Ok ( first, remaining )
+    -> expose remaining right == Err reason
+    -> slow expose heads available left right == Err reason
+secondFailure expose heads available left right first remaining reason shown failed =
+    by simp [slow, Result.andThen, shown, failed]
+
+
+theorem comparedHeads :
+    (expose : Expose) -> (heads : CompareValue) -> (available : Int) -> (left : Value) -> (right : Value)
+    -> (first : Value) -> (remaining : Int) -> (second : Value) -> (final : Int)
+    -> expose available left == Ok ( first, remaining )
+    -> expose remaining right == Ok ( second, final )
+    -> slow expose heads available left right == heads final first second
+comparedHeads expose heads available left right first remaining second final shown seen =
+    by simp [slow, Result.andThen, shown, seen]
+
+
+-- Record every amount passed to the next stage. A trace ends at
+-- the first error or at the actual answer of the head comparison.
+
+
+type HeadTrace :
+    Expose -> CompareValue -> Int -> Value -> Value -> Result KernelError Unit -> Prop
+    = FirstFailed :
+        (expose : Expose) -> (heads : CompareValue)
+        -> (available : Int) -> (left : Value) -> (right : Value) -> (reason : KernelError)
+        -> (0 failed : expose available left == Err reason)
+        -> HeadTrace expose heads available left right (Err reason)
+
+    | SecondFailed :
+        (expose : Expose) -> (heads : CompareValue)
+        -> (available : Int) -> (left : Value) -> (right : Value)
+        -> (first : Value) -> (remaining : Int) -> (reason : KernelError)
+        -> (0 shown : expose available left == Ok ( first, remaining ))
+        -> (0 failed : expose remaining right == Err reason)
+        -> HeadTrace expose heads available left right (Err reason)
+
+    | Checked :
+        (expose : Expose) -> (heads : CompareValue)
+        -> (available : Int) -> (left : Value) -> (right : Value)
+        -> (first : Value) -> (remaining : Int) -> (second : Value) -> (final : Int)
+        -> (0 shown : expose available left == Ok ( first, remaining ))
+        -> (0 seen : expose remaining right == Ok ( second, final ))
+        -> HeadTrace expose heads available left right (heads final first second)
+
+
+theorem slowTrace :
+    (expose : Expose) -> (heads : CompareValue) -> (available : Int) -> (left : Value) -> (right : Value)
+    -> HeadTrace expose heads available left right (slow expose heads available left right)
+slowTrace expose heads available left right =
+    by
+        cases expose available left as shown
+        case Err reason ->
+            rewrite firstFailure expose heads available left right reason shown
+            exact (FirstFailed expose heads available left right reason shown)
+
+        case Ok pair ->
+            destruct pair as first remaining
+            cases expose remaining right as seen
+            case Err reason ->
+                rewrite secondFailure expose heads available left right first remaining reason shown seen
+                exact (SecondFailed expose heads available left right first remaining reason shown seen)
+
+            case Ok answer ->
+                destruct answer as second final
+                rewrite comparedHeads expose heads available left right first remaining second final shown seen
+                exact (Checked expose heads available left right first remaining second final shown seen)
+
+
+theorem slowReplay :
+    HeadTrace expose heads available left right result
+    -> slow expose heads available left right == result
+slowReplay trace =
+    by
+        cases trace
+        case FirstFailed read check start x y reason failed ->
+            exact (firstFailure read check start x y reason failed)
+
+        case SecondFailed read check start x y first remaining reason shown failed ->
+            exact (secondFailure read check start x y first remaining reason shown failed)
+
+        case Checked read check start x y first remaining second final shown seen ->
+            exact (comparedHeads read check start x y first remaining second final shown seen)
+
+
+-- The ordinary path excludes a pair of neutrals. For a pair of
+-- neutrals, fallback carries the exact failed comparison instead.
+
+
+type Fallback :
+    CompareNeutral -> Int -> Value -> Value -> Prop
+    = Ordinary :
+        (neutral : CompareNeutral) -> (available : Int) -> (left : Value) -> (right : Value)
+        -> (0 excluded : (x : Neutral) -> (y : Neutral) -> left == VNeutral x -> right == VNeutral y -> Empty)
+        -> Fallback neutral available left right
+
+    | Retried :
+        (neutral : CompareNeutral) -> (available : Int) -> (x : Neutral) -> (y : Neutral)
+        -> (reason : KernelError)
+        -> (0 failed : neutral available x y == Err reason)
+        -> (0 recoverable : mismatch reason == True)
+        -> Fallback neutral available (VNeutral x) (VNeutral y)
+
+
+type Trace :
+    CompareNeutral -> Expose -> CompareValue -> Int -> Value -> Value -> Result KernelError Unit -> Prop
+    = Exhausted :
+        (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+        -> (fuel : Int) -> (left : Value) -> (right : Value)
+        -> (0 empty : (fuel <= 0) == True)
+        -> Trace neutral expose heads fuel left right (Err OutOfFuel)
+
+    | Immediate :
+        (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+        -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 matched : neutral (fuel - 1) x y == Ok ())
+        -> Trace neutral expose heads fuel (VNeutral x) (VNeutral y) (Ok ())
+
+    | Fatal :
+        (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+        -> (fuel : Int) -> (x : Neutral) -> (y : Neutral) -> (reason : KernelError)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 failed : neutral (fuel - 1) x y == Err reason)
+        -> (0 fatal : mismatch reason == False)
+        -> Trace neutral expose heads fuel (VNeutral x) (VNeutral y) (Err reason)
+
+    | Exposed :
+        (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+        -> (fuel : Int) -> (left : Value) -> (right : Value) -> (result : Result KernelError Unit)
+        -> (0 positive : (fuel <= 0) == False)
+        -> Fallback neutral (fuel - 1) left right
+        -> HeadTrace expose heads (fuel - 1) left right result
+        -> Trace neutral expose heads fuel left right result
+
+
+theorem inspectNeutrals :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> (fuel <= 0) == False
+    -> Trace neutral expose heads fuel (VNeutral x) (VNeutral y)
+        (compare neutral expose heads fuel (VNeutral x) (VNeutral y))
+inspectNeutrals neutral expose heads fuel x y positive =
+    by
+        rewrite neutrals neutral expose heads fuel x y positive
+        cases neutral (fuel - 1) x y as tried
+        case Ok unit ->
+            let
+                matched : neutral (fuel - 1) x y == Ok ()
+                matched =
+                    by
+                        rewrite tried
+                        induction unit
+            in
+            rewrite immediate neutral expose heads (fuel - 1) x y matched
+            exact (Immediate neutral expose heads fuel x y positive matched)
+
+        case Err reason ->
+            cases mismatch reason as recoverable
+            case False ->
+                rewrite propagate neutral expose heads (fuel - 1) x y reason tried recoverable
+                exact (Fatal neutral expose heads fuel x y reason positive tried recoverable)
+
+            case True ->
+                rewrite retry neutral expose heads (fuel - 1) x y reason tried recoverable
+                exact
+                    Exposed neutral expose heads fuel (VNeutral x) (VNeutral y)
+                        (slow expose heads (fuel - 1) (VNeutral x) (VNeutral y))
+                        positive (Retried neutral (fuel - 1) x y reason tried recoverable)
+                        (slowTrace expose heads (fuel - 1) (VNeutral x) (VNeutral y))
+
+
+theorem inspectOrdinary :
+    (0 neutral : CompareNeutral) -> (0 expose : Expose) -> (0 heads : CompareValue)
+    -> (0 fuel : Int) -> (0 left : Value) -> (0 right : Value) -> (0 result : Result KernelError Unit)
+    -> compare neutral expose heads fuel left right == result
+    -> (fuel <= 0) == False
+    -> ((x : Neutral) -> (y : Neutral) -> left == VNeutral x -> right == VNeutral y -> Empty)
+    -> Trace neutral expose heads fuel left right result
+inspectOrdinary actual positive excluded =
+    by
+        rewrite <- actual
+        rewrite ordinary neutral expose heads fuel left right positive excluded
+        exact
+            Exposed neutral expose heads fuel left right (slow expose heads (fuel - 1) left right)
+                positive (Ordinary neutral (fuel - 1) left right excluded)
+                (slowTrace expose heads (fuel - 1) left right)
+
+
+theorem observe :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (result : Result KernelError Unit) -> compare neutral expose heads fuel left right == result
+    -> Trace neutral expose heads fuel left right result
+observe neutral expose heads fuel left right result =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            intro actual
+            rewrite <- actual
+            rewrite exhausted neutral expose heads fuel left right empty
+            exact (Exhausted neutral expose heads fuel left right empty)
+
+        case False ->
+            cases left
+            case VNeutral x ->
+                cases right
+                case VNeutral y ->
+                    intro actual
+                    rewrite <- actual
+                    exact (inspectNeutrals neutral expose heads fuel x y empty)
+
+                case _ ->
+                    intro actual
+                    apply inspectOrdinary actual empty
+                    intro first second _ impossible
+                    discriminate impossible
+
+            case _ ->
+                intro actual
+                apply inspectOrdinary actual empty
+                intro first second impossible _
+                discriminate impossible
+
+
+theorem fallback :
+    Fallback neutral available left right
+    -> (expose : Expose) -> (heads : CompareValue) -> (fuel : Int)
+    -> (fuel <= 0) == False -> available == fuel - 1
+    -> compare neutral expose heads fuel left right == slow expose heads available left right
+fallback path =
+    by
+        cases path
+        case Ordinary check start x y excluded ->
+            intro expose heads fuel positive same
+            rewrite same
+            exact (ordinary check expose heads fuel x y positive excluded)
+
+        case Retried check start x y reason failed recoverable ->
+            intro expose heads fuel positive same
+            rewrite neutrals check expose heads fuel x y positive
+            rewrite <- same
+            exact (retry check expose heads start x y reason failed recoverable)
+
+
+theorem replay :
+    Trace neutral expose heads fuel left right result
+    -> compare neutral expose heads fuel left right == result
+replay trace =
+    by
+        cases trace
+        case Exhausted check read finish start x y empty ->
+            exact (exhausted check read finish start x y empty)
+
+        case Immediate check read finish start x y positive matched ->
+            rewrite neutrals check read finish start x y positive
+            exact (immediate check read finish (start - 1) x y matched)
+
+        case Fatal check read finish start x y reason positive failed fatal ->
+            rewrite neutrals check read finish start x y positive
+            exact (propagate check read finish (start - 1) x y reason failed fatal)
+
+        case Exposed check read finish start x y answer positive path calls ->
+            rewrite fallback path read finish start positive (Refl Int (start - 1))
+            exact (slowReplay calls)
+
+
+theorem positiveFuel :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> compare neutral expose heads fuel left right == Ok ()
+    -> (0 < fuel) == True
+positiveFuel neutral expose heads fuel left right =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite exhausted neutral expose heads fuel left right empty
+            auto
+
+        case False ->
+            intro _
+            omega
+
+
+-- Success is interpreted without mentioning the callbacks or their fuel.
+-- Both exposures are oriented from the input towards its weak head.
+
+
+type Compared :
+    (Neutral -> Neutral -> Prop) -> (Value -> Value -> Prop) -> (Value -> Value -> Prop)
+    -> Value -> Value -> Prop
+    = ByNeutral :
+        (0 matches : Neutral -> Neutral -> Prop)
+        -> (0 exposes : Value -> Value -> Prop)
+        -> (0 agrees : Value -> Value -> Prop)
+        -> (x : Neutral) -> (y : Neutral)
+        -> (0 matched : matches x y)
+        -> Compared matches exposes agrees (VNeutral x) (VNeutral y)
+
+    | ByHeads :
+        (0 matches : Neutral -> Neutral -> Prop)
+        -> (0 exposes : Value -> Value -> Prop)
+        -> (0 agrees : Value -> Value -> Prop)
+        -> (x : Value) -> (y : Value) -> (first : Value) -> (second : Value)
+        -> (0 shown : exposes x first)
+        -> (0 seen : exposes y second)
+        -> (0 checked : agrees first second)
+        -> Compared matches exposes agrees x y
+
+
+theorem paid :
+    (0 fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < fuel) == True
+paid positive =
+    by omega
+
+
+theorem below :
+    (0 remaining : Int) -> (0 available : Int) -> (0 fuel : Int)
+    -> (remaining <= available) == True
+    -> (available < fuel) == True
+    -> (remaining < fuel) == True
+below spent smaller =
+    by omega
+
+
+theorem headSound :
+    HeadTrace expose heads available left right result
+    -> (fuel : Int) -> (available < fuel) == True
+    -> (0 matches : Neutral -> Neutral -> Prop)
+    -> (0 exposes : Value -> Value -> Prop)
+    -> (0 agrees : Value -> Value -> Prop)
+    -> (0 read :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (head : Value) -> (remaining : Int)
+            -> expose at x == Ok ( head, remaining )
+            -> exposes x head /\ (remaining <= at) == True
+       )
+    -> (0 check :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (y : Value)
+            -> heads at x y == Ok ()
+            -> agrees x y
+       )
+    -> result == Ok ()
+    -> Compared matches exposes agrees left right
+headSound trace =
+    by
+        cases trace
+        case Checked seek finish start x y first remaining second final shown seen ->
+            intro fuel smaller matches exposes agrees read check success
+            destruct read start smaller x first remaining shown as leftHead spent
+            destruct read remaining (below spent smaller) y second final seen as rightHead used
+            apply ByHeads matches exposes agrees x y first second leftHead rightHead
+            exact (check final (below used (below spent smaller)) first second success)
+
+        case _ ->
+            intro fuel smaller matches exposes agrees read check impossible
+            discriminate impossible
+
+
+theorem traceSound :
+    Trace neutral expose heads fuel left right result
+    -> (0 matches : Neutral -> Neutral -> Prop)
+    -> (0 exposes : Value -> Value -> Prop)
+    -> (0 agrees : Value -> Value -> Prop)
+    -> (0 match :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Neutral) -> (y : Neutral)
+            -> neutral at x y == Ok ()
+            -> matches x y
+       )
+    -> (0 read :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (head : Value) -> (remaining : Int)
+            -> expose at x == Ok ( head, remaining )
+            -> exposes x head /\ (remaining <= at) == True
+       )
+    -> (0 check :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (y : Value)
+            -> heads at x y == Ok ()
+            -> agrees x y
+       )
+    -> result == Ok ()
+    -> Compared matches exposes agrees left right
+traceSound trace =
+    by
+        cases trace
+        case Immediate run seek finish start x y positive matched ->
+            intro matches exposes agrees match read check _
+            exact
+                ByNeutral matches exposes agrees x y
+                    (match (start - 1) (paid positive) x y matched)
+
+        case Exposed run seek finish start x y answer positive path calls ->
+            intro matches exposes agrees match read check success
+            exact (headSound calls start (paid positive) matches exposes agrees read check success)
+
+        case _ ->
+            intro matches exposes agrees match read check impossible
+            discriminate impossible
+
+
+theorem compareSound :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (0 matches : Neutral -> Neutral -> Prop)
+    -> (0 exposes : Value -> Value -> Prop)
+    -> (0 agrees : Value -> Value -> Prop)
+    -> (0 match :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Neutral) -> (y : Neutral)
+            -> neutral at x y == Ok ()
+            -> matches x y
+       )
+    -> (0 read :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (head : Value) -> (remaining : Int)
+            -> expose at x == Ok ( head, remaining )
+            -> exposes x head /\ (remaining <= at) == True
+       )
+    -> (0 check :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (y : Value)
+            -> heads at x y == Ok ()
+            -> agrees x y
+       )
+    -> compare neutral expose heads fuel left right == Ok ()
+    -> Compared matches exposes agrees left right /\ (0 < fuel) == True
+compareSound neutral expose heads fuel left right matches exposes agrees match read check success =
+    by
+        split
+        case Left ->
+            exact
+                traceSound (observe neutral expose heads fuel left right (Ok ()) success)
+                    matches exposes agrees match read check (Refl (Result KernelError Unit) (Ok ()))
+
+        case Right -> exact (positiveFuel neutral expose heads fuel left right success)
+
+
+-- The right input also reduces towards its head. Only that edge
+-- needs symmetry when composing the three conversion steps.
+
+
+theorem interpret :
+    (0 matches : Neutral -> Neutral -> Prop)
+    -> (0 exposes : Value -> Value -> Prop)
+    -> (0 agrees : Value -> Value -> Prop)
+    -> Compared matches exposes agrees left right
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> (0 neutral :
+            (x : Neutral) -> (y : Neutral)
+            -> matches x y -> equivalent (VNeutral x) (VNeutral y)
+       )
+    -> (0 expose : (x : Value) -> (y : Value) -> exposes x y -> equivalent x y)
+    -> (0 heads : (x : Value) -> (y : Value) -> agrees x y -> equivalent x y)
+    -> (0 symmetric : (x : Value) -> (y : Value) -> equivalent x y -> equivalent y x)
+    -> (0 transitive :
+            (x : Value) -> (y : Value) -> (z : Value)
+            -> equivalent x y -> equivalent y z -> equivalent x z
+       )
+    -> equivalent left right
+interpret matches exposes agrees =
+    by
+        intro path
+        cases path
+        case ByNeutral _ _ _ x y matched ->
+            intro equivalent neutral expose heads symmetric transitive
+            exact (neutral x y matched)
+
+        case ByHeads _ _ _ x y first second shown seen checked ->
+            intro equivalent neutral expose heads symmetric transitive
+            exact
+                transitive x first y (expose x first shown)
+                    (transitive first second y (heads first second checked)
+                        (symmetric y second (expose y second seen)))
+
+
+theorem conversion :
+    (neutral : CompareNeutral) -> (expose : Expose) -> (heads : CompareValue)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> (0 match :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Neutral) -> (y : Neutral)
+            -> neutral at x y == Ok ()
+            -> equivalent (VNeutral x) (VNeutral y)
+       )
+    -> (0 read :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (head : Value) -> (remaining : Int)
+            -> expose at x == Ok ( head, remaining )
+            -> equivalent x head /\ (remaining <= at) == True
+       )
+    -> (0 check :
+            (at : Int) -> (at < fuel) == True
+            -> (x : Value) -> (y : Value)
+            -> heads at x y == Ok ()
+            -> equivalent x y
+       )
+    -> (0 symmetric : (x : Value) -> (y : Value) -> equivalent x y -> equivalent y x)
+    -> (0 transitive :
+            (x : Value) -> (y : Value) -> (z : Value)
+            -> equivalent x y -> equivalent y z -> equivalent x z
+       )
+    -> compare neutral expose heads fuel left right == Ok ()
+    -> equivalent left right
+conversion neutral expose heads fuel left right equivalent match read check symmetric transitive success =
+    by
+        destruct
+            compareSound neutral expose heads fuel left right
+                (\x y -> equivalent (VNeutral x) (VNeutral y)) equivalent equivalent
+                match read check success
+            as path positive
+        exact
+            interpret (\x y -> equivalent (VNeutral x) (VNeutral y)) equivalent equivalent path equivalent
+                (\x y proof -> proof) (\x y proof -> proof) (\x y proof -> proof)
+                symmetric transitive

@@ -1,0 +1,296 @@
+module ElisionProofs exposing (..)
+
+import ContextProofs exposing (lessBoth, notNegative, pastZero)
+import DepthProofs exposing (Depth(..), asDepth, nonnegative)
+import FormElm.Kernel.Term exposing (..)
+import FusionProofs exposing (Preserves(..), preserve)
+import InstantiationProofs exposing (betaMeaning)
+import MeaningProofs exposing (Computes(..))
+import OccurrenceProofs exposing (Absent, Removes(..), remove, skippedArgument)
+import ParallelProofs exposing (..)
+import ScopeProofs exposing (Scoped)
+import TraversalProofs exposing (Matches(..), agree)
+
+
+-- Mark the slot being removed with a closed sort. Absence ensures
+-- that no occurrence of the marker can be inserted.
+
+
+mark : (k : Int) -> (i : Int) -> Term
+mark k i =
+    if i < k then
+        Var i
+
+    else if k < i then
+        Var i
+
+    else
+        Sort LProp
+
+
+theorem nearer :
+    (k : Int) -> (i : Int) -> (i < k) == True -> Var i == mark k i
+nearer k i local =
+    by simp [mark, local]
+
+
+theorem farther :
+    (k : Int) -> (i : Int) -> (k < i) == True -> Var i == mark k i
+farther k i outer =
+    by
+        let
+            outside : (i < k) == False
+            outside =
+                by omega
+        in
+        simp [mark, outside, outer]
+
+
+theorem unchanged :
+    Absent 0 body -> walk (Action mark depthUnder) 0 body == body
+unchanged missing =
+    by
+        let
+            stays =
+                Preserve (Action (\d i -> Var i) depthUnder) 1 (\d -> d == d) (Refl Int 1)
+                    (\d same i -> Refl Term (Var i))
+                    (\d same -> Refl Int (depthUnder d))
+
+            same =
+                remove missing (Cut 0 (\d i -> Var i) mark (Refl Bool True)
+                    nearer (\k i valid outer -> farther k i outer)
+                )
+        in
+        rewrite <- same
+        exact (preserve body stays)
+
+
+theorem renamed :
+    (i : Int) -> (0 <= i) == True -> rename skip (Var i) == Var (i + 1)
+renamed i valid =
+    liftVar (skip i) (i + 1) (skipPositive i valid)
+
+
+theorem initial :
+    (i : Int) -> Depth i
+    -> rename skip (single (Sort LProp) i) == mark 0 i
+initial i index =
+    by
+        cases index
+        case Initial -> auto
+        case Deeper j depth ->
+            let
+                valid =
+                    nonnegative depth
+            in
+            rewrite <- skipPositive j valid
+            rewrite singleOlder (Sort LProp) j
+            rewrite renamed j valid
+            rewrite skipPositive j valid
+            exact (farther 0 (j + 1) (pastZero j valid))
+
+
+theorem lifted :
+    (k : Int) -> (i : Int)
+    -> (0 <= k) == True -> (0 <= i) == True
+    -> rename skip (mark k i) == mark (k + 1) (i + 1)
+lifted k i cut index =
+    by
+        cases (i < k) as before
+        case True ->
+            let
+                inner : (i + 1 < k + 1) == True
+                inner =
+                    by omega
+            in
+            rewrite <- nearer k i before
+            rewrite renamed i index
+            exact (nearer (k + 1) (i + 1) inner)
+
+        case False ->
+            cases (k < i) as after
+            case True ->
+                let
+                    outer : (k + 1 < i + 1) == True
+                    outer =
+                        by omega
+                in
+                rewrite <- farther k i after
+                rewrite renamed i index
+                exact (farther (k + 1) (i + 1) outer)
+
+            case False ->
+                simp [mark, lessBoth i k index cut, lessBoth k i cut index, before, after]
+
+
+theorem extended :
+    (k : Int) -> (0 <= k) == True -> (f : Int -> Term)
+    -> ((i : Int) -> Depth i -> f i == mark k i)
+    -> (i : Int) -> Depth i -> extend f i == mark (k + 1) i
+extended k cut f same i index =
+    by
+        cases index
+        case Initial -> exact (nearer (k + 1) 0 (pastZero k cut))
+        case Deeper j depth ->
+            let
+                valid =
+                    nonnegative depth
+            in
+            rewrite <- skipPositive j valid
+            rewrite extendOlder f j
+            rewrite same j depth
+            rewrite skipPositive j valid
+            exact (lifted k j cut valid)
+
+
+-- The marker tracks the same slot as a lifted substitution whenever
+-- the cutoff has room to advance. Its binder depth is strictly below
+-- the current scope because the erased argument already occupies it.
+
+
+tracks : (0 n : Int) -> (0 k : Int) -> (0 f : Int -> Term) -> Prop
+tracks n k f =
+    ((0 <= k) == True) /\ (((k < n) == True) /\ ((i : Int) -> Depth i -> f i == mark k i))
+
+
+theorem atSlot :
+    (limit : Int) -> (n : Int) -> (k : Int) -> (f : Int -> Term)
+    -> tracks n k f
+    -> (i : Int) -> (0 <= i) == True -> (i < n) == True -> (n <= limit) == True
+    -> f i == mark k i
+atSlot limit n k f tracked i valid _ _ =
+    by
+        destruct tracked as cut inside
+        destruct inside as below same
+        exact (same i (asDepth i valid))
+
+
+theorem deeper :
+    (limit : Int) -> (limit <= 9007199254740991) == True
+    -> (n : Int) -> (k : Int) -> (f : Int -> Term)
+    -> tracks n k f
+    -> (n < limit) == True
+    -> tracks (n + 1) (depthUnder k) (extend f)
+deeper limit maximum n k f tracked room =
+    by
+        destruct tracked as cut inside
+        destruct inside as below same
+        let
+            fits : (k < 9007199254740991) == True
+            fits =
+                by omega
+
+            valid : (0 <= k + 1) == True
+            valid =
+                by omega
+
+            remains : (k + 1 < n + 1) == True
+            remains =
+                by omega
+        in
+        simp [depthUnder, fits]
+        split
+        case Left -> exact valid
+        case Right ->
+            split
+            case Left -> exact remains
+            case Right -> exact (extended k cut f same)
+
+
+theorem marked :
+    (0 < n) == True
+    -> (limit <= 9007199254740991) == True
+    -> Scoped limit n body
+    -> parallel (\i -> rename skip (single (Sort LProp) i)) body
+        == walk (Action mark depthUnder) 0 body
+marked inside maximum scope =
+    by
+        let
+            here : tracks n 0 (\i -> rename skip (single (Sort LProp) i))
+            here =
+                by
+                    split
+                    case Left -> refl
+                    case Right ->
+                        split
+                        case Left -> exact inside
+                        case Right -> exact initial
+
+            law =
+                Match limit replacing (Action mark depthUnder) n
+                    (\i -> rename skip (single (Sort LProp) i)) 0
+                    (\depth f k -> tracks depth k f)
+                    here
+                    (\depth f k valid i nonnegative below safe ->
+                        atSlot limit depth k f valid i nonnegative below safe
+                    )
+                    (\depth f k valid room -> deeper limit maximum depth k f valid room)
+        in
+        exact (agree scope law)
+
+
+theorem restore :
+    Depth base -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> Absent 0 body
+    -> rename skip (shiftAbove 1 (-1) body) == body
+restore outer reserve fits scope absent =
+    by
+        let
+            entered =
+                pastZero base (nonnegative outer)
+
+            marker : Scoped (9007199254740991 - budget) base (Sort LProp)
+            marker =
+                ScopeProofs.Universe (9007199254740991 - budget) base LProp
+
+            renamed =
+                renameAfterSub (single (Sort LProp)) skip
+                    (\i -> rename skip (single (Sort LProp) i))
+                    (\i -> Refl Term (rename skip (single (Sort LProp) i))) body
+        in
+        rewrite skippedArgument body absent (Sort LProp)
+        rewrite betaMeaning outer reserve fits marker scope
+        rewrite renamed
+        rewrite marked entered fits scope
+        exact (unchanged absent)
+
+
+-- The recursive argument can be any term. No bound, typing derivation
+-- or evaluation of that argument is needed to justify this beta step.
+
+
+theorem beta :
+    Depth base -> Depth budget
+    -> (base + budget + 1 <= 9007199254740991) == True
+    -> Scoped (base + budget + 1) (base + 1) body
+    -> Absent 0 body
+    -> (step : Term -> Term -> Prop)
+    -> (q : Quantity) -> (name : String) -> (a : Term)
+    -> (f : Int -> Term) -> (x : Term)
+    -> Computes step (App (Lam q name a (parallel (extend f) body)) x)
+        (parallel f (shiftAbove 1 (-1) body))
+beta outer reserve fits scope absent step q name a f x =
+    by
+        let
+            restored =
+                restore outer reserve fits scope absent
+
+            inside :
+                parallel (extend f) body == rename skip (parallel f (shiftAbove 1 (-1) body))
+            inside =
+                by
+                    rewrite <- parallelSkip f (shiftAbove 1 (-1) body)
+                    rewrite restored
+                    refl
+
+            contract :
+                parallel (single x) (parallel (extend f) body) == parallel f (shiftAbove 1 (-1) body)
+            contract =
+                by
+                    rewrite inside
+                    exact (singleSkip x (parallel f (shiftAbove 1 (-1) body)))
+        in
+        rewrite <- contract
+        exact (Beta step q name a (parallel (extend f) body) x)

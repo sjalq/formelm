@@ -1,0 +1,304 @@
+module NeutralTypeProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.NeutralType exposing (Callbacks, infer)
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Variable as Variable
+import LinearProofs as Linear
+import LookupProofs exposing (Aligned)
+import VariableProofs
+
+
+theorem exhausted :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+    -> (fuel <= 0) == True -> infer cb ctx fuel neu == Err OutOfFuel
+exhausted cb ctx fuel =
+    by induction fuel
+
+
+theorem variable :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (level : Int)
+    -> infer cb ctx fuel (NVar level) == Variable.inferNeutral fuel ctx level
+variable cb ctx fuel =
+    by induction fuel
+
+
+theorem global :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True -> (name : String)
+    -> infer cb ctx fuel (NGlobal name) == cb.global fuel name
+global cb ctx fuel =
+    by induction fuel
+
+
+theorem application :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+    -> (fn : Neutral) -> (arg : Value)
+    -> infer cb ctx fuel (NApp fn arg)
+        == Result.andThen (cb.applyType arg) (infer cb ctx (fuel - 1) fn)
+application cb ctx fuel =
+    by induction fuel
+
+
+theorem recursor :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True -> (rec : Stuck)
+    -> infer cb ctx fuel (NRec rec)
+        == cb.applyMany (fuel - 1) rec.motive (rec.indices ++ [ VNeutral rec.major ])
+recursor cb ctx fuel =
+    by induction fuel
+
+
+theorem failedHead :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+    -> (fn : Neutral) -> (arg : Value) -> (reason : KernelError)
+    -> infer cb ctx (fuel - 1) fn == Err reason
+    -> infer cb ctx fuel (NApp fn arg) == Err reason
+failedHead cb ctx fuel available fn arg reason failure =
+    by
+        rewrite application cb ctx fuel available fn arg
+        rewrite failure
+        refl
+
+
+theorem failedArgument :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+    -> (fn : Neutral) -> (arg : Value) -> (ty : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> infer cb ctx (fuel - 1) fn == Ok ( ty, remaining )
+    -> cb.applyType arg ( ty, remaining ) == Err reason
+    -> infer cb ctx fuel (NApp fn arg) == Err reason
+failedArgument cb ctx fuel available fn arg ty remaining reason found failure =
+    by
+        rewrite application cb ctx fuel available fn arg
+        rewrite found
+        exact failure
+
+
+theorem applicationNeedsFuel :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fn : Neutral) -> (arg : Value)
+    -> infer cb ctx 1 (NApp fn arg) == Err OutOfFuel
+applicationNeedsFuel cb ctx fn arg =
+    by
+        rewrite application cb ctx 1 (Refl Bool True) fn arg
+        rewrite exhausted cb ctx (1 - 1) fn (Refl Bool True)
+        refl
+
+
+theorem positive :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (neu : Neutral)
+    -> (ty : Value) -> (left : Int)
+    -> infer cb ctx fuel neu == Ok ( ty, left )
+    -> (0 < fuel) == True
+positive cb ctx fuel neu ty left =
+    by
+        cases fuel
+        case Int.Positive _ -> auto
+        case Int.ZeroInt ->
+            rewrite exhausted cb ctx 0 neu (Refl Bool True)
+            auto
+
+        case Int.Negative d ->
+            rewrite exhausted cb ctx (Int.Negative d) neu (Refl Bool True)
+            auto
+
+
+-- Only a global may use the entire budget. Applying a dependent
+-- function uses the fuel returned by inference of its head. Applying
+-- a motive to its indices and major starts one step below the caller.
+
+
+type Check
+    = GlobalType String Value
+    | AppliedType Value Value Value
+    | AppliedMotive Value (List Value) Value
+
+
+type Safe : Callbacks -> (Check -> Prop) -> Int -> Prop
+    = Checked :
+        (0 cb : Callbacks) -> (0 valid : Check -> Prop) -> (0 limit : Int)
+        -> (0 lookup :
+            (n : Int) -> (n <= limit) == True -> (name : String)
+            -> (ty : Value) -> (left : Int)
+            -> cb.global n name == Ok ( ty, left )
+            -> valid (GlobalType name ty) /\ (left <= n) == True
+           )
+        -> (0 apply :
+            (n : Int) -> (n < limit) == True -> (fnTy : Value) -> (arg : Value)
+            -> (ty : Value) -> (left : Int)
+            -> cb.applyType arg ( fnTy, n ) == Ok ( ty, left )
+            -> valid (AppliedType fnTy arg ty) /\ (left <= n) == True
+           )
+        -> (0 many :
+            (n : Int) -> (n < limit) == True -> (fn : Value) -> (args : List Value)
+            -> (ty : Value) -> (left : Int)
+            -> cb.applyMany n fn args == Ok ( ty, left )
+            -> valid (AppliedMotive fn args ty) /\ (left <= n) == True
+           )
+        -> Safe cb valid limit
+
+
+type Inferred : (Check -> Prop) -> Ctx -> Neutral -> Value -> Prop
+    = Local :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (level : Int) -> (ty : Value)
+        -> VariableProofs.NeutralType ctx level ty
+        -> Inferred valid ctx (NVar level) ty
+    | Named :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (name : String) -> (ty : Value)
+        -> (0 known : valid (GlobalType name ty))
+        -> Inferred valid ctx (NGlobal name) ty
+    | Application :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (fn : Neutral) -> (arg : Value) -> (fnTy : Value) -> (ty : Value)
+        -> Inferred valid ctx fn fnTy
+        -> (0 opened : valid (AppliedType fnTy arg ty))
+        -> Inferred valid ctx (NApp fn arg) ty
+    | Recursor :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (rec : Stuck) -> (ty : Value)
+        -> (0 result : valid (AppliedMotive rec.motive (rec.indices ++ [ VNeutral rec.major ]) ty))
+        -> Inferred valid ctx (NRec rec) ty
+    | Lift :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Neutral)
+        -> Inferred valid ctx (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }) b
+    | Sound :
+        (0 valid : Check -> Prop) -> (0 ctx : Ctx)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (y : Value) -> (p : Value)
+        -> Inferred valid ctx
+            (NQuotSound { a = a, r = r, x = x, y = y, rxy = p })
+            (VInd "Eq" [ VQuotType a r, VQuotMk a r x, VQuotMk a r y ])
+
+
+theorem proceed :
+    (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+proceed fuel available =
+    by omega
+
+
+theorem unbound :
+    (cb : Callbacks) -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+    -> (level : Int) -> reverseIndex ctx.depth level == -1
+    -> infer cb ctx fuel (NVar level) == Err (UnboundVar (-1))
+unbound cb ctx fuel available level missing =
+    by
+        rewrite variable cb ctx fuel level
+        rewrite proceed fuel available
+        rewrite missing
+        refl
+
+
+theorem checked :
+    Safe cb valid limit
+    -> Aligned ctx
+    -> (neu : Neutral) -> (fuel : Int) -> (fuel <= limit) == True -> (0 < fuel) == True
+    -> (ty : Value) -> (left : Int)
+    -> infer cb ctx fuel neu == Ok ( ty, left )
+    -> Inferred valid ctx neu ty /\ (left <= fuel) == True
+checked safe aligned =
+    by
+        cases safe
+        case Checked callbacks spec bound lookup apply many ->
+            intro neu
+            induction neu
+            case NVar level ->
+                intro fuel enough available ty left
+                rewrite variable callbacks ctx fuel level
+                intro success
+                destruct VariableProofs.neutralSound aligned level fuel ty left success as located kept
+                split
+                case Left -> exact (Local level ty located)
+                case Right -> omega
+
+            case NGlobal name ->
+                intro fuel enough available ty left
+                rewrite global callbacks ctx fuel available name
+                intro success
+                destruct lookup fuel enough name ty left success as known room
+                split
+                case Left -> exact (Named name ty known)
+                case Right -> exact room
+
+            case NApp fn arg ih ->
+                intro fuel enough available ty left
+                rewrite application callbacks ctx fuel available fn arg
+                cases infer callbacks ctx (fuel - 1) fn as found
+                case Err _ ->
+                    rewrite found
+                    auto
+
+                case Ok pair ->
+                    destruct pair as fnTy remaining
+                    rewrite found
+                    intro success
+                    let
+                        smaller : (fuel - 1 <= bound) == True
+                        smaller =
+                            by omega
+
+                        entered =
+                            positive callbacks ctx (fuel - 1) fn fnTy remaining found
+                    in
+                    destruct ih (fuel - 1) smaller entered fnTy remaining found as head used
+                    let
+                        below : (remaining < bound) == True
+                        below =
+                            by omega
+                    in
+                    destruct apply remaining below fnTy arg ty left success as opened room
+                    split
+                    case Left -> exact (Application fn arg fnTy ty head opened)
+                    case Right -> omega
+
+            case NRec rec ->
+                intro fuel enough available ty left
+                rewrite recursor callbacks ctx fuel available rec
+                intro success
+                let
+                    below : (fuel - 1 < bound) == True
+                    below =
+                        by omega
+
+                    checkedMotive =
+                        many (fuel - 1) below rec.motive
+                            (rec.indices ++ [ VNeutral rec.major ]) ty left success
+                in
+                destruct checkedMotive as result room
+                split
+                case Left -> exact (Recursor rec ty result)
+                case Right -> omega
+
+            case NQuotLift record ->
+                destruct record as a b f h q r
+                intro fuel enough available ty left
+                rewrite proceed fuel available
+                intro success
+                injection success as pair
+                injection pair as same kept
+                rewrite <- same
+                split
+                case Left -> exact (Lift a r b f h q)
+                case Right -> omega
+
+            case NQuotSound record ->
+                destruct record as a r p x y
+                intro fuel enough available ty left
+                rewrite proceed fuel available
+                intro success
+                injection success as pair
+                injection pair as same kept
+                rewrite <- same
+                split
+                case Left -> exact (Sound a r x y p)
+                case Right -> omega
+
+
+theorem sound :
+    Safe cb valid fuel
+    -> Aligned ctx
+    -> (neu : Neutral) -> (ty : Value) -> (left : Int)
+    -> infer cb ctx fuel neu == Ok ( ty, left )
+    -> Inferred valid ctx neu ty /\ (left <= fuel) == True
+sound safe aligned neu ty left success =
+    checked safe aligned neu fuel (Linear.asBound fuel fuel (Refl Int fuel))
+        (positive cb ctx fuel neu ty left success) ty left success

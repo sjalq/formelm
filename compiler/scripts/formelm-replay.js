@@ -143,29 +143,70 @@ function spine(term) {
 
 // Every binding in a decoded declaration has its own symbol. Open binders
 // are always instantiated with fresh variables before comparing their bodies.
-function replace(t, bindings) {
-  if (typeof t === "symbol") return bindings.get(t) ?? t;
-  if (!Array.isArray(t) || bindings.size === 0) return t;
-  // A recursive hypothesis contains another copy of the same minors.
-  // Its lambdas bind the same symbols again. Stop at those binders.
-  let under = bindings;
-  if ((is(t, "lam") || is(t, "pi") || is(t, "let")) && bindings.has(t[3])) {
-    under = new Map(bindings);
-    under.delete(t[3]);
+// Single-variable instantiation dominates replay. Keep its symbol inline
+// and use a map for simultaneous substitution. Replacements are already
+// in the target scope, so never recurse into one after looking it up.
+function rewrite(t, bindings, value) {
+  if (typeof t === "symbol") {
+    if (typeof bindings === "symbol") return t === bindings ? value : t;
+    return bindings.get(t) ?? t;
   }
-  let changed = false;
-  const result = t.map((part, i) => {
-    const substitutions = i < 3 ? bindings : under;
-    const next = is(t, "rec") && (i === 3 || i === 5 || i === 6)
-      ? part.map(term => replace(term, substitutions))
-      : replace(part, substitutions);
-    if (next !== part) changed = true;
-    return next;
-  });
-  return changed ? result : t;
+  if (!Array.isArray(t)) return t;
+  switch (t[0]) {
+    case "sort":
+      return t;
+    case "app": {
+      const fn = rewrite(t[1], bindings, value);
+      const arg = rewrite(t[2], bindings, value);
+      return fn === t[1] && arg === t[2] ? t : application(fn, arg);
+    }
+    case "lam":
+    case "pi":
+    case "let": {
+      const first = t[0] === "let" ? rewrite(t[1], bindings, value) : t[1];
+      const second = rewrite(t[2], bindings, value);
+      // Recursive hypotheses share the minors of their recursor. When a
+      // binder reappears, it shadows just its own symbol and only in its body.
+      let body = t[4];
+      if (typeof bindings === "symbol") {
+        if (bindings !== t[3]) body = rewrite(body, bindings, value);
+      } else if (bindings.has(t[3])) {
+        const under = new Map(bindings);
+        under.delete(t[3]);
+        if (under.size) body = rewrite(body, under);
+      } else {
+        body = rewrite(body, bindings);
+      }
+      return first === t[1] && second === t[2] && body === t[4]
+        ? t : [t[0], first, second, t[3], body];
+    }
+    case "rec": {
+      const params = replaceList(t[3], bindings, value);
+      const motive = rewrite(t[4], bindings, value);
+      const minors = replaceList(t[5], bindings, value);
+      const indices = replaceList(t[6], bindings, value);
+      const major = rewrite(t[7], bindings, value);
+      return params === t[3] && motive === t[4] && minors === t[5] && indices === t[6] && major === t[7]
+        ? t : ["rec", t[1], t[2], params, motive, minors, indices, major];
+    }
+    default:
+      throw new Error("Unknown expression in substitution");
+  }
 }
 
-const substitute = (t, v, x) => replace(t, new Map([[v, x]]));
+function replaceList(items, bindings, value) {
+  let out = items;
+  for (let i = 0; i < items.length; i++) {
+    const next = rewrite(items[i], bindings, value);
+    if (next === items[i]) continue;
+    if (out === items) out = items.slice();
+    out[i] = next;
+  }
+  return out;
+}
+
+const substitute = (t, v, x) => rewrite(t, v, x);
+const replace = (t, bindings) => bindings.size ? rewrite(t, bindings) : t;
 const instantiate = (fn, arg) => substitute(fn[4], fn[3], arg);
 
 function substitution(params, values) {
@@ -436,8 +477,18 @@ class Checker {
     }
   }
 
+  // A named application can meet the same application on the other
+  // side. Give congruence a chance to compare their arguments before
+  // eta expansion unfolds an entire evaluator one instruction at a time.
+  applicationBody(key) {
+    const def = this.globals.get(key);
+    return def?.transparent && !def.guards?.length && is(def.body, "app") ? def.body : key;
+  }
+
   equal(ctx, left, right) {
     if (identical(left, right)) return true;
+    if (typeof left === "string" && is(right, "app")) left = this.applicationBody(left);
+    if (typeof right === "string" && is(left, "app")) right = this.applicationBody(right);
     // Congruence can succeed before we unfold a shared head. For example,
     // two sums blocked on the same variable may differ only in a closed
     // offset. Unfolding them first duplicates the offset in each minor.
@@ -1570,4 +1621,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { replay, audit, observed, digest, preludeSize, legacySize, embedded, standard, sourceEntries, linearHash };
+module.exports = { replay, audit, observed, digest, preludeSize, legacySize, embedded, standard, sourceEntries, linearHash,
+  replace, substitute };

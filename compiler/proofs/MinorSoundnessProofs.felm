@@ -1,0 +1,201 @@
+module MinorSoundnessProofs exposing (..)
+
+import ApplicationProofs
+import DirectProofs
+import FieldsProofs exposing (Applied)
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Fields as Fields
+import FormElm.Kernel.Hypothesis as Hypothesis
+import FormElm.Kernel.Minor exposing (Branch)
+import FormElm.Kernel.Occurrence as Occurrence
+import FormElm.Kernel.Recursor as Recursor exposing (Call, ComputeMinor)
+import FormElm.Kernel.Selected as Selected
+import FormElm.Kernel.Spine as Spine
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import HypothesisProofs exposing (AppliedHypothesis)
+import MinorProofs exposing (Computed)
+import OccurrenceProofs exposing (occurrence)
+import SpineProofs exposing (AppliedMany)
+
+
+-- A recursive field is an application of the checked family. The
+-- arguments after its parameter prefix are exactly the terms used
+-- for the child call, including the empty list for short applications.
+
+
+type RecursiveField : String -> Int -> Term -> List Term -> Prop
+    = Family :
+        (family : String) -> (parameters : Int) -> (args : List Term)
+        -> RecursiveField family parameters
+            (List.foldl (\arg fn -> App fn arg) (Global family) args)
+            (List.drop parameters args)
+
+
+theorem recognizes :
+    RecursiveField family parameters domain indices
+    -> Direct.classify family parameters domain == Just indices
+recognizes field =
+    by
+        cases field
+        case Family name count args ->
+            exact (DirectProofs.matching name count args)
+
+
+theorem recognized :
+    (family : String) -> (parameters : Int) -> (domain : Term) -> (indices : List Term)
+    -> Direct.classify family parameters domain == Just indices
+    -> RecursiveField family parameters domain indices
+recognized family parameters domain indices direct =
+    by
+        let
+            describe :
+                (spine : ( Term, List Term )) -> Direct.unroll domain == spine
+                -> RecursiveField family parameters domain indices
+            describe spine =
+                by
+                    destruct spine as head args
+                    intro unrolled
+                    let
+                        classification =
+                            DirectProofs.classified family parameters domain head args unrolled
+                                indices direct
+                    in
+                    destruct classification as same dropped
+                    rewrite <- dropped
+                    rewrite <- DirectProofs.reconstruct domain head args unrolled
+                    rewrite same
+                    exact (Family family parameters args)
+        in
+        exact
+            describe (Direct.unroll domain)
+                (Refl (Pair Term (List Term)) (Direct.unroll domain))
+
+
+-- The minor receives all constructor fields first. Only then can
+-- recursive hypotheses be supplied, in declaration order. Start each
+-- field traversal with the parameters in de Bruijn order.
+
+
+hypotheses :
+    (evaluates : List Value -> Term -> Value -> Prop)
+    -> (reduces : Call -> Value -> Prop)
+    -> (family : String) -> (parameters : Int)
+    -> (arguments : List ( Quantity, String, Term )) -> (call : Call)
+    -> List Value -> Value -> Value -> Prop
+hypotheses evaluates reduces family parameters arguments call fields fn result =
+    Applied Value (Direct.classify family parameters)
+        (\scope field indices before after ->
+            AppliedHypothesis evaluates reduces occurrence call scope field indices before after
+        )
+        arguments fields (List.reverse call.params) fn result
+
+
+theorem computeSound :
+    (evaluate : Evaluator) -> (reduce : Int -> Call -> Result KernelError ( Value, Int ))
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> (initial : Int)
+    -> ((available : Int) -> (available < initial) == True
+        -> (env : List Value) -> (term : Term) -> (result : Value) -> (left : Int)
+        -> evaluate available env term == Ok ( result, left )
+        -> evaluates env term result /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (available < initial) == True
+        -> (child : Call) -> (result : Value) -> (left : Int)
+        -> reduce available child == Ok ( result, left )
+        -> reduces child result /\ (left <= available) == True
+       )
+    -> (branch : Branch) -> (family : String) -> (arguments : List ( Quantity, String, Term ))
+    -> (fuel : Int) -> (fuel < initial) == True
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (result : Value) -> (left : Int)
+    -> Selected.compute evaluate reduce branch family arguments fuel call name args == Ok ( result, left )
+    -> Computed
+        (\fn fields value -> AppliedMany evaluates fn fields value)
+        (hypotheses evaluates reduces family branch.parameters arguments call)
+        branch call args result
+        /\ (left <= fuel) == True
+computeSound evaluate reduce evaluates reduces initial child recurse branch family arguments fuel smaller call name args =
+    by
+        let
+            covers : (n : Int) -> (n <= fuel) == True -> (n < initial) == True
+            covers n bound =
+                by omega
+
+            earlier : (n : Int) -> (n < fuel) == True -> (n < initial) == True
+            earlier n bound =
+                by omega
+
+            below =
+                ApplicationProofs.Smaller evaluate evaluates fuel
+                    (\n less -> child n (earlier n less))
+
+            step =
+                HypothesisProofs.applySound evaluate reduce (Occurrence.occurs 0)
+                    evaluates reduces occurrence fuel
+                    (\n at -> child n (covers n at))
+                    (\n at -> recurse n (covers n at))
+                    OccurrenceProofs.correct call
+
+            allFields =
+                FieldsProofs.applySound (Direct.classify family branch.parameters)
+                    (Hypothesis.apply evaluate reduce (Occurrence.occurs 0) call)
+                    (\scope field indices before after ->
+                        AppliedHypothesis evaluates reduces occurrence call scope field indices before after
+                    )
+                    fuel step family arguments
+        in
+        exact
+            MinorProofs.computeSound
+                (Spine.applyMany (Application.apply evaluate))
+                (\fields ->
+                    Fields.apply (Direct.classify family branch.parameters)
+                        (Hypothesis.apply evaluate reduce (Occurrence.occurs 0) call)
+                        family arguments fields (List.reverse call.params)
+                )
+                (\fn fields value -> AppliedMany evaluates fn fields value)
+                (hypotheses evaluates reduces family branch.parameters arguments call)
+                fuel
+                (\fn fields -> SpineProofs.applyManySound fields evaluate evaluates fuel below fn)
+                (\fields -> allFields fields (List.reverse call.params))
+                branch call name args
+
+
+-- A constructor of T A carries one recursive field. The minor receives
+-- the field, then the induction hypothesis. A neutral child leaves that
+-- hypothesis as a suspended call with the same motive and minor.
+
+
+theorem recursiveField :
+    (evaluate : Evaluator) -> (compute : ComputeMinor)
+    -> (parameter : Value) -> (motive : Value) -> (minor : Neutral) -> (child : Neutral)
+    -> Selected.compute evaluate (Recursor.reduce compute) (Branch "T" 0 1) "T"
+        [ ( QMany, "tail", App (Global "T") (Var 0) ) ] 1
+        (Call "T" LProp [ parameter ] motive [ VNeutral minor ] []
+            (VCtor "C" [ parameter, VNeutral child ])
+        )
+        "C" [ parameter, VNeutral child ]
+        == Ok
+            ( VNeutral
+                (NApp (NApp minor (VNeutral child))
+                    (VNeutral
+                        (NRec
+                            { indName = "T"
+                            , motiveLevel = LProp
+                            , params = [ parameter ]
+                            , motive = motive
+                            , minors = [ VNeutral minor ]
+                            , indices = Nil Value
+                            , major = child
+                            }
+                        )
+                    )
+                )
+            , 1
+            )
+recursiveField evaluate compute parameter motive minor child =
+    by refl

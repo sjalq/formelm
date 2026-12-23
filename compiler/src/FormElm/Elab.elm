@@ -1165,7 +1165,9 @@ applyEvidence env ctx head signature supplied normal =
                                 case inferCoreInElabCtx env ctx arg of
                                     Ok actual ->
                                         if K.sortInCtx env ctx.locals actual == Ok LProp then
-                                            unifyTypeArgs env position 0 domain actual known
+                                            -- Instantiating an induction principle can
+                                            -- leave the motive applied to its index.
+                                            matchArguments True env position 0 0 domain (betaReduceHead actual) known
 
                                         else
                                             known
@@ -1191,17 +1193,32 @@ applyEvidence env ctx head signature supplied normal =
                     Nothing
 
         infer values =
-            -- Keep the existing prefix convention for older proofs.
+            let
+                erased =
+                    Tuple.first (peelErased signature)
+            in
             case fill False 0 missing signature values [] of
                 Just proof ->
                     Just proof
 
                 Nothing ->
-                    if missing <= Tuple.first (peelErased signature) then
+                    if missing <= erased then
                         Nothing
 
                     else
-                        fill True 0 missing signature values []
+                        case fill True 0 missing signature values [] of
+                            Just proof ->
+                                Just proof
+
+                            Nothing ->
+                                -- A proof can also determine the erased
+                                -- prefix of a partially applied theorem.
+                                -- Leave its later arguments for the caller.
+                                if erased > 0 then
+                                    fill False 0 erased signature values []
+
+                                else
+                                    Nothing
     in
     if missing <= 0 || not (isProof head) then
         normal
@@ -2161,7 +2178,12 @@ unifyTypeArgs env count prior =
 
 
 unifyOpenArgs : K.VerifiedEnv -> Int -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
-unifyOpenArgs env count prior initial =
+unifyOpenArgs =
+    matchArguments False
+
+
+matchArguments : Bool -> K.VerifiedEnv -> Int -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
+matchArguments evidence env count prior initial =
     let
         -- The solver expands a record alias on a constructor field.
         -- The corresponding proof argument can still carry its alias.
@@ -2212,6 +2234,17 @@ unifyOpenArgs env count prior initial =
                                 else
                                     match depth extra left right acc
 
+                        ( ( Global _, _ ), ( Lam _ _ _ _, _ ) ) ->
+                            -- A previous callback can leave a lambda
+                            -- applied inside an equality. Only contract
+                            -- it on checked evidence, where it is safe
+                            -- to expose the next callback's arguments.
+                            if evidence then
+                                match depth extra template (betaReduceHead actual) acc
+
+                            else
+                                acc
+
                         _ ->
                             acc
 
@@ -2226,6 +2259,14 @@ unifyOpenArgs env count prior initial =
 
                     else
                         acc
+
+                ( Pi _ _ _ _, _ ) ->
+                    case functionType env actual of
+                        (Pi _ _ _ _) as callback ->
+                            match depth extra template callback acc
+
+                        _ ->
+                            acc
 
                 _ ->
                     acc

@@ -1,0 +1,491 @@
+module NeutralQuotationProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.NeutralQuotation exposing (quote, withArgument)
+import FormElm.Kernel.Quotation exposing (Quote, Stuck)
+import FormElm.Kernel.Term exposing (Term(..))
+import FormElm.Kernel.Variable as Variable
+import LookupProofs exposing (Aligned)
+import QuotationProofs exposing (QuotesRec)
+import RecursorArgumentsProofs exposing (within)
+import VariableProofs
+
+
+theorem exhausted :
+    (read : Quote Value) -> (stuck : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (neu : Neutral)
+    -> (fuel <= 0) == True
+    -> quote read stuck depth fuel neu == Err OutOfFuel
+exhausted read stuck depth fuel =
+    by induction fuel
+
+
+-- Variable.quote checks the original budget. A successful read-back
+-- reports the same debit as any other neutral, including at fuel one.
+
+
+theorem quoteVariable :
+    (read : Quote Value) -> (stuck : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (level : Int)
+    -> (0 < fuel) == True
+    -> quote read stuck depth fuel (NVar level)
+        == Result.map (\term -> ( term, fuel - 1 )) (Variable.quote fuel depth level)
+quoteVariable read stuck depth fuel =
+    by induction fuel
+
+
+-- Each argument receives exactly the fuel left by its predecessors.
+-- An error from either side stops the whole construction.
+
+
+theorem firstFailed :
+    (read : Quote v) -> (value : v)
+    -> (prior : Result KernelError ( Term -> a, Int )) -> (reason : KernelError)
+    -> prior == Err reason
+    -> withArgument read value prior == Err reason
+firstFailed read value prior reason failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem argumentFailed :
+    (read : Quote v) -> (value : v) -> (build : Term -> a) -> (fuel : Int)
+    -> (reason : KernelError)
+    -> read fuel value == Err reason
+    -> withArgument read value (Ok ( build, fuel )) == Err reason
+argumentFailed read value build fuel reason failure =
+    by
+        rewrite failure
+        refl
+
+
+theorem argumentQuoted :
+    (read : Quote v) -> (value : v) -> (build : Term -> a) -> (fuel : Int)
+    -> (term : Term) -> (left : Int)
+    -> read fuel value == Ok ( term, left )
+    -> withArgument read value (Ok ( build, fuel )) == Ok ( build term, left )
+argumentQuoted read value build fuel term left success =
+    by
+        rewrite success
+        refl
+
+
+-- Keep the result property while a constructor still expects arguments.
+
+
+more :
+    (relates : v -> Term -> Prop) -> (value : v)
+    -> (goal : a -> Prop) -> (build : Term -> a) -> Prop
+more relates value goal build =
+    (term : Term) -> relates value term -> goal (build term)
+
+
+type Builds a : Int -> Result KernelError ( a, Int ) -> (a -> Prop) -> Prop
+    = Checked :
+        (0 fuel : Int) -> (0 prior : Result KernelError ( a, Int )) -> (0 goal : a -> Prop)
+        -> (0 success :
+            (answer : a) -> (left : Int) -> prior == Ok ( answer, left )
+            -> goal answer /\ (left <= fuel) == True
+           )
+        -> Builds a fuel prior goal
+
+
+theorem start :
+    (fuel : Int) -> (build : a) -> (0 goal : a -> Prop)
+    -> goal build
+    -> Builds a fuel (Ok ( build, fuel )) goal
+start fuel build goal valid =
+    by
+        apply Checked fuel (Ok ( build, fuel )) goal
+        intro answer left success
+        injection success as pair
+        injection pair as same kept
+        rewrite <- same
+        rewrite <- kept
+        auto
+
+
+theorem finish :
+    (0 a : Type) -> (0 fuel : Int)
+    -> (0 prior : Result KernelError ( a, Int )) -> (0 goal : a -> Prop)
+    -> Builds a fuel prior goal
+    -> (answer : a) -> (left : Int) -> prior == Ok ( answer, left )
+    -> goal answer /\ (left <= fuel) == True
+finish a fuel prior goal proof =
+    by
+        cases proof
+        case Checked _ _ _ sound -> exact sound
+
+
+theorem extend :
+    (0 v : Type) -> (0 a : Type) -> (0 fuel : Int)
+    -> (0 prior : Result KernelError ( Term -> a, Int ))
+    -> (0 relates : v -> Term -> Prop) -> (0 value : v) -> (0 goal : a -> Prop)
+    -> Builds (Term -> a) fuel prior (more relates value goal)
+    -> (read : Quote v)
+    -> ((available : Int) -> (x : v) -> (t : Term) -> (remaining : Int)
+        -> (available <= fuel) == True
+        -> read available x == Ok ( t, remaining )
+        -> relates x t /\ (remaining <= available) == True
+       )
+    -> Builds a fuel (withArgument read value prior) goal
+extend v a fuel prior relates value goal prefix read sound =
+    by
+        apply Checked fuel (withArgument read value prior) goal
+        intro answer left
+        cases prior as first
+        case Err _ ->
+            rewrite first
+            auto
+
+        case Ok pair ->
+            destruct pair as build available
+            rewrite first
+            destruct finish prefix build available first as valid room
+            cases read available value as called
+            case Err _ ->
+                rewrite called
+                auto
+
+            case Ok result ->
+                destruct result as term remaining
+                rewrite called
+                intro success
+                injection success as final
+                injection final as same kept
+                rewrite <- same
+                rewrite <- kept
+                destruct sound available value term remaining room called as quoted spent
+                split
+                case Left -> exact (valid term quoted)
+                case Right -> exact (within spent room)
+
+
+-- The three relations describe the interpretation of a variable,
+-- a value and an already stuck head at the current context depth.
+
+
+type Quoted :
+    (Int -> Term -> Prop)
+    -> (Value -> Term -> Prop)
+    -> (Neutral -> Term -> Prop)
+    -> Neutral -> Term -> Prop
+    = Index :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (level : Int) -> (term : Term)
+        -> (0 located : variable level term)
+        -> Quoted variable relates neutral (NVar level) term
+    | Named :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (name : String)
+        -> Quoted variable relates neutral (NGlobal name) (Global name)
+    | Apply :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (fn : Neutral) -> (arg : Value) -> (f : Term) -> (a : Term)
+        -> (0 head : neutral fn f) -> (0 argument : relates arg a)
+        -> Quoted variable relates neutral (NApp fn arg) (App f a)
+    | Lift :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Neutral)
+        -> (ta : Term) -> (tr : Term) -> (tb : Term) -> (tf : Term) -> (th : Term) -> (tq : Term)
+        -> (0 domain : relates a ta) -> (0 relation : relates r tr)
+        -> (0 range : relates b tb) -> (0 fn : relates f tf)
+        -> (0 respects : relates h th) -> (0 target : neutral q tq)
+        -> Quoted variable relates neutral
+            (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q })
+            (QuotLift ta tr tb tf th tq)
+    | Sound :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (y : Value) -> (p : Value)
+        -> (ta : Term) -> (tr : Term) -> (tx : Term) -> (ty : Term) -> (tp : Term)
+        -> (0 domain : relates a ta) -> (0 relation : relates r tr)
+        -> (0 first : relates x tx) -> (0 second : relates y ty) -> (0 proof : relates p tp)
+        -> Quoted variable relates neutral
+            (NQuotSound { a = a, r = r, x = x, y = y, rxy = p })
+            (QuotSound ta tr tx ty tp)
+    | Recurse :
+        (0 variable : Int -> Term -> Prop)
+        -> (0 relates : Value -> Term -> Prop) -> (0 neutral : Neutral -> Term -> Prop)
+        -> (r : Stuck) -> (term : Term)
+        -> (0 components : QuotesRec relates neutral (NRec r) term)
+        -> Quoted variable relates neutral (NRec r) term
+
+
+theorem available : (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+available fuel positive =
+    by omega
+
+
+-- Pay for this node before visiting children. The variable checker
+-- still gets the full positive budget required by its interface.
+
+
+theorem dispatch :
+    (read : Quote Value) -> (stuck : Quote Neutral) -> (depth : Int) -> (fuel : Int)
+    -> (0 variable : Int -> Term -> Prop)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 neutral : Neutral -> Term -> Prop)
+    -> (0 < fuel) == True
+    -> ((level : Int) -> (term : Term)
+        -> Variable.quote fuel depth level == Ok term
+        -> variable level term
+       )
+    -> ((n : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+        -> (n <= fuel - 1) == True
+        -> read n v == Ok ( t, remaining )
+        -> relates v t /\ (remaining <= n) == True
+       )
+    -> ((n : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+        -> (n <= fuel - 1) == True
+        -> stuck n v == Ok ( t, remaining )
+        -> neutral v t /\ (remaining <= n) == True
+       )
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> quote read stuck depth fuel neu == Ok ( term, left )
+    -> Quoted variable relates neutral neu term /\ (left <= fuel - 1) == True
+dispatch read stuck depth fuel variable relates neutral positive locate sound head neu =
+    by
+        rewrite available fuel positive
+        cases neu
+        case NVar level ->
+            cases Variable.quote fuel depth level as called
+            case Err _ ->
+                rewrite called
+                auto
+
+            case Ok term ->
+                rewrite called
+                exact
+                    finish
+                        (start (fuel - 1) term
+                            (\t -> Quoted variable relates neutral (NVar level) t)
+                            (Index variable relates neutral level term (locate level term called))
+                        )
+
+        case NGlobal name ->
+            exact
+                finish
+                    (start (fuel - 1) (Global name)
+                        (\t -> Quoted variable relates neutral (NGlobal name) t)
+                        (Named variable relates neutral name)
+                    )
+
+        case NApp fn arg ->
+            let
+                provide :
+                    (f : Term) -> neutral fn f -> (a : Term) -> relates arg a
+                    -> Quoted variable relates neutral (NApp fn arg) (App f a)
+                provide f gotFn a gotArg =
+                    Apply variable relates neutral fn arg f a gotFn gotArg
+
+                initial =
+                    start (fuel - 1) App
+                        (more neutral fn (more relates arg
+                            (\term -> Quoted variable relates neutral (NApp fn arg) term)
+                        ))
+                        provide
+            in
+            exact (finish (extend (extend initial stuck head) read sound))
+
+        case NRec r ->
+            intro term left success
+            let
+                components =
+                    QuotationProofs.quoteRecSound read stuck (fuel - 1)
+                        relates neutral sound head r term left success
+            in
+            destruct components as quoted bound
+            split
+            case Left -> exact (Recurse r term quoted)
+            case Right -> exact bound
+
+        case NQuotLift record ->
+            destruct record as a b f h q r
+            let
+                provide :
+                    (ta : Term) -> relates a ta -> (tr : Term) -> relates r tr
+                    -> (tb : Term) -> relates b tb -> (tf : Term) -> relates f tf
+                    -> (th : Term) -> relates h th -> (tq : Term) -> neutral q tq
+                    -> Quoted variable relates neutral
+                        (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q })
+                        (QuotLift ta tr tb tf th tq)
+                provide ta source tr rel tb range tf fn th respects tq target =
+                    Lift variable relates neutral a r b f h q ta tr tb tf th tq
+                        source rel range fn respects target
+
+                initial =
+                    start (fuel - 1) QuotLift
+                        (more relates a (more relates r (more relates b
+                            (more relates f (more relates h (more neutral q
+                                (\term -> Quoted variable relates neutral
+                                    (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }) term
+                                )
+                            )))
+                        )))
+                        provide
+
+                pair =
+                    extend (extend initial read sound) read sound
+
+                function =
+                    extend (extend pair read sound) read sound
+
+                proof =
+                    extend function read sound
+            in
+            exact (finish (extend proof stuck head))
+
+        case NQuotSound record ->
+            destruct record as a r p x y
+            let
+                provide :
+                    (ta : Term) -> relates a ta -> (tr : Term) -> relates r tr
+                    -> (tx : Term) -> relates x tx -> (ty : Term) -> relates y ty
+                    -> (tp : Term) -> relates p tp
+                    -> Quoted variable relates neutral
+                        (NQuotSound { a = a, r = r, x = x, y = y, rxy = p })
+                        (QuotSound ta tr tx ty tp)
+                provide ta source tr rel tx first ty second tp proof =
+                    Sound variable relates neutral a r x y p ta tr tx ty tp
+                        source rel first second proof
+
+                initial =
+                    start (fuel - 1) QuotSound
+                        (more relates a (more relates r (more relates x
+                            (more relates y (more relates p
+                                (\term -> Quoted variable relates neutral
+                                    (NQuotSound { a = a, r = r, x = x, y = y, rxy = p }) term
+                                )
+                            ))
+                        )))
+                        provide
+
+                pair =
+                    extend (extend initial read sound) read sound
+
+                values =
+                    extend (extend pair read sound) read sound
+            in
+            exact (finish (extend values read sound))
+
+
+theorem earlier :
+    (0 left : Int) -> (0 fuel : Int)
+    -> (left <= fuel - 1) == True -> (left < fuel) == True
+earlier left fuel bound =
+    by omega
+
+
+theorem quoteUsing :
+    (read : Quote Value) -> (stuck : Quote Neutral) -> (depth : Int) -> (fuel : Int)
+    -> (0 variable : Int -> Term -> Prop)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 neutral : Neutral -> Term -> Prop)
+    -> ((level : Int) -> (term : Term)
+        -> Variable.quote fuel depth level == Ok term
+        -> variable level term
+       )
+    -> ((available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> read available v == Ok ( t, remaining )
+        -> relates v t /\ (remaining <= available) == True
+       )
+    -> ((available : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> stuck available v == Ok ( t, remaining )
+        -> neutral v t /\ (remaining <= available) == True
+       )
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> quote read stuck depth fuel neu == Ok ( term, left )
+    -> Quoted variable relates neutral neu term /\ (left < fuel) == True
+quoteUsing read stuck depth fuel =
+    by
+        cases fuel
+        case Int.Positive d ->
+            intro variable relates neutral locate sound head neu term left success
+            let
+                checked =
+                    dispatch read stuck depth (Int.Positive d) variable relates neutral
+                        (Refl Bool True) locate
+                        (\n v t after room -> sound n v t after (earlier room))
+                        (\n v t after room -> head n v t after (earlier room))
+                        neu term left success
+            in
+            destruct checked as quoted bound
+            split
+            case Left -> exact quoted
+            case Right -> exact (earlier bound)
+
+        case _ -> auto
+
+
+-- Alignment gives a syntactic variable at the correct de Bruijn
+-- index. Both callbacks may keep the entire budget they receive.
+
+
+theorem quoteSound :
+    (read : Quote Value) -> (stuck : Quote Neutral)
+    -> (ctx : Ctx) -> Aligned ctx -> (fuel : Int)
+    -> (0 relates : Value -> Term -> Prop)
+    -> (0 neutral : Neutral -> Term -> Prop)
+    -> ((available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> read available v == Ok ( t, remaining )
+        -> relates v t /\ (remaining <= available) == True
+       )
+    -> ((available : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> stuck available v == Ok ( t, remaining )
+        -> neutral v t /\ (remaining <= available) == True
+       )
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> quote read stuck ctx.depth fuel neu == Ok ( term, left )
+    -> Quoted (\level t -> VariableProofs.Quotes ctx level t) relates neutral neu term
+        /\ (left < fuel) == True
+quoteSound read stuck ctx aligned fuel relates neutral =
+    by
+        exact
+            quoteUsing read stuck ctx.depth fuel
+                (\level t -> VariableProofs.Quotes ctx level t) relates neutral
+                (\level -> VariableProofs.quoteSound aligned level fuel)
+
+
+-- The fuel statement also holds for arbitrary depths, independently
+-- of the context needed to interpret a successful variable lookup.
+
+
+theorem decreases :
+    (read : Quote Value) -> (stuck : Quote Neutral) -> (depth : Int) -> (fuel : Int)
+    -> ((available : Int) -> (v : Value) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> read available v == Ok ( t, remaining )
+        -> (remaining <= available) == True
+       )
+    -> ((available : Int) -> (v : Neutral) -> (t : Term) -> (remaining : Int)
+        -> (available < fuel) == True
+        -> stuck available v == Ok ( t, remaining )
+        -> (remaining <= available) == True
+       )
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> quote read stuck depth fuel neu == Ok ( term, left )
+    -> (left < fuel) == True
+decreases read stuck depth fuel child head neu term left success =
+    by
+        let
+            checked =
+                quoteUsing read stuck depth fuel
+                    (\_ _ -> TrueProp) (\_ _ -> TrueProp) (\_ _ -> TrueProp)
+                    (\_ _ _ -> Triv)
+                    (\n v t after room done -> MkAnd Triv (child n v t after room done))
+                    (\n v t after room done -> MkAnd Triv (head n v t after room done))
+                    neu term left success
+        in
+        destruct checked as _ bound
+        exact bound

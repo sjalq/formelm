@@ -1,0 +1,803 @@
+module NeutralConversionProofs exposing (..)
+
+import DirectProofs exposing (nameEqual, sameName)
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.NeutralConversion exposing (Callbacks, convert)
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Term exposing (Level(..), Quantity)
+import FormElm.Universe exposing (Normal(..))
+import FuelProofs exposing (strong)
+import LinearProofs as Linear
+
+
+theorem exhausted :
+    (callbacks : Callbacks) -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> (fuel <= 0) == True -> convert callbacks fuel x y == Err OutOfFuel
+exhausted callbacks fuel =
+    by induction fuel
+
+
+-- A successful universe comparison identifies the full normal form,
+-- including every symbolic slot. Numerical levels use integer equality.
+
+
+sameDigits : Digits -> Digits -> Bool
+sameDigits x y =
+    x == y
+
+
+sameSlot : Maybe Digits -> Maybe Digits -> Bool
+sameSlot x y =
+    x == y
+
+
+sameSlots : List (Maybe Digits) -> List (Maybe Digits) -> Bool
+sameSlots x y =
+    x == y
+
+
+sameNormal : Normal -> Normal -> Bool
+sameNormal x y =
+    x == y
+
+
+sameLevel : Level -> Level -> Bool
+sameLevel x y =
+    x == y
+
+
+theorem both :
+    (a : Bool) -> (b : Bool)
+    -> (a && b) == True -> (a == True) /\ (b == True)
+both a =
+    by induction a
+
+
+theorem digitsEqual :
+    (x : Digits) -> (y : Digits)
+    -> sameDigits x y == True -> x == y
+digitsEqual x =
+    by
+        induction x
+        case One ->
+            intro y
+            induction y
+
+        case Even n ih ->
+            intro y
+            cases y
+            case Even m ->
+                intro matched
+                rewrite ih m matched
+                refl
+
+            case _ -> auto
+
+        case Odd n ih ->
+            intro y
+            cases y
+            case Odd m ->
+                intro matched
+                rewrite ih m matched
+                refl
+
+            case _ -> auto
+
+
+theorem slotEqual :
+    (x : Maybe Digits) -> (y : Maybe Digits)
+    -> sameSlot x y == True -> x == y
+slotEqual x y =
+    by
+        cases x
+        case Nothing ->
+            induction y
+        case Just i ->
+            cases y
+            case Nothing -> auto
+            case Just j ->
+                intro matched
+                rewrite digitsEqual i j matched
+                refl
+
+
+theorem slotsEqual :
+    (xs : List (Maybe Digits)) -> (ys : List (Maybe Digits))
+    -> sameSlots xs ys == True -> xs == ys
+slotsEqual xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            induction ys
+
+        case Cons x rest ih ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y others ->
+                intro matched
+                destruct both (sameSlot x y) (sameSlots rest others) matched as first later
+                rewrite slotEqual x y first
+                rewrite ih others later
+                refl
+
+
+theorem normalEqual :
+    (x : Normal) -> (y : Normal) -> sameNormal x y == True -> x == y
+normalEqual x y =
+    by
+        destruct x as a xs
+        destruct y as b ys
+        intro matched
+        destruct both (sameDigits a b) (sameSlots xs ys) matched as fixed slots
+        rewrite digitsEqual a b fixed
+        rewrite slotsEqual xs ys slots
+        refl
+
+
+theorem levelEqual :
+    (x : Level) -> (y : Level) -> sameLevel x y == True -> x == y
+levelEqual x y =
+    by
+        cases x
+        case LProp ->
+            induction y
+        case LType n ->
+            cases y
+            case LType m ->
+                intro matched
+                rewrite Linear.reflectEqual n m matched
+                refl
+
+            case _ -> auto
+
+        case LSymbolic n ->
+            cases y
+            case LSymbolic m ->
+                intro matched
+                rewrite normalEqual n m matched
+                refl
+
+            case _ -> auto
+
+
+
+-- A spec interprets each comparison in its own context. In particular
+-- Compared uses conversion without proof irrelevance, while Typed may
+-- use irrelevance at the domain exposed by the function's type.
+
+
+type Check
+    = Inferred Neutral Value
+    | Exposed Value Value
+    | Typed Value Value Value
+    | Compared Value Value
+    | Spine String (List Value) (List Value)
+    | Listed (List Value) (List Value)
+    | Family String Bool
+
+
+type Safe : Callbacks -> (Check -> Prop) -> Int -> Prop
+    = Earlier :
+        (0 cb : Callbacks) -> (0 valid : Check -> Prop) -> (0 limit : Int)
+        -> (0 infer :
+            (n : Int) -> (n < limit) == True -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+            -> cb.inferNeutral n fn == Ok ( ty, left )
+            -> valid (Inferred fn ty) /\ (left <= n) == True
+           )
+        -> (0 expose :
+            (n : Int) -> (n < limit) == True -> (ty : Value) -> (head : Value) -> (left : Int)
+            -> cb.expose n ty == Ok ( head, left )
+            -> valid (Exposed ty head) /\ (left <= n) == True
+           )
+        -> (0 typed :
+            (n : Int) -> (n < limit) == True -> (dom : Value) -> (x : Value) -> (y : Value)
+            -> cb.convert n dom x y == Ok () -> valid (Typed dom x y)
+           )
+        -> (0 compare :
+            (n : Int) -> (n < limit) == True -> (x : Value) -> (y : Value)
+            -> cb.compare n x y == Ok () -> valid (Compared x y)
+           )
+        -> (0 spine :
+            (n : Int) -> (n < limit) == True -> (name : String)
+            -> (xs : List Value) -> (ys : List Value)
+            -> cb.spine n name xs ys == Ok () -> valid (Spine name xs ys)
+           )
+        -> (0 list :
+            (n : Int) -> (n < limit) == True -> (xs : List Value) -> (ys : List Value)
+            -> cb.list n xs ys == Ok () -> valid (Listed xs ys)
+           )
+        -> (0 family : (name : String) -> valid (Family name (cb.isProp name)))
+        -> Safe cb valid limit
+
+
+-- A motive in Prop permits skipping the minors. Whether the major may
+-- be skipped is a separate fact about the family in the environment.
+
+
+type Branches : (Check -> Prop) -> Level -> List Value -> List Value -> Prop
+    = ProofMinors :
+        (0 valid : Check -> Prop) -> (xs : List Value) -> (ys : List Value)
+        -> Branches valid LProp xs ys
+    | DataMinors :
+        (0 valid : Check -> Prop) -> (level : Level) -> (xs : List Value) -> (ys : List Value)
+        -> (0 compared : valid (Listed xs ys)) -> (0 computational : level /= LProp)
+        -> Branches valid level xs ys
+
+
+type Components : (Check -> Prop) -> Stuck -> Stuck -> Prop
+    = Parts :
+        (0 valid : Check -> Prop) -> (r : Stuck) -> (s : Stuck)
+        -> (0 names : r.indName == s.indName) -> (0 levels : r.motiveLevel == s.motiveLevel)
+        -> (0 spine : valid (Spine r.indName (r.params ++ r.indices) (s.params ++ s.indices)))
+        -> (0 motive : valid (Compared r.motive s.motive))
+        -> Branches valid r.motiveLevel r.minors s.minors
+        -> Components valid r s
+
+
+type Converts : (Check -> Prop) -> Neutral -> Neutral -> Prop
+    = Variable :
+        (0 valid : Check -> Prop) -> (i : Int)
+        -> Converts valid (NVar i) (NVar i)
+    | Global :
+        (0 valid : Check -> Prop) -> (name : String)
+        -> Converts valid (NGlobal name) (NGlobal name)
+    | Application :
+        (0 valid : Check -> Prop)
+        -> (f : Neutral) -> (x : Value) -> (g : Neutral) -> (y : Value)
+        -> (ty : Value) -> (qty : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure)
+        -> Converts valid f g
+        -> (0 inferred : valid (Inferred f ty))
+        -> (0 exposed : valid (Exposed ty (VPi qty name dom body)))
+        -> (0 arguments : valid (Typed dom x y))
+        -> Converts valid (NApp f x) (NApp g y)
+    | ProofMajor :
+        (0 valid : Check -> Prop) -> (r : Stuck) -> (s : Stuck)
+        -> Components valid r s
+        -> (0 proof : valid (Family r.indName True))
+        -> Converts valid (NRec r) (NRec s)
+    | DataMajor :
+        (0 valid : Check -> Prop) -> (r : Stuck) -> (s : Stuck)
+        -> Components valid r s
+        -> (0 data : valid (Family r.indName False))
+        -> Converts valid r.major s.major
+        -> Converts valid (NRec r) (NRec s)
+    | Lift :
+        (0 valid : Check -> Prop)
+        -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value) -> (h : Value) -> (q : Neutral)
+        -> (aa : Value) -> (rr : Value) -> (bb : Value) -> (ff : Value) -> (hh : Value) -> (qq : Neutral)
+        -> (0 domain : valid (Compared a aa)) -> (0 relation : valid (Compared r rr))
+        -> (0 range : valid (Compared b bb)) -> (0 function : valid (Compared f ff))
+        -> Converts valid q qq
+        -> Converts valid
+            (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q })
+            (NQuotLift { a = aa, r = rr, b = bb, f = ff, h = hh, q = qq })
+    | Sound :
+        (0 valid : Check -> Prop)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (y : Value) -> (p : Value)
+        -> (aa : Value) -> (rr : Value) -> (xx : Value) -> (yy : Value) -> (pp : Value)
+        -> (0 domain : valid (Compared a aa)) -> (0 relation : valid (Compared r rr))
+        -> (0 first : valid (Compared x xx)) -> (0 second : valid (Compared y yy))
+        -> Converts valid
+            (NQuotSound { a = a, r = r, x = x, y = y, rxy = p })
+            (NQuotSound { a = aa, r = rr, x = xx, y = yy, rxy = pp })
+
+
+thenCheck : Result KernelError () -> Result KernelError () -> Result KernelError ()
+thenCheck first second =
+    Result.andThen (\() -> second) first
+
+theorem pair :
+    (first : Result KernelError Unit) -> (second : Result KernelError Unit)
+    -> thenCheck first second == Ok ()
+    -> (first == Ok ()) /\ (second == Ok ())
+pair first =
+    by
+        cases first
+        case Err _ -> auto
+        case Ok done ->
+            induction done
+
+
+
+chain :
+    Result KernelError () -> Result KernelError () -> Result KernelError () -> Result KernelError ()
+    -> Result KernelError ()
+chain a b c d =
+    thenCheck (thenCheck (thenCheck a b) c) d
+
+
+theorem passed :
+    (a : Result KernelError Unit) -> (b : Result KernelError Unit)
+    -> (c : Result KernelError Unit) -> (d : Result KernelError Unit)
+    -> chain a b c d == Ok ()
+    -> ((a == Ok ()) /\ (b == Ok ())) /\ ((c == Ok ()) /\ (d == Ok ()))
+passed a b c d success =
+    by
+        destruct pair (thenCheck (thenCheck a b) c) d success as abc last
+        destruct pair (thenCheck a b) c abc as ab third
+        split
+        case Left -> exact (pair a b ab)
+        case Right -> auto
+
+
+-- Both quotient comparisons check four pieces of data in order.
+-- Neither checks its proof argument. Lift also checks the target.
+
+
+four :
+    Callbacks -> Int -> Value -> Value -> Value -> Value -> Value -> Value -> Value -> Value
+    -> Result KernelError ()
+four cb n a aa b bb c cc d dd =
+    chain (cb.compare n a aa) (cb.compare n b bb) (cb.compare n c cc) (cb.compare n d dd)
+
+
+theorem fourCompared :
+    Safe cb valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (a : Value) -> (aa : Value) -> (b : Value) -> (bb : Value)
+    -> (c : Value) -> (cc : Value) -> (d : Value) -> (dd : Value)
+    -> four cb n a aa b bb c cc d dd == Ok ()
+    -> (valid (Compared a aa) /\ valid (Compared b bb))
+        /\ (valid (Compared c cc) /\ valid (Compared d dd))
+fourCompared safe =
+    by
+        cases safe
+        case Earlier args _ _ _ _ _ compare _ _ _ ->
+            intro n below a aa b bb c cc d dd success
+            destruct passed (args.compare n a aa) (args.compare n b bb) (args.compare n c cc) (args.compare n d dd) success as ab cd
+            destruct ab as checkedA checkedB
+            destruct cd as checkedC checkedD
+            split
+            case Left ->
+                split
+                case Left -> exact (compare n below a aa checkedA)
+                case Right -> exact (compare n below b bb checkedB)
+            case Right ->
+                split
+                case Left -> exact (compare n below c cc checkedC)
+                case Right -> exact (compare n below d dd checkedD)
+
+
+minors : Callbacks -> Int -> Level -> List Value -> List Value -> Result KernelError ()
+minors cb n level xs ys =
+    if level == LProp then
+        Ok ()
+
+    else
+        cb.list n xs ys
+
+
+theorem branches :
+    Safe cb valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (level : Level) -> (xs : List Value) -> (ys : List Value)
+    -> minors cb n level xs ys == Ok ()
+    -> Branches valid level xs ys
+branches safe =
+    by
+        cases safe
+        case Earlier _ spec _ _ _ _ _ _ list _ ->
+            intro n below level xs ys
+            cases level
+            case LProp ->
+                intro success
+                exact (ProofMinors xs ys)
+
+            case LType i ->
+                intro success
+                apply DataMinors spec (LType i) xs ys (list n below xs ys success)
+                intro impossible
+                discriminate impossible
+
+            case LSymbolic form ->
+                intro success
+                apply DataMinors spec (LSymbolic form) xs ys (list n below xs ys success)
+                intro impossible
+                discriminate impossible
+
+
+major : Callbacks -> Int -> Stuck -> Stuck -> Result KernelError ()
+major cb n r s =
+    if cb.isProp r.indName then
+        Ok ()
+
+    else
+        convert cb n r.major s.major
+
+
+parts : Callbacks -> Int -> Stuck -> Stuck -> Result KernelError ()
+parts cb n r s =
+    chain (major cb n r s)
+        (cb.spine n r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+        (cb.compare n r.motive s.motive)
+        (minors cb n r.motiveLevel r.minors s.minors)
+
+
+theorem components :
+    Safe cb valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (r : Stuck) -> (s : Stuck)
+    -> r.indName == s.indName -> r.motiveLevel == s.motiveLevel
+    -> parts cb n r s == Ok ()
+    -> (major cb n r s == Ok ()) /\ Components valid r s
+components safe =
+    by
+        cases safe
+        case Earlier args relation bound infer expose typed compare spine list family ->
+            intro n below r s names levels success
+            let
+                earlier : Safe args relation bound
+                earlier =
+                    Earlier args relation bound infer expose typed compare spine list family
+
+                checks =
+                    passed (major args n r s)
+                        (args.spine n r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+                        (args.compare n r.motive s.motive)
+                        (minors args n r.motiveLevel r.minors s.minors)
+                        success
+            in
+            destruct checks as first second
+            destruct first as checkedMajor checkedSpine
+            destruct second as checkedMotive checkedMinors
+            split
+            case Left -> exact checkedMajor
+            case Right ->
+                exact
+                    Parts r s names levels
+                        (spine n below r.indName (r.params ++ r.indices) (s.params ++ s.indices) checkedSpine)
+                        (compare n below r.motive s.motive checkedMotive)
+                        (branches earlier n below r.motiveLevel r.minors s.minors checkedMinors)
+
+
+theorem classifies :
+    Safe cb valid limit -> (name : String) -> valid (Family name (cb.isProp name))
+classifies safe =
+    by
+        cases safe
+        case Earlier _ _ _ _ _ _ _ _ _ family -> exact family
+
+
+theorem selected :
+    Safe cb valid limit
+    -> (n : Int) -> (r : Stuck) -> (s : Stuck)
+    -> (convert cb n r.major s.major == Ok () -> Converts valid r.major s.major)
+    -> Components valid r s
+    -> major cb n r s == Ok ()
+    -> Converts valid (NRec r) (NRec s)
+selected safe n r s smaller checked =
+    by
+        cases cb.isProp r.indName as classified
+        case True ->
+            intro skipped
+            apply ProofMajor valid r s checked
+            rewrite <- classified
+            exact (classifies safe r.indName)
+
+        case False ->
+            rewrite classified
+            intro compared
+            let
+                data : valid (Family r.indName False)
+                data =
+                    by
+                        rewrite <- classified
+                        exact (classifies safe r.indName)
+            in
+            exact (DataMajor r s checked data (smaller compared))
+
+
+theorem recursor :
+    Safe cb valid limit
+    -> (fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < limit) == True
+    -> (r : Stuck) -> (s : Stuck)
+    -> (convert cb (fuel - 1) r.major s.major == Ok () -> Converts valid r.major s.major)
+    -> convert cb fuel (NRec r) (NRec s) == Ok ()
+    -> Converts valid (NRec r) (NRec s)
+recursor safe fuel available below r s smaller =
+    by
+        rewrite available
+        cases sameName r.indName s.indName as names
+        case False ->
+            rewrite names
+            auto
+
+        case True ->
+            rewrite names
+            cases sameLevel r.motiveLevel s.motiveLevel as levels
+            case False ->
+                rewrite levels
+                auto
+
+            case True ->
+                rewrite levels
+                intro success
+                let
+                    all =
+                        components safe (fuel - 1) below r s
+                            (nameEqual r.indName s.indName names)
+                            (levelEqual r.motiveLevel s.motiveLevel levels)
+                            success
+                in
+                destruct all as checked fields
+                exact (selected safe (fuel - 1) r s smaller fields checked)
+
+
+-- The neutral head fixes the domain used for typed conversion.
+-- Inference and exposure may each return their whole input budget.
+-- The strict decrease comes from entering the application.
+
+
+atDomain : Callbacks -> Value -> Value -> ( Value, Int ) -> Result KernelError ()
+atDomain cb x y ( head, left ) =
+    case head of
+        VPi _ _ dom _ ->
+            cb.convert left dom x y
+
+        _ ->
+            Err (ExpectedPi "neutral application on non-Pi")
+
+
+argument : Callbacks -> Int -> Neutral -> Value -> Value -> Result KernelError ()
+argument cb n f x y =
+    cb.inferNeutral n f
+        |> Result.andThen (\( ty, left ) -> cb.expose left ty)
+        |> Result.andThen (atDomain cb x y)
+
+
+theorem earlier :
+    (left : Int) -> (n : Int) -> (limit : Int)
+    -> (left <= n) == True -> (n < limit) == True -> (left < limit) == True
+earlier left n limit spent below =
+    by omega
+
+
+theorem domain :
+    Safe cb valid limit
+    -> (f : Neutral) -> (x : Value) -> (g : Neutral) -> (y : Value)
+    -> Converts valid f g
+    -> (ty : Value) -> valid (Inferred f ty)
+    -> (n : Int) -> (n < limit) == True
+    -> (head : Value) -> valid (Exposed ty head)
+    -> atDomain cb x y ( head, n ) == Ok ()
+    -> Converts valid (NApp f x) (NApp g y)
+domain safe =
+    by
+        cases safe
+        case Earlier _ _ _ _ _ typed _ _ _ _ ->
+            intro f x g y heads ty inferred n below head
+            cases head
+            case VPi qty name dom body ->
+                intro exposed success
+                exact
+                    Application f x g y ty qty name dom body heads inferred exposed
+                        (typed n below dom x y success)
+
+            case _ -> auto
+
+
+theorem arguments :
+    Safe cb valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (f : Neutral) -> (x : Value) -> (g : Neutral) -> (y : Value)
+    -> Converts valid f g
+    -> argument cb n f x y == Ok ()
+    -> Converts valid (NApp f x) (NApp g y)
+arguments safe =
+    by
+        cases safe
+        case Earlier args spec bound infer expose typed compare spine list family ->
+            intro n below f x g y heads
+            cases args.inferNeutral n f as got
+            case Err _ ->
+                rewrite got
+                auto
+
+            case Ok result ->
+                destruct result as ty remaining
+                rewrite got
+                destruct infer n below f ty remaining got as inferred spent
+                let
+                    room =
+                        earlier remaining n bound spent below
+                in
+                cases args.expose remaining ty as found
+                case Err _ ->
+                    rewrite found
+                    auto
+
+                case Ok output ->
+                    destruct output as head left
+                    rewrite found
+                    destruct expose remaining room ty head left found as exposed used
+                    let
+                        smaller : Safe args spec bound
+                        smaller =
+                            Earlier args spec bound infer expose typed compare spine list family
+                    in
+                    exact
+                        domain smaller f x g y heads ty inferred left
+                            (earlier left remaining bound used room) head exposed
+
+
+theorem application :
+    Safe cb valid limit
+    -> (fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < limit) == True
+    -> (f : Neutral) -> (x : Value) -> (g : Neutral) -> (y : Value)
+    -> (convert cb (fuel - 1) f g == Ok () -> Converts valid f g)
+    -> convert cb fuel (NApp f x) (NApp g y) == Ok ()
+    -> Converts valid (NApp f x) (NApp g y)
+application safe fuel available below f x g y smaller =
+    by
+        rewrite available
+        intro success
+        destruct pair (convert cb (fuel - 1) f g) (argument cb (fuel - 1) f x y) success as heads checked
+        exact (arguments safe (fuel - 1) below f x g y (smaller heads) checked)
+
+
+theorem node :
+    Safe cb valid limit
+    -> (fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < limit) == True
+    -> ((left : Neutral) -> (right : Neutral)
+        -> convert cb (fuel - 1) left right == Ok () -> Converts valid left right)
+    -> (x : Neutral) -> (y : Neutral)
+    -> convert cb fuel x y == Ok () -> Converts valid x y
+node safe fuel available below smaller x y =
+    by
+        cases x
+        case NVar i ->
+            cases y
+            case NVar j ->
+                rewrite available
+                cases Int.equal i j as same
+                case False ->
+                    rewrite same
+                    auto
+                case True ->
+                    intro success
+                    rewrite Linear.reflectEqual i j same
+                    exact (Variable j)
+
+            case _ ->
+                rewrite available
+                auto
+
+        case NGlobal name ->
+            cases y
+            case NGlobal other ->
+                rewrite available
+                cases sameName name other as same
+                case False ->
+                    rewrite same
+                    auto
+                case True ->
+                    intro success
+                    rewrite nameEqual name other same
+                    exact (Global other)
+
+            case _ ->
+                rewrite available
+                auto
+
+        case NApp f a ->
+            cases y
+            case NApp g b ->
+                exact (application safe fuel available below f a g b (smaller f g))
+
+            case _ ->
+                rewrite available
+                auto
+
+        case NRec r ->
+            cases y
+            case NRec s ->
+                exact (recursor safe fuel available below r s (smaller r.major s.major))
+
+            case _ ->
+                rewrite available
+                auto
+
+        case NQuotLift left ->
+            cases y
+            case NQuotLift right ->
+                rewrite available
+                destruct left as a b f h q r
+                destruct right as aa bb ff hh qq rr
+                intro success
+                destruct pair (four cb (fuel - 1) a aa r rr b bb f ff) (convert cb (fuel - 1) q qq) success as checked target
+                destruct fourCompared safe (fuel - 1) below a aa r rr b bb f ff checked as common data
+                destruct common as domain relation
+                destruct data as range function
+                exact
+                    Lift a r b f h q aa rr bb ff hh qq
+                        domain relation range function (smaller q qq target)
+
+            case _ ->
+                rewrite available
+                auto
+
+        case NQuotSound left ->
+            cases y
+            case NQuotSound right ->
+                rewrite available
+                destruct left as a r p u v
+                destruct right as aa rr pp uu vv
+                intro success
+                destruct fourCompared safe (fuel - 1) below a aa r rr u uu v vv success as common ends
+                destruct common as domain relation
+                destruct ends as first second
+                exact (Sound a r u v p aa rr uu vv pp domain relation first second)
+
+            case _ ->
+                rewrite available
+                auto
+
+
+-- Reuse each callback assumption at strictly smaller fuel, including
+-- after a recursive neutral comparison. No lower bound on the amount
+-- returned by a callback is needed for this partial correctness law.
+
+
+at :
+    (cb : Callbacks) -> (valid : Check -> Prop) -> (limit : Int) -> (fuel : Int) -> Prop
+at cb valid limit fuel =
+    (fuel <= limit) == True
+        -> (x : Neutral) -> (y : Neutral)
+        -> convert cb fuel x y == Ok () -> Converts valid x y
+
+
+theorem empty :
+    (0 cb : Callbacks) -> (0 valid : Check -> Prop) -> (0 limit : Int)
+    -> (fuel : Int) -> (fuel <= 0) == True -> at cb valid limit fuel
+empty cb valid limit fuel spent =
+    by
+        intro within x y
+        rewrite exhausted cb fuel x y spent
+        auto
+
+
+theorem step :
+    Safe cb valid limit
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> ((less : Int) -> (less < fuel) == True -> at cb valid limit less)
+    -> at cb valid limit fuel
+step safe fuel positive known =
+    by
+        intro within
+        let
+            available : (fuel <= 0) == False
+            available =
+                by omega
+
+            paid : (fuel - 1 < fuel) == True
+            paid =
+                by omega
+
+            below : (fuel - 1 < limit) == True
+            below =
+                by omega
+
+            enough : (fuel - 1 <= limit) == True
+            enough =
+                by omega
+        in
+        exact (node safe fuel available below (known (fuel - 1) paid enough))
+
+
+theorem sound :
+    Safe cb valid fuel
+    -> (x : Neutral) -> (y : Neutral)
+    -> convert cb fuel x y == Ok () -> Converts valid x y
+sound safe =
+    by
+        let
+            within : (fuel <= fuel) == True
+            within =
+                by omega
+        in
+        exact
+            strong (at cb valid fuel) (empty cb valid fuel) (step safe) fuel within

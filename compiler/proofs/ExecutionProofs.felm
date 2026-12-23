@@ -1,0 +1,196 @@
+module ExecutionProofs exposing (..)
+
+import ConstructorProofs exposing (Dispatched)
+import EvaluationProofs exposing (Evaluated)
+import FormElm.Kernel.Constructor as Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (Term)
+import FuelProofs exposing (strong)
+import RecursorProofs exposing (Reduces)
+
+
+-- A pair of judgments is closed when it can interpret each rule of
+-- evaluation and each reduction of a recursor. Neither rule mentions
+-- fuel or the two programs whose successful answers we examine.
+
+
+closed :
+    (resolve : String -> String -> Maybe Metadata)
+    -> (globals : String -> Value -> Prop)
+    -> (evaluates : List Value -> Term -> Value -> Prop)
+    -> (reduces : Call -> Value -> Prop)
+    -> Prop
+closed resolve globals evaluates reduces =
+    ((env : List Value) -> (term : Term) -> (value : Value)
+        -> Evaluated evaluates globals reduces env term value
+        -> evaluates env term value
+    )
+        /\ ((call : Call) -> (value : Value)
+            -> Reduces
+                (\request name args result ->
+                    Dispatched resolve evaluates reduces request name args result
+                )
+                call value
+            -> reduces call value
+           )
+
+
+-- The equations expose the current instruction. They supply no
+-- induction hypothesis about a subsequent recursive call.
+
+
+executes :
+    (global : String -> Value)
+    -> (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> Prop
+executes global resolve evaluate reduce =
+    ((fuel : Int) -> (env : List Value) -> (term : Term)
+        -> evaluate fuel env term == Evaluation.step global evaluate reduce fuel env term
+    )
+        /\ ((fuel : Int) -> (call : Call)
+            -> reduce fuel call == Constructor.reduce resolve evaluate reduce fuel call
+           )
+
+
+type Checks : Evaluator -> Reducer -> (List Value -> Term -> Value -> Prop) -> (Call -> Value -> Prop) -> Int -> Prop
+    = At :
+        (0 evaluate : Evaluator) -> (0 reduce : Reducer)
+        -> (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (0 reduces : Call -> Value -> Prop)
+        -> (0 fuel : Int)
+        -> (0 termAt :
+            (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+            -> evaluate fuel env term == Ok ( value, left )
+            -> evaluates env term value /\ (left <= fuel) == True
+           )
+        -> (0 callAt :
+            (call : Call) -> (value : Value) -> (left : Int)
+            -> reduce fuel call == Ok ( value, left )
+            -> reduces call value /\ (left <= fuel) == True
+           )
+        -> Checks evaluate reduce evaluates reduces fuel
+
+
+theorem termResult :
+    Checks evaluate reduce evaluates reduces fuel
+    -> (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> evaluates env term value /\ (left <= fuel) == True
+termResult both =
+    by
+        cases both
+        case At _ _ _ _ _ holds _ -> exact holds
+
+
+theorem callResult :
+    Checks evaluate reduce evaluates reduces fuel
+    -> (call : Call) -> (value : Value) -> (left : Int)
+    -> reduce fuel call == Ok ( value, left )
+    -> reduces call value /\ (left <= fuel) == True
+callResult both =
+    by
+        cases both
+        case At _ _ _ _ _ _ holds -> exact holds
+
+
+theorem stopped :
+    (global : String -> Value)
+    -> (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> executes global resolve evaluate reduce
+    -> (fuel : Int) -> (fuel <= 0) == True
+    -> Checks evaluate reduce evaluates reduces fuel
+stopped global resolve evaluate reduce evaluates reduces program fuel empty =
+    by
+        destruct program as termStep callStep
+        let
+            noTerm :
+                (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+                -> evaluate fuel env term == Ok ( value, left )
+                -> evaluates env term value /\ (left <= fuel) == True
+            noTerm env term value left =
+                by
+                    rewrite termStep fuel env term
+                    rewrite EvaluationProofs.exhausted global evaluate reduce fuel env term empty
+                    intro impossible
+                    discriminate impossible
+
+            noCall :
+                (call : Call) -> (value : Value) -> (left : Int)
+                -> reduce fuel call == Ok ( value, left )
+                -> reduces call value /\ (left <= fuel) == True
+            noCall call value left =
+                by
+                    rewrite callStep fuel call
+                    rewrite ConstructorProofs.exhausted resolve evaluate reduce fuel call empty
+                    intro impossible
+                    discriminate impossible
+        in
+        exact (At evaluate reduce evaluates reduces fuel noTerm noCall)
+
+
+-- An evaluator may run a recursor, and a recursor may open another
+-- closure. Every edge used in this argument is strictly below fuel.
+
+
+theorem sound :
+    (global : String -> Value)
+    -> (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> executes global resolve evaluate reduce
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (fuel : Int)
+    -> Checks evaluate reduce evaluates reduces fuel
+sound global resolve evaluate reduce globals evaluates reduces program rules known =
+    by
+        apply strong (\n -> Checks evaluate reduce evaluates reduces n) (stopped global resolve evaluate reduce evaluates reduces program)
+        intro fuel positive prior
+        destruct program as termStep callStep
+        destruct rules as termCase callCase
+        let
+            checkTerm :
+                (env : List Value) -> (term : Term) -> (value : Value) -> (left : Int)
+                -> evaluate fuel env term == Ok ( value, left )
+                -> evaluates env term value /\ (left <= fuel) == True
+            checkTerm env term value left =
+                by
+                    rewrite termStep fuel env term
+                    intro success
+                    destruct
+                        EvaluationProofs.stepSound global evaluate reduce fuel evaluates globals reduces
+                            known
+                            (\less smaller -> termResult (prior less smaller))
+                            (\less smaller -> callResult (prior less smaller))
+                            env term value left success
+                        as derivation spent
+                    exact (MkAnd (termCase env term value derivation) spent)
+
+            checkCall :
+                (call : Call) -> (value : Value) -> (left : Int)
+                -> reduce fuel call == Ok ( value, left )
+                -> reduces call value /\ (left <= fuel) == True
+            checkCall call value left =
+                by
+                    rewrite callStep fuel call
+                    intro success
+                    destruct
+                        ConstructorProofs.reduceSound resolve evaluate reduce evaluates reduces fuel
+                            (\less smaller -> termResult (prior less smaller))
+                            (\less smaller -> callResult (prior less smaller))
+                            call value left success
+                        as derivation spent
+                    exact (MkAnd (callCase call value derivation) spent)
+        in
+        exact (At evaluate reduce evaluates reduces fuel checkTerm checkCall)

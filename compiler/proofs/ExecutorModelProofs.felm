@@ -1,0 +1,42 @@
+module ExecutorModelProofs exposing (..)
+
+import EvaluationModelProofs exposing (openModel, sample, symbolic, syntax, unresolved)
+import ExecutorMeaningProofs exposing (closed, underSaved)
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.Executor as Executor
+import FormElm.Kernel.Term exposing (Level(..), Term)
+import MeaningProofs exposing (Represents, Saved)
+import ParallelProofs exposing (parallel)
+
+
+theorem savedResult :
+    Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run symbolic unresolved fuel env term == Ok ( value, left )
+    -> Represents syntax d value (parallel f term) /\ (left <= fuel) == True
+savedResult saved =
+    underSaved (openModel d) saved
+
+
+theorem closedResult :
+    (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> Executor.term Executor.run symbolic unresolved fuel [] term == Ok ( value, left )
+    -> Represents syntax 0 value term /\ (left <= fuel) == True
+closedResult =
+    closed (openModel 0)
+
+
+-- The lambda returns its bound type. A concrete execution spends one
+-- step on the application, one on the lambda and one opening its body.
+
+
+theorem sampleRun :
+    Executor.term Executor.run symbolic unresolved 4 [] sample == Ok ( VSort LProp, 1 )
+sampleRun =
+    by refl
+
+
+theorem sampleMeaning :
+    Represents syntax 0 (VSort LProp) sample /\ (1 <= 4) == True
+sampleMeaning =
+    closedResult 4 sample (VSort LProp) 1 sampleRun

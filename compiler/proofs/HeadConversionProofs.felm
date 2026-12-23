@@ -1,0 +1,873 @@
+module HeadConversionProofs exposing (..)
+
+import BinderConversionProofs as Binders
+import DirectProofs exposing (nameEqual, nameReflexive, sameName)
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.BinderConversion as Binder
+import FormElm.Kernel.Context exposing (Closure, Neutral, Value(..))
+import FormElm.Kernel.ConversionSpine exposing (Compare)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.HeadConversion exposing (Callbacks, convert, named, quotient, route, sorts)
+import FormElm.Kernel.Term exposing (Level(..), Quantity)
+import FormElm.Universe exposing (Normal(..))
+import LinearProofs as Linear
+
+
+-- Sort equality compares the whole normal form, including every
+-- symbolic offset. Reflect the same structural test used by Elm.
+
+
+sameDigits : Digits -> Digits -> Bool
+sameDigits x y =
+    x == y
+
+
+sameSlot : Maybe Digits -> Maybe Digits -> Bool
+sameSlot x y =
+    x == y
+
+
+sameSlots : List (Maybe Digits) -> List (Maybe Digits) -> Bool
+sameSlots xs ys =
+    xs == ys
+
+
+sameNormal : Normal -> Normal -> Bool
+sameNormal x y =
+    x == y
+
+
+sameLevel : Level -> Level -> Bool
+sameLevel x y =
+    x == y
+
+
+theorem both :
+    (a : Bool) -> (b : Bool)
+    -> (a && b) == True -> (a == True) /\ (b == True)
+both a =
+    by induction a
+
+
+theorem digitsReflect :
+    (x : Digits) -> (y : Digits) -> sameDigits x y == True -> x == y
+digitsReflect x =
+    by
+        induction x
+        case One ->
+            intro y
+            induction y
+
+        case Even n ih ->
+            intro y
+            cases y
+            case Even m ->
+                intro same
+                rewrite ih m same
+                refl
+
+            case _ -> auto
+
+        case Odd n ih ->
+            intro y
+            cases y
+            case Odd m ->
+                intro same
+                rewrite ih m same
+                refl
+
+            case _ -> auto
+
+
+theorem slotReflect :
+    (x : Maybe Digits) -> (y : Maybe Digits) -> sameSlot x y == True -> x == y
+slotReflect x =
+    by
+        cases x
+        case Nothing ->
+            intro y
+            induction y
+
+        case Just n ->
+            intro y
+            cases y
+            case Nothing -> auto
+            case Just m ->
+                intro same
+                rewrite digitsReflect n m same
+                refl
+
+
+theorem slotsReflect :
+    (xs : List (Maybe Digits)) -> (ys : List (Maybe Digits))
+    -> sameSlots xs ys == True -> xs == ys
+slotsReflect xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            induction ys
+
+        case Cons x xr ih ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y yr ->
+                intro same
+                destruct both (sameSlot x y) (sameSlots xr yr) same as first rest
+                rewrite slotReflect x y first
+                rewrite ih yr rest
+                refl
+
+
+theorem normalReflect :
+    (x : Normal) -> (y : Normal) -> sameNormal x y == True -> x == y
+normalReflect x y =
+    by
+        destruct x as n xs
+        destruct y as m ys
+        intro same
+        destruct both (sameDigits n m) (sameSlots xs ys) same as base offsets
+        rewrite digitsReflect n m base
+        rewrite slotsReflect xs ys offsets
+        refl
+
+
+theorem levelReflect :
+    (x : Level) -> (y : Level) -> sameLevel x y == True -> x == y
+levelReflect x =
+    by
+        cases x
+        case LProp ->
+            intro y
+            induction y
+
+        case LType n ->
+            intro y
+            cases y
+            case LType m ->
+                intro equal
+                rewrite Linear.reflectEqual n m equal
+                refl
+
+            case _ -> auto
+
+        case LSymbolic a ->
+            intro y
+            cases y
+            case LSymbolic b ->
+                intro equal
+                rewrite normalReflect a b equal
+                refl
+
+            case _ -> auto
+
+
+theorem digitsRefl :
+    (x : Digits) -> sameDigits x x == True
+digitsRefl x =
+    by induction x
+
+
+theorem slotRefl :
+    (x : Maybe Digits) -> sameSlot x x == True
+slotRefl x =
+    by
+        cases x
+        case Nothing -> auto
+        case Just n -> exact (digitsRefl n)
+
+
+theorem slotsRefl :
+    (xs : List (Maybe Digits)) -> sameSlots xs xs == True
+slotsRefl xs =
+    by
+        induction xs
+        case Nil -> auto
+        case Cons x xr ih ->
+            rewrite slotRefl x
+            exact ih
+
+
+theorem levelRefl :
+    (x : Level) -> sameLevel x x == True
+levelRefl x =
+    by
+        cases x
+        case LProp -> auto
+        case LType n -> exact (Linear.proveEqual n n (Refl Int n))
+        case LSymbolic level ->
+            destruct level as n xs
+            rewrite digitsRefl n
+            exact (slotsRefl xs)
+
+
+theorem sortFailure :
+    (describe : Level -> String) -> (x : Level) -> (y : Level)
+    -> sameLevel x y == False
+    -> sorts describe x y == Err (TypeMismatch ("universe mismatch: " ++ describe x ++ " vs " ++ describe y))
+sortFailure describe x y different =
+    by
+        rewrite different
+        refl
+
+
+theorem sortSound :
+    (describe : Level -> String) -> (x : Level) -> (y : Level)
+    -> sorts describe x y == Ok () -> x == y
+sortSound describe x y =
+    by
+        cases sameLevel x y as compared
+        case True ->
+            intro _
+            exact (levelReflect x y compared)
+
+        case False ->
+            rewrite sortFailure describe x y compared
+            auto
+
+
+theorem sortReplay :
+    (describe : Level -> String) -> (x : Level)
+    -> sorts describe x x == Ok ()
+sortReplay describe x =
+    by
+        rewrite levelRefl x
+        refl
+
+
+-- A successful family or constructor comparison has both the same
+-- name and the same arity, even before interpreting its typed spine.
+
+
+type Named :
+    Callbacks -> Int -> String -> List Value -> String -> List Value -> Prop
+    = Matched :
+        (callbacks : Callbacks) -> (paid : Int) -> (name : String)
+        -> (xs : List Value) -> (ys : List Value)
+        -> (0 arity : List.length xs == List.length ys)
+        -> (0 compared : callbacks.spine paid name xs ys == Ok ())
+        -> Named callbacks paid name xs name ys
+
+
+theorem namedFailure :
+    (callbacks : Callbacks) -> (kind : String) -> (paid : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> (sameName name other && Int.equal (List.length xs) (List.length ys)) == False
+    -> named callbacks kind paid name xs other ys
+        == Err (TypeMismatch (kind ++ " mismatch: " ++ name ++ " vs " ++ other))
+namedFailure callbacks kind paid name xs other ys mismatch =
+    by
+        rewrite mismatch
+        refl
+
+
+theorem namedStep :
+    (callbacks : Callbacks) -> (kind : String) -> (paid : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> (sameName name other && Int.equal (List.length xs) (List.length ys)) == True
+    -> named callbacks kind paid name xs other ys == callbacks.spine paid name xs ys
+namedStep callbacks kind paid name xs other ys matched =
+    by
+        rewrite matched
+        refl
+
+
+theorem namedSound :
+    (callbacks : Callbacks) -> (kind : String) -> (paid : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> named callbacks kind paid name xs other ys == Ok ()
+    -> Named callbacks paid name xs other ys
+namedSound callbacks kind paid name xs other ys =
+    by
+        cases (sameName name other && Int.equal (List.length xs) (List.length ys)) as matched
+        case False ->
+            rewrite namedFailure callbacks kind paid name xs other ys matched
+            auto
+
+        case True ->
+            rewrite namedStep callbacks kind paid name xs other ys matched
+            intro checked
+            destruct both (sameName name other) (Int.equal (List.length xs) (List.length ys)) matched as head len
+            rewrite <- nameEqual name other head
+            exact (Matched callbacks paid name xs ys (Linear.reflectEqual (List.length xs) (List.length ys) len) checked)
+
+
+theorem namedReplay :
+    Named callbacks paid name xs other ys
+    -> (kind : String)
+    -> named callbacks kind paid name xs other ys == Ok ()
+namedReplay path =
+    by
+        cases path
+        case Matched run budget head left right arity checked ->
+            intro kind
+            rewrite nameReflexive head
+            rewrite Linear.proveEqual (List.length left) (List.length right) arity
+            exact checked
+
+
+theorem exhausted :
+    (callbacks : Callbacks) -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (fuel <= 0) == True
+    -> convert callbacks fuel left right == Err OutOfFuel
+exhausted callbacks fuel left right empty =
+    by simp [convert, empty]
+
+
+theorem charged :
+    (callbacks : Callbacks) -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (fuel <= 0) == False
+    -> convert callbacks fuel left right == route callbacks fuel (fuel - 1) left right
+charged callbacks fuel left right positive =
+    by simp [convert, positive]
+
+
+-- A quotient type compares its domain before its relation. A
+-- constructed quotient then compares representatives at the left
+-- domain. No equality rule for quotients is assumed.
+
+
+theorem quotientFailure :
+    (compare : Compare) -> (paid : Int) -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> (reason : KernelError)
+    -> compare paid a b == Err reason
+    -> quotient compare paid a r b s == Err reason
+quotientFailure compare paid a r b s reason failed =
+    by simp [quotient, Result.andThen, failed]
+
+
+theorem quotientStep :
+    (compare : Compare) -> (paid : Int) -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> compare paid a b == Ok ()
+    -> quotient compare paid a r b s == compare paid r s
+quotientStep compare paid a r b s matched =
+    by simp [quotient, Result.andThen, matched]
+
+
+theorem accepted :
+    (result : Result KernelError Unit) -> (unit : Unit)
+    -> result == Ok unit -> result == Ok ()
+accepted result unit seen =
+    by
+        rewrite seen
+        induction unit
+
+
+theorem quotientSound :
+    (compare : Compare) -> (paid : Int) -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> quotient compare paid a r b s == Ok ()
+    -> compare paid a b == Ok () /\ compare paid r s == Ok ()
+quotientSound compare paid a r b s =
+    by
+        cases compare paid a b as checked
+        case Err reason ->
+            rewrite quotientFailure compare paid a r b s reason checked
+            auto
+
+        case Ok unit ->
+            let
+                matched =
+                    accepted (compare paid a b) unit checked
+            in
+            rewrite quotientStep compare paid a r b s matched
+            auto
+
+
+theorem constructionFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+    -> (reason : KernelError)
+    -> quotient callbacks.binder.compare paid a r b s == Err reason
+    -> route callbacks fuel paid (VQuotMk a r x) (VQuotMk b s y) == Err reason
+constructionFailure callbacks fuel paid a r x b s y reason failed =
+    by
+        rewrite failed
+        refl
+
+
+theorem constructionStep :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+    -> quotient callbacks.binder.compare paid a r b s == Ok ()
+    -> route callbacks fuel paid (VQuotMk a r x) (VQuotMk b s y) == callbacks.typed paid a x y
+constructionStep callbacks fuel paid a r x b s y checked =
+    by
+        rewrite checked
+        refl
+
+
+-- Routing returns the selected result unchanged, including errors.
+
+
+theorem sortCall :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int) -> (x : Level) -> (y : Level)
+    -> route callbacks fuel paid (VSort x) (VSort y) == sorts callbacks.describe x y
+sortCall callbacks fuel paid x y =
+    by refl
+
+
+theorem productCall :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+    -> (otherQ : Quantity) -> (otherName : String) -> (target : Value) -> (otherCodomain : Closure)
+    -> route callbacks fuel paid (VPi q name domain codomain) (VPi otherQ otherName target otherCodomain)
+        == Binder.pi callbacks.binder fuel q name domain codomain otherQ target otherCodomain
+productCall callbacks fuel paid q name domain codomain otherQ otherName target otherCodomain =
+    by refl
+
+
+theorem inductiveCall :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> route callbacks fuel paid (VInd name xs) (VInd other ys)
+        == named callbacks "inductive" paid name xs other ys
+inductiveCall callbacks fuel paid name xs other ys =
+    by refl
+
+
+theorem constructorCall :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> route callbacks fuel paid (VCtor name xs) (VCtor other ys)
+        == named callbacks "constructor" paid name xs other ys
+constructorCall callbacks fuel paid name xs other ys =
+    by refl
+
+
+theorem quotientCall :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> route callbacks fuel paid (VQuotType a r) (VQuotType b s)
+        == quotient callbacks.binder.compare paid a r b s
+quotientCall callbacks fuel paid a r b s =
+    by refl
+
+
+theorem fastNeutral :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int) -> (x : Neutral) -> (y : Neutral)
+    -> route callbacks fuel paid (VNeutral x) (VNeutral y)
+        == callbacks.neutral paid x y
+fastNeutral callbacks fuel paid x y =
+    by refl
+
+
+-- The left lambda takes priority when both heads are lambdas.
+
+
+theorem leftLambda :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> route callbacks fuel paid (VLam q name domain body) other
+        == Binder.lambda callbacks.binder paid q name domain body other
+leftLambda callbacks fuel paid q name domain body other =
+    by induction other
+
+
+theorem rightLambda :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> ((qty : Quantity) -> (binder : String) -> (dom : Value) -> (closure : Closure)
+        -> other == VLam qty binder dom closure -> Empty)
+    -> route callbacks fuel paid other (VLam q name domain body)
+        == Binder.lambda callbacks.binder paid q name domain body other
+rightLambda callbacks fuel paid q name domain body other =
+    by
+        cases other
+        case VLam qty binder dom closure ->
+            intro neither
+            let
+                impossible =
+                    neither qty binder dom closure (Refl Value (VLam qty binder dom closure))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+-- The raw budget belongs to the product comparison only. Each other
+-- recursive comparison uses exactly one debit, shared by siblings.
+
+
+type Routed :
+    Callbacks -> Int -> Int -> Value -> Value -> Prop
+    = Universe :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int) -> (level : Level)
+        -> Routed callbacks fuel paid (VSort level) (VSort level)
+
+    | Product :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> (otherQ : Quantity) -> (otherName : String) -> (target : Value) -> (otherCodomain : Closure)
+        -> Binders.Product callbacks.binder fuel q name domain codomain otherQ target otherCodomain
+        -> Routed callbacks fuel paid (VPi q name domain codomain) (VPi otherQ otherName target otherCodomain)
+
+    | LeftLambda :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure) -> (other : Value)
+        -> Binders.Eta callbacks.binder paid q name domain body other
+        -> Routed callbacks fuel paid (VLam q name domain body) other
+
+    | RightLambda :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure) -> (other : Value)
+        -> (0 first : (qty : Quantity) -> (binder : String) -> (dom : Value) -> (closure : Closure)
+            -> other == VLam qty binder dom closure -> Empty)
+        -> Binders.Eta callbacks.binder paid q name domain body other
+        -> Routed callbacks fuel paid other (VLam q name domain body)
+
+    | Inductive :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+        -> Named callbacks paid name xs other ys
+        -> Routed callbacks fuel paid (VInd name xs) (VInd other ys)
+
+    | Constructor :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+        -> Named callbacks paid name xs other ys
+        -> Routed callbacks fuel paid (VCtor name xs) (VCtor other ys)
+
+    | Quotient :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+        -> (0 domains : callbacks.binder.compare paid a b == Ok ())
+        -> (0 relations : callbacks.binder.compare paid r s == Ok ())
+        -> Routed callbacks fuel paid (VQuotType a r) (VQuotType b s)
+
+    | Representative :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+        -> (0 domains : callbacks.binder.compare paid a b == Ok ())
+        -> (0 relations : callbacks.binder.compare paid r s == Ok ())
+        -> (0 terms : callbacks.typed paid a x y == Ok ())
+        -> Routed callbacks fuel paid (VQuotMk a r x) (VQuotMk b s y)
+
+    | NeutralHeads :
+        (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+        -> (x : Neutral) -> (y : Neutral)
+        -> (0 checked : callbacks.neutral paid x y == Ok ())
+        -> Routed callbacks fuel paid (VNeutral x) (VNeutral y)
+
+
+theorem constructorSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+    -> route callbacks fuel paid (VQuotMk a r x) (VQuotMk b s y) == Ok ()
+    -> Routed callbacks fuel paid (VQuotMk a r x) (VQuotMk b s y)
+constructorSound callbacks fuel paid a r x b s y =
+    by
+        cases quotient callbacks.binder.compare paid a r b s as checked
+        case Err reason ->
+            rewrite constructionFailure callbacks fuel paid a r x b s y reason checked
+            auto
+
+        case Ok unit ->
+            let
+                success =
+                    accepted (quotient callbacks.binder.compare paid a r b s) unit checked
+            in
+            rewrite constructionStep callbacks fuel paid a r x b s y success
+            intro terms
+            destruct quotientSound callbacks.binder.compare paid a r b s success as domains relations
+            exact (Representative callbacks fuel paid a r x b s y domains relations terms)
+
+
+theorem rightSound :
+    (0 callbacks : Callbacks) -> (0 fuel : Int) -> (0 paid : Int)
+    -> (0 q : Quantity) -> (0 name : String) -> (0 domain : Value) -> (0 body : Closure) -> (0 other : Value)
+    -> route callbacks fuel paid other (VLam q name domain body) == Ok ()
+    -> ((qty : Quantity) -> (binder : String) -> (dom : Value) -> (closure : Closure)
+        -> other == VLam qty binder dom closure -> Empty)
+    -> Routed callbacks fuel paid other (VLam q name domain body)
+rightSound success first =
+    by
+        apply RightLambda callbacks fuel paid q name domain body other first
+        apply Binders.lambdaSound callbacks.binder paid q name domain body other
+        rewrite <- rightLambda callbacks fuel paid q name domain body other first
+        exact success
+
+
+theorem routeReplay :
+    Routed callbacks fuel paid left right
+    -> route callbacks fuel paid left right == Ok ()
+routeReplay path =
+    by
+        cases path
+        case Universe run start available level -> exact (sortReplay run.describe level)
+        case Product _ _ _ _ _ _ _ _ _ _ _ compared -> exact (Binders.piReplay compared)
+        case LeftLambda run start available q name dom body other compared ->
+            rewrite leftLambda run start available q name dom body other
+            exact (Binders.lambdaReplay compared)
+
+        case RightLambda run start available q name dom body other first compared ->
+            rewrite rightLambda run start available q name dom body other first
+            exact (Binders.lambdaReplay compared)
+
+        case Inductive _ _ _ _ _ _ _ matched -> exact (namedReplay matched "inductive")
+        case Constructor _ _ _ _ _ _ _ matched -> exact (namedReplay matched "constructor")
+        case Quotient run start available a r b s domains relations ->
+            rewrite quotientStep run.binder.compare available a r b s domains
+            exact relations
+
+        case Representative run start available a r x b s y domains relations terms ->
+            let
+                compared : quotient run.binder.compare available a r b s == Ok ()
+                compared =
+                    by
+                        rewrite quotientStep run.binder.compare available a r b s domains
+                        exact relations
+            in
+            rewrite constructionStep run start available a r x b s y compared
+            exact terms
+
+        case NeutralHeads _ _ _ _ _ checked -> exact checked
+
+
+theorem routeSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (left : Value) -> (right : Value)
+    -> route callbacks fuel paid left right == Ok ()
+    -> Routed callbacks fuel paid left right
+routeSound callbacks fuel paid left right =
+    by
+        cases left
+        case VLam q name domain body ->
+            rewrite leftLambda callbacks fuel paid q name domain body right
+            intro success
+            apply LeftLambda callbacks fuel paid q name domain body right
+            exact (Binders.lambdaSound callbacks.binder paid q name domain body right success)
+
+        case VSort x ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VSort y ->
+                intro success
+                rewrite <- sortSound callbacks.describe x y success
+                exact (Universe callbacks fuel paid x)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VPi q name domain codomain ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VPi otherQ otherName target otherCodomain ->
+                intro success
+                apply Product callbacks fuel paid q name domain codomain otherQ otherName target otherCodomain
+                exact (Binders.piSound callbacks.binder fuel q name domain codomain otherQ target otherCodomain success)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VInd name xs ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VInd other ys ->
+                intro success
+                apply Inductive callbacks fuel paid name xs other ys
+                exact (namedSound callbacks "inductive" paid name xs other ys success)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VCtor name xs ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VCtor other ys ->
+                intro success
+                apply Constructor callbacks fuel paid name xs other ys
+                exact (namedSound callbacks "constructor" paid name xs other ys success)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VQuotType a r ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VQuotType b s ->
+                intro success
+                destruct quotientSound callbacks.binder.compare paid a r b s success as domains relations
+                exact (Quotient callbacks fuel paid a r b s domains relations)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VQuotMk a r x ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VQuotMk b s y -> exact (constructorSound callbacks fuel paid a r x b s y)
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+        case VNeutral x ->
+            cases right
+            case VLam _ _ _ _ ->
+                intro success
+                apply rightSound success
+                intro qty binder dom closure impossible
+                discriminate impossible
+
+            case VNeutral y ->
+                intro success
+                exact (NeutralHeads callbacks fuel paid x y success)
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+
+type Converted :
+    Callbacks -> Int -> Value -> Value -> Prop
+    = Paid :
+        (callbacks : Callbacks) -> (fuel : Int) -> (left : Value) -> (right : Value)
+        -> (0 positive : (fuel <= 0) == False)
+        -> Routed callbacks fuel (fuel - 1) left right
+        -> Converted callbacks fuel left right
+
+
+theorem convertSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> convert callbacks fuel left right == Ok ()
+    -> Converted callbacks fuel left right
+convertSound callbacks fuel left right =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite exhausted callbacks fuel left right empty
+            auto
+
+        case False ->
+            rewrite charged callbacks fuel left right empty
+            intro success
+            exact (Paid callbacks fuel left right empty (routeSound callbacks fuel (fuel - 1) left right success))
+
+
+theorem convertReplay :
+    Converted callbacks fuel left right
+    -> convert callbacks fuel left right == Ok ()
+convertReplay path =
+    by
+        cases path
+        case Paid run start x y positive checked ->
+            rewrite charged run start x y positive
+            exact (routeReplay checked)
+
+
+theorem debit :
+    Converted callbacks fuel left right
+    -> (0 <= fuel - 1) == True /\ (fuel - 1 < fuel) == True
+debit path =
+    by
+        cases path
+        case Paid _ _ _ _ positive _ ->
+            split
+            case Left -> omega
+            case Right -> omega
+
+
+-- Every pair outside the admitted shapes has the same diagnostic,
+-- before any comparison of children or lookup of a global.
+
+
+compatible : Value -> Value -> Bool
+compatible left right =
+    case ( left, right ) of
+        ( VLam _ _ _ _, _ ) ->
+            True
+
+        ( _, VLam _ _ _ _ ) ->
+            True
+
+        ( VSort _, VSort _ ) ->
+            True
+
+        ( VPi _ _ _ _, VPi _ _ _ _ ) ->
+            True
+
+        ( VCtor _ _, VCtor _ _ ) ->
+            True
+
+        ( VInd _ _, VInd _ _ ) ->
+            True
+
+        ( VQuotType _ _, VQuotType _ _ ) ->
+            True
+
+        ( VQuotMk _ _ _, VQuotMk _ _ _ ) ->
+            True
+
+        ( VNeutral _, VNeutral _ ) ->
+            True
+
+        _ ->
+            False
+
+
+checkShape : Bool -> Result KernelError () -> Result KernelError ()
+checkShape supported result =
+    if supported then
+        result
+
+    else
+        Err (TypeMismatch "values are not definitionally equal")
+
+
+theorem mismatchRule :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (left : Value) -> (right : Value)
+    -> route callbacks fuel paid left right
+        == checkShape (compatible left right) (route callbacks fuel paid left right)
+mismatchRule callbacks fuel paid left right =
+    by
+        cases left
+        case _ ->
+            cases right
+            case _ -> refl
+
+
+theorem incompatible :
+    (callbacks : Callbacks) -> (fuel : Int) -> (paid : Int)
+    -> (left : Value) -> (right : Value)
+    -> compatible left right == False
+    -> route callbacks fuel paid left right == Err (TypeMismatch "values are not definitionally equal")
+incompatible callbacks fuel paid left right different =
+    by
+        rewrite mismatchRule callbacks fuel paid left right
+        rewrite different
+        refl

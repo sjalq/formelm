@@ -1,0 +1,172 @@
+module MinorSyntaxProofs exposing (..)
+
+import FieldsProofs exposing (Applied)
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Term exposing (Quantity, RecApp, Term(..), listGet)
+import MeaningProofs exposing (Meanings, Means, Represents, Saved(..), emptyArguments, splitArguments)
+import MinorSoundnessProofs exposing (RecursiveField, recognized, recognizes)
+import ParallelProofs exposing (parallel)
+import PushProofs exposing (push)
+
+
+-- The contractum starts with a minor applied to the actual fields.
+-- Each recursive field adds one induction hypothesis. All index terms
+-- are instantiated before that field enters the scope.
+
+
+child : (r : RecApp) -> (f : Int -> Term) -> (x : Term) -> (indices : List Term) -> Term
+child r f x indices =
+    Rec (RecApp r.indName r.motiveLevel r.params r.motive r.minors (List.map (parallel f) indices) x)
+
+
+type Supply :
+    RecApp -> String -> Int -> List ( Quantity, String, Term ) -> List Term
+    -> (Int -> Term) -> Term -> Term -> Prop
+    = Complete :
+        (0 r : RecApp) -> (0 family : String) -> (0 n : Int)
+        -> (0 env : Int -> Term) -> (0 head : Term)
+        -> Supply r family n [] [] env head head
+    | Plain :
+        (0 r : RecApp) -> (0 family : String) -> (0 n : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Term)
+        -> (more : List ( Quantity, String, Term )) -> (x : Term) -> (xs : List Term)
+        -> (env : Int -> Term) -> (head : Term) -> (rhs : Term)
+        -> (0 negative : (indices : List Term) -> Not (RecursiveField family n domain indices))
+        -> Supply r family n more xs (push x env) head rhs
+        -> Supply r family n (( q, name, domain ) :: more) (x :: xs) env head rhs
+    | Recursive :
+        (0 r : RecApp) -> (0 family : String) -> (0 n : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Term)
+        -> (more : List ( Quantity, String, Term )) -> (x : Term) -> (xs : List Term)
+        -> (env : Int -> Term) -> (head : Term) -> (rhs : Term) -> (indices : List Term)
+        -> RecursiveField family n domain indices
+        -> Supply r family n more xs (push x env) (App head (Rec (RecApp r.indName r.motiveLevel r.params r.motive r.minors (List.map (parallel env) indices) x))) rhs
+        -> Supply r family n (( q, name, domain ) :: more) (x :: xs) env head rhs
+
+
+-- This rule follows raw dispatch. It checks membership and selection,
+-- while making no extra demands about parameter count, indices, or
+-- unused minors. The constructor field telescope must be exhausted.
+
+
+type Iota :
+    (String -> String -> Maybe Metadata) -> RecApp -> String -> List Term -> Term -> Prop
+    = Select :
+        (0 resolve : String -> String -> Maybe Metadata)
+        -> (r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term)
+        -> (info : Metadata) -> (minor : Term)
+        -> (0 found : resolve r.indName name == Just info)
+        -> (0 member : info.branch.family == r.indName)
+        -> (0 foundAt : listGet info.branch.index r.minors == Just minor)
+        -> Supply r info.family info.branch.parameters info.arguments (List.drop info.branch.parameters xs)
+            (List.foldl push Var r.params)
+            (List.foldl (\x fn -> App fn x) minor (List.drop info.branch.parameters xs)) rhs
+        -> Iota resolve r name xs rhs
+
+
+
+theorem incompatible :
+    (choice : Maybe (List Term)) -> (indices : List Term)
+    -> choice == Nothing -> choice == Just indices -> Empty
+incompatible choice =
+    by induction choice
+
+
+theorem notRecursive :
+    (family : String) -> (n : Int) -> (domain : Term)
+    -> Direct.classify family n domain == Nothing
+    -> (indices : List Term) -> Not (RecursiveField family n domain indices)
+notRecursive family n domain skipped indices =
+    by
+        intro field
+        exact (incompatible (Direct.classify family n domain) indices skipped (recognizes field))
+
+
+theorem supply :
+    (0 classify : Term -> Maybe (List Term))
+    -> (0 attach : List Value -> Value -> List Term -> Value -> Value -> Prop)
+    -> (0 args : List ( Quantity, String, Term )) -> (0 fields : List Value) -> (0 scope : List Value)
+    -> (0 fn : Value) -> (0 result : Value)
+    -> Applied Value classify attach args fields scope fn result
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> (r : RecApp)
+    -> (family : String) -> (n : Int)
+    -> ((domain : Term) -> Direct.classify family n domain == classify domain)
+    -> ((outer : List Value) -> (value : Value) -> (indices : List Term)
+        -> (before : Value) -> (after : Value) -> attach outer value indices before after
+        -> (env : Int -> Term) -> (x : Term) -> (head : Term)
+        -> Saved d outer env -> Means d value x -> Represents step d before head
+        -> Represents step d after (App head (child r env x indices)))
+    -> (xs : List Term) -> (f : Int -> Term) -> (function : Term)
+    -> Meanings d fields xs -> Saved d scope f -> Represents step d fn function
+    -> (goal : Prop)
+    -> ((rhs : Term) -> Supply r family n args xs f function rhs -> Represents step d result rhs -> goal)
+    -> goal
+supply classify attach args fields scope fn result proof =
+    by
+        induction proof
+        case FieldsProofs.Done _ _ scope current ->
+            intro step d r family n _ _ xs f function fields _ head goal
+            rewrite emptyArguments fields (Refl (List Value) [])
+            intro use
+            exact (use function (Complete r family n f function) head)
+
+        case FieldsProofs.Plain classify attach q name domain more field rest scope current result skipped _ ih ->
+            intro step d r family n correct advance xs f function fields saved head goal
+            apply
+                splitArguments fields field rest (Refl (List Value) (field :: rest))
+                    (\terms ->
+                        ((rhs : Term) -> Supply r family n (( q, name, domain ) :: more) terms f function rhs
+                            -> Represents step d result rhs -> goal)
+                        -> goal
+                    )
+            intro x terms known others use
+            let
+                absent : Direct.classify family n domain == Nothing
+                absent =
+                    by
+                        rewrite correct domain
+                        exact skipped
+            in
+            apply
+                ih step d r family n correct advance terms (push x f) function
+                    others (Capture d scope f field x saved known) head goal
+            intro rhs supplied meaning
+            exact
+                use rhs
+                    (Plain r family n q name domain more x terms f function rhs
+                        (notRecursive family n domain absent) supplied
+                    )
+                    meaning
+
+        case FieldsProofs.Recursive classify attach q name domain more field rest scope current next result indices direct called _ ih ->
+            intro step d r family n correct advance xs f function fields saved head goal
+            apply
+                splitArguments fields field rest (Refl (List Value) (field :: rest))
+                    (\terms ->
+                        ((rhs : Term) -> Supply r family n (( q, name, domain ) :: more) terms f function rhs
+                            -> Represents step d result rhs -> goal)
+                        -> goal
+                    )
+            intro x terms known others use
+            let
+                present : Direct.classify family n domain == Just indices
+                present =
+                    by
+                        rewrite correct domain
+                        exact direct
+
+                applied =
+                    advance scope field indices current next called f x function saved known head
+            in
+            apply
+                ih step d r family n correct advance terms (push x f) (App function (child r f x indices))
+                    others (Capture d scope f field x saved known) applied goal
+            intro rhs supplied meaning
+            exact
+                use rhs
+                    (Recursive r family n q name domain more x terms f function rhs indices
+                        (recognized family n domain indices present) supplied
+                    )
+                    meaning

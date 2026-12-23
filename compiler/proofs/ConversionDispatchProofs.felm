@@ -1,0 +1,395 @@
+module ConversionDispatchProofs exposing (..)
+
+import BinderMeaningProofs as Binder
+import ConversionServicesProofs as Service exposing (Fact(..))
+import ConversionSpineProofs as Spines
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral, Value(..), extendCtx)
+import FormElm.Kernel.Conversion as Conversion
+import FormElm.Kernel.ConversionDispatch exposing (Request(..), Run, Services, at, binders, compare, convert, heads, neutrals, run, spine, step, stop, typed)
+import FormElm.Kernel.ConversionSpine as Spine
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.HeadConversion as HeadConversion
+import FormElm.Kernel.Irrelevance as Irrelevance
+import FormElm.Kernel.Term exposing (Quantity)
+import HeadMeaningProofs as Head
+import IrrelevanceProofs as Irrel
+import IterationProofs
+import NeutralConversionProofs as Neutral
+import NeutralMeaningProofs
+
+
+theorem dispatch :
+    (next : Run) -> (svc : Services) -> (ctx : Ctx)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> step next (Request svc ctx fuel left right)
+        == Conversion.compare (heads svc next ctx).neutral (svc.expose ctx)
+            (HeadConversion.convert (heads svc next ctx)) fuel left right
+dispatch next svc ctx fuel left right =
+    by refl
+
+
+theorem extend :
+    (svc : Services) -> (next : Run) -> (ctx : Ctx)
+    -> (name : String) -> (qty : Quantity) -> (domain : Value)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (binders svc next ctx).under name qty domain fuel left right
+        == next (Request svc (extendCtx name qty domain Nothing ctx) fuel left right)
+extend svc next ctx name qty domain fuel left right =
+    by refl
+
+
+theorem skip :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> (fuel <= 0) == False -> svc.classify ctx fuel ty == Ok True
+    -> convert svc ctx fuel ty x y == Ok ()
+skip svc ctx fuel ty x y positive proof =
+    by simp [convert, typed, Irrelevance.convert, Result.andThen, positive, proof]
+
+
+theorem fallback :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> (fuel <= 0) == False -> svc.classify ctx fuel ty == Ok False
+    -> convert svc ctx fuel ty x y == compare svc ctx fuel x y
+fallback svc ctx fuel ty x y positive data =
+    by simp [convert, typed, Irrelevance.convert, Result.andThen, positive, data]
+
+
+-- Keep typed comparison distinct from raw equality. An irrelevant
+-- argument only needs a proof that its expected type is a proposition.
+
+
+equal : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (x : Value) -> (y : Value) -> Prop
+equal valid ctx x y =
+    valid ctx (Equal x y)
+
+
+converted :
+    (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+    -> (ty : Value) -> (x : Value) -> (y : Value) -> Prop
+converted valid ctx ty x y =
+    Irrel.Convertible (\subject -> valid ctx (Proposition subject)) (equal valid ctx) ty x y
+
+
+arguments :
+    (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+    -> (name : String) -> (xs : List Value) -> (ys : List Value) -> Prop
+arguments valid ctx name xs ys =
+    Spines.Spine
+        (\global ty -> valid ctx (Declared global ty))
+        (\ty head -> valid ctx (Exposed ty head))
+        (converted valid ctx)
+        (\body arg result -> valid ctx (Opened body arg result))
+        name xs ys
+
+
+-- These interpretations join three separate callback interfaces.
+-- A binder extends the real context at its current depth. A neutral
+-- application or global compares arguments at their domain types.
+
+
+neutralFact : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (check : Neutral.Check) -> Prop
+neutralFact valid ctx check =
+    case check of
+        Neutral.Inferred fn ty ->
+            valid ctx (Inferred fn ty)
+
+        Neutral.Exposed ty head ->
+            valid ctx (Exposed ty head)
+
+        Neutral.Typed ty x y ->
+            converted valid ctx ty x y
+
+        Neutral.Compared x y ->
+            equal valid ctx x y
+
+        Neutral.Spine name xs ys ->
+            arguments valid ctx name xs ys
+
+        Neutral.Listed xs ys ->
+            Spines.pointwise (equal valid ctx) xs ys
+
+        Neutral.Family name answer ->
+            valid ctx (Family name answer)
+
+
+binderFact : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (check : Binder.Check) -> Prop
+binderFact valid ctx check =
+    case check of
+        Binder.Equal x y ->
+            equal valid ctx x y
+
+        Binder.Under depth name q dom x y ->
+            And (Eq Int depth ctx.depth) (equal valid (extendCtx name q dom Nothing ctx) x y)
+
+        Binder.Opened body arg result ->
+            valid ctx (Opened body arg result)
+
+        Binder.Expected other q target ->
+            Service.Expected valid ctx other q target
+
+        Binder.Applied q fn arg result ->
+            valid ctx (Applied q fn arg result)
+
+
+headFact : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (check : Head.Check) -> Prop
+headFact valid ctx check =
+    case check of
+        Head.Spine name xs ys ->
+            arguments valid ctx name xs ys
+
+        Head.Neutrals x y ->
+            equal valid ctx (VNeutral x) (VNeutral y)
+
+        Head.TypedAt ty x y ->
+            converted valid ctx ty x y
+
+        Head.Exposes x head ->
+            valid ctx (Exposed x head)
+
+        Head.HasType x ty ->
+            valid ctx (HasType x ty)
+
+
+type Earlier : Services -> (Ctx -> Fact -> Prop) -> Run -> Int -> Prop
+    = Before :
+        (0 svc : Services) -> (0 valid : Ctx -> Fact -> Prop) -> (0 next : Run) -> (0 limit : Int)
+        -> (0 known :
+                (n : Int) -> (n < limit) == True -> (ctx : Ctx)
+                -> (x : Value) -> (y : Value)
+                -> next (Request svc ctx n x y) == Ok ()
+                -> valid ctx (Equal x y)
+           )
+        -> Earlier svc valid next limit
+
+
+theorem earlier :
+    Earlier svc valid next limit
+    -> (n : Int) -> (n < limit) == True -> (ctx : Ctx)
+    -> (x : Value) -> (y : Value)
+    -> at next svc ctx n x y == Ok ()
+    -> equal valid ctx x y
+earlier known =
+    by
+        cases known
+        case Before _ _ _ _ prior -> exact prior
+
+
+-- A typed fallback, a plain list or a dependent spine may spend
+-- zero fuel before calling back. The caller contributes the strict
+-- inequality that each of these wrappers preserves.
+
+
+theorem typedSound :
+    Service.Safe svc valid
+    -> (next : Run) -> (ctx : Ctx) -> (n : Int)
+    -> (0 known :
+            (x : Value) -> (y : Value)
+            -> at next svc ctx n x y == Ok () -> equal valid ctx x y
+       )
+    -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> typed svc next ctx n ty x y == Ok ()
+    -> converted valid ctx ty x y
+typedSound safe next ctx n known ty x y checked =
+    Irrel.comparison (\subject -> valid ctx (Proposition subject)) (equal valid ctx)
+        (svc.classify ctx) (at next svc ctx) n (Service.classification safe ctx n)
+        known ty x y checked
+
+
+theorem spineSound :
+    Service.Safe svc valid -> Earlier svc valid next limit
+    -> (ctx : Ctx) -> (n : Int) -> (n < limit) == True
+    -> (name : String) -> (xs : List Value) -> (ys : List Value)
+    -> spine svc next ctx n name xs ys == Ok ()
+    -> arguments valid ctx name xs ys
+spineSound safe prior ctx n smaller name xs ys compared =
+    Spines.spineSound svc.inferGlobal (svc.expose ctx) (typed svc next ctx) svc.open n name xs ys
+        (\global ty -> valid ctx (Declared global ty))
+        (\ty head -> valid ctx (Exposed ty head))
+        (converted valid ctx)
+        (\body arg result -> valid ctx (Opened body arg result))
+        (Service.declaration safe ctx n name)
+        (\m _ -> Service.exposure safe ctx m)
+        (\m spent -> typedSound safe next ctx m (earlier prior m (Binder.below spent smaller) ctx))
+        (\m _ -> Service.opening safe ctx m)
+        compared
+
+
+theorem listSound :
+    Earlier svc valid next limit
+    -> (ctx : Ctx) -> (n : Int) -> (n < limit) == True
+    -> (xs : List Value) -> (ys : List Value)
+    -> Spine.list (at next svc ctx) n xs ys == Ok ()
+    -> Spines.pointwise (equal valid ctx) xs ys
+listSound prior ctx n smaller xs ys compared =
+    Spines.listSound (at next svc ctx) n xs ys (equal valid ctx)
+        (\m spent -> earlier prior m (Binder.below spent smaller) ctx)
+        compared
+
+
+theorem binderLaws :
+    Service.Safe svc valid -> Earlier svc valid next limit
+    -> (ctx : Ctx) -> Binder.Safe (binders svc next ctx) (binderFact valid ctx) limit
+binderLaws safe prior ctx =
+    Binder.Checked (binders svc next ctx) (binderFact valid ctx) limit
+        (\n smaller -> earlier prior n smaller ctx)
+        (\n _ -> Service.opening safe ctx n)
+        (\n smaller name q dom x y checked ->
+            MkAnd (Refl Int ctx.depth)
+                (earlier prior n smaller (extendCtx name q dom Nothing ctx) x y checked)
+        )
+
+
+theorem neutralLaws :
+    Service.Safe svc valid -> Earlier svc valid next limit
+    -> (ctx : Ctx) -> (fuel : Int) -> (fuel < limit) == True
+    -> Neutral.Safe (neutrals svc next ctx) (neutralFact valid ctx) fuel
+neutralLaws safe prior ctx fuel smaller =
+    Neutral.Earlier (neutrals svc next ctx) (neutralFact valid ctx) fuel
+        (\n _ -> Service.inference safe ctx n)
+        (\n _ -> Service.exposure safe ctx n)
+        (\n spent -> typedSound safe next ctx n (earlier prior n (Head.earlier spent smaller) ctx))
+        (\n spent -> earlier prior n (Head.earlier spent smaller) ctx)
+        (\n spent -> spineSound safe prior ctx n (Head.earlier spent smaller))
+        (\n spent -> listSound prior ctx n (Head.earlier spent smaller))
+        (Service.family safe ctx)
+
+
+theorem headLaws :
+    Service.Safe svc valid -> Earlier svc valid next limit
+    -> (ctx : Ctx)
+    -> (0 neutral :
+            (x : Neutral) -> (y : Neutral)
+            -> Neutral.Converts (neutralFact valid ctx) x y
+            -> equal valid ctx (VNeutral x) (VNeutral y)
+       )
+    -> Head.Safe (heads svc next ctx) (binderFact valid ctx) (headFact valid ctx) limit
+headLaws safe prior ctx neutral =
+    Head.Checked (heads svc next ctx) (binderFact valid ctx) (headFact valid ctx) limit
+        (binderLaws safe prior ctx)
+        (\n _ -> Service.function safe next ctx n)
+        (\n _ -> Service.application safe ctx n)
+        (\n smaller name xs ys _ -> spineSound safe prior ctx n smaller name xs ys)
+        (\n smaller ->
+            NeutralMeaningProofs.neutralSound (neutralLaws safe prior ctx n smaller)
+                (equal valid ctx) neutral
+        )
+        (\n smaller -> typedSound safe next ctx n (earlier prior n smaller ctx))
+
+
+-- A conversion model must justify the structural rules, including
+-- eta and the two forms of proof irrelevance in stuck recursors.
+-- Head.interpret and NeutralMeaningProofs.structural split the first
+-- two obligations into individual constructor cases. Subject reduction
+-- supplies the third. None of these laws refers to the dispatcher.
+
+
+closed : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> Prop
+closed valid ctx =
+    ((x : Neutral) -> (y : Neutral)
+        -> Neutral.Converts (neutralFact valid ctx) x y
+        -> equal valid ctx (VNeutral x) (VNeutral y)
+    )
+        /\ ((x : Value) -> (y : Value)
+            -> Head.Congruent (binderFact valid ctx) (headFact valid ctx) ctx.depth x y
+            -> equal valid ctx x y
+           )
+        /\ ((x : Value) -> (head : Value)
+            -> valid ctx (Exposed x head)
+            -> equal valid ctx x head
+           )
+        /\ ((x : Value) -> (y : Value)
+            -> equal valid ctx x y -> equal valid ctx y x
+           )
+        /\ ((x : Value) -> (y : Value) -> (z : Value)
+            -> equal valid ctx x y -> equal valid ctx y z -> equal valid ctx x z
+           )
+
+
+correct : (svc : Services) -> (valid : Ctx -> Fact -> Prop) -> (engine : Run) -> Prop
+correct svc valid engine =
+    (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+        -> engine (Request svc ctx fuel x y) == Ok ()
+        -> equal valid ctx x y
+
+
+theorem stepSound :
+    Service.Safe svc valid -> (next : Run)
+    -> (ctx : Ctx) -> closed valid ctx
+    -> (fuel : Int) -> Earlier svc valid next fuel
+    -> (left : Value) -> (right : Value)
+    -> step next (Request svc ctx fuel left right) == Ok ()
+    -> equal valid ctx left right
+stepSound safe next ctx rules fuel prior left right =
+    by
+        rewrite dispatch next svc ctx fuel left right
+        destruct rules as neutral others
+        destruct others as head laws
+        destruct laws as preserves equivalence
+        destruct equivalence as symmetric transitive
+        exact
+            Head.comparison (heads svc next ctx) (svc.expose ctx) fuel left right
+                (binderFact valid ctx) (headFact valid ctx) (equal valid ctx)
+                (headLaws safe prior ctx neutral) head
+                (\n _ -> Service.exposure safe ctx n)
+                preserves symmetric transitive
+
+
+-- Closing the recursion removes the assumption about earlier
+-- comparisons. A stopped run has no successful outputs.
+
+
+theorem stopped :
+    (svc : Services) -> (0 valid : Ctx -> Fact -> Prop)
+    -> correct svc valid stop
+stopped svc valid =
+    by
+        intro ctx fuel x y impossible
+        discriminate impossible
+
+
+theorem advance :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx)
+    -> (next : Run)
+    -> ((ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+            -> next (Request svc ctx fuel x y) == Ok ()
+            -> equal valid ctx x y
+       )
+    -> correct svc valid (step next)
+advance safe rules next prior =
+    by
+        intro ctx fuel x y
+        exact
+            stepSound safe next ctx (rules ctx) fuel
+                (Before svc valid next fuel (\n _ scope -> prior scope n)) x y
+
+
+theorem sound :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx)
+    -> correct svc valid run
+sound safe rules =
+    by
+        exact
+            IterationProofs.closed
+                (correct svc valid)
+                step
+                (advance safe rules)
+                stop
+                (stopped svc valid)
+
+
+theorem compareSound :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx)
+    -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> compare svc ctx fuel x y == Ok ()
+    -> equal valid ctx x y
+compareSound safe rules =
+    sound safe rules
+
+
+theorem convertSound :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx)
+    -> (ctx : Ctx) -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> convert svc ctx fuel ty x y == Ok ()
+    -> converted valid ctx ty x y
+convertSound safe rules ctx fuel ty x y checked =
+    typedSound safe run ctx fuel (compareSound safe rules ctx fuel) ty x y checked

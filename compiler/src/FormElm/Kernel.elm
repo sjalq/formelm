@@ -85,15 +85,26 @@ import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Application as Application
 import FormElm.Kernel.ApplicationHead as ApplicationHead
+import FormElm.Kernel.BinderConversion as BinderConversion
+import FormElm.Kernel.Constructor as Constructor
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
+import FormElm.Kernel.ConversionDispatch as ConversionDispatch
+import FormElm.Kernel.ConversionLoop as ConversionLoop
 import FormElm.Kernel.Direct as Direct
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Evaluation as Evaluation
-import FormElm.Kernel.EvaluationList as EvaluationList
 import FormElm.Kernel.EvaluationWork as EvaluationWork
 import FormElm.Kernel.GlobalHead as GlobalHead
+import FormElm.Kernel.GlobalType as GlobalType
+import FormElm.Kernel.Irrelevance as Irrelevance
+import FormElm.Kernel.Minor as Minor
+import FormElm.Kernel.NeutralType as NeutralType
+import FormElm.Kernel.Occurrence as Occurrence
 import FormElm.Kernel.Quotation as Quotation
+import FormElm.Kernel.QuotientHead as QuotientHead
 import FormElm.Kernel.Recursor as Recursor
+import FormElm.Kernel.RecursorHead as RecursorHead
+import FormElm.Kernel.RecursorWork as RecursorWork
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
@@ -1590,7 +1601,7 @@ eval env envVals term =
 {-| Each trip through this loop is one WorkProgressProofs.Runs
 transition. The verified step owns every stack and error decision.
 -}
-runWork : (Int -> input -> Work.Instruction input) -> Work.State input -> Result KernelError ( Value, Int )
+runWork : (Int -> input -> Work.Instruction input output) -> Work.State input output -> Result KernelError ( output, Int )
 runWork dispatch state =
     case state of
         Work.Finished result ->
@@ -1607,11 +1618,6 @@ evalWithFuel fuel env values term =
             EvaluationWork.issue (evalGlobal env) (\next -> evalWithFuel next env) (\next -> evalRec next env)
     in
     runWork dispatch (Work.Pending [] (dispatch fuel ( values, term )))
-
-
-evalListWithFuel : Int -> VerifiedEnv -> List Value -> List Term -> Result KernelError ( List Value, Int )
-evalListWithFuel fuel env =
-    EvaluationList.evaluate (\next -> evalWithFuel next env) fuel
 
 
 evalGlobal : VerifiedEnv -> String -> Value
@@ -1703,66 +1709,22 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                     []
 
             NRec r ->
-                whnfNeutralIn (fuel - 1) env ctx r.major
-                    |> Result.andThen
-                        (\( majorVal, f1 ) ->
-                            case majorVal of
-                                VCtor _ _ ->
-                                    evalRec f1 env
-                                        { indName = r.indName
-                                        , motiveLevel = r.motiveLevel
-                                        , params = r.params
-                                        , motive = r.motive
-                                        , minors = r.minors
-                                        , indices = r.indices
-                                        , major = majorVal
-                                        }
-                                        |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
+                RecursorHead.head
+                    (\next -> whnfNeutralIn next env ctx)
+                    (\next -> evalRec next env)
+                    (\next -> whnfWith pending next env ctx)
+                    (\next -> convertNoIrrel next env ctx)
+                    (Sorts.base r.indName == "Eq")
+                    fuel
+                    r
 
-                                VNeutral majorNeu ->
-                                    -- Guarded Eq.rec reduction when endpoints x and y are definitionally equal
-                                    -- in `ctx`: restores conversion transitivity and subject reduction!
-                                    if Sorts.base r.indName == "Eq" then
-                                        case ( r.params, r.indices, r.minors ) of
-                                            ( [ _, xVal ], [ yVal ], [ minorVal ] ) ->
-                                                case convertNoIrrel (f1 - 1) env ctx xVal yVal of
-                                                    Ok () ->
-                                                        whnfWith pending (f1 - 1) env ctx minorVal
-
-                                                    Err (TypeMismatch _) ->
-                                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
-
-                                                    Err (QuantityMismatch _) ->
-                                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
-
-                                                    Err err ->
-                                                        Err err
-
-                                            _ ->
-                                                Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
-
-                                    else
-                                        Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
-
-                                _ ->
-                                    Err (InvalidRecursorArity ("major premise of '" ++ r.indName ++ ".rec' is not a constructor or neutral"))
-                        )
-
-            NQuotLift ql ->
-                whnfNeutralIn (fuel - 1) env ctx ql.q
-                    |> Result.andThen
-                        (\( qVal, f1 ) ->
-                            case qVal of
-                                VQuotMk _ _ xVal ->
-                                    vApp f1 env ql.f xVal
-                                        |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
-
-                                VNeutral qNeu ->
-                                    Ok ( VNeutral (NQuotLift { ql | q = qNeu }), f1 )
-
-                                _ ->
-                                    Err (TypeMismatch "Quot.lift target is not a Quot value")
-                        )
+            NQuotLift lift ->
+                QuotientHead.head
+                    (\next -> whnfNeutralIn next env ctx)
+                    (\next -> vApp next env)
+                    (\next -> whnfWith pending next env ctx)
+                    fuel
+                    lift
 
             NQuotSound _ ->
                 Ok ( VNeutral neu, fuel )
@@ -1772,89 +1734,26 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
 
 
 evalRec : Int -> VerifiedEnv -> Recursor.Call -> Result KernelError ( Value, Int )
-evalRec fuel env =
-    Recursor.reduce (computeMinor env) fuel
+evalRec fuel env call =
+    let
+        dispatch =
+            RecursorWork.begin (resolveConstructor env) (\next -> evalWithFuel next env)
+    in
+    runWork dispatch (Work.Pending [] (dispatch fuel call))
 
 
-computeMinor : VerifiedEnv -> Recursor.ComputeMinor
-computeMinor env fuel r ctorName ctorAllArgs =
-    case ( lookupChecked r.indName env, lookupCtor ctorName env ) of
-        ( Just checkedInd, Just ctorInfo ) ->
-            if ctorInfo.indName /= r.indName then
-                Err (InvalidRecursorArity ("constructor '" ++ ctorName ++ "' does not belong to '" ++ r.indName ++ "'"))
-
-            else
-                case listGet ctorInfo.ctorIndex r.minors of
-                    Nothing ->
-                        Err (InvalidRecursorArity ("missing minor branch for '" ++ ctorName ++ "'"))
-
-                    Just minorFn ->
-                        let
-                            numParams =
-                                List.length checkedInd.decl.params
-
-                            fieldVals =
-                                List.drop numParams ctorAllArgs
-                        in
-                        vAppMany fuel env minorFn fieldVals
-                            |> Result.andThen (applyRecursiveIHs env checkedInd.decl r ctorInfo.ctor.args fieldVals)
+resolveConstructor : VerifiedEnv -> String -> String -> Maybe Constructor.Metadata
+resolveConstructor env family name =
+    case ( lookupChecked family env, lookupCtor name env ) of
+        ( Just checked, Just info ) ->
+            Just
+                { branch = Minor.Branch info.indName info.ctorIndex (List.length checked.decl.params)
+                , family = checked.decl.name
+                , arguments = info.ctor.args
+                }
 
         _ ->
-            Err (UnknownGlobal ctorName)
-
-
-{-| A plain case analysis has the same eliminator as induction, but
-does not use the recursive result. If the current minor discards that
-argument, remove the binder by weakening and evaluate the body in the
-original closure. No placeholder value enters the evaluator.
--}
-applyRecursiveIHs :
-    VerifiedEnv
-    -> IndDecl
-    -> Recursor.Call
-    -> List ( Quantity, String, Term )
-    -> List Value
-    -> ( Value, Int )
-    -> Result KernelError ( Value, Int )
-applyRecursiveIHs env ind r ctorArgs fieldVals start =
-    let
-        applyOne scope field indices ( fn, f ) =
-            let
-                use () =
-                    evalListWithFuel f env scope indices
-                        |> Result.andThen
-                            (\( ix, f1 ) -> evalRec f1 env { r | indices = ix, major = field })
-                        |> Result.andThen (\( ih, f2 ) -> vApp f2 env fn ih)
-            in
-            case fn of
-                VLam _ _ _ (Closure outer body) ->
-                    if occursVar 0 body then
-                        use ()
-
-                    else
-                        evalWithFuel (f - 1) env outer (shiftAbove 1 -1 body)
-
-                _ ->
-                    use ()
-
-        go args vals scope current =
-            case ( args, vals ) of
-                ( ( _, _, argTy ) :: rest, field :: others ) ->
-                    case isDirectRecArgWithParams ind argTy of
-                        Just indices ->
-                            applyOne scope field indices current
-                                |> Result.andThen (go rest others (field :: scope))
-
-                        Nothing ->
-                            go rest others (field :: scope) current
-
-                ( [], [] ) ->
-                    Ok current
-
-                _ ->
-                    Err (InvalidRecursorArity ("wrong number of fields for '" ++ ind.name ++ ".rec'"))
-    in
-    go ctorArgs fieldVals (List.reverse r.params) start
+            Nothing
 
 
 isDirectRecArgWithParams : IndDecl -> Term -> Maybe (List Term)
@@ -1872,59 +1771,44 @@ unrollApp =
 
 
 isPropType : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Bool
-isPropType fuel env ctx ty =
-    if fuel <= 0 then
-        Err OutOfFuel
+isPropType fuel env ctx =
+    Irrelevance.classify
+        { depth = ctx.depth
+        , expose = \next -> whnfIn next env ctx
+        , isProp = isProposition env
+        , open = \next -> evalClosure next env
+        , under = \name qty dom next -> isPropType next env (extendCtx name qty dom Nothing ctx)
+        , inferNeutral = \next -> inferNeutral next env ctx
+        }
+        fuel
 
-    else
-        whnfIn fuel env ctx ty
-            |> Result.andThen
-                (\( v, f1 ) ->
-                    case v of
-                        VSort _ ->
-                            Ok False
 
-                        VInd indName _ ->
-                            case lookupChecked indName env of
-                                Just ci ->
-                                    Ok (ci.decl.resultLevel == LProp)
+isProposition : VerifiedEnv -> String -> Bool
+isProposition env name =
+    case lookupChecked name env of
+        Just checked ->
+            checked.decl.resultLevel == LProp
 
-                                Nothing ->
-                                    Ok False
+        Nothing ->
+            False
 
-                        VPi q name dom cod ->
-                            let
-                                nextCtx =
-                                    extendCtx name q dom Nothing ctx
-                            in
-                            evalClosure f1 env cod (VNeutral (NVar ctx.depth))
-                                |> Result.andThen (\( codVal, f2 ) -> isPropType f2 env nextCtx codVal)
 
-                        VNeutral neu ->
-                            inferNeutral f1 env ctx neu
-                                |> Result.andThen (\( inferredTy, f2 ) -> whnfIn f2 env ctx inferredTy)
-                                |> Result.map (\( w, _ ) -> w == VSort LProp)
-
-                        _ ->
-                            Ok False
-                )
+conversionServices : VerifiedEnv -> ConversionDispatch.Services
+conversionServices env =
+    { expose = \ctx fuel -> whnfIn fuel env ctx
+    , inferNeutral = \ctx fuel -> inferNeutral fuel env ctx
+    , inferGlobal = \fuel -> inferGlobal fuel env
+    , open = \fuel -> evalClosure fuel env
+    , apply = \fuel -> vApp fuel env
+    , classify = \ctx fuel -> isPropType fuel env ctx
+    , describe = levelToString
+    , isProp = isProposition env
+    }
 
 
 convert : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Value -> Result KernelError ()
-convert fuel env ctx expectedTy v1 v2 =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        isPropType fuel env ctx expectedTy
-            |> Result.andThen
-                (\isP ->
-                    if isP then
-                        Ok ()
-
-                    else
-                        convertNoIrrel fuel env ctx v1 v2
-                )
+convert fuel env ctx =
+    ConversionLoop.convert (conversionServices env) ctx fuel
 
 
 contextFromTerms : Int -> VerifiedEnv -> List ( String, Quantity, Term ) -> Result KernelError ( Ctx, Int )
@@ -2011,330 +1895,8 @@ exposeInCtx fuel env entries term =
 
 
 convertNoIrrel : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Result KernelError ()
-convertNoIrrel fuel env ctx v1 v2 =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        let
-            compareHeads () =
-                whnfIn (fuel - 1) env ctx v1
-                    |> Result.andThen
-                        (\( w1, f1 ) ->
-                            whnfIn f1 env ctx v2
-                                |> Result.andThen (\( w2, f2 ) -> convertWhnf f2 env ctx w1 w2)
-                        )
-        in
-        case ( v1, v2 ) of
-            ( VNeutral n1, VNeutral n2 ) ->
-                case convertNeutralFast (fuel - 1) env ctx n1 n2 of
-                    Ok () ->
-                        Ok ()
-
-                    Err (TypeMismatch _) ->
-                        compareHeads ()
-
-                    Err (QuantityMismatch _) ->
-                        compareHeads ()
-
-                    Err err ->
-                        Err err
-
-            _ ->
-                compareHeads ()
-
-
-convertWhnf : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Result KernelError ()
-convertWhnf fuel env ctx w1 w2 =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case ( w1, w2 ) of
-            ( VSort l1, VSort l2 ) ->
-                if l1 == l2 then
-                    Ok ()
-
-                else
-                    Err (TypeMismatch ("universe mismatch: " ++ levelToString l1 ++ " vs " ++ levelToString l2))
-
-            ( VPi q1 name1 dom1 cod1, VPi q2 _ dom2 cod2 ) ->
-                if q1 /= q2 then
-                    Err (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name1 ++ "'"))
-
-                else
-                    convertNoIrrel (fuel - 1) env ctx dom1 dom2
-                        |> Result.andThen
-                            (\() ->
-                                let
-                                    var =
-                                        VNeutral (NVar ctx.depth)
-
-                                    nextCtx =
-                                        extendCtx name1 q1 dom1 Nothing ctx
-                                in
-                                evalClosure (fuel - 1) env cod1 var
-                                    |> Result.andThen
-                                        (\( c1, f1 ) ->
-                                            evalClosure f1 env cod2 var
-                                                |> Result.andThen (\( c2, f2 ) -> convertNoIrrel f2 env nextCtx c1 c2)
-                                        )
-                            )
-
-            ( VLam q name ty body, other ) ->
-                convertLambda (fuel - 1) env ctx q name ty body other
-
-            ( other, VLam q name ty body ) ->
-                convertLambda (fuel - 1) env ctx q name ty body other
-
-            ( VInd n1 args1, VInd n2 args2 ) ->
-                if n1 /= n2 || List.length args1 /= List.length args2 then
-                    Err (TypeMismatch ("inductive mismatch: " ++ n1 ++ " vs " ++ n2))
-
-                else
-                    convertSpine (fuel - 1) env ctx n1 args1 args2
-
-            ( VCtor c1 args1, VCtor c2 args2 ) ->
-                if c1 /= c2 || List.length args1 /= List.length args2 then
-                    Err (TypeMismatch ("constructor mismatch: " ++ c1 ++ " vs " ++ c2))
-
-                else
-                    convertSpine (fuel - 1) env ctx c1 args1 args2
-
-            ( VQuotType a1 r1, VQuotType a2 r2 ) ->
-                convertNoIrrel (fuel - 1) env ctx a1 a2
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1 r2)
-
-            ( VQuotMk a1 r1 x1, VQuotMk a2 r2 x2 ) ->
-                convertNoIrrel (fuel - 1) env ctx a1 a2
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1 r2)
-                    |> Result.andThen (\() -> convert (fuel - 1) env ctx a1 x1 x2)
-
-            ( VNeutral n1, VNeutral n2 ) ->
-                convertNeutralFast (fuel - 1) env ctx n1 n2
-
-            _ ->
-                Err (TypeMismatch "values are not definitionally equal")
-
-
-{-| Eta may identify a lambda with an unapplied or partially applied
-function only at the same domain and quantity. Evaluating both on a
-fresh variable alone cannot detect a dropped multiplicity.
--}
-convertLambda : Int -> VerifiedEnv -> Ctx -> Quantity -> String -> Value -> Closure -> Value -> Result KernelError ()
-convertLambda fuel env ctx qty name dom body other =
-    let
-        compare q ty f =
-            if q /= qty then
-                Err (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name ++ "'"))
-
-            else
-                let
-                    var =
-                        VNeutral (NVar ctx.depth)
-
-                    nextCtx =
-                        extendCtx name qty dom Nothing ctx
-                in
-                convertNoIrrel f env ctx dom ty
-                    |> Result.andThen (\() -> evalClosure f env body var)
-                    |> Result.andThen
-                        (\( b1, f1 ) ->
-                            vApp f1 env other var
-                                |> Result.andThen (\( b2, f2 ) -> convertNoIrrel f2 env nextCtx b1 b2)
-                        )
-
-        atFunctionType ( ty, f ) =
-            whnfIn f env ctx ty
-                |> Result.andThen
-                    (\( head, remaining ) ->
-                        case head of
-                            VPi q _ arg _ ->
-                                compare q arg remaining
-
-                            _ ->
-                                Err (TypeMismatch "eta requires a function")
-                    )
-
-        compareGlobal global args =
-            inferGlobal fuel env global
-                |> Result.andThen (applyType env ctx args)
-                |> Result.andThen atFunctionType
-    in
-    case other of
-        VLam q _ ty _ ->
-            compare q ty fuel
-
-        VNeutral neutral ->
-            inferNeutral fuel env ctx neutral |> Result.andThen atFunctionType
-
-        VInd global args ->
-            compareGlobal global args
-
-        VCtor global args ->
-            compareGlobal global args
-
-        _ ->
-            Err (TypeMismatch "eta requires a function")
-
-
-applyType : VerifiedEnv -> Ctx -> List Value -> ( Value, Int ) -> Result KernelError ( Value, Int )
-applyType env ctx args ( ty, fuel ) =
-    case args of
-        [] ->
-            Ok ( ty, fuel )
-
-        x :: rest ->
-            whnfIn fuel env ctx ty
-                |> Result.andThen
-                    (\( fn, f ) ->
-                        case fn of
-                            VPi _ _ _ cod ->
-                                evalClosure f env cod x |> Result.andThen (applyType env ctx rest)
-
-                            _ ->
-                                Err (ExpectedPi "application on non-Pi")
-                    )
-
-
-convertNeutralFast : Int -> VerifiedEnv -> Ctx -> Neutral -> Neutral -> Result KernelError ()
-convertNeutralFast fuel env ctx n1 n2 =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case ( n1, n2 ) of
-            ( NVar l1, NVar l2 ) ->
-                if l1 == l2 then
-                    Ok ()
-
-                else
-                    Err (TypeMismatch "neutral variable mismatch")
-
-            ( NGlobal g1, NGlobal g2 ) ->
-                if g1 == g2 then
-                    Ok ()
-
-                else
-                    Err (TypeMismatch ("global mismatch: " ++ g1 ++ " vs " ++ g2))
-
-            ( NApp f1 a1, NApp f2 a2 ) ->
-                convertNeutralFast (fuel - 1) env ctx f1 f2
-                    |> Result.andThen
-                        (\() ->
-                            inferNeutral (fuel - 1) env ctx f1
-                                |> Result.andThen (\( fnTy, remaining ) -> whnfIn remaining env ctx fnTy)
-                                |> Result.andThen
-                                    (\( fnTy, remaining ) ->
-                                        case fnTy of
-                                            VPi _ _ dom _ ->
-                                                convert remaining env ctx dom a1 a2
-
-                                            _ ->
-                                                Err (ExpectedPi "neutral application on non-Pi")
-                                    )
-                        )
-
-            ( NRec r1, NRec r2 ) ->
-                if r1.indName /= r2.indName || r1.motiveLevel /= r2.motiveLevel then
-                    Err (TypeMismatch "recursor head mismatch")
-
-                else
-                    let
-                        majorIsProp =
-                            case lookupChecked r1.indName env of
-                                Just ci ->
-                                    ci.decl.resultLevel == LProp
-
-                                Nothing ->
-                                    False
-
-                        checkMajor =
-                            if majorIsProp then
-                                Ok ()
-
-                            else
-                                convertNeutralFast (fuel - 1) env ctx r1.major r2.major
-                    in
-                    checkMajor
-                        |> Result.andThen
-                            (\() ->
-                                convertSpine (fuel - 1) env ctx r1.indName
-                                    (r1.params ++ r1.indices)
-                                    (r2.params ++ r2.indices)
-                            )
-                        |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx r1.motive r2.motive)
-                        |> Result.andThen
-                            (\() ->
-                                if r1.motiveLevel == LProp then
-                                    Ok ()
-
-                                else
-                                    convertValueList (fuel - 1) env ctx r1.minors r2.minors
-                            )
-
-            ( NQuotLift q1, NQuotLift q2 ) ->
-                -- Compare a, r, b, f, q; skip h (proof-irrelevant respectfulness proof)
-                convertNoIrrel (fuel - 1) env ctx q1.a q2.a
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.r q2.r)
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.b q2.b)
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx q1.f q2.f)
-                    |> Result.andThen (\() -> convertNeutralFast (fuel - 1) env ctx q1.q q2.q)
-
-            ( NQuotSound s1, NQuotSound s2 ) ->
-                convertNoIrrel (fuel - 1) env ctx s1.a s2.a
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.r s2.r)
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.x s2.x)
-                    |> Result.andThen (\() -> convertNoIrrel (fuel - 1) env ctx s1.y s2.y)
-
-            _ ->
-                Err (TypeMismatch "neutral mismatch")
-
-
-convertValueList : Int -> VerifiedEnv -> Ctx -> List Value -> List Value -> Result KernelError ()
-convertValueList fuel env ctx xs ys =
-    case ( xs, ys ) of
-        ( [], [] ) ->
-            Ok ()
-
-        ( x :: xr, y :: yr ) ->
-            convertNoIrrel fuel env ctx x y
-                |> Result.andThen (\() -> convertValueList (fuel - 1) env ctx xr yr)
-
-        _ ->
-            Err (TypeMismatch "argument list length mismatch")
-
-
-{-| Instantiate each successive domain with the arguments already
-compared. Both family indices and constructor fields can be proofs.
-A quantity of zero by itself never makes arguments interchangeable.
--}
-convertSpine : Int -> VerifiedEnv -> Ctx -> String -> List Value -> List Value -> Result KernelError ()
-convertSpine fuel env ctx global args1 args2 =
-    let
-        go xs ys ( ty, f ) =
-            case ( xs, ys ) of
-                ( [], [] ) ->
-                    Ok ()
-
-                ( x :: xr, y :: yr ) ->
-                    whnfIn f env ctx ty
-                        |> Result.andThen
-                            (\( fn, f1 ) ->
-                                case fn of
-                                    VPi _ _ dom cod ->
-                                        convert f1 env ctx dom x y
-                                            |> Result.andThen (\() -> evalClosure f1 env cod x)
-                                            |> Result.andThen (go xr yr)
-
-                                    _ ->
-                                        Err (ExpectedPi ("too many arguments to " ++ global))
-                            )
-
-                _ ->
-                    Err (TypeMismatch "argument list length mismatch")
-    in
-    inferGlobal fuel env global |> Result.andThen (go args1 args2)
+convertNoIrrel fuel env ctx =
+    ConversionLoop.compare (conversionServices env) ctx fuel
 
 
 
@@ -2909,68 +2471,41 @@ inferSort env ctx term =
 
 
 inferGlobal : Int -> VerifiedEnv -> String -> Result KernelError ( Value, Int )
-inferGlobal fuel ((VerifiedEnv envData) as env) name =
-    case lookupDef name env of
-        Just def ->
-            evalWithFuel fuel env [] def.ty
+inferGlobal fuel ((VerifiedEnv data) as env) =
+    let
+        constructor name =
+            lookupCtor name env
+                |> Maybe.map
+                    (\info ->
+                        ( info.indName
+                        , lookupChecked info.indName env
+                            |> Maybe.map (\owner -> ctorTypeTerm owner.decl info.ctor)
+                        )
+                    )
 
-        Nothing ->
-            case lookupTheorem name env of
-                Just thmTy ->
-                    evalWithFuel fuel env [] thmTy
-
-                Nothing ->
-                    case lookupChecked name env of
-                        Just checkedInd ->
-                            evalWithFuel fuel env [] (inductiveTypeTerm checkedInd.decl)
-
-                        Nothing ->
-                            case Dict.get name envData.opaques of
-                                Just opq ->
-                                    evalWithFuel fuel env [] (wrapPis opq.params (Sort opq.resultLevel))
-
-                                Nothing ->
-                                    case lookupCtor name env of
-                                        Just ctorInfo ->
-                                            case lookupChecked ctorInfo.indName env of
-                                                Just checkedInd ->
-                                                    evalWithFuel fuel env [] (ctorTypeTerm checkedInd.decl ctorInfo.ctor)
-
-                                                Nothing ->
-                                                    Err (UnknownGlobal ctorInfo.indName)
-
-                                        Nothing ->
-                                            Err (UnknownGlobal name)
+        lookup =
+            { definition = \name -> Maybe.map .ty (lookupDef name env)
+            , theoremType = \name -> lookupTheorem name env
+            , family = \name -> Maybe.map (\checked -> inductiveTypeTerm checked.decl) (lookupChecked name env)
+            , opaque = \name -> Maybe.map (\decl -> wrapPis decl.params (Sort decl.resultLevel)) (Dict.get name data.opaques)
+            , constructor = constructor
+            }
+    in
+    GlobalType.infer lookup (\next -> evalWithFuel next env) fuel
 
 
 {-| A stuck application can still have a dependent result type. Keep both
 the open environment and the remaining fuel while finding its domain.
 -}
 inferNeutral : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
-inferNeutral fuel env ctx neu =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case neu of
-            NVar lvl ->
-                Variable.inferNeutral fuel ctx lvl
-
-            NGlobal name ->
-                inferGlobal fuel env name
-
-            NApp fn arg ->
-                inferNeutral (fuel - 1) env ctx fn
-                    |> Result.andThen (applyType env ctx [ arg ])
-
-            NRec r ->
-                vAppMany (fuel - 1) env r.motive (r.indices ++ [ VNeutral r.major ])
-
-            NQuotLift ql ->
-                Ok ( ql.b, fuel )
-
-            NQuotSound qs ->
-                Ok ( VInd "Eq" [ VQuotType qs.a qs.r, VQuotMk qs.a qs.r qs.x, VQuotMk qs.a qs.r qs.y ], fuel )
+inferNeutral fuel env ctx =
+    NeutralType.infer
+        { global = \next -> inferGlobal next env
+        , applyType = \arg state -> BinderConversion.argument (\next -> whnfIn next env ctx) (\next -> evalClosure next env) state arg
+        , applyMany = \next -> vAppMany next env
+        }
+        ctx
+        fuel
 
 
 inferRec : VerifiedEnv -> Ctx -> CheckMode -> RecApp -> Result KernelError ( Value, LinearUsage )
@@ -4269,53 +3804,5 @@ occursFreeGlobal name term =
 
 
 occursVar : Int -> Term -> Bool
-occursVar target term =
-    case term of
-        Var i ->
-            i == target
-
-        Global _ ->
-            False
-
-        Sort _ ->
-            False
-
-        Pi _ _ dom cod ->
-            occursVar target dom || occursVar (target + 1) cod
-
-        Lam _ _ ty body ->
-            occursVar target ty || occursVar (target + 1) body
-
-        App f a ->
-            occursVar target f || occursVar target a
-
-        Let _ ty val body ->
-            occursVar target ty || occursVar target val || occursVar (target + 1) body
-
-        Rec r ->
-            List.any (occursVar target) r.params
-                || occursVar target r.motive
-                || List.any (occursVar target) r.minors
-                || List.any (occursVar target) r.indices
-                || occursVar target r.major
-
-        QuotType a r ->
-            occursVar target a || occursVar target r
-
-        QuotMk a r x ->
-            occursVar target a || occursVar target r || occursVar target x
-
-        QuotLift a r b f h q ->
-            occursVar target a
-                || occursVar target r
-                || occursVar target b
-                || occursVar target f
-                || occursVar target h
-                || occursVar target q
-
-        QuotSound a r x y rxy ->
-            occursVar target a
-                || occursVar target r
-                || occursVar target x
-                || occursVar target y
-                || occursVar target rxy
+occursVar =
+    Occurrence.occursWith (\index -> index + 1)

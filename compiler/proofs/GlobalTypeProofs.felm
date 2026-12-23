@@ -1,0 +1,240 @@
+module GlobalTypeProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.GlobalType exposing (Lookup, infer, select)
+import FormElm.Kernel.Term exposing (Term)
+
+
+-- Every later source requires evidence that all earlier lookups
+-- missed. No disjointness assumption about the tables is needed.
+
+
+type Source : Lookup -> String -> Term -> Prop
+    = Definition :
+        (0 lookup : Lookup) -> (name : String) -> (ty : Term)
+        -> (0 known : lookup.definition name == Just ty)
+        -> Source lookup name ty
+    | Theorem :
+        (0 lookup : Lookup) -> (name : String) -> (ty : Term)
+        -> (0 noDef : lookup.definition name == Nothing)
+        -> (0 known : lookup.theoremType name == Just ty)
+        -> Source lookup name ty
+    | Family :
+        (0 lookup : Lookup) -> (name : String) -> (ty : Term)
+        -> (0 noDef : lookup.definition name == Nothing)
+        -> (0 noTheorem : lookup.theoremType name == Nothing)
+        -> (0 known : lookup.family name == Just ty)
+        -> Source lookup name ty
+    | Opaque :
+        (0 lookup : Lookup) -> (name : String) -> (ty : Term)
+        -> (0 noDef : lookup.definition name == Nothing)
+        -> (0 noTheorem : lookup.theoremType name == Nothing)
+        -> (0 noFamily : lookup.family name == Nothing)
+        -> (0 known : lookup.opaque name == Just ty)
+        -> Source lookup name ty
+    | Constructor :
+        (0 lookup : Lookup) -> (name : String) -> (ty : Term) -> (owner : String)
+        -> (0 noDef : lookup.definition name == Nothing)
+        -> (0 noTheorem : lookup.theoremType name == Nothing)
+        -> (0 noFamily : lookup.family name == Nothing)
+        -> (0 noOpaque : lookup.opaque name == Nothing)
+        -> (0 known : lookup.constructor name == Just ( owner, Just ty ))
+        -> Source lookup name ty
+
+
+theorem complete :
+    Source lookup name ty -> select lookup name == Ok ty
+complete source =
+    by
+        cases source
+        case Definition _ _ _ known ->
+            rewrite known
+            refl
+
+        case Theorem _ _ _ noDef known ->
+            rewrite noDef
+            rewrite known
+            refl
+
+        case Family _ _ _ noDef noTheorem known ->
+            rewrite noDef
+            rewrite noTheorem
+            rewrite known
+            refl
+
+        case Opaque _ _ _ noDef noTheorem noFamily known ->
+            rewrite noDef
+            rewrite noTheorem
+            rewrite noFamily
+            rewrite known
+            refl
+
+        case Constructor _ _ _ _ noDef noTheorem noFamily noOpaque known ->
+            rewrite noDef
+            rewrite noTheorem
+            rewrite noFamily
+            rewrite noOpaque
+            rewrite known
+            refl
+
+
+theorem selected :
+    (lookup : Lookup) -> (name : String) -> (ty : Term)
+    -> select lookup name == Ok ty -> Source lookup name ty
+selected lookup name ty =
+    by
+        cases lookup.definition name as definition
+        case Just term ->
+            rewrite definition
+            intro success
+            injection success as same
+            rewrite <- same
+            exact (Definition name term definition)
+
+        case Nothing ->
+            rewrite definition
+            cases lookup.theoremType name as proof
+            case Just term ->
+                rewrite proof
+                intro success
+                injection success as same
+                rewrite <- same
+                exact (Theorem name term definition proof)
+
+            case Nothing ->
+                rewrite proof
+                cases lookup.family name as family
+                case Just term ->
+                    rewrite family
+                    intro success
+                    injection success as same
+                    rewrite <- same
+                    exact (Family name term definition proof family)
+
+                case Nothing ->
+                    rewrite family
+                    cases lookup.opaque name as opaque
+                    case Just term ->
+                        rewrite opaque
+                        intro success
+                        injection success as same
+                        rewrite <- same
+                        exact (Opaque name term definition proof family opaque)
+
+                    case Nothing ->
+                        rewrite opaque
+                        cases lookup.constructor name as ctor
+                        case Nothing ->
+                            rewrite ctor
+                            auto
+
+                        case Just pair ->
+                            destruct pair as owner result
+                            cases result
+                            case Nothing ->
+                                rewrite ctor
+                                auto
+
+                            case Just term ->
+                                rewrite ctor
+                                intro success
+                                injection success as same
+                                rewrite <- same
+                                exact (Constructor name term owner definition proof family opaque ctor)
+
+
+theorem unknown :
+    (lookup : Lookup) -> (evaluate : Evaluator) -> (fuel : Int) -> (name : String)
+    -> lookup.definition name == Nothing
+    -> lookup.theoremType name == Nothing
+    -> lookup.family name == Nothing
+    -> lookup.opaque name == Nothing
+    -> lookup.constructor name == Nothing
+    -> infer lookup evaluate fuel name == Err (UnknownGlobal name)
+unknown lookup evaluate fuel name definition proof family opaque ctor =
+    by
+        rewrite definition
+        rewrite proof
+        rewrite family
+        rewrite opaque
+        rewrite ctor
+        refl
+
+
+theorem missingFamily :
+    (lookup : Lookup) -> (evaluate : Evaluator) -> (fuel : Int) -> (name : String) -> (owner : String)
+    -> lookup.definition name == Nothing
+    -> lookup.theoremType name == Nothing
+    -> lookup.family name == Nothing
+    -> lookup.opaque name == Nothing
+    -> lookup.constructor name == Just ( owner, Nothing )
+    -> infer lookup evaluate fuel name == Err (UnknownGlobal owner)
+missingFamily lookup evaluate fuel name owner definition proof family opaque ctor =
+    by
+        rewrite definition
+        rewrite proof
+        rewrite family
+        rewrite opaque
+        rewrite ctor
+        refl
+
+
+-- Lookup spends no fuel. Evaluation takes place in an empty local
+-- environment even if the global was found inside an open term.
+
+
+theorem resolved :
+    Source lookup name term
+    -> (evaluate : Evaluator) -> (fuel : Int)
+    -> infer lookup evaluate fuel name == evaluate fuel [] term
+resolved source evaluate fuel =
+    by
+        rewrite complete source
+        refl
+
+
+theorem failedEvaluation :
+    Source lookup name term
+    -> (evaluate : Evaluator) -> (fuel : Int) -> (error : KernelError)
+    -> evaluate fuel [] term == Err error
+    -> infer lookup evaluate fuel name == Err error
+failedEvaluation source evaluate fuel error =
+    by
+        rewrite resolved source evaluate fuel
+        auto
+
+
+type Inferred : Lookup -> (List Value -> Term -> Value -> Prop) -> String -> Value -> Prop
+    = Evaluated :
+        (0 lookup : Lookup) -> (0 evaluates : List Value -> Term -> Value -> Prop)
+        -> (name : String) -> (term : Term) -> (ty : Value)
+        -> Source lookup name term
+        -> (0 known : evaluates [] term ty)
+        -> Inferred lookup evaluates name ty
+
+
+theorem sound :
+    (lookup : Lookup) -> (evaluate : Evaluator) -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (fuel : Int)
+    -> ((term : Term) -> (ty : Value) -> (left : Int)
+        -> evaluate fuel [] term == Ok ( ty, left )
+        -> evaluates [] term ty /\ (left <= fuel) == True)
+    -> (name : String) -> (ty : Value) -> (left : Int)
+    -> infer lookup evaluate fuel name == Ok ( ty, left )
+    -> Inferred lookup evaluates name ty /\ (left <= fuel) == True
+sound lookup evaluate evaluates fuel checked name ty left =
+    by
+        cases select lookup name as chosen
+        case Err _ ->
+            rewrite chosen
+            auto
+
+        case Ok term ->
+            rewrite chosen
+            intro success
+            destruct checked term ty left success as known room
+            split
+            case Left -> exact (Evaluated name term ty (selected lookup name term chosen) known)
+            case Right -> exact room

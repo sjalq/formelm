@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Recursor, readback and conversion batches, then their use in typing and registration."
+remaining: "Prove host-loop correspondence and discharge readback, conversion, typing and registration premises."
 updated: 2026-12-24
 ---
 
@@ -58,8 +58,17 @@ aliases in `Application`, `Spine` and `Recursor` remain the shared interface.
 The [direct field batch](formelm-self-verification.md#direct-recursive-fields)
 at `0f1eeb11e` uses the implementation from the closures tree. Its 24
 claims count once. The [evaluator batch](formelm-self-verification.md#evaluation-and-unfolding)
-adds 143 claims. The direct dispatch and the explicit stack share the
-same code for all twelve term forms.
+at `d9995660e` adds 143 claims. Direct dispatch and the explicit stack
+share the same code for all twelve term forms.
+
+The [integrated handoffs](formelm-self-verification.md#recursors-readback-and-conversion)
+add 798 claims, bringing the inventory to 1,847 in 123 suites.
+The kernel runs the recursor and conversion stacks. The readback result
+composes the bounded evaluator and reader. The production reader keeps
+its existing traversal. The five fuel examples that passed replay include a successful
+recursor call that spends its last unit. A longer example expanding the
+full iteration width exceeded the independent checker's call stack and
+stays outside the inventory.
 
 ## Follow the dependency graph
 

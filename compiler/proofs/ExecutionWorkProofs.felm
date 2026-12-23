@@ -1,0 +1,81 @@
+module ExecutionWorkProofs exposing (..)
+
+import EvaluationWorkProofs
+import ExecutionProofs
+import FormElm.Kernel.Constructor as Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.EvaluationWork exposing (Job, issue, run)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.RecursorWork exposing (begin)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.Work exposing (State(..))
+import RecursorWorkProofs
+import WorkProgressProofs exposing (Runs)
+
+
+-- Both loops start with empty stacks. The only premise about either
+-- callback is a finite execution of the corresponding work loop.
+
+
+type RunsBoth : (String -> Value) -> (String -> String -> Maybe Metadata) -> Evaluator -> Reducer -> Prop
+    = Together :
+        (0 global : String -> Value) -> (0 resolve : String -> String -> Maybe Metadata)
+        -> (0 evaluate : Evaluator) -> (0 reduce : Reducer)
+        -> (0 terms :
+            (fuel : Int) -> (job : Job)
+            -> Runs Job Value (issue global evaluate reduce)
+                (Pending [] (issue global evaluate reduce fuel job)) (run evaluate fuel job)
+           )
+        -> (0 calls :
+            (fuel : Int) -> (call : Call)
+            -> Runs Call Value (begin resolve evaluate)
+                (Pending [] (begin resolve evaluate fuel call)) (reduce fuel call)
+           )
+        -> RunsBoth global resolve evaluate reduce
+
+
+theorem termStep :
+    RunsBoth global resolve evaluate reduce
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> evaluate fuel env term == Evaluation.step global evaluate reduce fuel env term
+termStep loops =
+    by
+        cases loops
+        case Together names _ eval rec terms _ ->
+            exact (EvaluationWorkProofs.executes names eval rec terms)
+
+
+theorem callStep :
+    RunsBoth global resolve evaluate reduce
+    -> (fuel : Int) -> (call : Call)
+    -> reduce fuel call == Constructor.reduce resolve evaluate reduce fuel call
+callStep loops =
+    by
+        cases loops
+        case Together _ lookup eval rec _ calls ->
+            exact (RecursorWorkProofs.executes lookup eval rec calls)
+
+
+theorem equations :
+    RunsBoth global resolve evaluate reduce
+    -> ExecutionProofs.executes global resolve evaluate reduce
+equations loops =
+    by exact (MkAnd (termStep loops) (callStep loops))
+
+
+theorem sound :
+    RunsBoth global resolve evaluate reduce
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> ExecutionProofs.closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (fuel : Int) -> ExecutionProofs.Checks evaluate reduce evaluates reduces fuel
+sound loops globals evaluates reduces =
+    by
+        exact
+            ExecutionProofs.sound global resolve evaluate reduce globals evaluates reduces
+                (equations loops)

@@ -1,0 +1,919 @@
+module ConversionSpineProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Value(..))
+import FormElm.Kernel.ConversionSpine exposing (Compare, Convert, Infer, Open, advance, compareOne, list, spine, walk)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (Quantity)
+import FormElm.Kernel.Unfold exposing (Expose)
+import LinearProofs as Linear
+
+
+-- One ordered traversal covers both cases. The state records the
+-- budget for a plain list or the instantiated type and budget for a spine.
+
+
+type Pairwise state :
+    ((0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop) -> state -> List Value -> List Value -> Prop
+    = Done :
+        (0 step : (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop)
+        -> (current : state)
+        -> Pairwise state step current [] []
+
+    | More :
+        (0 step : (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop)
+        -> (current : state) -> (x : Value) -> (y : Value) -> (next : state)
+        -> (xs : List Value) -> (ys : List Value)
+        -> (0 first : step current x y next)
+        -> Pairwise state step next xs ys
+        -> Pairwise state step current (x :: xs) (y :: ys)
+
+
+theorem sameLength :
+    (0 step : (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop)
+    -> (0 current : state)
+    -> Pairwise state step current xs ys
+    -> List.length xs == List.length ys
+sameLength path =
+    by
+        induction path
+        case Done _ _ -> auto
+        case More _ _ _ _ _ _ _ _ _ ih ->
+            simp [List.length]
+            cong Int.next
+            exact ih
+
+
+calls :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop
+calls step current x y next =
+    step current x y == Ok next
+
+
+theorem empty :
+    (compare : Compare) -> (fuel : Int)
+    -> list compare fuel [] [] == Ok ()
+empty compare fuel =
+    by auto
+
+
+theorem complete :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (current : state)
+    -> walk step [] [] current == Ok ()
+complete step current =
+    by auto
+
+
+theorem extraLeft :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (current : state) -> (x : Value) -> (xs : List Value)
+    -> walk step (x :: xs) [] current == Err (TypeMismatch "argument list length mismatch")
+extraLeft step current x xs =
+    by auto
+
+
+theorem extraRight :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (current : state) -> (y : Value) -> (ys : List Value)
+    -> walk step [] (y :: ys) current == Err (TypeMismatch "argument list length mismatch")
+extraRight step current y ys =
+    by auto
+
+
+theorem failed :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (current : state) -> (x : Value) -> (y : Value)
+    -> (xs : List Value) -> (ys : List Value) -> (reason : KernelError)
+    -> step current x y == Err reason
+    -> walk step (x :: xs) (y :: ys) current == Err reason
+failed step current x y xs ys reason failure =
+    by simp [failure]
+
+
+theorem continued :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (current : state) -> (x : Value) -> (y : Value)
+    -> (xs : List Value) -> (ys : List Value) -> (next : state)
+    -> step current x y == Ok next
+    -> walk step (x :: xs) (y :: ys) current == walk step xs ys next
+continued step current x y xs ys next success =
+    by simp [success]
+
+
+theorem trace :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (xs : List Value) -> (ys : List Value) -> (current : state)
+    -> walk step xs ys current == Ok ()
+    -> Pairwise state (calls step) current xs ys
+trace step xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            cases ys
+            case _ -> auto
+
+        case Cons x xr ih ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y yr ->
+                intro current
+                cases step current x y as called
+                case Err reason ->
+                    rewrite called
+                    auto
+
+                case Ok next ->
+                    rewrite called
+                    intro later
+                    exact (More (calls step) current x y next xr yr called (ih yr next later))
+
+
+theorem replay :
+    (0 step : (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop)
+    -> (0 current : state)
+    -> Pairwise state step current xs ys
+    -> (run : state -> Value -> Value -> Result KernelError state)
+    -> ((start : state) -> (x : Value) -> (y : Value) -> (next : state)
+        -> step start x y next -> run start x y == Ok next)
+    -> walk run xs ys current == Ok ()
+replay step current =
+    by
+        intro path
+        induction path
+        case Done _ _ -> auto
+        case More relation start x y next xr yr first _ ih ->
+            intro run checked
+            rewrite continued run start x y xr yr next (checked start x y next first)
+            exact (ih run checked)
+
+
+theorem interpret :
+    (0 step : (0 here : state) -> (0 x : Value) -> (0 y : Value) -> (0 later : state) -> Prop)
+    -> (0 current : state)
+    -> Pairwise state step current xs ys
+    -> (0 valid : state -> Prop)
+    -> valid current
+    -> (0 forget : state -> target)
+    -> (0 relates : (0 here : target) -> (0 x : Value) -> (0 y : Value) -> (0 later : target) -> Prop)
+    -> ((start : state) -> (x : Value) -> (y : Value) -> (next : state)
+        -> valid start -> step start x y next
+        -> relates (forget start) x y (forget next) /\ valid next)
+    -> Pairwise target relates (forget current) xs ys
+interpret step current =
+    by
+        intro path
+        induction path
+        case Done _ _ -> auto
+        case More relation start x y next xr yr first _ ih ->
+            intro valid within forget relates sound
+            destruct sound start x y next within first as head preserved
+            exact (More relates (forget start) x y (forget next) xr yr head (ih valid preserved forget relates sound))
+
+
+-- A mismatch can occur after an arbitrary successful prefix. A
+-- callback error ends the traversal immediately, before either tail.
+
+
+type Stops state :
+    (state -> Value -> Value -> Result KernelError state)
+    -> state -> List Value -> List Value -> KernelError -> Prop
+    = ExtraLeft :
+        (step : state -> Value -> Value -> Result KernelError state)
+        -> (current : state) -> (x : Value) -> (xs : List Value)
+        -> Stops state step current (x :: xs) [] (TypeMismatch "argument list length mismatch")
+
+    | ExtraRight :
+        (step : state -> Value -> Value -> Result KernelError state)
+        -> (current : state) -> (y : Value) -> (ys : List Value)
+        -> Stops state step current [] (y :: ys) (TypeMismatch "argument list length mismatch")
+
+    | Failed :
+        (step : state -> Value -> Value -> Result KernelError state)
+        -> (current : state) -> (x : Value) -> (y : Value)
+        -> (xs : List Value) -> (ys : List Value) -> (reason : KernelError)
+        -> (0 failed : step current x y == Err reason)
+        -> Stops state step current (x :: xs) (y :: ys) reason
+
+    | Later :
+        (step : state -> Value -> Value -> Result KernelError state)
+        -> (current : state) -> (x : Value) -> (y : Value)
+        -> (xs : List Value) -> (ys : List Value) -> (next : state) -> (reason : KernelError)
+        -> (0 called : step current x y == Ok next)
+        -> Stops state step next xs ys reason
+        -> Stops state step current (x :: xs) (y :: ys) reason
+
+
+theorem firstError :
+    (0 step : state -> Value -> Value -> Result KernelError state)
+    -> (0 current : state)
+    -> Stops state step current xs ys reason
+    -> walk step xs ys current == Err reason
+firstError stop =
+    by
+        induction stop
+        case Failed run start x y xr yr error failure ->
+            exact (failed run start x y xr yr error failure)
+
+        case Later run start x y xr yr next error called _ ih ->
+            rewrite continued run start x y xr yr next called
+            exact ih
+
+        case _ -> auto
+
+
+theorem errorSource :
+    (step : state -> Value -> Value -> Result KernelError state)
+    -> (xs : List Value) -> (ys : List Value) -> (current : state) -> (reason : KernelError)
+    -> walk step xs ys current == Err reason
+    -> Stops state step current xs ys reason
+errorSource step xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y yr ->
+                intro current reason error
+                injection error as why
+                rewrite <- why
+                auto
+
+        case Cons x xr ih ->
+            intro ys
+            cases ys
+            case Nil ->
+                intro current reason error
+                injection error as why
+                rewrite <- why
+                auto
+
+            case Cons y yr ->
+                intro current reason
+                cases step current x y as called
+                case Err failure ->
+                    rewrite called
+                    intro error
+                    injection error as why
+                    rewrite <- why
+                    exact (Failed step current x y xr yr failure called)
+
+                case Ok next ->
+                    rewrite called
+                    intro error
+                    exact (Later step current x y xr yr next reason called (ih yr next reason error))
+
+
+theorem accepted :
+    (result : Result KernelError Unit) -> (unit : Unit)
+    -> result == Ok unit
+    -> result == Ok ()
+accepted result unit seen =
+    by
+        rewrite seen
+        induction unit
+
+
+-- The kernel's comparison rejects nonpositive fuel. Consequently the
+-- arithmetic guard cannot change an error or remove a successful call.
+
+
+theorem failedComparison :
+    (compare : Compare) -> (fuel : Int) -> (x : Value) -> (y : Value) -> (reason : KernelError)
+    -> compare fuel x y == Err reason
+    -> compareOne compare fuel x y == Err reason
+failedComparison compare fuel x y reason failed =
+    by simp [compareOne, failed]
+
+
+theorem paid :
+    (compare : Compare) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> (fuel <= 0) == False
+    -> compare fuel x y == Ok ()
+    -> compareOne compare fuel x y == Ok (fuel - 1)
+paid compare fuel x y positive success =
+    by simp [compareOne, positive, success]
+
+
+theorem debit :
+    (compare : Compare) -> (fuel : Int) -> (x : Value) -> (y : Value) -> (next : Int)
+    -> compareOne compare fuel x y == Ok next
+    -> compare fuel x y == Ok () /\ ((fuel <= 0) == False /\ next == fuel - 1)
+debit compare fuel x y next =
+    by
+        cases compare fuel x y as found
+        case Err reason ->
+            rewrite failedComparison compare fuel x y reason found
+            auto
+
+        case Ok unit ->
+            let
+                same : compare fuel x y == Ok ()
+                same =
+                    accepted (compare fuel x y) unit found
+            in
+            cases (fuel <= 0) as emptyFuel
+            case True ->
+                let
+                    failed : compareOne compare fuel x y == Err OutOfFuel
+                    failed =
+                        by simp [compareOne, same, emptyFuel]
+                in
+                rewrite failed
+                auto
+
+            case False ->
+                rewrite paid compare fuel x y emptyFuel same
+                intro success
+                injection success as later
+                auto
+
+
+charges :
+    (compare : Compare) -> (0 fuel : Int) -> (0 x : Value) -> (0 y : Value) -> (0 next : Int) -> Prop
+charges compare fuel x y next =
+    compare fuel x y == Ok () /\ ((fuel <= 0) == False /\ next == fuel - 1)
+
+
+theorem listTrace :
+    (compare : Compare) -> (fuel : Int) -> (xs : List Value) -> (ys : List Value)
+    -> list compare fuel xs ys == Ok ()
+    -> Pairwise Int (charges compare) fuel xs ys
+listTrace compare fuel xs ys success =
+    by
+        let
+            path =
+                trace (compareOne compare) xs ys fuel success
+        in
+        apply
+            interpret (calls (compareOne compare)) fuel path
+                (\_ -> TrueProp) Triv (\n -> n) (charges compare)
+        intro current x y next _ called
+        exact (MkAnd (debit compare current x y next called) Triv)
+
+
+theorem listReplay :
+    (compare : Compare) -> (fuel : Int) -> (xs : List Value) -> (ys : List Value)
+    -> Pairwise Int (charges compare) fuel xs ys
+    -> list compare fuel xs ys == Ok ()
+listReplay compare fuel xs ys path =
+    by
+        apply replay (charges compare) fuel path (compareOne compare)
+        intro current x y next charged
+        destruct charged as compared spent
+        destruct spent as positive remaining
+        rewrite remaining
+        exact (paid compare current x y positive compared)
+
+
+theorem listLength :
+    (compare : Compare) -> (fuel : Int) -> (xs : List Value) -> (ys : List Value)
+    -> list compare fuel xs ys == Ok ()
+    -> List.length xs == List.length ys
+listLength compare fuel xs ys success =
+    sameLength (listTrace compare fuel xs ys success)
+
+
+theorem listStep :
+    (compare : Compare) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> (xs : List Value) -> (ys : List Value)
+    -> ((fuel <= 0) == True -> compare fuel x y == Err OutOfFuel)
+    -> list compare fuel (x :: xs) (y :: ys)
+        == Result.andThen (\_ -> list compare (fuel - 1) xs ys) (compare fuel x y)
+listStep compare fuel x y xs ys exhausted =
+    by
+        cases compare fuel x y as called
+        case Err reason ->
+            rewrite called
+            exact (failed (compareOne compare) fuel x y xs ys reason (failedComparison compare fuel x y reason called))
+
+        case Ok unit ->
+            let
+                success =
+                    accepted (compare fuel x y) unit called
+            in
+            cases (fuel <= 0) as emptyFuel
+            case True ->
+                let
+                    impossible : Ok KernelError Unit () == Err KernelError Unit OutOfFuel
+                    impossible =
+                        by
+                            rewrite <- success
+                            exact (exhausted emptyFuel)
+                in
+                discriminate impossible
+
+            case False ->
+                rewrite success
+                exact (continued (compareOne compare) fuel x y xs ys (fuel - 1) (paid compare fuel x y emptyFuel success))
+
+
+theorem predecessorWithin :
+    (0 available : Int) -> (0 fuel : Int)
+    -> (available <= fuel) == True
+    -> (available - 1 <= fuel) == True
+predecessorWithin within =
+    by omega
+
+
+pointwise :
+    (0 relates : Value -> Value -> Prop) -> (xs : List Value) -> (ys : List Value) -> Prop
+pointwise relates xs ys =
+    Pairwise Unit (\_ x y _ -> relates x y) () xs ys
+
+
+theorem listSound :
+    (compare : Compare) -> (fuel : Int) -> (xs : List Value) -> (ys : List Value)
+    -> (0 relates : Value -> Value -> Prop)
+    -> (0 checked :
+            (available : Int) -> (available <= fuel) == True
+            -> (x : Value) -> (y : Value) -> compare available x y == Ok () -> relates x y
+       )
+    -> list compare fuel xs ys == Ok ()
+    -> pointwise relates xs ys
+listSound compare fuel xs ys relates checked success =
+    by
+        let
+            path =
+                listTrace compare fuel xs ys success
+
+            bounded : (fuel <= fuel) == True
+            bounded =
+                by omega
+        in
+        apply
+            interpret (charges compare) fuel path
+                (\available -> (available <= fuel) == True) bounded
+                (\_ -> ()) (\_ x y _ -> relates x y)
+        intro available x y next within called
+        destruct called as matched spent
+        destruct spent as positive remaining
+        split
+        case Left -> exact (checked available within x y matched)
+        case Right ->
+            rewrite remaining
+            exact (predecessorWithin within)
+
+
+-- Global lookup precedes even the empty and arity mismatch cases.
+
+
+theorem failedInference :
+    (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value) -> (reason : KernelError)
+    -> infer fuel global == Err reason
+    -> spine infer expose convert open fuel global xs ys == Err reason
+failedInference infer expose convert open fuel global xs ys reason failed =
+    by simp [spine, Result.andThen, failed]
+
+
+theorem inferred :
+    (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value)
+    -> (start : ( Value, Int ))
+    -> infer fuel global == Ok start
+    -> spine infer expose convert open fuel global xs ys
+        == walk (advance expose convert open global) xs ys start
+inferred infer expose convert open fuel global xs ys start found =
+    by simp [spine, Result.andThen, found]
+
+
+theorem failedExposure :
+    (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value) -> (reason : KernelError)
+    -> expose fuel ty == Err reason
+    -> advance expose convert open global ( ty, fuel ) x y == Err reason
+failedExposure expose convert open global ty fuel x y reason failed =
+    by simp [advance, Result.andThen, failed]
+
+
+theorem notFunction :
+    (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value) -> (fn : Value) -> (remaining : Int)
+    -> expose fuel ty == Ok ( fn, remaining )
+    -> ((q : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> fn == VPi q name dom cod -> Empty)
+    -> advance expose convert open global ( ty, fuel ) x y == Err (ExpectedPi ("too many arguments to " ++ global))
+notFunction expose convert open global ty fuel x y fn remaining seen =
+    by
+        rewrite seen
+        cases fn
+        case VPi q name dom cod ->
+            intro notPi
+            let
+                impossible =
+                    notPi q name dom cod (Refl Value (VPi q name dom cod))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+theorem failedConversion :
+    (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value)
+    -> (quantity : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+    -> (remaining : Int) -> (reason : KernelError)
+    -> expose fuel ty == Ok ( VPi quantity name domain codomain, remaining )
+    -> convert remaining domain x y == Err reason
+    -> advance expose convert open global ( ty, fuel ) x y == Err reason
+failedConversion expose convert open global ty fuel x y quantity name domain codomain remaining reason seen failed =
+    by simp [advance, Result.andThen, seen, failed]
+
+
+theorem instantiated :
+    (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value)
+    -> (quantity : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+    -> (remaining : Int)
+    -> expose fuel ty == Ok ( VPi quantity name domain codomain, remaining )
+    -> convert remaining domain x y == Ok ()
+    -> advance expose convert open global ( ty, fuel ) x y == open remaining codomain x
+instantiated expose convert open global ty fuel x y quantity name domain codomain remaining seen converted =
+    by simp [advance, Result.andThen, seen, converted]
+
+
+-- No fuel inequality is needed to recover the actual domain,
+-- comparison and codomain opening from an accepted argument.
+
+
+type Argument :
+    Expose -> Convert -> Open -> ( Value, Int ) -> Value -> Value -> ( Value, Int ) -> Prop
+    = AtPi :
+        (expose : Expose) -> (convert : Convert) -> (open : Open)
+        -> (ty : Value) -> (fuel : Int) -> (x : Value) -> (y : Value) -> (next : ( Value, Int ))
+        -> (quantity : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> (remaining : Int)
+        -> (0 seen : expose fuel ty == Ok ( VPi quantity name domain codomain, remaining ))
+        -> (0 compared : convert remaining domain x y == Ok ())
+        -> (0 opened : open remaining codomain x == Ok next)
+        -> Argument expose convert open ( ty, fuel ) x y next
+
+
+theorem argumentReplay :
+    Argument expose convert open current x y next
+    -> (global : String)
+    -> advance expose convert open global current x y == Ok next
+argumentReplay arg =
+    by
+        cases arg
+        case AtPi seek check use ty fuel left right result q name dom cod budget seen compared opened ->
+            intro global
+            rewrite instantiated seek check use global ty fuel left right q name dom cod budget seen compared
+            exact opened
+
+
+theorem cannotAdvance :
+    (0 fn : Value) -> (0 remaining : Int)
+    -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value) -> (next : ( Value, Int ))
+    -> expose fuel ty == Ok ( fn, remaining )
+    -> advance expose convert open global ( ty, fuel ) x y == Ok next
+    -> ((q : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> fn == VPi q name dom cod -> Empty)
+    -> Argument expose convert open ( ty, fuel ) x y next
+cannotAdvance expose convert open global ty fuel x y next seen success notPi =
+    by
+        let
+            impossible : Err KernelError (Pair Value Int) (ExpectedPi ("too many arguments to " ++ global)) == Ok next
+            impossible =
+                by
+                    rewrite <- notFunction expose convert open global ty fuel x y fn remaining seen notPi
+                    exact success
+        in
+        discriminate impossible
+
+
+theorem exposed :
+    (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (global : String) -> (ty : Value) -> (fuel : Int)
+    -> (x : Value) -> (y : Value)
+    -> (next : ( Value, Int )) -> (result : ( Value, Int ))
+    -> expose fuel ty == Ok result
+    -> advance expose convert open global ( ty, fuel ) x y == Ok next
+    -> Argument expose convert open ( ty, fuel ) x y next
+exposed expose convert open global ty fuel x y next result =
+    by
+        destruct result as fn remaining
+        cases fn
+        case VPi q name dom cod ->
+            intro seen
+            cases convert remaining dom x y as compared
+            case Err reason ->
+                rewrite failedConversion expose convert open global ty fuel x y q name dom cod remaining reason seen compared
+                auto
+
+            case Ok unit ->
+                let
+                    success =
+                        accepted (convert remaining dom x y) unit compared
+                in
+                rewrite instantiated expose convert open global ty fuel x y q name dom cod remaining seen success
+                intro opened
+                exact (AtPi expose convert open ty fuel x y next q name dom cod remaining seen success opened)
+
+        case _ ->
+            intro seen success
+            apply cannotAdvance expose convert open global ty fuel x y next seen success
+            intro q name dom cod impossible
+            discriminate impossible
+
+
+theorem argumentTrace :
+    (expose : Expose) -> (convert : Convert) -> (open : Open) -> (global : String)
+    -> (current : ( Value, Int )) -> (x : Value) -> (y : Value) -> (next : ( Value, Int ))
+    -> advance expose convert open global current x y == Ok next
+    -> Argument expose convert open current x y next
+argumentTrace expose convert open global current x y next =
+    by
+        destruct current as ty fuel
+        cases expose fuel ty as seen
+        case Err reason ->
+            rewrite failedExposure expose convert open global ty fuel x y reason seen
+            auto
+
+        case Ok result ->
+            exact (exposed expose convert open global ty fuel x y next result seen)
+
+
+type SpineTrace :
+    Infer -> Expose -> Convert -> Open -> Int -> String -> List Value -> List Value -> Prop
+    = Inferred :
+        (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+        -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value)
+        -> (start : ( Value, Int ))
+        -> (0 found : infer fuel global == Ok start)
+        -> Pairwise (Pair Value Int) (Argument expose convert open) start xs ys
+        -> SpineTrace infer expose convert open fuel global xs ys
+
+
+theorem spineTrace :
+    (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value)
+    -> spine infer expose convert open fuel global xs ys == Ok ()
+    -> SpineTrace infer expose convert open fuel global xs ys
+spineTrace infer expose convert open fuel global xs ys =
+    by
+        cases infer fuel global as found
+        case Err reason ->
+            rewrite failedInference infer expose convert open fuel global xs ys reason found
+            auto
+
+        case Ok start ->
+            rewrite inferred infer expose convert open fuel global xs ys start found
+            intro success
+            let
+                path =
+                    trace (advance expose convert open global) xs ys start success
+            in
+            apply Inferred infer expose convert open fuel global xs ys start found
+            apply
+                interpret (calls (advance expose convert open global)) start path
+                    (\_ -> TrueProp) Triv (\s -> s) (Argument expose convert open)
+            intro current x y next _ called
+            exact (MkAnd (argumentTrace expose convert open global current x y next called) Triv)
+
+
+theorem spineReplay :
+    SpineTrace infer expose convert open fuel global xs ys
+    -> spine infer expose convert open fuel global xs ys == Ok ()
+spineReplay trace =
+    by
+        cases trace
+        case Inferred lookup seek check use initial name left right start found path ->
+            rewrite inferred lookup seek check use initial name left right start found
+            apply replay (Argument seek check use) start path (advance seek check use name)
+            intro current x y next argument
+            exact (argumentReplay argument name)
+
+
+theorem traceLength :
+    SpineTrace infer expose convert open fuel global xs ys
+    -> List.length xs == List.length ys
+traceLength trace =
+    by
+        cases trace
+        case Inferred _ _ _ _ _ _ _ _ _ _ path ->
+            exact (sameLength path)
+
+
+theorem spineLength :
+    (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value)
+    -> spine infer expose convert open fuel global xs ys == Ok ()
+    -> List.length xs == List.length ys
+spineLength infer expose convert open fuel global xs ys success =
+    traceLength (spineTrace infer expose convert open fuel global xs ys success)
+
+
+-- The interpretation drops the budgets, keeping the actual domain,
+-- both arguments and the type obtained by opening with the left one.
+
+
+type Typed :
+    (Value -> Value -> Prop) -> (Value -> Value -> Value -> Prop)
+    -> (Closure -> Value -> Value -> Prop)
+    -> Value -> Value -> Value -> Value -> Prop
+    = Instantiated :
+        (0 heads : Value -> Value -> Prop)
+        -> (0 converts : Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (current : Value) -> (x : Value) -> (y : Value) -> (next : Value)
+        -> (quantity : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> (0 seen : heads current (VPi quantity name domain codomain))
+        -> (0 converted : converts domain x y)
+        -> (0 opened : opens codomain x next)
+        -> Typed heads converts opens current x y next
+
+
+type Spine :
+    (String -> Value -> Prop) -> (Value -> Value -> Prop)
+    -> (Value -> Value -> Value -> Prop) -> (Closure -> Value -> Value -> Prop)
+    -> String -> List Value -> List Value -> Prop
+    = AtGlobal :
+        (0 globals : String -> Value -> Prop)
+        -> (0 heads : Value -> Value -> Prop)
+        -> (0 converts : Value -> Value -> Value -> Prop)
+        -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (global : String) -> (xs : List Value) -> (ys : List Value) -> (ty : Value)
+        -> (0 found : globals global ty)
+        -> Pairwise Value (Typed heads converts opens) ty xs ys
+        -> Spine globals heads converts opens global xs ys
+
+
+typeOf : ( Value, Int ) -> Value
+typeOf ( ty, _ ) =
+    ty
+
+
+fuelOf : ( Value, Int ) -> Int
+fuelOf ( _, fuel ) =
+    fuel
+
+
+theorem returned :
+    (0 current : Result KernelError ( Value, Int )) -> (0 next : ( Value, Int ))
+    -> current == Ok next
+    -> current == Ok ( typeOf next, fuelOf next )
+returned found =
+    by
+        rewrite found
+        induction next
+
+
+theorem within :
+    (0 left : Int) -> (0 available : Int) -> (0 fuel : Int)
+    -> (left <= available) == True
+    -> (available <= fuel) == True
+    -> (left <= fuel) == True
+within spent bounded =
+    by omega
+
+
+-- The next comparison can receive the entire original budget. Bounds
+-- are non-strict throughout, including inference and exposure.
+
+
+theorem argumentSound :
+    Argument expose convert open current x y next
+    -> (fuel : Int) -> (fuelOf current <= fuel) == True
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 converts : Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (ty : Value) -> (fn : Value) -> (left : Int)
+            -> expose available ty == Ok ( fn, left )
+            -> heads ty fn /\ (left <= available) == True
+       )
+    -> (0 check :
+            (available : Int) -> (available <= fuel) == True
+            -> (domain : Value) -> (x : Value) -> (y : Value)
+            -> convert available domain x y == Ok ()
+            -> converts domain x y
+       )
+    -> (0 use :
+            (available : Int) -> (available <= fuel) == True
+            -> (codomain : Closure) -> (x : Value) -> (ty : Value) -> (left : Int)
+            -> open available codomain x == Ok ( ty, left )
+            -> opens codomain x ty /\ (left <= available) == True
+       )
+    -> Typed heads converts opens (typeOf current) x y (typeOf next)
+        /\ (fuelOf next <= fuel) == True
+argumentSound argument =
+    by
+        cases argument
+        case AtPi seek compare enter ty available left right result q name dom cod budget seen compared opened ->
+            intro fuel bounded heads converts opens reveal check use
+            destruct
+                reveal available bounded ty (VPi q name dom cod) budget seen
+                as function spent
+            let
+                enough : (budget <= fuel) == True
+                enough =
+                    within spent bounded
+
+                converted =
+                    check budget enough dom left right compared
+            in
+            destruct
+                use budget enough cod left (typeOf result) (fuelOf result) (returned opened)
+                as instantiated used
+            split
+            case Left ->
+                exact
+                    Instantiated heads converts opens ty left right (typeOf result)
+                        q name dom cod function converted instantiated
+
+            case Right -> exact (within used enough)
+
+
+theorem traceSound :
+    SpineTrace infer expose convert open fuel global xs ys
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 converts : Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (0 find :
+            (ty : Value) -> (left : Int)
+            -> infer fuel global == Ok ( ty, left )
+            -> globals global ty /\ (left <= fuel) == True
+       )
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (ty : Value) -> (fn : Value) -> (left : Int)
+            -> expose available ty == Ok ( fn, left )
+            -> heads ty fn /\ (left <= available) == True
+       )
+    -> (0 check :
+            (available : Int) -> (available <= fuel) == True
+            -> (domain : Value) -> (x : Value) -> (y : Value)
+            -> convert available domain x y == Ok ()
+            -> converts domain x y
+       )
+    -> (0 use :
+            (available : Int) -> (available <= fuel) == True
+            -> (codomain : Closure) -> (x : Value) -> (ty : Value) -> (left : Int)
+            -> open available codomain x == Ok ( ty, left )
+            -> opens codomain x ty /\ (left <= available) == True
+       )
+    -> Spine globals heads converts opens global xs ys
+traceSound trace =
+    by
+        cases trace
+        case Inferred lookup seek compare enter initial name left right start found path ->
+            intro globals heads converts opens find reveal check use
+            destruct
+                find (typeOf start) (fuelOf start) (returned found)
+                as globalType bounded
+            apply AtGlobal globals heads converts opens name left right (typeOf start) globalType
+            apply
+                interpret (Argument seek compare enter) start path
+                    (\s -> (fuelOf s <= initial) == True) bounded typeOf (Typed heads converts opens)
+            intro current x y next enough argument
+            exact (argumentSound argument initial enough heads converts opens reveal check use)
+
+
+theorem spineSound :
+    (infer : Infer) -> (expose : Expose) -> (convert : Convert) -> (open : Open)
+    -> (fuel : Int) -> (global : String) -> (xs : List Value) -> (ys : List Value)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 heads : Value -> Value -> Prop)
+    -> (0 converts : Value -> Value -> Value -> Prop)
+    -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (0 find :
+            (ty : Value) -> (left : Int)
+            -> infer fuel global == Ok ( ty, left )
+            -> globals global ty /\ (left <= fuel) == True
+       )
+    -> (0 reveal :
+            (available : Int) -> (available <= fuel) == True
+            -> (ty : Value) -> (fn : Value) -> (left : Int)
+            -> expose available ty == Ok ( fn, left )
+            -> heads ty fn /\ (left <= available) == True
+       )
+    -> (0 check :
+            (available : Int) -> (available <= fuel) == True
+            -> (domain : Value) -> (x : Value) -> (y : Value)
+            -> convert available domain x y == Ok ()
+            -> converts domain x y
+       )
+    -> (0 use :
+            (available : Int) -> (available <= fuel) == True
+            -> (codomain : Closure) -> (x : Value) -> (ty : Value) -> (left : Int)
+            -> open available codomain x == Ok ( ty, left )
+            -> opens codomain x ty /\ (left <= available) == True
+       )
+    -> spine infer expose convert open fuel global xs ys == Ok ()
+    -> Spine globals heads converts opens global xs ys
+spineSound infer expose convert open fuel global xs ys globals heads converts opens find reveal check use success =
+    traceSound (spineTrace infer expose convert open fuel global xs ys success)
+        globals heads converts opens find reveal check use

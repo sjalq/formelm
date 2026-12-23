@@ -1,0 +1,318 @@
+module EvaluationMeaningProofs exposing (..)
+
+import ApplicationProofs exposing (Applied)
+import ConstructorProofs exposing (Dispatched)
+import ExecutionProofs
+import ExecutionWorkProofs exposing (RunsBoth)
+import EvaluationProofs exposing (Evaluated)
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Term(..), listGet)
+import MeaningProofs exposing (..)
+import ParallelProofs exposing (parallel, parallelIdentity)
+import QuotientMeaningProofs as Quotient
+import RecursorMeaningProofs exposing (Congruence, ConstructorLaw, readRecursor)
+import RecursorProofs exposing (Reduces)
+
+
+-- Interpret one application in a saved environment. The applied
+-- function may open a closure containing a different environment.
+
+
+theorem readApplication :
+    Applied relates fn arg result
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> Quotient.bodies step d relates
+    -> (env : List Value) -> (function : Term) -> (x : Term)
+    -> Body step d env function fn -> Body step d env x arg
+    -> (f : Int -> Term) -> Saved d env f
+    -> Represents step d result (parallel f (App function x))
+readApplication applied step d read env function x first second f saved =
+    by
+        apply resultOf (evaluatesBody first saved) (Represents step d result (parallel f (App function x)))
+        intro head fnSteps functionTerm
+        apply resultOf (evaluatesBody second saved) (Represents step d result (parallel f (App function x)))
+        intro argTerm argSteps supplied
+        let
+            final =
+                appliedMeaning applied step d read head argTerm functionTerm supplied
+        in
+        exact
+            earlier final
+                (Application (parallel f function) head (parallel f x) argTerm fnSteps argSteps)
+
+
+theorem variable :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> (env : List Value) -> (index : Int) -> (value : Value)
+    -> listGet index env == Just value
+    -> Body step d env (Var index) value
+variable step d env index value found =
+    by
+        apply variableBody step d env index 1 value 1
+        rewrite found
+        refl
+
+
+-- The premises describe only the child judgments. In particular no
+-- premise assumes that an invocation of the evaluator is correct.
+
+
+theorem expose :
+    Evaluated relates globals reductions env term value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> Congruence step -> ConstructorLaw step d computes -> Quotient.rules step
+    -> Quotient.bodies step d relates
+    -> ((name : String) -> (v : Value) -> globals name v -> Means d v (Global name))
+    -> ((call : Call) -> (v : Value) -> reductions call v -> Reduces computes call v)
+    -> Body step d env term value
+expose derivation =
+    by
+        cases derivation
+        case EvaluationProofs.VariableAt _ _ _ env index value found ->
+            intro step d _ _ _ _ _ _ _
+            exact (variable step d env index value found)
+
+        case EvaluationProofs.GlobalAt _ _ _ env name value known ->
+            intro step d _ _ _ _ _ lookup _
+            let
+                reading : Means d value (Global name)
+                reading =
+                    lookup name value known
+            in
+            exact (globalBody step env reading)
+
+        case EvaluationProofs.UniverseAt _ _ _ env level ->
+            intro step d _ _ _ _ _ _ _
+            exact (sortBody step d env level)
+
+        case EvaluationProofs.Product _ _ _ env qty name dom cod value first ->
+            intro step d _ _ _ _ read _ _
+            let
+                formed : Body step d env dom value
+                formed =
+                    read env dom value first
+            in
+            exact (productBody formed qty name cod)
+
+        case EvaluationProofs.Lambda _ _ _ env qty name ty body value annotation ->
+            intro step d _ _ _ _ read _ _
+            let
+                formed : Body step d env ty value
+                formed =
+                    read env ty value annotation
+            in
+            exact (lambdaBody formed qty name body)
+
+        case EvaluationProofs.Application _ _ _ env function x fn arg result first second applied ->
+            intro step d _ _ _ _ read _ _
+            exact
+                InEnvironment step d env (App function x) result
+                    (readApplication applied step d read env function x
+                        (read env function fn first) (read env x arg second)
+                    )
+
+        case EvaluationProofs.Binding _ _ _ env name ty term body value result first second ->
+            intro step d _ _ _ _ read _ _
+            let
+                bound : Body step d env term value
+                bound =
+                    read env term value first
+
+                inner : Body step d (value :: env) body result
+                inner =
+                    read (value :: env) body result second
+            in
+            exact (letBody bound inner name ty)
+
+        case EvaluationProofs.Recursion _ _ _ env rec value arguments ->
+            intro step d computes congruence law _ read _ reduce
+            exact
+                InEnvironment step d env (Rec rec) value
+                    (readRecursor arguments step d computes congruence law read reduce)
+
+        case EvaluationProofs.QuotientType _ _ _ env a r value fields ->
+            intro step d _ _ _ include read _ _
+            exact
+                InEnvironment step d env (QuotType a r) value
+                    (Quotient.readType fields step d include read)
+
+        case EvaluationProofs.QuotientMk _ _ _ env a r x value fields ->
+            intro step d _ _ _ include read _ _
+            exact
+                InEnvironment step d env (QuotMk a r x) value
+                    (Quotient.readValue fields step d include read)
+
+        case EvaluationProofs.QuotientLift _ _ _ env a r b f h q value fields ->
+            intro step d _ _ _ include read _ _
+            exact
+                InEnvironment step d env (QuotLift a r b f h q) value
+                    (Quotient.readLift fields step d include read)
+
+        case EvaluationProofs.QuotientSound _ _ _ env a r x y p value fields ->
+            intro step d _ _ _ include read _ _
+            exact
+                InEnvironment step d env (QuotSound a r x y p) value
+                    (Quotient.readWitness fields step d include read)
+
+
+-- The only bridge required of constructor dispatch concerns successful
+-- branch selection. A stuck major needs no such premise.
+
+
+meaning :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> (env : List Value) -> (term : Term) -> (value : Value) -> Prop
+meaning step d env term value =
+    Body step d env term value
+
+
+lookup : (d : Int) -> (name : String) -> (value : Value) -> Prop
+lookup d name value =
+    Means d value (Global name)
+
+
+reduction :
+    (computes : Call -> String -> List Value -> Value -> Prop)
+    -> (request : Call) -> (value : Value) -> Prop
+reduction computes request value =
+    Reduces computes request value
+
+
+dispatch :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (computes : Call -> String -> List Value -> Value -> Prop) -> Prop
+dispatch resolve step d computes =
+    (request : Call) -> (name : String) -> (args : List Value) -> (value : Value)
+        -> Dispatched resolve (meaning step d) (reduction computes) request name args value
+        -> computes request name args value
+
+
+theorem reduce :
+    Reduces selected request value
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> ((call : Call) -> (name : String) -> (args : List Value) -> (v : Value)
+        -> selected call name args v -> computes call name args v)
+    -> Reduces computes request value
+reduce result =
+    by
+        cases result
+        case RecursorProofs.Compute _ call name args value active chosen ->
+            intro computes accept
+            exact (RecursorProofs.Compute call name args value active (accept call name args value chosen))
+
+        case RecursorProofs.Stuck _ call neu blocked ->
+            intro computes accept
+            exact (RecursorProofs.Stuck call neu blocked)
+
+
+theorem closedRules :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> Congruence step -> ConstructorLaw step d computes -> Quotient.rules step
+    -> dispatch resolve step d computes
+    -> ExecutionProofs.closed resolve (lookup d) (meaning step d) (reduction computes)
+closedRules resolve step d computes congruence law quotient accept =
+    by
+        split
+        case Left ->
+            intro env term value evaluated
+            let
+                read : Quotient.bodies step d (meaning step d)
+                read =
+                    by
+                        intro context syntax result proof
+                        exact proof
+            in
+            exact
+                expose evaluated step d computes congruence law quotient read
+                    (\name result known -> known)
+                    (\request result proof -> proof)
+
+        case Right ->
+            intro request value result
+            exact (reduce result computes accept)
+
+
+-- The interpretation consists entirely of local laws. It makes no
+-- assertion about the run whose result will be interpreted.
+
+
+type Interpretation :
+    (String -> Value) -> (String -> String -> Maybe Metadata) -> (Term -> Term -> Prop) -> Int -> Prop
+    = Model :
+        (0 global : String -> Value) -> (0 resolve : String -> String -> Maybe Metadata)
+        -> (0 step : Term -> Term -> Prop) -> (0 d : Int)
+        -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> Congruence step -> ConstructorLaw step d computes
+        -> (0 quotient : Quotient.rules step)
+        -> (0 accept :
+            (request : Call) -> (name : String) -> (args : List Value) -> (result : Value)
+            -> Dispatched resolve
+                (\env t v -> Body step d env t v)
+                (\call v -> Reduces computes call v)
+                request name args result
+            -> computes request name args result
+           )
+        -> (0 known : (name : String) -> Means d (global name) (Global name))
+        -> Interpretation global resolve step d
+
+
+-- The loops supply both equations. Their finite traces say nothing
+-- about the reading of a term or the amount of fuel it can spend.
+
+
+theorem evaluatedBody :
+    Interpretation global resolve step d
+    -> RunsBoth global resolve evaluate rec
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> Body step d env term value /\ (left <= fuel) == True
+evaluatedBody model =
+    by
+        cases model
+        case Model names metadata rule depth computes congruence law quotient accept known ->
+            intro loops fuel
+            let
+                rules =
+                    closedRules metadata rule depth computes congruence law quotient accept
+
+                both : ExecutionProofs.Checks evaluate rec (meaning rule depth) (reduction computes) fuel
+                both =
+                    ExecutionWorkProofs.sound loops (lookup depth) (meaning rule depth) (reduction computes)
+                        rules known fuel
+            in
+            exact (ExecutionProofs.termResult both)
+
+
+theorem underSaved :
+    Interpretation global resolve step d
+    -> RunsBoth global resolve evaluate rec
+    -> Saved d env f
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel env term == Ok ( value, left )
+    -> Represents step d value (parallel f term) /\ (left <= fuel) == True
+underSaved model loops saved fuel term value left success =
+    by
+        destruct evaluatedBody model loops fuel env term value left success as body room
+        split
+        case Left -> exact (evaluatesBody body saved)
+        case Right -> exact room
+
+
+theorem closed :
+    Interpretation global resolve step d
+    -> RunsBoth global resolve evaluate rec
+    -> (fuel : Int) -> (term : Term) -> (value : Value) -> (left : Int)
+    -> evaluate fuel [] term == Ok ( value, left )
+    -> Represents step d value term /\ (left <= fuel) == True
+closed model loops fuel term value left success =
+    by
+        destruct underSaved model loops (Vacant d Var) fuel term value left success as reading room
+        split
+        case Left ->
+            rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) term
+            exact reading
+        case Right -> exact room

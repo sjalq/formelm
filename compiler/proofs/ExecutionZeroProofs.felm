@@ -1,0 +1,52 @@
+module ExecutionZeroProofs exposing (..)
+
+import FormElm.Sequence as Sequence
+import FormElm.Kernel.Constructor as Constructor exposing (Metadata)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.RecursorArguments as Arguments
+import FormElm.Kernel.EvaluationList as EvaluationList
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, step, term)
+import FormElm.Kernel.Minor exposing (Branch)
+import FormElm.Kernel.Recursor as Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Level(..), RecApp, Term(..))
+
+
+theorem positive : (1 <= 0) == False
+positive =
+    by refl
+
+
+theorem lastCall :
+    (next : Run) -> (global : Global) -> (resolve : Resolve)
+    -> resolve "Unit" "TT" == Just (Metadata (Branch "Unit" 0 0) "Unit" [])
+    -> call (step next) global resolve 1
+        (Call "Unit" LProp [] (VSort LProp) [ VSort LProp ] [] (VCtor "TT" []))
+        == Ok ( VSort LProp, 0 )
+lastCall next global resolve owned =
+    by
+        simp [call, step, Constructor.reduce, Recursor.reduce, Recursor.dispatch, Constructor.compute, Constructor.computeWith, Call, positive, owned]
+        refl
+
+
+theorem positiveTwo : (2 <= 0) == False
+positiveTwo =
+    by refl
+
+
+theorem pay : 2 - 1 == 1
+pay =
+    by refl
+
+
+theorem lastTerm :
+    (next : Run) -> (global : Global) -> (resolve : Resolve)
+    -> resolve "Unit" "TT" == Just (Metadata (Branch "Unit" 0 0) "Unit" [])
+    -> global "TT" == VCtor "TT" []
+    -> term (step (step next)) global resolve 2 []
+        (Rec (RecApp "Unit" LProp [] (Sort LProp) [ Sort LProp ] [] (Global "TT")))
+        == Ok ( VSort LProp, 0 )
+lastTerm next global resolve owned known =
+    by
+        simp [term, step, Evaluation.step, Evaluation.dispatch, Arguments.evaluate, EvaluationList.evaluate, EvaluationList.collect, RecApp, Sequence.resultThen, positive, positiveTwo, pay, known]
+        exact (lastCall next global resolve owned)

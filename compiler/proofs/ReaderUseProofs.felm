@@ -1,0 +1,33 @@
+module ReaderUseProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral, Value)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode)
+import FormElm.Kernel.Reader exposing (neutral, run, value)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.ValueQuotation exposing (Open)
+import ReaderProofs exposing (callbacks, readback)
+import ReadbackModeProofs exposing (Debit, Fits, NeutralRead, ValueRead, neutralAt, valueAt)
+
+
+theorem valueResult :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> callbacks mode expose open (\ctx k -> Fits ctx k) exposes opens
+    -> (fuel : Int) -> (ctx : Ctx) -> Fits ctx fuel
+    -> (v : Value) -> (t : Term) -> (left : Int)
+    -> value run mode expose open ctx fuel v == Ok ( t, left )
+    -> ValueRead mode exposes opens ctx v t /\ Debit mode fuel left
+valueResult mode expose open exposes opens external fuel ctx fit =
+    valueAt (readback mode expose open exposes opens external fuel) ctx fit
+
+
+theorem neutralResult :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> callbacks mode expose open (\ctx k -> Fits ctx k) exposes opens
+    -> (fuel : Int) -> (ctx : Ctx) -> Fits ctx fuel
+    -> (n : Neutral) -> (t : Term) -> (left : Int)
+    -> neutral run mode expose open ctx fuel n == Ok ( t, left )
+    -> NeutralRead mode exposes opens ctx n t /\ (left < fuel) == True
+neutralResult mode expose open exposes opens external fuel ctx fit =
+    neutralAt (readback mode expose open exposes opens external fuel) ctx fit

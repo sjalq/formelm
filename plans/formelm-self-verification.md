@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Recursors and conversion in typing, evaluation, kernel acceptance, erasure and compilation semantics."
+remaining: "Relate kernel loops to finite runs, discharge typing and registration premises, then establish kernel acceptance, Elm translation and compilation semantics."
 updated: 2026-12-24
 ---
 
@@ -1272,9 +1272,9 @@ the match. A matching short application returns `Just []`.
 is `isDirectRecArgWithParams ind ty == Direct.classify ind.name
 (List.length ind.params) ty`. Inspection and differential tests check the
 wiring. The proof imports the helper, so the wrapper equation itself still
-needs a formal connection. The kernel uses this result for induction
-hypotheses in `applyRecursiveIHs`, checking and constructing minor types,
-and counting hypotheses in `terminationView`. Registration separately calls
+needs a formal connection. The kernel uses this result when checking and constructing minor types
+and counting hypotheses in `terminationView`. The recursor now uses
+`Direct.classify` in `Selected.computeWith`. Registration separately calls
 `checkOccurrences` and `Rules.checkRecursiveUse` to reject nested uses,
 wrong arity and nonuniform parameters. Using `indices` for an accepted
 declaration requires those registration facts and valid context shifts.
@@ -1282,8 +1282,7 @@ declaration requires those registration facts and valid context shifts.
 The existing 882 statements and their reviewed bodies are unchanged.
 Reversing the arguments, inverting the family match and taking the
 prefix each broke the corresponding proof independently of the inventory.
-Next, connect evaluator dispatch to saved environments and global lookup,
-and use the field classification when proving minor selection.
+The later recursor batch uses the field classification for minor selection.
 
 All four JavaScript stages ran the full gate. Each checked 906 claims
 in 54 suites with zero assumptions and independently replayed the batch
@@ -1312,8 +1311,8 @@ derives the direct step equation from the graph of those runs. Termination
 and correspondence of the host loop with that graph remain obligations.
 [`stepSound`](../compiler/proofs/EvaluationProofs.felm) requires correct
 global lookup, evaluation and recursor reduction at smaller budgets.
-The next batch connects both recursive paths to the meaning of saved
-values and minor selection.
+The [recursor batch](#recursors-readback-and-conversion) connects both
+recursive paths to the meaning of saved values and minor selection.
 
 `whnfNeutralWith` uses `GlobalHead.head` for globals and
 `ApplicationHead.spine` for applications. [`fromSpine`](../compiler/proofs/SpineHeadProofs.felm)
@@ -1339,9 +1338,82 @@ outside the formal boundary.
 
 All four bootstrap compilers checked 1,049 theorems in 65 suites with
 zero assumptions. Independent replay accepted all 66 certificates at each
-stage. The last two compilers matched byte for byte (65,310,429 bytes).
+stage. The full certificate was 65,310,429 bytes. The final two compilers
+matched byte for byte (10,901,298 bytes).
 All 140 Elm and 489 CLI tests passed, including the focused README and
 alias checks. Queue and Multiverse checked 11 and 19 claims respectively.
+
+### Recursors, readback and conversion
+
+The evaluator at `d9995660e` supplies the first 1,049 statements. The
+[inventory](../compiler/proofs/obligations.json) adds 798 statements in
+58 suites. Every earlier theorem name remains. Of the earlier statements,
+1,031 retain their exact types. The 18 in `WorkProofs`, `WorkProgressProofs`
+and `EvaluationWorkProofs` now carry the output type of the shared stack.
+Evaluation still returns a value and its remaining fuel.
+
+**Recursion.** `Kernel.evalRec` resolves constructor metadata and starts
+[RecursorWork.begin](../compiler/src/FormElm/Kernel/RecursorWork.elm).
+The evaluator and recursor share `Work.next`. Both the direct equation
+and the stacked implementation use `Recursor.dispatch`. The
+[dispatch proof](../compiler/proofs/RecursorWorkProofs.felm) covers
+branch selection, argument order, skipped hypotheses and failure.
+A [four-step trace](../compiler/proofs/DispatchExampleProofs.felm)
+runs a child and resumes its parent with one unit of fuel left.
+
+Given finite executions for both callbacks,
+[the two step equations](../compiler/proofs/ExecutionWorkProofs.felm)
+follow. With a reading of the saved values,
+[`savedResult`](../compiler/proofs/DispatchModelProofs.felm) relates a
+successful evaluation to simultaneous substitution in the source term.
+The empty environment needs no saved-value premise. The syntax relation
+uses the supplied metadata. Registration must still validate that metadata
+and connect the resulting computation to typing.
+
+**Readback.** [Meaning](../compiler/proofs/MeaningProofs.felm) now includes
+quotient types, representatives and suspended lifts and equalities.
+Strict checking still excludes quotient principles.
+[Evaluation and readback](../compiler/proofs/EvaluationReadbackProofs.felm)
+compose for the bounded `Executor` and `Reader` with globals preserved
+and enough room for fresh levels. The result follows the syntax relation
+and returns the original readback budget. These are reference implementations.
+The production reader retains its existing recursion and shares the list
+and recursor operations. Connecting that traversal to the reference
+reader remains open.
+
+**Conversion.** `Kernel.convert` and `convertNoIrrel` now enter
+[ConversionLoop](../compiler/src/FormElm/Kernel/ConversionLoop.elm).
+`ConversionPlan.issue` and `ConversionWork.next` handle requests, including
+retry after a neutral mismatch. The [loop proof](../compiler/proofs/ConversionPlanProofs.felm)
+relates finite executions to the direct comparison equation in both
+directions. [Successful comparison](../compiler/proofs/ConversionDispatchProofs.felm)
+requires correct services and closure of the specified equality under
+the head, binder, spine and neutral rules. Kernel callbacks now use
+`GlobalType`, `NeutralType`, `BinderConversion.argument`, `Irrelevance`,
+`RecursorHead` and `QuotientHead`. The host loops, service premises and
+their connection to typed equality remain outside the proof.
+
+**Checking.** The elaborator can infer an erased prefix from evidence
+when a theorem is partially applied. It contracts applied motives while
+matching that evidence. The kernel checks the resulting term. Independent
+replay now shares unchanged subterms during substitution and compares
+transparent, unguarded application aliases before expanding functions.
+This lets replay compare the bounded executor to its defining application
+without expanding every iteration. Opaque and guarded definitions keep
+their previous restrictions.
+
+An optimized differential check against `d9995660e` found no mismatch
+in 368,640 typed and untyped comparisons, 118,440 evaluations or 2,800
+head reductions. With the default budget, a chain of 124,998 recursive
+constructors left four units. One more constructor returned `OutOfFuel`.
+
+All four bootstrap stages checked 1,847 theorems in 123 suites with zero
+assumptions. Each independently replayed the full 2,929 declarations
+and every suite in isolation. The final two compilers matched byte for
+byte (10,944,008 bytes). All 140 Elm and 495 CLI tests passed. Dropping
+either continuation or opening a binder at the wrong depth broke the
+corresponding proof without a fingerprint check. Queue and Multiverse
+checked 11 and 19 claims respectively.
 
 ## Review decisions
 

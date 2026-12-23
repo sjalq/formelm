@@ -1,0 +1,224 @@
+module BinderMeaningProofs exposing (..)
+
+import BinderConversionProofs as Binder
+import FormElm.Kernel.BinderConversion exposing (Callbacks)
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Term exposing (Quantity)
+
+
+-- A client interprets these obligations at the current environment.
+-- Under records the outer depth. Its two results must be compared
+-- in the context extended by the original name, quantity and domain.
+
+
+type Check
+    = Equal Value Value
+    | Under Int String Quantity Value Value Value
+    | Opened Closure Value Value
+    | Expected Value Quantity Value
+    | Applied Quantity Value Value Value
+
+
+fresh : Int -> Value
+fresh depth =
+    VNeutral (NVar depth)
+
+
+-- The product rule needs only the three common callback laws.
+-- All recursive comparisons and openings use a strictly smaller budget.
+
+
+type Safe : Callbacks -> (Check -> Prop) -> Int -> Prop
+    = Checked :
+        (0 callbacks : Callbacks) -> (0 valid : Check -> Prop) -> (0 limit : Int)
+        -> (0 compare :
+                (fuel : Int) -> (fuel < limit) == True -> (x : Value) -> (y : Value)
+                -> callbacks.compare fuel x y == Ok ()
+                -> valid (Equal x y)
+           )
+        -> (0 open :
+                (fuel : Int) -> (fuel < limit) == True
+                -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+                -> callbacks.open fuel body arg == Ok ( result, left )
+                -> valid (Opened body arg result) /\ (left <= fuel) == True
+           )
+        -> (0 under :
+                (fuel : Int) -> (fuel < limit) == True
+                -> (name : String) -> (q : Quantity) -> (domain : Value)
+                -> (first : Value) -> (second : Value)
+                -> callbacks.under name q domain fuel first second == Ok ()
+                -> valid (Under callbacks.depth name q domain first second)
+           )
+        -> Safe callbacks valid limit
+
+
+type Agreement :
+    (Check -> Prop) -> Int -> Quantity -> String -> Value -> Closure -> Value
+    -> (Value -> Value -> Check) -> Prop
+    = Agreed :
+        (0 valid : Check -> Prop) -> (depth : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (body : Closure) -> (otherDomain : Value)
+        -> (right : Value -> Value -> Check)
+        -> (first : Value) -> (second : Value)
+        -> (0 domains : valid (Equal domain otherDomain))
+        -> (0 opened : valid (Opened body (VNeutral (NVar depth)) first))
+        -> (0 applied : valid (right (VNeutral (NVar depth)) second))
+        -> (0 compared : valid (Under depth name q domain first second))
+        -> Agreement valid depth q name domain body otherDomain right
+
+
+theorem paid :
+    (0 fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < fuel) == True
+paid positive =
+    by omega
+
+
+theorem below :
+    (0 remaining : Int) -> (0 available : Int) -> (0 limit : Int)
+    -> (remaining <= available) == True
+    -> (available < limit) == True
+    -> (remaining < limit) == True
+below spent smaller =
+    by omega
+
+
+theorem opening :
+    Safe callbacks valid limit
+    -> (fuel : Int) -> (fuel < limit) == True
+    -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> callbacks.open fuel body arg == Ok ( result, left )
+    -> valid (Opened body arg result) /\ (left <= fuel) == True
+opening safe =
+    by
+        cases safe
+        case Checked _ _ _ _ open _ -> exact open
+
+
+theorem combine :
+    Safe callbacks valid limit
+    -> (fuel : Int) -> (fuel < limit) == True -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value)
+    -> (right : Value -> Value -> Check)
+    -> (first : Value) -> (remaining : Int) -> (second : Value) -> (left : Int)
+    -> callbacks.compare fuel domain otherDomain == Ok ()
+    -> callbacks.open fuel body (fresh callbacks.depth) == Ok ( first, remaining )
+    -> ((remaining < limit) == True -> valid (Equal domain otherDomain)
+        -> valid (right (fresh callbacks.depth) second) /\ (left <= remaining) == True)
+    -> callbacks.under name q domain left first second == Ok ()
+    -> Agreement valid callbacks.depth q name domain body otherDomain right
+combine safe =
+    by
+        cases safe
+        case Checked run spec bound compare open under ->
+            intro fuel smaller q name domain body otherDomain right first remaining second left
+            intro domains opened applied checked
+            destruct open fuel smaller body (fresh run.depth) first remaining opened as lhs spent
+            let
+                equivalent =
+                    compare fuel smaller domain otherDomain domains
+            in
+            destruct applied (below spent smaller) equivalent as rhs used
+            exact
+                Agreed run.depth q name domain body otherDomain right first second
+                    equivalent lhs rhs
+                    (under left (below used (below spent smaller)) name q domain first second checked)
+
+
+theorem bodies :
+    Binder.Bodies callbacks fuel q name domain body otherDomain run
+    -> (0 valid : Check -> Prop) -> (limit : Int)
+    -> (fuel < limit) == True -> Safe callbacks valid limit
+    -> (right : Value -> Value -> Check)
+    -> (0 evaluate :
+            (budget : Int) -> (budget < limit) == True
+            -> valid (Equal domain otherDomain)
+            -> (result : Value) -> (left : Int)
+            -> run budget (fresh callbacks.depth) == Ok ( result, left )
+            -> valid (right (fresh callbacks.depth) result) /\ (left <= budget) == True
+       )
+    -> Agreement valid callbacks.depth q name domain body otherDomain right
+bodies compared =
+    by
+        cases compared
+        case Binder.Compared cb amount qty binder dom lhs target rhs first remaining second left domains opened applied checked ->
+            intro valid limit smaller safe right evaluate
+            exact
+                combine safe amount smaller qty binder dom lhs target right first remaining second left
+                    domains opened
+                    (\enough equal -> evaluate remaining enough equal second left applied)
+                    checked
+
+
+theorem product :
+    Binder.Product callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+    -> (0 valid : Check -> Prop)
+    -> Safe callbacks valid fuel
+    -> q == otherQ
+        /\ Agreement valid callbacks.depth q name domain codomain otherDomain (Opened otherCodomain)
+product path =
+    by
+        cases path
+        case Binder.Aligned cb start qty binder dom cod target rhs positive compared ->
+            intro valid safe
+            split
+            case Left -> refl
+            case Right ->
+                apply bodies compared valid start (paid positive) safe (Opened rhs)
+                intro budget smaller _ result left opened
+                exact (opening safe budget smaller rhs (fresh cb.depth) result left opened)
+
+
+-- The right side of eta has the lambda's quantity. Its inferred
+-- domain may be a different representation of the same type.
+
+
+type Expansion :
+    (Check -> Prop) -> Int -> Quantity -> String -> Value -> Closure -> Value -> Prop
+    = Expanded :
+        (0 valid : Check -> Prop)
+        -> (depth : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (body : Closure) -> (other : Value) -> (target : Value)
+        -> (0 expected : valid (Expected other q target))
+        -> Agreement valid depth q name domain body target (Applied q other)
+        -> Expansion valid depth q name domain body other
+
+
+-- Lambda comparison is already one step below its caller. The
+-- function view may preserve its entire budget for a lambda head.
+-- Application soundness is required only for a fresh argument at
+-- matching domains and the quantity supplied by the function view.
+
+
+theorem eta :
+    Binder.Eta callbacks fuel q name domain body other
+    -> (0 valid : Check -> Prop)
+    -> (limit : Int) -> (fuel < limit) == True
+    -> Safe callbacks valid limit
+    -> (0 expected :
+            (amount : Int) -> (amount < limit) == True
+            -> (fn : Value) -> (qty : Quantity) -> (target : Value) -> (available : Int)
+            -> Binder.FunctionAt callbacks amount fn qty target available
+            -> valid (Expected fn qty target) /\ (available <= amount) == True
+       )
+    -> (0 apply :
+            (amount : Int) -> (amount < limit) == True
+            -> (target : Value) -> valid (Expected other q target)
+            -> valid (Equal domain target)
+            -> (result : Value) -> (left : Int)
+            -> callbacks.apply amount other (fresh callbacks.depth) == Ok ( result, left )
+            -> valid (Applied q other (fresh callbacks.depth) result) /\ (left <= amount) == True
+       )
+    -> Expansion valid callbacks.depth q name domain body other
+eta path =
+    by
+        cases path
+        case Binder.AppliedAtFresh cb start qty binder dom lhs rhs target budget view compared ->
+            intro valid limit smaller safe expected apply
+            destruct expected start smaller rhs qty target budget view as function spent
+            exact
+                Expanded cb.depth qty binder dom lhs rhs target function
+                    (bodies compared valid limit (below spent smaller) safe (Applied qty rhs)
+                        (\amount enough equal result left applied ->
+                            apply amount enough target function equal result left applied
+                        )
+                    )

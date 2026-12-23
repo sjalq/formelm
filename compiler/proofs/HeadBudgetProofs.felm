@@ -1,0 +1,211 @@
+module HeadBudgetProofs exposing (..)
+
+import ApplicationHeadProofs as App
+import BudgetProofs exposing (failure, good, keeps, returned, spend)
+import FormElm.Kernel.ApplicationHead as Application
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.GlobalHead as Global
+import FormElm.Kernel.QuotientEvaluation exposing (LiftFields)
+import FormElm.Kernel.QuotientHead as Quotient
+import FormElm.Kernel.Term exposing (Quantity(..))
+import FormElm.Kernel.Unfold as Unfold exposing (Expose)
+import GlobalHeadProofs as Globals
+import QuotientHeadProofs as Lifts
+import UnfoldProofs as Guards
+
+
+theorem inspected :
+    Guards.Trace expose args positions fuel result
+    -> keeps Value expose -> (0 <= fuel) == True -> good Bool result
+inspected trace =
+    by
+        induction trace
+        case Guards.Finished run values start ->
+            intro safe positive
+            exact (returned True start positive)
+
+        case Guards.Absent run values index rest start absent ->
+            intro safe positive
+            exact (returned False start positive)
+
+        case Guards.Failed run values index rest start arg reason found error ->
+            intro safe positive
+            exact (failure Bool reason)
+
+        case Guards.Stopped run values index rest start arg value left found head other ->
+            intro safe positive
+            exact (returned False left (spend run safe start arg value left head))
+
+        case Guards.Continued run values index rest start arg name fields left outcome found head next prior ->
+            intro safe positive
+            exact (prior safe (spend run safe start arg (VCtor name fields) left head))
+
+
+theorem unfolded :
+    Globals.BodyTrace evaluate resume budget body result
+    -> keeps Value resume -> good Value result
+unfolded path =
+    by
+        cases path
+        case Globals.Depleted run finish fuel term empty ->
+            intro safe
+            exact (failure Value OutOfFuel)
+
+        case Globals.EvaluationFailed run finish fuel term reason positive failed ->
+            intro safe
+            exact (failure Value reason)
+
+        case Globals.Resumed run finish fuel term value left positive success ->
+            intro safe
+            exact (safe left value)
+
+
+theorem globalHead :
+    Globals.Trace expose evaluate resume pending fuel name definition guards result
+    -> keeps Value expose -> keeps Value resume -> (0 <= fuel) == True -> good Value result
+globalHead trace =
+    by
+        cases trace
+        case Globals.Absent inspect run finish args start key lookup ->
+            intro safe again positive
+            exact (returned (VNeutral (NGlobal key)) start positive)
+
+        case Globals.Opaque inspect run finish args start key body lookup ->
+            intro safe again positive
+            exact (returned (VNeutral (NGlobal key)) start positive)
+
+        case Globals.GuardFailed inspect run finish args start key body lookup positions reason selected failurePath ->
+            intro safe again positive
+            exact (failure Value reason)
+
+        case Globals.Suspended inspect run finish args start key body lookup positions left selected stopped ->
+            intro safe again positive
+            let
+                valid =
+                    inspected (Guards.observe inspect args positions start) safe positive
+            in
+            exact (returned (VNeutral (NGlobal key)) left (valid False left stopped))
+
+        case Globals.Attempted inspect run finish args start key body lookup budget output gate path ->
+            intro safe again positive
+            exact (unfolded path again)
+
+
+theorem liftHead :
+    Lifts.Trace inspect applyValue resume fuel request result
+    -> keeps Neutral inspect -> keeps Value resume -> good Value result
+liftHead trace =
+    by
+        cases trace
+        case Lifts.Exhausted seek run finish start fields empty ->
+            intro safe again
+            exact (failure Value OutOfFuel)
+
+        case Lifts.InspectionFailed seek run finish start fields reason positive failed ->
+            intro safe again
+            exact (failure Value reason)
+
+        case Lifts.Suspended seek run finish start fields neutral left positive found ->
+            intro safe again
+            exact
+                returned (VNeutral (NQuotLift (LiftFields fields.a fields.r fields.b fields.f fields.h neutral))) left
+                    (spend seek safe (start - 1) fields.q (VNeutral neutral) left found)
+
+        case Lifts.Invalid seek run finish start fields target left positive found other concrete ->
+            intro safe again
+            exact (failure Value (TypeMismatch "Quot.lift target is not a Quot value"))
+
+        case Lifts.ApplicationFailed seek run finish start fields a r x remaining reason positive found failed ->
+            intro safe again
+            exact (failure Value reason)
+
+        case Lifts.Resumed seek run finish start fields a r x remaining value left positive found called ->
+            intro safe again
+            exact (again left value)
+
+
+theorem continued :
+    (call : Result KernelError ( Value, Int ))
+    -> (finish : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((pair : ( Value, Int )) -> good (finish pair))
+    -> good (Result.andThen finish call)
+continued call finish valid =
+    by
+        cases call
+        case Err reason -> exact (failure Value reason)
+        case Ok pair -> exact (valid pair)
+
+
+theorem opened :
+    (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Expose) -> keeps Value resume
+    -> (closure : Closure) -> (pair : ( Value, Int ))
+    -> good Value (Application.use enter resume closure pair)
+opened enter resume safe closure pair =
+    by
+        destruct pair as arg fuel
+        cases enter fuel closure arg as called
+        case Err reason ->
+            rewrite called
+            exact (failure Value reason)
+
+        case Ok answer ->
+            destruct answer as body left
+            rewrite called
+            exact (safe left body)
+
+
+theorem applied :
+    (force : Expose)
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Expose) -> keeps Value resume
+    -> (pending : List Value) -> (arg : Value)
+    -> (fn : Value) -> (fuel : Int) -> (0 <= fuel) == True
+    -> good Value (Application.finish force enter resume pending arg ( fn, fuel ))
+applied force enter resume safe pending arg fn fuel positive =
+    by
+        cases fn
+        case VLam q name domain closure ->
+            cases Application.needsArgument pending q domain closure arg as needed
+            case True ->
+                rewrite needed
+                exact
+                    continued (force fuel arg) (Application.use enter resume closure)
+                        (opened enter resume safe closure)
+
+            case False ->
+                rewrite needed
+                exact (opened enter resume safe closure ( arg, fuel ))
+
+        case VInd name args -> exact (returned (VInd name (args ++ [ arg ])) fuel positive)
+        case VCtor name args -> exact (returned (VCtor name (args ++ [ arg ])) fuel positive)
+        case VNeutral n -> exact (returned (VNeutral (NApp n arg)) fuel positive)
+        case _ -> exact (failure Value (ExpectedPi "cannot apply non-function in WHNF"))
+
+
+theorem application :
+    (inspect : List Value -> Int -> Neutral -> Result KernelError ( Value, Int ))
+    -> (force : Expose)
+    -> (enter : Int -> Closure -> Value -> Result KernelError ( Value, Int ))
+    -> (resume : Expose)
+    -> ((args : List Value) -> keeps Neutral (inspect args)) -> keeps Value resume
+    -> (pending : List Value) -> (fuel : Int) -> (0 < fuel) == True
+    -> (fn : Neutral) -> (arg : Value)
+    -> good Value (Application.apply inspect force enter resume pending fuel fn arg)
+application inspect force enter resume earlier safe pending fuel positive fn arg =
+    by
+        rewrite App.starts inspect force enter resume pending fuel positive fn arg
+        cases inspect (arg :: pending) (fuel - 1) fn as called
+        case Err reason ->
+            rewrite called
+            exact (failure Value reason)
+
+        case Ok pair ->
+            destruct pair as value left
+            rewrite called
+            exact
+                applied force enter resume safe pending arg value left
+                    (spend (inspect (arg :: pending)) (earlier (arg :: pending))
+                        (fuel - 1) fn value left called
+                    )

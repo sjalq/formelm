@@ -1,0 +1,129 @@
+module EvaluationReadbackProofs exposing (..)
+
+import DispatchModelProofs as Dispatch exposing (RawStep(..), syntax)
+import ExecutorMeaningProofs as Evaluator exposing (evaluatedBody)
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..), emptyCtx)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.Executor as Executor exposing (Resolve)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..))
+import FormElm.Kernel.Reader as Reader
+import FormElm.Kernel.Term exposing (Term(..))
+import LookupProofs exposing (emptyAligned)
+import MeaningProofs exposing (Computes(..), NeutralMeans, Saved)
+import ParallelProofs exposing (parallel)
+import ReaderMeaningProofs as Meaning
+import ReadbackModeProofs exposing (AtFuel, Fits(..))
+import ReadbackProofs exposing (BinderRules(..))
+
+
+-- Evaluation and quotation share one computation relation. The
+-- evaluator supplies the meaning of a freshly opened body. The
+-- reader can therefore recurse under either kind of binder.
+
+
+theorem binders :
+    (resolve : Resolve) -> BinderRules (syntax resolve)
+binders resolve =
+    UnderBinders (syntax resolve)
+        (\q name a body term inner ->
+            MkAnd
+                (Further (syntax resolve) (Lam q name a body) (Lam q name a term)
+                    (InLambda resolve (syntax resolve) (\_ _ rule -> rule) q name a body term inner)
+                )
+                (Further (syntax resolve) (Pi q name a body) (Pi q name a term)
+                    (InProduct resolve (syntax resolve) (\_ _ rule -> rule) q name a body term inner)
+                )
+        )
+
+
+theorem opened :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> Meaning.bodies (syntax resolve)
+        (Executor.term Executor.run (Evaluation.lookup family constructor) resolve)
+opened family constructor resolve =
+    by
+        intro d _ _ fuel _ env term v left success
+        exact
+            evaluatedBody (Dispatch.interpretation family constructor resolve (d + 1))
+                fuel (VNeutral (NVar d) :: env) term v left success
+
+
+theorem reader :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (fuel : Int)
+    -> AtFuel PreserveGlobals (\ctx k -> Fits ctx k)
+        (Reader.value Reader.run PreserveGlobals expose
+            (openClosure (Executor.term Executor.run (Evaluation.lookup family constructor) resolve)))
+        (Reader.neutral Reader.run PreserveGlobals expose
+            (openClosure (Executor.term Executor.run (Evaluation.lookup family constructor) resolve)))
+        (Meaning.values (syntax resolve)) (Meaning.neutrals (syntax resolve)) fuel
+reader family constructor resolve =
+    Meaning.sound (syntax resolve) (binders resolve) (Dispatch.recursors resolve) (Dispatch.quotients resolve)
+        (Executor.term Executor.run (Evaluation.lookup family constructor) resolve)
+        (opened family constructor resolve)
+
+
+-- The two budgets are independent. Evaluation spends fuel along the
+-- traversal. Preserving globals restores the reader's starting amount.
+
+
+theorem underSaved :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (ctx : Ctx)
+    -> (env : List Value) -> (f : Int -> Term) -> Saved ctx.depth env f
+    -> (fuel : Int) -> (budget : Int) -> Fits ctx budget
+    -> (source : Term) -> (v : Value) -> (left : Int) -> (term : Term) -> (returned : Int)
+    -> Executor.term Executor.run (Evaluation.lookup family constructor) resolve fuel env source
+        == Ok ( v, left )
+    -> Reader.value Reader.run PreserveGlobals expose
+        (openClosure (Executor.term Executor.run (Evaluation.lookup family constructor) resolve))
+        ctx budget v == Ok ( term, returned )
+    -> Computes (syntax resolve) (parallel f source) term
+        /\ (left <= fuel) == True /\ returned == budget
+underSaved family constructor resolve expose ctx env f saved fuel budget fit source v left term returned ran quoted =
+    by
+        destruct Evaluator.savedResult family constructor resolve saved fuel source v left ran as meaning bound
+        destruct
+            Meaning.fromValue (syntax resolve) (reader family constructor resolve expose budget)
+                ctx fit v term returned quoted (parallel f source) meaning
+            as computed restored
+        exact (MkAnd computed (MkAnd bound restored))
+
+
+theorem closed :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose)
+    -> (fuel : Int) -> (budget : Int) -> (budget <= 9007199254740991) == True
+    -> (source : Term) -> (v : Value) -> (left : Int) -> (term : Term) -> (returned : Int)
+    -> Executor.term Executor.run (Evaluation.lookup family constructor) resolve fuel [] source
+        == Ok ( v, left )
+    -> Reader.value Reader.run PreserveGlobals expose
+        (openClosure (Executor.term Executor.run (Evaluation.lookup family constructor) resolve))
+        emptyCtx budget v == Ok ( term, returned )
+    -> Computes (syntax resolve) source term
+        /\ (left <= fuel) == True /\ returned == budget
+closed family constructor resolve expose fuel budget room source v left term returned ran quoted =
+    by
+        destruct Evaluator.closedResult family constructor resolve fuel source v left ran as meaning bound
+        destruct
+            Meaning.fromValue (syntax resolve) (reader family constructor resolve expose budget)
+                emptyCtx (Room emptyCtx budget emptyAligned room) v term returned quoted source meaning
+            as computed restored
+        exact (MkAnd computed (MkAnd bound restored))
+
+
+theorem neutral :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (ctx : Ctx) -> (budget : Int) -> Fits ctx budget
+    -> (n : Neutral) -> (source : Term) -> NeutralMeans ctx.depth n source
+    -> (term : Term) -> (left : Int)
+    -> Reader.neutral Reader.run PreserveGlobals expose
+        (openClosure (Executor.term Executor.run (Evaluation.lookup family constructor) resolve))
+        ctx budget n == Ok ( term, left )
+    -> Computes (syntax resolve) source term /\ (left < budget) == True
+neutral family constructor resolve expose ctx budget fit n source meaning term left success =
+    by
+        exact
+            Meaning.fromNeutral (syntax resolve) (reader family constructor resolve expose budget)
+                ctx fit n term left success source meaning

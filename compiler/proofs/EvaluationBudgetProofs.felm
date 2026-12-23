@@ -1,0 +1,342 @@
+module EvaluationBudgetProofs exposing (..)
+
+import BudgetProofs exposing (failure, good, keeps, returned, spend)
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.QuotientEvaluation as Quotient exposing (LiftFields, SoundFields, advance)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments as Arguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (RecApp, Term(..), listGet)
+import FormElm.Kernel.Variable as Variable
+import RecursorArgumentsProofs exposing (withArguments)
+
+
+-- A child either fails or returns a nonnegative budget, whatever
+-- amount it received. The empty spine needs a separate argument.
+
+
+safe : (evaluate : Evaluator) -> Prop
+safe evaluate =
+    (fuel : Int) -> (env : List Value) -> (syntax : Term) -> good Value (evaluate fuel env syntax)
+
+
+theorem nonnegative :
+    (fuel : Int) -> (fuel <= 0) == False -> (0 <= fuel) == True
+nonnegative fuel ready =
+    by omega
+
+
+theorem opening :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (k : Closure) -> (arg : Value)
+    -> good Value (Application.openClosure evaluate fuel k arg)
+opening evaluate child fuel k arg =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite empty
+            exact (failure Value OutOfFuel)
+
+        case False ->
+            rewrite empty
+            cases k
+            case Closure env body -> exact (child (fuel - 1) (arg :: env) body)
+
+
+theorem application :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (fn : Value) -> (arg : Value)
+    -> good Value (Application.apply evaluate fuel fn arg)
+application evaluate child fuel fn arg =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite empty
+            exact (failure Value OutOfFuel)
+
+        case False ->
+            rewrite empty
+            let
+                ready =
+                    nonnegative fuel empty
+            in
+            cases fn
+            case VLam _ _ _ k -> exact (opening evaluate child fuel k arg)
+            case VInd name args -> exact (returned (VInd name (args ++ [ arg ])) fuel ready)
+            case VCtor name args -> exact (returned (VCtor name (args ++ [ arg ])) fuel ready)
+            case VNeutral n -> exact (returned (VNeutral (NApp n arg)) fuel ready)
+            case _ ->
+                intro value left impossible
+                discriminate impossible
+
+
+-- Pass the exact result to the next field and retain its lower bound.
+-- The next call may have a different environment or return immediately.
+
+
+theorem field :
+    (0 env : List Value) -> (0 fuel : Int) -> (0 syntax : Term)
+    -> (0 next : Value -> Int -> Result KernelError ( Value, Int ))
+    -> (0 outcome : Value) -> (0 left : Int)
+    -> (evaluate : Evaluator) -> safe evaluate
+    -> advance evaluate env fuel syntax next == Ok ( outcome, left )
+    -> ((item : Value) -> (remaining : Int)
+        -> (0 <= remaining) == True
+        -> next item remaining == Ok ( outcome, left )
+        -> (0 <= left) == True
+       )
+    -> (0 <= left) == True
+field env fuel syntax next outcome left evaluate child =
+    by
+        cases evaluate fuel env syntax as checked
+        case Err _ ->
+            rewrite checked
+            auto
+
+        case Ok pair ->
+            destruct pair as item remaining
+            rewrite checked
+            intro success finish
+            exact (finish item remaining (child fuel env syntax item remaining checked) success)
+
+
+theorem recursor :
+    (evaluate : Evaluator) -> (reduce : Reducer) -> keeps Call reduce
+    -> (fuel : Int) -> (env : List Value) -> (r : RecApp)
+    -> good Value (Arguments.evaluate evaluate reduce fuel env r)
+recursor evaluate reduce bounded fuel env r =
+    by
+        intro value left success
+        apply withArguments evaluate reduce fuel env r value left success ((0 <= left) == True)
+        intro ps f1 m f2 ms f3 ix f4 t f5 _ _ _ _ _ reduced
+        exact (spend reduce bounded f5 (Call r.indName r.motiveLevel ps m ms ix t) value left reduced)
+
+
+theorem resolving :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (0 <= fuel) == True
+    -> (domain : Value) -> (relation : Value) -> (target : Value)
+    -> (fn : Value) -> (proof : Value) -> (input : Value)
+    -> good Value (Quotient.resolve evaluate fuel domain relation target fn proof input)
+resolving evaluate child fuel ready domain relation target fn proof input =
+    by
+        cases input
+        case VQuotMk _ _ item ->
+            exact (application evaluate child fuel fn item)
+
+        case VNeutral n ->
+            exact
+                returned (VNeutral (NQuotLift (LiftFields domain relation target fn proof n))) fuel ready
+
+        case _ ->
+            intro value left impossible
+            discriminate impossible
+
+
+theorem checkedType :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (env : List Value)
+    -> (a : Term) -> (r : Term)
+    -> good Value (Quotient.quotient evaluate fuel env a r)
+checkedType evaluate child fuel env a r =
+    by
+        intro value left
+        simp [Quotient.quotient, Quotient.quotientWith]
+        intro success
+        apply field evaluate child success
+        intro domain f1 _
+        simp [Quotient.quotient, Quotient.quotientWith]
+        intro first
+        apply field evaluate child first
+        intro relation f2 ready result
+        exact (returned Value (VQuotType domain relation) f2 ready value left result)
+
+
+theorem checkedMk :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (env : List Value)
+    -> (a : Term) -> (r : Term) -> (x : Term)
+    -> good Value (Quotient.construct evaluate fuel env a r x)
+checkedMk evaluate child fuel env a r x =
+    by
+        intro value left
+        simp [Quotient.construct, Quotient.constructWith]
+        intro success
+        apply field evaluate child success
+        intro domain f1 _
+        simp [Quotient.construct, Quotient.constructWith]
+        intro first
+        apply field evaluate child first
+        intro relation f2 _
+        simp [Quotient.construct, Quotient.constructWith]
+        intro second
+        apply field evaluate child second
+        intro item f3 ready result
+        exact (returned Value (VQuotMk domain relation item) f3 ready value left result)
+
+
+theorem checkedLift :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (env : List Value)
+    -> (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+    -> good Value (Quotient.lift evaluate fuel env a r b f h q)
+checkedLift evaluate child fuel env a r b f h q =
+    by
+        intro value left
+        simp [Quotient.lift, Quotient.liftWith]
+        intro success
+        apply field evaluate child success
+        intro domain f1 _
+        simp [Quotient.lift, Quotient.liftWith]
+        intro first
+        apply field evaluate child first
+        intro relation f2 _
+        simp [Quotient.lift, Quotient.liftWith]
+        intro second
+        apply field evaluate child second
+        intro target f3 _
+        simp [Quotient.lift, Quotient.liftWith]
+        intro third
+        apply field evaluate child third
+        intro fn f4 _
+        simp [Quotient.lift, Quotient.liftWith]
+        intro fourth
+        apply field evaluate child fourth
+        intro proof f5 _
+        simp [Quotient.lift, Quotient.liftWith]
+        intro fifth
+        apply field evaluate child fifth
+        intro input f6 ready result
+        exact (resolving evaluate child f6 ready domain relation target fn proof input value left result)
+
+
+theorem checkedSound :
+    (evaluate : Evaluator) -> safe evaluate
+    -> (fuel : Int) -> (env : List Value)
+    -> (a : Term) -> (r : Term) -> (x : Term) -> (y : Term) -> (p : Term)
+    -> good Value (Quotient.sound evaluate fuel env a r x y p)
+checkedSound evaluate child fuel env a r x y p =
+    by
+        intro value left
+        simp [Quotient.sound, Quotient.soundWith]
+        intro success
+        apply field evaluate child success
+        intro domain f1 _
+        simp [Quotient.sound, Quotient.soundWith]
+        intro first
+        apply field evaluate child first
+        intro relation f2 _
+        simp [Quotient.sound, Quotient.soundWith]
+        intro second
+        apply field evaluate child second
+        intro u f3 _
+        simp [Quotient.sound, Quotient.soundWith]
+        intro third
+        apply field evaluate child third
+        intro v f4 _
+        simp [Quotient.sound, Quotient.soundWith]
+        intro fourth
+        apply field evaluate child fourth
+        intro proof f5 ready result
+        exact
+            returned Value (VNeutral (NQuotSound (SoundFields domain relation u v proof))) f5 ready value left result
+
+
+theorem variable :
+    (fuel : Int) -> (fuel <= 0) == False -> (env : List Value) -> (index : Int)
+    -> good Value (Variable.eval fuel env index)
+variable fuel ready env index =
+    by
+        cases listGet index env as found
+        case Nothing ->
+            rewrite ready
+            rewrite found
+            exact (failure Value (UnboundVar index))
+
+        case Just v ->
+            rewrite ready
+            rewrite found
+            exact (returned v fuel (nonnegative fuel ready))
+
+
+theorem instruction :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> safe evaluate -> keeps Call reduce
+    -> safe (Evaluation.step global evaluate reduce)
+instruction global evaluate reduce child recursive =
+    by
+        intro fuel env syntax
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite empty
+            exact (failure Value OutOfFuel)
+
+        case False ->
+            let
+                ready =
+                    nonnegative fuel empty
+            in
+            cases syntax
+            case Var index ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (variable fuel empty env index)
+            case Global name ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (returned (global name) fuel ready)
+            case Sort u ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (returned (VSort u) fuel ready)
+            case Pi q name domain body ->
+                intro value left
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                intro success
+                apply field evaluate child success
+                intro v f bound result
+                exact (returned Value (VPi q name v (Closure env body)) f bound value left result)
+
+            case Lam q name domain body ->
+                intro value left
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                intro success
+                apply field evaluate child success
+                intro v f bound result
+                exact (returned Value (VLam q name v (Closure env body)) f bound value left result)
+
+            case App fn arg ->
+                intro value left
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                intro success
+                apply field evaluate child success
+                intro function f1 _
+                simp [Evaluation.step, Evaluation.dispatch]
+                intro first
+                apply field evaluate child first
+                intro argument f2 _ result
+                exact (application evaluate child f2 function argument value left result)
+
+            case Let _ _ binding body ->
+                intro value left
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                intro success
+                apply field evaluate child success
+                intro bound f _ result
+                exact (child f (bound :: env) body value left result)
+
+            case Rec r ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (recursor evaluate reduce recursive (fuel - 1) env r)
+            case QuotType a r ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (checkedType evaluate child (fuel - 1) env a r)
+            case QuotMk a r x ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (checkedMk evaluate child (fuel - 1) env a r x)
+            case QuotLift a r b f h q ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (checkedLift evaluate child (fuel - 1) env a r b f h q)
+            case QuotSound a r x y p ->
+                simp [Evaluation.step, Evaluation.dispatch, empty]
+                exact (checkedSound evaluate child (fuel - 1) env a r x y p)

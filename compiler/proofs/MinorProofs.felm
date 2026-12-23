@@ -1,0 +1,494 @@
+module MinorProofs exposing (..)
+
+import ContextProofs exposing (addAfterSubtract, lookupFurther)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Minor exposing (Branch, compute)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (listGet)
+import LinearProofs as Linear
+
+
+sameName : String -> String -> Bool
+sameName x y =
+    x == y
+
+
+-- The comparison in the Elm conditional reflects equality of family
+-- names. Each letter is determined by its integer code.
+
+
+sameLetter : Char -> Char -> Bool
+sameLetter x y =
+    x == y
+
+
+theorem letterEqual :
+    (x : Char) -> (y : Char) -> sameLetter x y == True -> x == y
+letterEqual x y =
+    by
+        destruct x as a
+        destruct y as b
+        intro same
+        rewrite Linear.reflectEqual a b same
+        refl
+
+
+theorem bothTrue :
+    (a : Bool) -> (b : Bool)
+    -> (a && b) == True
+    -> (a == True) /\ (b == True)
+bothTrue a =
+    by induction a
+
+
+theorem lettersEqual :
+    (xs : List Char) -> (ys : List Char)
+    -> sameName (String.fromList xs) (String.fromList ys) == True
+    -> xs == ys
+lettersEqual xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons _ _ -> auto
+
+        case Cons x rest ih ->
+            intro ys
+            cases ys
+            case Nil -> auto
+            case Cons y others ->
+                intro same
+                destruct bothTrue (sameLetter x y) (sameName (String.fromList rest) (String.fromList others)) same as first later
+                rewrite letterEqual x y first
+                rewrite ih others later
+                refl
+
+
+theorem familyEqual :
+    (x : String) -> (y : String) -> sameName x y == True -> x == y
+familyEqual x y =
+    by
+        destruct x as xs
+        destruct y as ys
+        intro same
+        rewrite lettersEqual xs ys same
+        refl
+
+
+theorem familyMatches :
+    (x : String) -> (y : String) -> x == y -> sameName x y == True
+familyMatches x y equal =
+    by
+        rewrite equal
+        destruct y as letters
+        induction letters
+        case Nil -> refl
+        case Cons c rest ih ->
+            destruct c as code
+            rewrite Linear.proveEqual code code (Refl Int code)
+            exact ih
+
+
+theorem differentFamilies :
+    (x : String) -> (y : String) -> x /= y -> sameName x y == False
+differentFamilies x y different =
+    by
+        let
+            comparison : (b : Bool) -> sameName x y == b -> b == False
+            comparison b =
+                by
+                    cases b
+                    case False -> auto
+                    case True ->
+                        intro same
+                        let
+                            equal =
+                                familyEqual x y same
+                        in
+                        contradiction
+        in
+        exact (comparison (sameName x y) (Refl Bool (sameName x y)))
+
+
+-- The constructor ordinal counts preceding minors, from zero.
+
+
+type At : Int -> List Value -> Value -> Prop
+    = First : (fn : Value) -> (rest : List Value) -> At 0 (fn :: rest) fn
+    | Later :
+        (i : Int) -> (skip : Value) -> (rest : List Value) -> (fn : Value)
+        -> At i rest fn
+        -> At (i + 1) (skip :: rest) fn
+
+
+theorem atIndex :
+    (minors : List Value) -> (i : Int) -> (fn : Value)
+    -> listGet i minors == Just fn
+    -> At i minors fn
+atIndex minors =
+    by
+        induction minors
+        case Nil ->
+            intro i
+            induction i
+
+        case Cons x rest ih ->
+            intro i fn
+            cases i
+            case Int.ZeroInt ->
+                intro found
+                injection found as same
+                rewrite <- same
+                auto
+
+            case Int.Negative _ -> auto
+            case Int.Positive d ->
+                let
+                    positive : (0 < Int.Positive d) == True
+                    positive =
+                        by refl
+
+                    valid : (0 <= Int.Positive d - 1) == True
+                    valid =
+                        by omega
+                in
+                rewrite <- addAfterSubtract (Int.Positive d)
+                rewrite lookupFurther (Int.Positive d - 1) x rest valid
+                intro found
+                exact (Later (Int.Positive d - 1) x rest fn (ih (Int.Positive d - 1) fn found))
+
+
+theorem nonnegative : At i minors fn -> (0 <= i) == True
+nonnegative chosen =
+    by
+        induction chosen
+        case First _ _ -> refl
+        case Later _ _ _ _ _ ih -> omega
+
+
+theorem foundAt : At i minors fn -> listGet i minors == Just fn
+foundAt chosen =
+    by
+        induction chosen
+        case First _ _ -> refl
+        case Later i x rest _ previous ih ->
+            rewrite lookupFurther i x rest (nonnegative previous)
+            exact ih
+
+
+-- Drop exactly one argument per parameter, stopping at an empty
+-- spine. This also describes short spines before field arity checks.
+
+
+type Fields : Int -> List Value -> List Value -> Prop
+    = Empty : (n : Int) -> Fields n [] []
+    | Keep : (n : Int) -> (args : List Value) -> (0 done : (n <= 0) == True) -> Fields n args args
+    | Skip :
+        (n : Int) -> (x : Value) -> (rest : List Value) -> (fields : List Value)
+        -> (0 remaining : (0 < n) == True)
+        -> Fields (n - 1) rest fields
+        -> Fields n (x :: rest) fields
+
+
+theorem afterParameters :
+    (args : List Value) -> (n : Int)
+    -> Fields n args (List.drop n args)
+afterParameters args =
+    by
+        induction args
+        case Nil -> auto
+        case Cons x rest ih ->
+            intro n
+            cases n
+            case Int.ZeroInt -> auto
+            case Int.Negative _ -> auto
+            case Int.Positive d ->
+                let
+                    tail :
+                        Fields (Int.Positive d - 1) rest (List.drop (Int.previous (Int.Positive d)) rest)
+                    tail =
+                        by
+                            rewrite Linear.minusOne (Int.Positive d)
+                            exact (ih (Int.previous (Int.Positive d)))
+                in
+                exact
+                    Skip (Int.Positive d) x rest (List.drop (Int.previous (Int.Positive d)) rest)
+                        (Refl Bool True) tail
+
+
+theorem nextPositive :
+    (n : Int) -> Int.positive n == True -> Int.positive (Int.next n) == True
+nextPositive n =
+    by induction n
+
+
+theorem nextLength :
+    (xs : List a) -> Int.positive (Int.next (List.length xs)) == True
+nextLength xs =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons x rest ih ->
+            simp [List.length]
+            exact (nextPositive (Int.next (List.length rest)) ih)
+
+
+theorem dropPrefix :
+    (prefix : List Value) -> (fields : List Value)
+    -> List.drop (List.length prefix) (prefix ++ fields) == fields
+dropPrefix prefix =
+    by
+        induction prefix
+        case Nil ->
+            intro fields
+            induction fields
+
+        case Cons x rest ih ->
+            intro fields
+            simp [List.length]
+            rewrite nextLength rest
+            rewrite Linear.downUp (List.length rest)
+            exact (ih fields)
+
+
+theorem wrongFamily :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> sameName branch.family call.indName == False
+    -> compute applyMany hypotheses branch fuel call name args
+        == Err (InvalidRecursorArity ("constructor '" ++ name ++ "' does not belong to '" ++ call.indName ++ "'"))
+wrongFamily applyMany hypotheses branch fuel call name args other =
+    by
+        rewrite other
+        refl
+
+
+theorem missing :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> sameName branch.family call.indName == True
+    -> listGet branch.index call.minors == Nothing
+    -> compute applyMany hypotheses branch fuel call name args
+        == Err (InvalidRecursorArity ("missing minor branch for '" ++ name ++ "'"))
+missing applyMany hypotheses branch fuel call name args same absent =
+    by
+        rewrite same
+        rewrite absent
+        refl
+
+
+theorem selected :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (minor : Value)
+    -> branch.family == call.indName
+    -> At branch.index call.minors minor
+    -> compute applyMany hypotheses branch fuel call name args
+        == Result.andThen (hypotheses (List.drop branch.parameters args))
+            (applyMany fuel minor (List.drop branch.parameters args))
+selected applyMany hypotheses branch fuel call name args minor same found =
+    by
+        rewrite familyMatches branch.family call.indName same
+        rewrite foundAt found
+        refl
+
+
+theorem ignoresParameters :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String)
+    -> (prefix : List Value) -> (fields : List Value) -> (minor : Value)
+    -> branch.parameters == List.length prefix
+    -> branch.family == call.indName
+    -> At branch.index call.minors minor
+    -> compute applyMany hypotheses branch fuel call name (prefix ++ fields)
+        == Result.andThen (hypotheses fields) (applyMany fuel minor fields)
+ignoresParameters applyMany hypotheses branch fuel call name prefix fields minor count same found =
+    by
+        rewrite selected applyMany hypotheses branch fuel call name (prefix ++ fields) minor same found
+        rewrite count
+        rewrite dropPrefix prefix fields
+        refl
+
+
+theorem applicationFailed :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (minor : Value) -> (error : KernelError)
+    -> branch.family == call.indName
+    -> At branch.index call.minors minor
+    -> applyMany fuel minor (List.drop branch.parameters args) == Err error
+    -> compute applyMany hypotheses branch fuel call name args == Err error
+applicationFailed applyMany hypotheses branch fuel call name args minor error same found failure =
+    by
+        rewrite selected applyMany hypotheses branch fuel call name args minor same found
+        rewrite failure
+        refl
+
+
+theorem hypothesesFailed :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (minor : Value) -> (partial : ( Value, Int )) -> (error : KernelError)
+    -> branch.family == call.indName
+    -> At branch.index call.minors minor
+    -> applyMany fuel minor (List.drop branch.parameters args) == Ok partial
+    -> hypotheses (List.drop branch.parameters args) partial == Err error
+    -> compute applyMany hypotheses branch fuel call name args == Err error
+hypothesesFailed applyMany hypotheses branch fuel call name args minor partial error same found first failure =
+    by
+        rewrite selected applyMany hypotheses branch fuel call name args minor same found
+        rewrite first
+        exact failure
+
+
+-- A derivation records the selected minor and the exact same fields
+-- in both steps. Only the intermediate value connects the two rules.
+
+
+type Computed :
+    (Value -> List Value -> Value -> Prop)
+    -> (List Value -> Value -> Value -> Prop)
+    -> Branch -> Call -> List Value -> Value -> Prop
+    = Used :
+        (0 applies : Value -> List Value -> Value -> Prop)
+        -> (0 extends : List Value -> Value -> Value -> Prop)
+        -> (branch : Branch) -> (call : Call) -> (args : List Value)
+        -> (minor : Value) -> (fields : List Value) -> (partial : Value) -> (result : Value)
+        -> (0 member : branch.family == call.indName)
+        -> At branch.index call.minors minor
+        -> Fields branch.parameters args fields
+        -> (0 first : applies minor fields partial)
+        -> (0 second : extends fields partial result)
+        -> Computed applies extends branch call args result
+
+
+theorem sequence :
+    (first : Result KernelError ( Value, Int ))
+    -> (thenRun : ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (result : ( Value, Int ))
+    -> Result.andThen thenRun first == Ok result
+    -> (0 goal : Prop)
+    -> ((partial : Value) -> (remaining : Int)
+        -> first == Ok ( partial, remaining )
+        -> thenRun ( partial, remaining ) == Ok result
+        -> goal
+       )
+    -> goal
+sequence first thenRun result =
+    by
+        cases first
+        case Err _ -> auto
+        case Ok pair ->
+            destruct pair as partial remaining
+            intro success goal use
+            exact
+                use partial remaining
+                    (Refl (Result KernelError (Pair Value Int)) (Ok ( partial, remaining )))
+                    success
+
+
+theorem successful :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (branch : Branch) -> (fuel : Int) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (result : ( Value, Int )) -> (matches : Bool) -> (choice : Maybe Value)
+    -> sameName branch.family call.indName == matches
+    -> listGet branch.index call.minors == choice
+    -> compute applyMany hypotheses branch fuel call name args == Ok result
+    -> (0 goal : Prop)
+    -> ((minor : Value) -> (fields : List Value) -> (partial : Value) -> (remaining : Int)
+        -> branch.family == call.indName
+        -> At branch.index call.minors minor
+        -> Fields branch.parameters args fields
+        -> applyMany fuel minor fields == Ok ( partial, remaining )
+        -> hypotheses fields ( partial, remaining ) == Ok result
+        -> goal
+       )
+    -> goal
+successful applyMany hypotheses branch fuel call name args result matches =
+    by
+        cases matches
+        case False ->
+            intro choice other
+            rewrite wrongFamily applyMany hypotheses branch fuel call name args other
+            intro _ impossible
+            discriminate impossible
+
+        case True ->
+            intro choice
+            cases choice
+            case Nothing ->
+                intro same absent
+                rewrite missing applyMany hypotheses branch fuel call name args same absent
+                intro impossible
+                discriminate impossible
+
+            case Just minor ->
+                intro same found
+                let
+                    member =
+                        familyEqual branch.family call.indName same
+
+                    position =
+                        atIndex call.minors branch.index minor found
+                in
+                rewrite selected applyMany hypotheses branch fuel call name args minor member position
+                intro success goal use
+                apply
+                    sequence (applyMany fuel minor (List.drop branch.parameters args))
+                        (hypotheses (List.drop branch.parameters args)) result success goal
+                intro partial remaining first second
+                exact
+                    use minor (List.drop branch.parameters args) partial remaining
+                        member position
+                        (afterParameters args branch.parameters)
+                        first second
+
+
+theorem computeSound :
+    (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (hypotheses : List Value -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (0 applies : Value -> List Value -> Value -> Prop)
+    -> (0 extends : List Value -> Value -> Value -> Prop)
+    -> (fuel : Int)
+    -> ((minor : Value) -> (fields : List Value) -> (partial : Value) -> (remaining : Int)
+        -> applyMany fuel minor fields == Ok ( partial, remaining )
+        -> applies minor fields partial /\ (remaining <= fuel) == True
+       )
+    -> ((fields : List Value) -> (partial : Value) -> (remaining : Int)
+        -> (remaining <= fuel) == True
+        -> (result : Value) -> (left : Int)
+        -> hypotheses fields ( partial, remaining ) == Ok ( result, left )
+        -> extends fields partial result /\ (left <= remaining) == True
+       )
+    -> (branch : Branch) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> (result : Value) -> (left : Int)
+    -> compute applyMany hypotheses branch fuel call name args == Ok ( result, left )
+    -> Computed applies extends branch call args result /\ (left <= fuel) == True
+computeSound applyMany hypotheses applies extends fuel spine recursive branch call name args result left success =
+    by
+        apply
+            successful applyMany hypotheses branch fuel call name args ( result, left )
+                (sameName branch.family call.indName) (listGet branch.index call.minors)
+                (Refl Bool (sameName branch.family call.indName))
+                (Refl (Maybe Value) (listGet branch.index call.minors))
+                success (Computed applies extends branch call args result /\ (left <= fuel) == True)
+        intro minor fields partial remaining member position dropped first second
+        destruct spine minor fields partial remaining first as applied bound
+        destruct recursive fields partial remaining bound result left second as extended within
+        split
+        case Left ->
+            exact
+                Used branch call args minor fields partial result
+                    member position dropped applied extended
+
+        case Right -> omega

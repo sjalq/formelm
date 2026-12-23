@@ -1,0 +1,327 @@
+module ReaderMeaningProofs exposing (..)
+
+import ApplicationProofs
+import ContextProofs exposing (extension)
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.Context exposing (Closure(..), Ctx, CtxEntry, Neutral(..), Value(..), extendCtx, reverseIndex)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..))
+import FormElm.Kernel.Reader exposing (neutral, run, value)
+import FormElm.Kernel.Term exposing (Quantity, Term(..))
+import LookupProofs exposing (depthNonnegative, indexFor)
+import MeaningProofs exposing (Body, Computes, NeutralMeans, Represents, Saved)
+import ParallelProofs exposing (extend, parallel)
+import QuotientMeaningProofs as Quotient
+import ReaderProofs as Reader
+import ReadbackModeProofs as Mode exposing (AtFuel, Debit, Fits(..), NeutralRead, ValueRead)
+import ReadbackProofs as Readback exposing (BinderRules, reads)
+import RecursorMeaningProofs exposing (Congruence)
+import ReificationProofs as Layer exposing (neutralReads)
+import ValueQuotationProofs as VQ
+import VariableProofs exposing (Quotes(..))
+
+
+-- The evaluator sees the new level first. Its result must represent
+-- the body in every interpretation of that environment. This is the
+-- only external premise and it concerns evaluation, never quotation.
+
+
+bodies : (step : Term -> Term -> Prop) -> (evaluate : Evaluator) -> Prop
+bodies step evaluate =
+    (d : Int) -> (0 <= d) == True -> (d < 9007199254740991) == True
+    -> (fuel : Int) -> (0 <= fuel) == True
+    -> (env : List Value) -> (body : Term) -> (v : Value) -> (left : Int)
+    -> evaluate fuel (VNeutral (NVar d) :: env) body == Ok ( v, left )
+    -> Body step (d + 1) (VNeutral (NVar d) :: env) body v /\ (left <= fuel) == True
+
+
+opened :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx)
+    -> Closure -> Value -> Value -> Prop
+opened step ctx closure arg result =
+    case closure of
+        Closure env body ->
+            Body step (ctx.depth + 1) (arg :: env) body result
+
+
+unchanged : (ctx : Ctx) -> (v : Value) -> (result : Value) -> Prop
+unchanged ctx v result =
+    v == result
+
+
+theorem roomForBinder :
+    Fits ctx fuel -> (0 < fuel) == True
+    -> (0 <= ctx.depth) == True /\ (ctx.depth < 9007199254740991) == True
+roomForBinder fit =
+    by
+        cases fit
+        case Room scope amount aligned capacity ->
+            intro positive
+            destruct Mode.capacityUnder scope.depth 9007199254740991 amount 0 capacity positive positive as room _
+            exact (MkAnd (depthNonnegative aligned) room)
+
+
+theorem openBody :
+    (step : Term -> Term -> Prop) -> (evaluate : Evaluator) -> bodies step evaluate
+    -> (d : Int) -> (0 <= d) == True -> (d < 9007199254740991) == True
+    -> (fuel : Int) -> (env : List Value) -> (body : Term) -> (v : Value) -> (left : Int)
+    -> openClosure evaluate fuel (Closure env body) (VNeutral (NVar d)) == Ok ( v, left )
+    -> Body step (d + 1) (VNeutral (NVar d) :: env) body v /\ (left <= fuel) == True
+openBody step evaluate child d valid room fuel env body v left =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            destruct
+                ApplicationProofs.exhausted evaluate fuel v (Closure env body) (VNeutral (NVar d)) empty
+                as _ stopped
+            rewrite stopped
+            auto
+
+        case False ->
+            let
+                positive : (0 < fuel) == True
+                positive =
+                    by omega
+
+                available : (0 <= fuel - 1) == True
+                available =
+                    by omega
+            in
+            rewrite ApplicationProofs.opens evaluate fuel env body (VNeutral (NVar d)) positive
+            intro success
+            let
+                called :
+                    Body step (d + 1) (VNeutral (NVar d) :: env) body v /\ (left <= fuel - 1) == True
+                called =
+                    child d valid room (fuel - 1) available env body v left success
+            in
+            destruct called as result bound
+            auto
+
+
+theorem external :
+    (step : Term -> Term -> Prop) -> (evaluate : Evaluator) -> bodies step evaluate
+    -> (expose : Ctx -> Expose)
+    -> Reader.callbacks PreserveGlobals expose (openClosure evaluate)
+        (\ctx fuel -> Fits ctx fuel) unchanged (opened step)
+external step evaluate child expose =
+    by
+        split
+        case Left ->
+            intro impossible
+            discriminate impossible
+
+        case Right ->
+            intro ctx fuel fit positive k closure
+            destruct closure as env body
+            intro v left less success
+            destruct roomForBinder fit positive as valid room
+            exact (openBody step evaluate child ctx.depth valid room k env body v left success)
+
+
+-- Operational child derivations are accompanied by a statement about
+-- every meaning of their input. This is the invariant of the closed
+-- reader, including recursive calls under a newly introduced binder.
+
+
+values : (step : Term -> Term -> Prop) -> (ctx : Ctx) -> Value -> Term -> Prop
+values step ctx v t =
+    ValueRead PreserveGlobals unchanged (opened step) ctx v t /\ reads step ctx.depth v t
+
+
+neutrals : (step : Term -> Term -> Prop) -> (ctx : Ctx) -> Neutral -> Term -> Prop
+neutrals step ctx n t =
+    NeutralRead PreserveGlobals unchanged (opened step) ctx n t /\ neutralReads step ctx.depth n t
+
+
+theorem direct :
+    Mode.Read mode exposes related v t
+    -> mode == PreserveGlobals -> related v t
+direct viewed =
+    by
+        cases viewed
+        case Mode.AsIs _ _ _ _ read ->
+            intro _
+            exact read
+
+        case Mode.Expanded _ _ _ _ _ _ _ -> auto
+
+
+theorem located :
+    Quotes ctx level t
+    -> t == Var (reverseIndex ctx.depth level)
+located quoted =
+    by
+        cases quoted
+        case ByEntry _ _ _ _ found ->
+            rewrite indexFor found
+            refl
+
+
+theorem valueRead :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx) -> (v : Value) -> (t : Term)
+    -> values step ctx v t
+    -> ValueRead PreserveGlobals unchanged (opened step) ctx v t
+valueRead step ctx v t pair =
+    by
+        destruct pair as first _
+        exact first
+
+
+theorem neutralRead :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx) -> (n : Neutral) -> (t : Term)
+    -> neutrals step ctx n t
+    -> NeutralRead PreserveGlobals unchanged (opened step) ctx n t
+neutralRead step ctx n t pair =
+    by
+        destruct pair as first _
+        exact first
+
+
+theorem readsValue :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx) -> (v : Value) -> (t : Term)
+    -> values step ctx v t
+    -> reads step ctx.depth v t
+readsValue step ctx v t pair =
+    by
+        destruct pair as _ second
+        exact second
+
+
+theorem readsNeutral :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx) -> (n : Neutral) -> (t : Term)
+    -> neutrals step ctx n t
+    -> neutralReads step ctx.depth n t
+readsNeutral step ctx n t pair =
+    by
+        destruct pair as _ second
+        exact second
+
+
+theorem fresh :
+    (step : Term -> Term -> Prop) -> (ctx : Ctx)
+    -> (0 <= ctx.depth) == True -> (ctx.depth < 9007199254740991) == True
+    -> (env : List Value) -> (body : Term) -> (v : Value)
+    -> opened step ctx (Closure env body) (VNeutral (NVar ctx.depth)) v
+    -> (f : Int -> Term) -> Saved ctx.depth env f
+    -> Represents step (ctx.depth + 1) v (parallel (extend f) body)
+fresh step ctx valid room env body v evaluated f saved =
+    by
+        exact (Readback.freshBody saved valid room evaluated)
+
+
+theorem under :
+    (step : Term -> Term -> Prop)
+    -> (ctx : Ctx) -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (domain : Value) -> (v : Value) -> (t : Term)
+    -> values step (extendCtx name q domain Nothing ctx) v t
+    -> reads step (ctx.depth + 1) v t
+under step ctx room name q domain v t =
+    by
+        rewrite extension name q domain Nothing ctx room
+        intro child
+        exact (readsValue step (ContextProofs.bind (CtxEntry name q domain Nothing) ctx) v t child)
+
+
+theorem rules :
+    (step : Term -> Term -> Prop) -> BinderRules step -> Congruence step -> Quotient.rules step
+    -> Reader.rules PreserveGlobals (\ctx k -> Fits ctx k) (\ctx l t -> Quotes ctx l t)
+        unchanged (opened step) (values step) (neutrals step)
+rules step binders recursors quotients =
+    by
+        split
+        case Left ->
+            intro ctx fuel fit positive v t viewed
+            split
+            case Left ->
+                exact
+                    Mode.ValueRule PreserveGlobals unchanged (opened step) (values step) (neutrals step)
+                        (valueRead step) (neutralRead step)
+                        ctx v t viewed
+
+            case Right ->
+                destruct roomForBinder fit positive as valid room
+                let
+                    given :
+                        VQ.Quoted (values step ctx) (opened step ctx)
+                            (\name q domain -> values step (extendCtx name q domain Nothing ctx))
+                            (neutrals step ctx) ctx.depth v t
+                    given =
+                        direct viewed (Refl QuoteMode PreserveGlobals)
+                in
+                exact
+                    Layer.valueLayer given step binders quotients
+                        (readsValue step ctx) (fresh step ctx valid room)
+                        (under step ctx room) (readsNeutral step ctx)
+
+        case Right ->
+            intro ctx fuel fit positive n t viewed
+            split
+            case Left ->
+                exact
+                    Mode.NeutralRule PreserveGlobals unchanged (opened step) (values step) (neutrals step)
+                        (valueRead step) (neutralRead step)
+                        ctx n t viewed
+
+            case Right ->
+                exact
+                    Layer.neutralLayer viewed step recursors quotients ctx.depth
+                        (\_ _ known -> located known)
+                        (readsValue step ctx) (readsNeutral step ctx)
+
+
+theorem sound :
+    (step : Term -> Term -> Prop) -> BinderRules step -> Congruence step -> Quotient.rules step
+    -> (evaluate : Evaluator) -> bodies step evaluate -> (expose : Ctx -> Expose)
+    -> (fuel : Int)
+    -> AtFuel PreserveGlobals (\ctx k -> Fits ctx k)
+        (value run PreserveGlobals expose (openClosure evaluate))
+        (neutral run PreserveGlobals expose (openClosure evaluate))
+        (values step) (neutrals step) fuel
+sound step binders recursors quotients evaluate child expose =
+    by
+        exact
+            Reader.sound PreserveGlobals expose (openClosure evaluate)
+                (\ctx k -> Fits ctx k) (\ctx l t -> Quotes ctx l t)
+                unchanged (opened step) (values step) (neutrals step)
+                (external step evaluate child expose)
+                (MkAnd Mode.restrict (MkAnd Mode.under Mode.variable))
+                (rules step binders recursors quotients)
+
+
+theorem returned :
+    Debit mode fuel left -> mode == PreserveGlobals -> left == fuel
+returned debit =
+    by
+        cases debit
+        case Mode.Restored _ -> auto
+        case Mode.Spent _ _ _ -> auto
+
+
+theorem fromValue :
+    (step : Term -> Term -> Prop)
+    -> AtFuel PreserveGlobals (\ctx k -> Fits ctx k) read head (values step) (neutrals step) fuel
+    -> (ctx : Ctx) -> Fits ctx fuel -> (v : Value) -> (t : Term) -> (left : Int)
+    -> read ctx fuel v == Ok ( t, left )
+    -> (source : Term) -> Represents step ctx.depth v source
+    -> Computes step source t /\ left == fuel
+fromValue step both ctx fit v t left success source represented =
+    by
+        destruct Mode.valueAt both ctx fit v t left success as paired debit
+        exact
+            MkAnd
+                (Readback.finish represented t (readsValue step ctx v t paired))
+                (returned debit (Refl QuoteMode PreserveGlobals))
+
+
+theorem fromNeutral :
+    (step : Term -> Term -> Prop)
+    -> AtFuel PreserveGlobals (\ctx k -> Fits ctx k) read head (values step) (neutrals step) fuel
+    -> (ctx : Ctx) -> Fits ctx fuel -> (n : Neutral) -> (t : Term) -> (left : Int)
+    -> head ctx fuel n == Ok ( t, left )
+    -> (source : Term) -> NeutralMeans ctx.depth n source
+    -> Computes step source t /\ (left < fuel) == True
+fromNeutral step both ctx fit n t left success source meaning =
+    by
+        destruct Mode.neutralAt both ctx fit n t left success as paired debit
+        exact (MkAnd (readsNeutral step ctx n t paired source meaning) debit)

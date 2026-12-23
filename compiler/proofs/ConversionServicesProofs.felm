@@ -1,0 +1,311 @@
+module ConversionServicesProofs exposing (..)
+
+import BinderConversionProofs as Seen
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..))
+import FormElm.Kernel.ConversionDispatch exposing (Run, Services, binders)
+import FormElm.Kernel.Term exposing (Quantity)
+import TypeSpineProofs as Types
+
+
+-- A model interprets facts at the current context. Equal compares
+-- values directly. Proposition classifies a type, independently of
+-- the two values whose proofs could be ignored.
+
+
+type Fact
+    = Equal Value Value
+    | Proposition Value
+    | Family String Bool
+    | Exposed Value Value
+    | Inferred Neutral Value
+    | Declared String Value
+    | Opened Closure Value Value
+    | Applied Quantity Value Value Value
+    | HasType Value Value
+
+
+-- An expected function is witnessed by its lambda syntax, or by an
+-- inferred type that exposes a product. In the global cases, every
+-- argument already supplied has specialized that declaration.
+
+
+type AtGlobal :
+    (Ctx -> Fact -> Prop) -> Ctx -> String -> List Value -> Quantity -> Value -> Prop
+    = Specialized :
+        (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+        -> (global : String) -> (args : List Value) -> (q : Quantity) -> (dom : Value)
+        -> (start : Value) -> (current : Value) -> (name : String) -> (cod : Closure)
+        -> (0 found : valid ctx (Declared global start))
+        -> Types.Applied
+            (\(x : Value) (head : Value) -> valid ctx (Exposed x head))
+            (\(body : Closure) (arg : Value) (result : Value) -> valid ctx (Opened body arg result))
+            start args current
+        -> (0 seen : valid ctx (Exposed current (VPi q name dom cod)))
+        -> AtGlobal valid ctx global args q dom
+
+
+type Expected :
+    (Ctx -> Fact -> Prop) -> Ctx -> Value -> Quantity -> Value -> Prop
+    = Literal :
+        (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+        -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure)
+        -> Expected valid ctx (VLam q name dom body) q dom
+
+    | Neutral :
+        (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (fn : Neutral)
+        -> (ty : Value) -> (q : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> (0 found : valid ctx (Inferred fn ty))
+        -> (0 seen : valid ctx (Exposed ty (VPi q name dom cod)))
+        -> Expected valid ctx (VNeutral fn) q dom
+
+    | Inductive :
+        (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+        -> (global : String) -> (args : List Value) -> (q : Quantity) -> (dom : Value)
+        -> AtGlobal valid ctx global args q dom
+        -> Expected valid ctx (VInd global args) q dom
+
+    | Constructor :
+        (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+        -> (global : String) -> (args : List Value) -> (q : Quantity) -> (dom : Value)
+        -> AtGlobal valid ctx global args q dom
+        -> Expected valid ctx (VCtor global args) q dom
+
+
+theorem global :
+    Seen.GlobalFunction cb fuel name args q dom remaining
+    -> (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+    -> (0 lookup :
+            (name : String) -> (ty : Value) -> (left : Int)
+            -> cb.inferGlobal fuel name == Ok ( ty, left )
+            -> valid ctx (Declared name ty) /\ (left <= fuel) == True
+       )
+    -> (0 reveal :
+            (n : Int) -> (n <= fuel) == True -> (x : Value) -> (head : Value) -> (left : Int)
+            -> cb.expose n x == Ok ( head, left )
+            -> valid ctx (Exposed x head) /\ (left <= n) == True
+       )
+    -> (0 enter :
+            (n : Int) -> (n <= fuel) == True
+            -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+            -> cb.open n body arg == Ok ( result, left )
+            -> valid ctx (Opened body arg result) /\ (left <= n) == True
+       )
+    -> AtGlobal valid ctx name args q dom /\ (remaining <= fuel) == True
+global path =
+    by
+        cases path
+        case Seen.Inferred callbacks available symbol fields start current qty domain cod budget found applied view ->
+            intro valid ctx lookup reveal enter
+            destruct start as original first
+            destruct current as ty second
+            destruct lookup symbol original first found as declared spent
+            let
+                safe =
+                    Types.Within callbacks.expose callbacks.open
+                        (\x head -> valid ctx (Exposed x head))
+                        (\body arg result -> valid ctx (Opened body arg result))
+                        available reveal enter
+            in
+            destruct
+                Types.sound safe fields first spent original ty second (Seen.applyTypeReplay applied)
+                as arguments used
+            let
+                enough =
+                    Types.within second first available used spent
+            in
+            apply
+                Types.viewed view ty second (Refl ( Value, Int ) ( ty, second ))
+                    (AtGlobal valid ctx symbol fields qty domain /\ (budget <= available) == True)
+            intro binder exposed
+            destruct reveal second enough ty (VPi qty binder domain cod) budget exposed as seen charged
+            split
+            case Left ->
+                exact
+                    Specialized valid ctx symbol fields qty domain original ty binder cod declared arguments seen
+
+            case Right -> exact (Types.within budget second available charged enough)
+
+
+theorem expected :
+    Seen.FunctionAt cb fuel fn q dom remaining
+    -> (0 valid : Ctx -> Fact -> Prop) -> (ctx : Ctx)
+    -> (0 lookup :
+            (name : String) -> (ty : Value) -> (left : Int)
+            -> cb.inferGlobal fuel name == Ok ( ty, left )
+            -> valid ctx (Declared name ty) /\ (left <= fuel) == True
+       )
+    -> (0 reveal :
+            (n : Int) -> (n <= fuel) == True -> (x : Value) -> (head : Value) -> (left : Int)
+            -> cb.expose n x == Ok ( head, left )
+            -> valid ctx (Exposed x head) /\ (left <= n) == True
+       )
+    -> (0 enter :
+            (n : Int) -> (n <= fuel) == True
+            -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+            -> cb.open n body arg == Ok ( result, left )
+            -> valid ctx (Opened body arg result) /\ (left <= n) == True
+       )
+    -> (0 infer :
+            (neu : Neutral) -> (ty : Value) -> (left : Int)
+            -> cb.inferNeutral fuel neu == Ok ( ty, left )
+            -> valid ctx (Inferred neu ty) /\ (left <= fuel) == True
+       )
+    -> Expected valid ctx fn q dom /\ (remaining <= fuel) == True
+expected path =
+    by
+        cases path
+        case Seen.LambdaHead cb0 start qty binder domain body ->
+            intro valid ctx lookup reveal enter infer
+            split
+            case Left -> exact (Literal valid ctx qty binder domain body)
+            case Right -> omega
+
+        case Seen.NeutralHead cb0 start neu current qty domain cod budget found view ->
+            intro valid ctx lookup reveal enter infer
+            destruct current as ty left
+            destruct infer neu ty left found as inferred spent
+            apply
+                Types.viewed view ty left (Refl ( Value, Int ) ( ty, left ))
+                    (Expected valid ctx (VNeutral neu) qty domain /\ (budget <= start) == True)
+            intro binder exposed
+            destruct reveal left spent ty (VPi qty binder domain cod) budget exposed as seen used
+            split
+            case Left -> exact (Neutral valid ctx neu ty qty binder domain cod inferred seen)
+            case Right -> exact (Types.within budget left start used spent)
+
+        case Seen.FamilyHead _ _ name args qty domain _ evidence ->
+            intro valid ctx lookup reveal enter infer
+            destruct global evidence valid ctx lookup reveal enter as found spent
+            exact (MkAnd (Inductive valid ctx name args qty domain found) spent)
+
+        case Seen.ConstructorHead _ _ name args qty domain _ evidence ->
+            intro valid ctx lookup reveal enter infer
+            destruct global evidence valid ctx lookup reveal enter as found spent
+            exact (MkAnd (Constructor valid ctx name args qty domain found) spent)
+
+
+-- The kernel supplies these operations from its environment. None of
+-- them is assumed to decide equality. A successful classification
+-- justifies skipping terms only when the answer was True.
+
+
+type Safe : Services -> (Ctx -> Fact -> Prop) -> Prop
+    = Supported :
+        (0 svc : Services) -> (0 valid : Ctx -> Fact -> Prop)
+        -> (0 declaration :
+                (ctx : Ctx) -> (n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+                -> svc.inferGlobal n name == Ok ( ty, left )
+                -> valid ctx (Declared name ty) /\ (left <= n) == True
+           )
+        -> (0 inference :
+                (ctx : Ctx) -> (n : Int) -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+                -> svc.inferNeutral ctx n fn == Ok ( ty, left )
+                -> valid ctx (Inferred fn ty) /\ (left <= n) == True
+           )
+        -> (0 exposure :
+                (ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+                -> svc.expose ctx n x == Ok ( head, left )
+                -> valid ctx (Exposed x head) /\ (left <= n) == True
+           )
+        -> (0 opening :
+                (ctx : Ctx) -> (n : Int) -> (body : Closure) -> (arg : Value)
+                -> (result : Value) -> (left : Int)
+                -> svc.open n body arg == Ok ( result, left )
+                -> valid ctx (Opened body arg result) /\ (left <= n) == True
+           )
+        -> (0 application :
+                (ctx : Ctx) -> (n : Int) -> (fn : Value) -> (q : Quantity) -> (dom : Value) -> (target : Value)
+                -> Expected valid ctx fn q target -> valid ctx (Equal dom target)
+                -> (result : Value) -> (left : Int)
+                -> svc.apply n fn (VNeutral (NVar ctx.depth)) == Ok ( result, left )
+                -> valid ctx (Applied q fn (VNeutral (NVar ctx.depth)) result) /\ (left <= n) == True
+           )
+        -> (0 family :
+                (ctx : Ctx) -> (name : String) -> valid ctx (Family name (svc.isProp name))
+           )
+        -> (0 classification :
+                (ctx : Ctx) -> (n : Int) -> (ty : Value)
+                -> svc.classify ctx n ty == Ok True
+                -> valid ctx (Proposition ty)
+           )
+        -> Safe svc valid
+
+
+theorem declaration :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+    -> svc.inferGlobal n name == Ok ( ty, left )
+    -> valid ctx (Declared name ty) /\ (left <= n) == True
+declaration safe =
+    by induction safe
+
+
+theorem inference :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+    -> svc.inferNeutral ctx n fn == Ok ( ty, left )
+    -> valid ctx (Inferred fn ty) /\ (left <= n) == True
+inference safe =
+    by induction safe
+
+
+theorem exposure :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+    -> svc.expose ctx n x == Ok ( head, left )
+    -> valid ctx (Exposed x head) /\ (left <= n) == True
+exposure safe =
+    by induction safe
+
+
+theorem opening :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (body : Closure) -> (arg : Value)
+    -> (result : Value) -> (left : Int)
+    -> svc.open n body arg == Ok ( result, left )
+    -> valid ctx (Opened body arg result) /\ (left <= n) == True
+opening safe =
+    by induction safe
+
+
+theorem application :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (fn : Value) -> (q : Quantity) -> (dom : Value) -> (target : Value)
+    -> Expected valid ctx fn q target -> valid ctx (Equal dom target)
+    -> (result : Value) -> (left : Int)
+    -> svc.apply n fn (VNeutral (NVar ctx.depth)) == Ok ( result, left )
+    -> valid ctx (Applied q fn (VNeutral (NVar ctx.depth)) result) /\ (left <= n) == True
+application safe =
+    by
+        induction safe
+        case Supported services relation decl infer expose open apply prop classify ->
+            exact apply
+
+
+theorem family :
+    Safe svc valid
+    -> (ctx : Ctx) -> (name : String) -> valid ctx (Family name (svc.isProp name))
+family safe =
+    by induction safe
+
+
+theorem classification :
+    Safe svc valid
+    -> (ctx : Ctx) -> (n : Int) -> (ty : Value)
+    -> svc.classify ctx n ty == Ok True
+    -> valid ctx (Proposition ty)
+classification safe =
+    by induction safe
+
+
+theorem function :
+    Safe svc valid
+    -> (next : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (fn : Value) -> (q : Quantity) -> (dom : Value) -> (remaining : Int)
+    -> Seen.FunctionAt (binders svc next ctx) fuel fn q dom remaining
+    -> Expected valid ctx fn q dom /\ (remaining <= fuel) == True
+function safe next ctx fuel fn q dom remaining path =
+    expected path valid ctx (declaration safe ctx fuel)
+        (\n _ -> exposure safe ctx n)
+        (\n _ -> opening safe ctx n)
+        (inference safe ctx fuel)

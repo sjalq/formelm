@@ -5,35 +5,34 @@ Continuing a computation defers a step that needs no child. An error
 discards the entire stack.
 -}
 
-import FormElm.Kernel.Context exposing (Value)
 import FormElm.Kernel.Error exposing (KernelError)
 
 
-type alias Run input =
-    Int -> input -> Result KernelError ( Value, Int )
+type alias Run input output =
+    Int -> input -> Result KernelError ( output, Int )
 
 
-type Instruction input
-    = Child Int input (Value -> Int -> Instruction input)
+type Instruction input output
+    = Child Int input (output -> Int -> Instruction input output)
     | Enter Int input
-    | Continue (() -> Instruction input)
-    | Return (Result KernelError ( Value, Int ))
+    | Continue (() -> Instruction input output)
+    | Return (Result KernelError ( output, Int ))
 
 
-type alias Deferred input =
-    () -> Instruction input
+type alias Deferred input output =
+    () -> Instruction input output
 
 
-type alias Resume input =
-    Value -> Int -> Instruction input
+type alias Resume input output =
+    output -> Int -> Instruction input output
 
 
-type State input
-    = Pending (List (Resume input)) (Instruction input)
-    | Finished (Result KernelError ( Value, Int ))
+type State input output
+    = Pending (List (Resume input output)) (Instruction input output)
+    | Finished (Result KernelError ( output, Int ))
 
 
-next : (Int -> input -> Instruction input) -> List (Resume input) -> Instruction input -> State input
+next : (Int -> input -> Instruction input output) -> List (Resume input output) -> Instruction input output -> State input output
 next dispatch rest current =
     case current of
         Enter fuel input ->

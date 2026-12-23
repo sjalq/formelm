@@ -1,0 +1,641 @@
+module RecursorMeaningProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow)
+import EvaluateListProofs exposing (EvaluatesList)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Recursor exposing (Call, reduce)
+import FormElm.Kernel.RecursorArguments exposing (evaluate)
+import FormElm.Kernel.Term exposing (..)
+import MeaningProofs exposing (..)
+import ParallelProofs exposing (parallel)
+import RecursorArgumentsProofs exposing (Evaluated(..))
+import RecursorProofs exposing (ComputesBelow, Reduces, reduceSound)
+import SpineProofs exposing (before)
+
+
+-- Congruence is purely syntactic. All five argument positions compute
+-- in the same context. The family and universe stay fixed.
+
+
+type Each : (Term -> Term -> Prop) -> List Term -> List Term -> Prop
+    = None :
+        (0 step : Term -> Term -> Prop)
+        -> Each step [] []
+    | Next :
+        (0 step : Term -> Term -> Prop)
+        -> (x : Term) -> (xs : List Term) -> (y : Term) -> (ys : List Term)
+        -> Computes step x y
+        -> Each step xs ys
+        -> Each step (x :: xs) (y :: ys)
+
+
+type Congruence : (Term -> Term -> Prop) -> Prop
+    = UnderRec :
+        (0 step : Term -> Term -> Prop)
+        -> (0 lift :
+            (r : RecApp)
+            -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+            -> (ix : List Term) -> (t : Term)
+            -> Each step r.params ps
+            -> Computes step r.motive m
+            -> Each step r.minors ms
+            -> Each step r.indices ix
+            -> Computes step r.major t
+            -> Computes step (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+           )
+        -> Congruence step
+
+
+-- An iota rule specifies a contractum in syntax. The callback has to
+-- justify the selected branch at that contractum. It cannot assume the
+-- meaning of the recursor or of any unevaluated surrounding argument.
+
+
+type Branch :
+    (Term -> Term -> Prop) -> (RecApp -> String -> List Term -> Term -> Prop)
+    -> Int -> RecApp -> String -> List Term -> Value -> Prop
+    = Selected :
+        (0 step : Term -> Term -> Prop)
+        -> (0 iota : RecApp -> String -> List Term -> Term -> Prop)
+        -> (d : Int) -> (r : RecApp) -> (name : String) -> (args : List Term)
+        -> (result : Value) -> (rhs : Term)
+        -> (0 rule : iota r name args rhs)
+        -> Represents step d result rhs
+        -> Branch step iota d r name args result
+
+
+type ConstructorLaw :
+    (Term -> Term -> Prop) -> Int -> (Call -> String -> List Value -> Value -> Prop) -> Prop
+    = Branches :
+        (0 step : Term -> Term -> Prop)
+        -> (d : Int)
+        -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+        -> (0 iota : RecApp -> String -> List Term -> Term -> Prop)
+        -> (0 include :
+            (r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term)
+            -> r.major == List.foldl (\x fn -> App fn x) (Global name) xs
+            -> iota r name xs rhs
+            -> step (Rec r) rhs
+           )
+        -> (0 select :
+            (call : Call) -> (name : String) -> (args : List Value) -> (result : Value)
+            -> call.major == VCtor name args
+            -> computes call name args result
+            -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+            -> (ix : List Term) -> (xs : List Term)
+            -> Meanings d call.params ps
+            -> Means d call.motive m
+            -> Meanings d call.minors ms
+            -> Meanings d call.indices ix
+            -> Meanings d args xs
+            -> Branch step iota d
+                (RecApp call.indName call.motiveLevel ps m ms ix
+                    (List.foldl (\x fn -> App fn x) (Global name) xs)
+                )
+                name xs result
+           )
+        -> ConstructorLaw step d computes
+
+
+theorem listReading :
+    EvaluatesList relates env terms values
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 bodies :
+        (context : List Value) -> (term : Term) -> (value : Value)
+        -> relates context term value -> Body step d context term value
+       )
+    -> (f : Int -> Term) -> Saved d env f
+    -> (goal : Prop)
+    -> ((xs : List Term)
+        -> Each step (List.map (parallel f) terms) xs
+        -> Meanings d values xs
+        -> goal
+       )
+    -> goal
+listReading evaluated =
+    by
+        induction evaluated
+        case EvaluateListProofs.NoValues relation env ->
+            intro step d bodies f saved goal use
+            exact (use [] (None step) (End d))
+
+        case EvaluateListProofs.NextValue relation env term terms value values first rest ih ->
+            intro step d bodies f saved goal use
+            apply ih step d bodies f saved goal
+            intro xs reduced others
+            apply resultOf (evaluatesBody (bodies env term value first) saved) goal
+            intro x computed meaning
+            exact
+                use (x :: xs)
+                    (Next (parallel f term) (List.map (parallel f) terms) x xs computed reduced)
+                    (Add d value x values xs meaning others)
+
+
+theorem neutralTerm :
+    Means d value t
+    -> (neu : Neutral)
+    -> value == VNeutral neu
+    -> NeutralMeans d neu t
+neutralTerm meaning =
+    by
+        cases meaning
+        case Stuck depth major term stuck ->
+            intro neu same
+            injection same as actual
+            rewrite <- actual
+            exact stuck
+
+        case _ -> auto
+
+
+theorem constructorTerm :
+    Means d value t
+    -> (name : String) -> (args : List Value)
+    -> value == VCtor name args
+    -> (goal : Term -> Prop)
+    -> ((xs : List Term)
+        -> Meanings d args xs
+        -> goal (List.foldl (\x fn -> App fn x) (Global name) xs)
+       )
+    -> goal t
+constructorTerm meaning =
+    by
+        cases meaning
+        case Construct depth label fields xs arguments ->
+            intro name args same
+            injection same as tag actual
+            rewrite <- tag
+            rewrite <- actual
+            intro goal use
+            exact (use xs arguments)
+
+        case _ -> auto
+
+
+theorem throughBranch :
+    Branch step iota d r name args value
+    -> (0 include :
+        (rec : RecApp) -> (ctor : String) -> (xs : List Term) -> (rhs : Term)
+        -> rec.major == List.foldl (\x fn -> App fn x) (Global ctor) xs
+        -> iota rec ctor xs rhs
+        -> step (Rec rec) rhs
+       )
+    -> r.major == List.foldl (\x fn -> App fn x) (Global name) args
+    -> Represents step d value (Rec r)
+throughBranch branch =
+    by
+        cases branch
+        case Selected step iota d r name args result rhs rule meaning ->
+            intro include active
+            exact (earlier meaning (Further step (Rec r) rhs (include r name args rhs active rule)))
+
+
+theorem constructorMeaning :
+    ConstructorLaw step d computes
+    -> (call : Call) -> (name : String) -> (args : List Value) -> (value : Value)
+    -> call.major == VCtor name args
+    -> computes call name args value
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (t : Term)
+    -> Meanings d call.params ps
+    -> Means d call.motive m
+    -> Meanings d call.minors ms
+    -> Meanings d call.indices ix
+    -> Means d call.major t
+    -> Represents step d value (Rec (RecApp call.indName call.motiveLevel ps m ms ix t))
+constructorMeaning law =
+    by
+        cases law
+        case Branches step d computes iota include select ->
+            intro call name args value active child ps m ms ix t params motive minors indices major
+            apply
+                constructorTerm major name args active
+                    (\target ->
+                        Represents step d value
+                            (Rec (RecApp call.indName call.motiveLevel ps m ms ix target))
+                    )
+            intro xs supplied
+            exact
+                throughBranch
+                    (select call name args value active child ps m ms ix xs
+                        params motive minors indices supplied
+                    )
+                    include (Refl Term (List.foldl (\x fn -> App fn x) (Global name) xs))
+
+
+theorem reductionMeaning :
+    Reduces computes call value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> ConstructorLaw step d computes
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (t : Term)
+    -> Meanings d call.params ps
+    -> Means d call.motive m
+    -> Meanings d call.minors ms
+    -> Meanings d call.indices ix
+    -> Means d call.major t
+    -> Represents step d value (Rec (RecApp call.indName call.motiveLevel ps m ms ix t))
+reductionMeaning reduction =
+    by
+        cases reduction
+        case RecursorProofs.Compute computes call name args result active child ->
+            intro step d law
+            exact (constructorMeaning law call name args result active child)
+
+        case RecursorProofs.Stuck computes call neu blocked ->
+            intro step d law ps m ms ix t params motive minors indices major
+            exact
+                directly step
+                    (neutral
+                        (Recurse d call.indName call.motiveLevel
+                            call.params call.motive call.minors call.indices neu ps m ms ix t
+                            params motive minors indices (neutralTerm major neu blocked)
+                        )
+                    )
+
+
+theorem parallelRecursor :
+    (r : RecApp) -> (f : Int -> Term)
+    -> parallel f (Rec r)
+        == Rec
+            (RecApp r.indName r.motiveLevel
+                (List.map (parallel f) r.params)
+                (parallel f r.motive)
+                (List.map (parallel f) r.minors)
+                (List.map (parallel f) r.indices)
+                (parallel f r.major)
+            )
+parallelRecursor r =
+    by induction r
+
+
+theorem underRecursor :
+    Congruence step
+    -> (r : RecApp) -> (f : Int -> Term)
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (t : Term)
+    -> Each step (List.map (parallel f) r.params) ps
+    -> Computes step (parallel f r.motive) m
+    -> Each step (List.map (parallel f) r.minors) ms
+    -> Each step (List.map (parallel f) r.indices) ix
+    -> Computes step (parallel f r.major) t
+    -> Computes step (parallel f (Rec r)) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+underRecursor congruence =
+    by
+        cases congruence
+        case UnderRec step lift ->
+            intro r f
+            rewrite parallelRecursor r f
+            exact
+                lift
+                    (RecApp r.indName r.motiveLevel
+                        (List.map (parallel f) r.params)
+                        (parallel f r.motive)
+                        (List.map (parallel f) r.minors)
+                        (List.map (parallel f) r.indices)
+                        (parallel f r.major)
+                    )
+
+
+theorem readRecursor :
+    Evaluated relates reduced env r value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> Congruence step
+    -> ConstructorLaw step d computes
+    -> (0 bodies :
+        (context : List Value) -> (term : Term) -> (v : Value)
+        -> relates context term v -> Body step d context term v
+       )
+    -> (0 reductions :
+        (call : Call) -> (v : Value)
+        -> reduced call v -> Reduces computes call v
+       )
+    -> (f : Int -> Term) -> Saved d env f
+    -> Represents step d value (parallel f (Rec r))
+readRecursor evaluated =
+    by
+        cases evaluated
+        case Reduced _ _ env r params motive minors indices major value first second third fourth fifth result ->
+            intro step d computes congruence law bodies reductions f saved
+            apply listReading first step d bodies f saved (Represents step d value (parallel f (Rec r)))
+            intro ps psSteps psMeaning
+            apply
+                resultOf (evaluatesBody (bodies env r.motive motive second) saved)
+                    (Represents step d value (parallel f (Rec r)))
+            intro m mSteps mMeaning
+            apply listReading third step d bodies f saved (Represents step d value (parallel f (Rec r)))
+            intro ms msSteps msMeaning
+            apply listReading fourth step d bodies f saved (Represents step d value (parallel f (Rec r)))
+            intro ix ixSteps ixMeaning
+            apply
+                resultOf (evaluatesBody (bodies env r.major major fifth) saved)
+                    (Represents step d value (parallel f (Rec r)))
+            intro t tSteps tMeaning
+            let
+                fields =
+                    underRecursor congruence r f ps m ms ix t psSteps mSteps msSteps ixSteps tSteps
+
+                answer =
+                    reductionMeaning
+                        (reductions (Call r.indName r.motiveLevel params motive minors indices major)
+                            value result
+                        )
+                        step d law ps m ms ix t psMeaning mMeaning msMeaning ixMeaning tMeaning
+            in
+            exact (earlier answer fields)
+
+
+theorem recursorBody :
+    Congruence step
+    -> ConstructorLaw step d computes
+    -> Evaluated (\context term v -> Body step d context term v)
+        (\call v -> Reduces computes call v) env r value
+    -> Body step d env (Rec r) value
+recursorBody congruence law evaluated =
+    InEnvironment step d env (Rec r) value
+        (readRecursor evaluated step d computes congruence law
+            (\context term v body -> body)
+            (\call v answer -> answer)
+        )
+
+
+-- RecursorArguments.evaluate receives the fuel left after paying for
+-- Rec. Both callbacks therefore use only smaller instances of their
+-- induction hypotheses, even when a child spends no fuel.
+
+
+theorem childAt :
+    SoundBelow run describes fuel
+    -> (available : Int) -> (env : List Value) -> (term : Term)
+    -> (value : Value) -> (left : Int)
+    -> (available <= fuel - 1) == True
+    -> run available env term == Ok ( value, left )
+    -> describes env term value /\ (left <= available) == True
+childAt smaller =
+    by
+        cases smaller
+        case ApplicationProofs.Smaller run describes fuel child ->
+            intro available env term value left enough
+            let
+                below : (available < fuel) == True
+                below =
+                    by omega
+            in
+            exact (child available below env term value left)
+
+
+theorem reduceAt :
+    ComputesBelow compute computes fuel
+    -> (available : Int)
+    -> (available <= fuel - 1) == True
+    -> ComputesBelow compute computes available
+reduceAt smaller =
+    by
+        cases smaller
+        case RecursorProofs.Smaller run computes fuel child ->
+            intro available enough
+            let
+                below : (available <= fuel) == True
+                below =
+                    by omega
+            in
+            exact
+                RecursorProofs.Smaller run computes available
+                    (\f lower call name args active value left ->
+                        child f (before f available fuel lower below) call name args active value left
+                    )
+
+
+theorem recursorSound :
+    Congruence step
+    -> ConstructorLaw step d computes
+    -> SoundBelow run (\context term v -> Body step d context term v) fuel
+    -> ComputesBelow compute computes fuel
+    -> (env : List Value) -> (r : RecApp)
+    -> (value : Value) -> (left : Int)
+    -> evaluate run (reduce compute) (fuel - 1) env r == Ok ( value, left )
+    -> Body step d env (Rec r) value /\ (left < fuel) == True
+recursorSound congruence law children branches env r value left success =
+    by
+        destruct
+            RecursorArgumentsProofs.evaluateSound run (reduce compute) (fuel - 1) env r
+                (\context term v -> Body step d context term v)
+                (\call v -> Reduces computes call v)
+                (\available term v remaining ->
+                    childAt children available env term v remaining
+                )
+                (\available call v remaining enough ->
+                    reduceSound (reduceAt branches available enough) call v remaining
+                )
+                value left success
+            as evaluated bound
+        split
+        case Left -> exact (recursorBody congruence law evaluated)
+        case Right -> omega
+
+
+-- A concrete syntax for the extra steps. UnderFields can use any
+-- previously justified steps in the children. The embedding keeps the
+-- recursive occurrence positive. No reference to evaluation is needed.
+
+
+type RecStep : (RecApp -> String -> List Term -> Term -> Prop) -> Term -> Term -> Prop
+    = UnderFields :
+        (0 iota : RecApp -> String -> List Term -> Term -> Prop)
+        -> (0 step : Term -> Term -> Prop)
+        -> (0 embed : (a : Term) -> (b : Term) -> step a b -> RecStep iota a b)
+        -> (r : RecApp)
+        -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+        -> (ix : List Term) -> (t : Term)
+        -> Each step r.params ps
+        -> Computes step r.motive m
+        -> Each step r.minors ms
+        -> Each step r.indices ix
+        -> Computes step r.major t
+        -> RecStep iota (Rec r) (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+    | Iota :
+        (0 iota : RecApp -> String -> List Term -> Term -> Prop)
+        -> (r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term)
+        -> (0 active : r.major == List.foldl (\x fn -> App fn x) (Global name) xs)
+        -> (0 rule : iota r name xs rhs)
+        -> RecStep iota (Rec r) rhs
+
+
+theorem congruent :
+    (iota : RecApp -> String -> List Term -> Term -> Prop)
+    -> Congruence (\a b -> RecStep iota a b)
+congruent iota =
+    UnderRec (\a b -> RecStep iota a b)
+        (\r ps m ms ix t params motive minors indices major ->
+            Further (\a b -> RecStep iota a b) (Rec r)
+                (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+                (UnderFields iota (\a b -> RecStep iota a b) (\a b proof -> proof)
+                    r ps m ms ix t params motive minors indices major
+                )
+        )
+
+
+-- The built-in Unit type has exactly one nullary constructor, TT.
+-- Its branch is the sole minor, for any motive and target universe.
+
+
+type UnitIota : RecApp -> String -> List Term -> Term -> Prop
+    = Choose :
+        (u : Level) -> (motive : Term) -> (minor : Term)
+        -> UnitIota (RecApp "Unit" u [] motive [ minor ] [] (Global "TT")) "TT" [] minor
+
+
+type UnitMinor : Call -> String -> List Value -> Value -> Prop
+    = Chosen :
+        (u : Level) -> (motive : Value) -> (minor : Value)
+        -> UnitMinor (Call "Unit" u [] motive [ minor ] [] (VCtor "TT" [])) "TT" [] minor
+
+
+unitRule : (r : RecApp) -> String -> List Term -> Term -> Prop
+unitRule r name args rhs =
+    UnitIota r name args rhs
+
+
+unitComputation : (call : Call) -> String -> List Value -> Value -> Prop
+unitComputation call name args value =
+    UnitMinor call name args value
+
+
+unitStep : (a : Term) -> Term -> Prop
+unitStep a b =
+    RecStep unitRule a b
+
+
+theorem unitSelection :
+    (call : Call) -> (name : String) -> (args : List Value) -> (value : Value)
+    -> UnitMinor call name args value
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (xs : List Term)
+    -> Meanings d call.params ps
+    -> Means d call.motive m
+    -> Meanings d call.minors ms
+    -> Meanings d call.indices ix
+    -> Meanings d args xs
+    -> Branch step unitRule d
+        (RecApp call.indName call.motiveLevel ps m ms ix (List.foldl (\x fn -> App fn x) (Global name) xs))
+        name xs value
+unitSelection call name args value child =
+    by
+        cases child
+        case Chosen u motive minor ->
+            intro step d ps m ms ix xs params family minors indices supplied
+            rewrite emptyArguments params (Refl (List Value) [])
+            rewrite emptyArguments indices (Refl (List Value) [])
+            rewrite emptyArguments supplied (Refl (List Value) [])
+            apply
+                splitArguments minors minor [] (Refl (List Value) [ minor ])
+                    (\terms ->
+                        Branch step unitRule d
+                            (RecApp "Unit" u [] m terms [] (Global "TT"))
+                            "TT" [] minor
+                    )
+            intro x rest meaning others
+            rewrite emptyArguments others (Refl (List Value) [])
+            exact
+                Selected step unitRule d
+                    (RecApp "Unit" u [] m [ x ] [] (Global "TT"))
+                    "TT" [] minor x (Choose u m x) (directly step meaning)
+
+
+theorem unitLaw :
+    (d : Int)
+    -> ConstructorLaw unitStep d unitComputation
+unitLaw d =
+    Branches unitStep d unitComputation unitRule
+        (\r name xs rhs active rule -> Iota unitRule r name xs rhs active rule)
+        (\call name args value active child ->
+            unitSelection call name args value child unitStep d
+        )
+
+
+theorem unitRecursor :
+    (u : Level)
+    -> Body unitStep d env m motive
+    -> Body unitStep d env x minor
+    -> Body unitStep d env t major
+    -> Reduces unitComputation (Call "Unit" u [] motive [ minor ] [] major) result
+    -> Body unitStep d env (Rec (RecApp "Unit" u [] m [ x ] [] t)) result
+unitRecursor u family branch target reduction =
+    recursorBody (congruent unitRule) (unitLaw d)
+        (Reduced
+            (\context term v -> Body unitStep d context term v)
+            (\call v -> Reduces unitComputation call v)
+            env (RecApp "Unit" u [] m [ x ] [] t) [] motive [ minor ] [] major result
+            (EvaluateListProofs.NoValues (\context term v -> Body unitStep d context term v) env)
+            family
+            (EvaluateListProofs.NextValue (\context term v -> Body unitStep d context term v)
+                env x [] minor [] branch
+                (EvaluateListProofs.NoValues (\context term v -> Body unitStep d context term v) env)
+            )
+            (EvaluateListProofs.NoValues (\context term v -> Body unitStep d context term v) env)
+            target reduction
+        )
+
+
+theorem chooseMinor :
+    (u : Level)
+    -> Body unitStep d env m motive
+    -> Body unitStep d env x minor
+    -> Body unitStep d env (Rec (RecApp "Unit" u [] m [ x ] [] (Global "TT"))) minor
+chooseMinor u family branch =
+    unitRecursor u family branch
+        (globalBody unitStep env (Construct d "TT" [] [] (End d)))
+        (RecursorProofs.Compute unitComputation
+            (Call "Unit" u [] motive [ minor ] [] (VCtor "TT" []))
+            "TT" [] minor (Refl Value (VCtor "TT" [])) (Chosen u motive minor)
+        )
+
+
+theorem openApplication :
+    (step : Term -> Term -> Prop) -> (d : Int) -> (env : List Value)
+    -> (fn : String) -> (arg : String)
+    -> Body step d env (App (Global fn) (Global arg))
+        (VNeutral (NApp (NGlobal fn) (VNeutral (NGlobal arg))))
+openApplication step d env fn arg =
+    InEnvironment step d env (App (Global fn) (Global arg))
+        (VNeutral (NApp (NGlobal fn) (VNeutral (NGlobal arg))))
+        (\f _ ->
+            eagerApplication
+                (directly step (neutral (Named d fn)))
+                (directly step (neutral (Named d arg)))
+                (ApplicationProofs.Stuck (\context term v -> Body step d context term v)
+                    (NGlobal fn) (VNeutral (NGlobal arg))
+                )
+        )
+
+
+theorem stuckApplication :
+    (d : Int)
+    -> Body unitStep d []
+        (Rec (RecApp "Unit" LProp [] (Global "P") [ Global "p" ] [] (App (Global "f") (Global "x"))))
+        (VNeutral
+            (NRec
+                { indName = "Unit"
+                , motiveLevel = LProp
+                , params = Nil Value
+                , motive = VNeutral (NGlobal "P")
+                , minors = [ VNeutral (NGlobal "p") ]
+                , indices = Nil Value
+                , major = NApp (NGlobal "f") (VNeutral (NGlobal "x"))
+                }
+            )
+        )
+stuckApplication d =
+    unitRecursor LProp
+        (globalBody unitStep [] (neutral (Named d "P")))
+        (globalBody unitStep [] (neutral (Named d "p")))
+        (openApplication unitStep d [] "f" "x")
+        (RecursorProofs.Stuck unitComputation
+            (Call "Unit" LProp [] (VNeutral (NGlobal "P")) [ VNeutral (NGlobal "p") ] []
+                (VNeutral (NApp (NGlobal "f") (VNeutral (NGlobal "x"))))
+            )
+            (NApp (NGlobal "f") (VNeutral (NGlobal "x")))
+            (Refl Value (VNeutral (NApp (NGlobal "f") (VNeutral (NGlobal "x")))))
+        )

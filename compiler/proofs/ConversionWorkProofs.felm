@@ -1,0 +1,361 @@
+module ConversionWorkProofs exposing (..)
+
+import FormElm.Kernel.ConversionDispatch exposing (Request, Run)
+import FormElm.Kernel.ConversionWork exposing (Deferred, Instruction(..), Issue, Resume, State(..), after, next, onSuccess, recover, retry, wait)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.RecursorHead exposing (mismatch)
+
+
+-- The continuation sees the reply including its exact error.
+-- A delayed call has the same meaning as its first instruction.
+
+
+type Answers : Run -> Instruction -> Result KernelError Unit -> Prop
+    = Returned :
+        (0 run : Run) -> (reply : Result KernelError Unit)
+        -> Answers run (Return reply) reply
+    | Entered :
+        (0 run : Run) -> (request : Request)
+        -> Answers run (Enter request) (run request)
+    | Delayed :
+        (0 run : Run) -> (resume : Deferred) -> (reply : Result KernelError Unit)
+        -> Answers run (resume ()) reply
+        -> Answers run (Delay resume) reply
+    | Waited :
+        (0 run : Run) -> (first : Instruction) -> (resume : Resume)
+        -> (0 reply : Result KernelError Unit) -> (answer : Result KernelError Unit)
+        -> Answers run first reply
+        -> Answers run (resume reply) answer
+        -> Answers run (Wait first resume) answer
+
+
+type Frames : Run -> List Resume -> Result KernelError Unit -> Result KernelError Unit -> Prop
+    = Done :
+        (0 run : Run) -> (reply : Result KernelError Unit)
+        -> Frames run [] reply reply
+    | Parent :
+        (0 run : Run) -> (resume : Resume) -> (rest : List Resume)
+        -> (reply : Result KernelError Unit) -> (0 result : Result KernelError Unit) -> (answer : Result KernelError Unit)
+        -> (0 plan : Answers run (resume reply) result)
+        -> Frames run rest result answer
+        -> Frames run (resume :: rest) reply answer
+
+
+type Waiting : Run -> List Resume -> Instruction -> Result KernelError Unit -> Prop
+    = Then :
+        (0 run : Run) -> (0 rest : List Resume) -> (0 request : Instruction)
+        -> (0 reply : Result KernelError Unit) -> (0 answer : Result KernelError Unit)
+        -> (0 plan : Answers run request reply)
+        -> Frames run rest reply answer
+        -> Waiting run rest request answer
+
+
+expects : (run : Run) -> (state : State) -> (answer : Result KernelError Unit) -> Prop
+expects run state answer =
+    case state of
+        Finished outcome ->
+            outcome == answer
+
+        Pending rest request ->
+            Waiting run rest request answer
+
+
+type Runs : Issue -> State -> Result KernelError Unit -> Prop
+    = Stop :
+        (0 issue : Issue) -> (outcome : Result KernelError Unit)
+        -> Runs issue (Finished outcome) outcome
+    | Advance :
+        (0 issue : Issue) -> (rest : List Resume) -> (request : Instruction)
+        -> (0 outcome : Result KernelError Unit)
+        -> Runs issue (next issue rest request) outcome
+        -> Runs issue (Pending rest request) outcome
+
+
+theorem returned :
+    (issue : Issue) -> Frames run rest reply answer
+    -> expects run (next issue rest (Return reply)) answer
+returned issue frames =
+    by
+        cases frames
+        case Done _ _ -> refl
+        case Parent _ _ _ _ _ _ plan later -> exact (Then plan later)
+
+
+theorem instruction :
+    (issue : Issue) -> Answers run current reply
+    -> ((job : Request) -> Answers run (issue job) (run job))
+    -> (rest : List Resume) -> (answer : Result KernelError Unit)
+    -> Frames run rest reply answer
+    -> expects run (next issue rest current) answer
+instruction issue plan =
+    by
+        cases plan
+        case Returned _ _ ->
+            intro _ rest answer frames
+            exact (returned issue frames)
+
+        case Entered _ request ->
+            intro computes rest answer frames
+            exact (Then (computes request) frames)
+
+        case Delayed _ _ _ later ->
+            intro _ rest answer frames
+            exact (Then later frames)
+
+        case Waited run first resume reply result initial later ->
+            intro _ rest answer frames
+            exact (Then initial (Parent run resume rest reply result answer later frames))
+
+
+theorem progress :
+    (issue : Issue) -> Waiting run rest request answer
+    -> ((job : Request) -> Answers run (issue job) (run job))
+    -> expects run (next issue rest request) answer
+progress issue waiting =
+    by
+        cases waiting
+        case Then _ stack _ _ result plan frames ->
+            intro computes
+            exact (instruction issue plan computes stack result frames)
+
+
+theorem preserves :
+    Runs issue state outcome
+    -> (run : Run) -> ((job : Request) -> Answers run (issue job) (run job))
+    -> (answer : Result KernelError Unit) -> expects run state answer
+    -> outcome == answer
+preserves path =
+    by
+        induction path
+        case Stop _ _ -> auto
+        case Advance issue rest request _ _ later ->
+            intro run computes answer start
+            exact (later run computes answer (progress issue start computes))
+
+
+theorem result :
+    (issue : Issue) -> (run : Run)
+    -> ((job : Request) -> Answers run (issue job) (run job))
+    -> (job : Request) -> (outcome : Result KernelError Unit)
+    -> Runs issue (Pending [] (issue job)) outcome
+    -> outcome == run job
+result issue run computes job outcome path =
+    by
+        apply preserves path run computes (run job)
+        exact (Then (computes job) (Done run (run job)))
+
+
+firstStep : (issue : Issue) -> (state : State) -> (outcome : Result KernelError Unit) -> Prop
+firstStep issue state outcome =
+    case state of
+        Finished answer ->
+            answer == outcome
+
+        Pending rest request ->
+            Runs issue (next issue rest request) outcome
+
+
+theorem first :
+    Runs issue state outcome -> firstStep issue state outcome
+first path =
+    by
+        cases path
+        case Stop _ _ -> refl
+        case Advance _ _ _ _ later -> exact later
+
+
+theorem unique :
+    Runs issue state outcome
+    -> (answer : Result KernelError Unit) -> Runs issue state answer
+    -> outcome == answer
+unique path =
+    by
+        induction path
+        case Stop _ _ ->
+            intro answer other
+            exact (first other)
+
+        case Advance _ _ _ _ _ later ->
+            intro answer other
+            exact (later answer (first other))
+
+
+attach : State -> List Resume -> State
+attach state more =
+    case state of
+        Finished result ->
+            Pending more (Return result)
+
+        Pending rest request ->
+            Pending (rest ++ more) request
+
+
+theorem stop :
+    (issue : Issue) -> (reply : Result KernelError Unit)
+    -> Runs issue (Pending [] (Return reply)) reply
+stop issue reply =
+    Advance issue [] (Return reply) reply (Stop issue reply)
+
+
+theorem push :
+    (issue : Issue) -> (rest : List Resume) -> (request : Instruction)
+    -> (suffix : List Resume) -> (answer : Result KernelError Unit)
+    -> Runs issue (attach (next issue rest request) suffix) answer
+    -> Runs issue (Pending (rest ++ suffix) request) answer
+push issue rest request suffix answer =
+    by
+        cases request
+        case Enter job -> exact (Advance issue (rest ++ suffix) (Enter job) answer)
+        case Delay resume -> exact (Advance issue (rest ++ suffix) (Delay resume) answer)
+        case Wait task resume -> exact (Advance issue (rest ++ suffix) (Wait task resume) answer)
+        case Return reply ->
+            cases rest
+            case Nil -> auto
+            case Cons resume remaining ->
+                exact (Advance issue ((resume :: remaining) ++ suffix) (Return reply) answer)
+
+
+theorem attachRun :
+    Runs issue state reply
+    -> (suffix : List Resume) -> (answer : Result KernelError Unit)
+    -> Runs issue (Pending suffix (Return reply)) answer
+    -> Runs issue (attach state suffix) answer
+attachRun path =
+    by
+        induction path
+        case Stop _ _ -> auto
+        case Advance issue rest request _ _ later ->
+            intro suffix answer tail
+            exact (push issue rest request suffix answer (later suffix answer tail))
+
+
+-- Conversely a plan schedules a finite path under any pending
+-- stack when its child requests all have runs. No equation about
+-- how the replies were computed is needed here.
+
+
+theorem schedule :
+    Answers run request reply
+    -> (issue : Issue)
+    -> ((job : Request) -> Runs issue (Pending [] (issue job)) (run job))
+    -> (rest : List Resume) -> (answer : Result KernelError Unit)
+    -> Runs issue (Pending rest (Return reply)) answer
+    -> Runs issue (Pending rest request) answer
+schedule plan =
+    by
+        induction plan
+        case Returned _ _ -> auto
+        case Entered run job ->
+            intro issue executions rest answer tail
+            apply Advance issue rest (Enter job) answer
+            exact (attachRun (executions job) rest answer tail)
+
+        case Delayed run resume result _ later ->
+            intro issue executions rest answer tail
+            apply Advance issue rest (Delay resume) answer
+            exact (later issue executions rest answer tail)
+
+        case Waited run initial resume reply result _ _ child parent ->
+            intro issue executions rest answer tail
+            apply Advance issue rest (Wait initial resume) answer
+            apply child issue executions (resume :: rest) answer
+            apply Advance issue (resume :: rest) (Return reply) answer
+            exact (parent issue executions rest answer tail)
+
+
+theorem equation :
+    (issue : Issue) -> (run : Run)
+    -> ((job : Request) -> Runs issue (Pending [] (issue job)) (run job))
+    -> (job : Request) -> (reply : Result KernelError Unit)
+    -> Answers run (issue job) reply
+    -> run job == reply
+equation issue run executions job reply plan =
+    by
+        apply unique (executions job) reply
+        exact (schedule plan issue executions [] reply (stop issue reply))
+
+
+theorem waited :
+    Answers run initial reply
+    -> (resume : Resume) -> (answer : Result KernelError Unit)
+    -> Answers run (resume reply) answer
+    -> Answers run (wait resume initial) answer
+waited plan =
+    by
+        cases plan
+        case Returned _ _ -> auto
+        case Entered run job ->
+            intro resume answer later
+            exact (Waited run (Enter job) resume (run job) answer (Entered run job) later)
+
+        case Delayed run call result initial ->
+            intro resume answer later
+            exact (Waited run (Delay call) resume result answer (Delayed run call result initial) later)
+
+        case Waited run task parent result reply child returned ->
+            intro resume answer later
+            exact
+                Waited run (Wait task parent) resume reply answer
+                    (Waited run task parent result reply child returned) later
+
+
+theorem sequenced :
+    (run : Run) -> (initial : Instruction) -> (reply : Result KernelError Unit)
+    -> (resume : Deferred) -> (later : Unit -> Result KernelError Unit)
+    -> Answers run initial reply
+    -> Answers run (resume ()) (later ())
+    -> Answers run (after resume initial) (Result.andThen later reply)
+sequenced run initial reply resume later =
+    by
+        cases reply
+        case Err reason ->
+            intro plan _
+            exact (waited plan (onSuccess resume) (Err reason) (Returned run (Err reason)))
+
+        case Ok unit ->
+            cases unit
+            case _ ->
+                intro plan continuation
+                exact (waited plan (onSuccess resume) (later ()) continuation)
+
+
+choose : Result KernelError () -> Result KernelError () -> Result KernelError ()
+choose first alternative =
+    case first of
+        Ok () ->
+            Ok ()
+
+        Err error ->
+            if mismatch error then
+                alternative
+
+            else
+                Err error
+
+
+theorem retried :
+    (run : Run) -> (initial : Instruction) -> (reply : Result KernelError Unit)
+    -> (resume : Deferred) -> (alternative : Result KernelError Unit)
+    -> Answers run initial reply
+    -> Answers run (resume ()) alternative
+    -> Answers run (retry resume initial) (choose reply alternative)
+retried run initial reply resume alternative =
+    by
+        cases reply
+        case Ok unit ->
+            cases unit
+            case _ ->
+                intro plan _
+                exact (waited plan (recover resume) (Ok ()) (Returned run (Ok ())))
+
+        case Err reason ->
+            intro plan slow
+            apply waited plan (recover resume) (choose (Err reason) alternative)
+            cases mismatch reason as retryable
+            case True ->
+                rewrite retryable
+                exact slow
+
+            case False ->
+                rewrite retryable
+                exact (Returned run (Err reason))

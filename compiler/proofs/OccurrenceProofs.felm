@@ -1,0 +1,542 @@
+module OccurrenceProofs exposing (..)
+
+import FormElm.CoreRules exposing (shiftWith)
+import FormElm.Kernel.Occurrence exposing (occurs, occursWith)
+import FormElm.Kernel.Term exposing (..)
+import LinearProofs as Linear
+
+
+-- A variable is either nearer than the target or farther away.
+-- Every binder moves the target one position deeper, using the same
+-- bounded successor as the kernel's de Bruijn traversals.
+
+
+type Absent : Int -> Term -> Prop
+    = Nearer :
+        (k : Int) -> (i : Int) -> (0 before : (i < k) == True)
+        -> Absent k (Var i)
+    | Farther :
+        (k : Int) -> (i : Int) -> (0 after : (k < i) == True)
+        -> Absent k (Var i)
+    | Named : (0 k : Int) -> (name : String) -> Absent k (Global name)
+    | Universe : (0 k : Int) -> (level : Level) -> Absent k (Sort level)
+    | Product :
+        (0 k : Int) -> (0 a : Term) -> (0 b : Term) -> (q : Quantity) -> (name : String)
+        -> Absent k a -> Absent (depthUnder k) b -> Absent k (Pi q name a b)
+    | Lambda :
+        (0 k : Int) -> (0 a : Term) -> (0 b : Term) -> (q : Quantity) -> (name : String)
+        -> Absent k a -> Absent (depthUnder k) b -> Absent k (Lam q name a b)
+    | Apply :
+        (0 k : Int) -> (0 f : Term) -> (0 a : Term)
+        -> Absent k f -> Absent k a -> Absent k (App f a)
+    | Bind :
+        (0 k : Int) -> (0 a : Term) -> (0 v : Term) -> (0 b : Term) -> (name : String)
+        -> Absent k a -> Absent k v -> Absent (depthUnder k) b
+        -> Absent k (Let name a v b)
+    | Recurse :
+        (0 k : Int) -> (0 ps : List Term) -> (0 m : Term)
+        -> (0 ms : List Term) -> (0 is : List Term) -> (0 t : Term)
+        -> (name : String) -> (level : Level)
+        -> AbsentList k ps -> Absent k m -> AbsentList k ms -> AbsentList k is -> Absent k t
+        -> Absent k (Rec (RecApp name level ps m ms is t))
+    | Quotient :
+        (0 k : Int) -> (0 a : Term) -> (0 r : Term)
+        -> Absent k a -> Absent k r -> Absent k (QuotType a r)
+    | Project :
+        (0 k : Int) -> (0 a : Term) -> (0 r : Term) -> (0 v : Term)
+        -> Absent k a -> Absent k r -> Absent k v -> Absent k (QuotMk a r v)
+    | Lift :
+        (0 k : Int) -> (0 a : Term) -> (0 r : Term) -> (0 b : Term)
+        -> (0 f : Term) -> (0 h : Term) -> (0 v : Term)
+        -> Absent k a -> Absent k r -> Absent k b -> Absent k f -> Absent k h -> Absent k v
+        -> Absent k (QuotLift a r b f h v)
+    | Sound :
+        (0 k : Int) -> (0 a : Term) -> (0 r : Term) -> (0 x : Term) -> (0 y : Term) -> (0 p : Term)
+        -> Absent k a -> Absent k r -> Absent k x -> Absent k y -> Absent k p
+        -> Absent k (QuotSound a r x y p)
+
+
+type AbsentList : Int -> List Term -> Prop
+    = EmptyList : (0 k : Int) -> AbsentList k []
+    | Prepend :
+        (0 k : Int) -> (0 t : Term) -> (0 ts : List Term)
+        -> Absent k t -> AbsentList k ts -> AbsentList k (t :: ts)
+
+
+theorem variable :
+    (k : Int) -> (i : Int) -> (before : Bool) -> (after : Bool)
+    -> (i < k) == before -> (k < i) == after
+    -> Int.equal i k == False
+    -> Absent k (Var i)
+variable k i before after =
+    by
+        cases before
+        case True -> auto
+        case False ->
+            intro outside
+            cases after
+            case True -> auto
+            case False ->
+                intro inside
+                let
+                    equal : i == k
+                    equal =
+                        by omega
+                in
+                rewrite Linear.proveEqual i k equal
+                auto
+
+
+theorem neither :
+    (0 a : Bool) -> (0 b : Bool)
+    -> (a || b) == False -> (a == False) /\ (b == False)
+neither a =
+    by induction a
+
+
+theorem absent :
+    (term : Term) -> (k : Int)
+    -> occurs k term == False
+    -> Absent k term
+absent term =
+    by
+        induction term
+        case Var i ->
+            intro k
+            exact (variable k i (i < k) (k < i) (Refl Bool (i < k)) (Refl Bool (k < i)))
+
+        case Global _ -> auto
+        case Sort _ -> auto
+
+        case Pi q name a b domain body ->
+            intro k miss
+            destruct neither (occurs k a) (occurs (depthUnder k) b) miss as first second
+            exact (Product q name (domain k first) (body (depthUnder k) second))
+
+        case Lam q name a b domain body ->
+            intro k miss
+            destruct neither (occurs k a) (occurs (depthUnder k) b) miss as first second
+            exact (Lambda q name (domain k first) (body (depthUnder k) second))
+
+        case App f a fn arg ->
+            intro k miss
+            destruct neither (occurs k f) (occurs k a) miss as first second
+            exact (Apply (fn k first) (arg k second))
+
+        case Let name a v b ty value body ->
+            intro k miss
+            destruct neither (occurs k a) (occurs k v || occurs (depthUnder k) b) miss as first tail0
+            destruct neither (occurs k v) (occurs (depthUnder k) b) tail0 as second third
+            exact (Bind name (ty k first) (value k second) (body (depthUnder k) third))
+
+        case Rec r fields -> exact fields
+
+        case QuotType a r ty rel ->
+            intro k miss
+            destruct neither (occurs k a) (occurs k r) miss as first second
+            exact (Quotient (ty k first) (rel k second))
+
+        case QuotMk a r v ty rel value ->
+            intro k miss
+            destruct neither (occurs k a) (occurs k r || occurs k v) miss as first tail0
+            destruct neither (occurs k r) (occurs k v) tail0 as second third
+            exact (Project (ty k first) (rel k second) (value k third))
+
+        case QuotLift a r b f h v ty rel out fn respects value ->
+            intro k miss
+            destruct neither (occurs k a) (occurs k r || occurs k b || occurs k f || occurs k h || occurs k v) miss as first tail0
+            destruct neither (occurs k r) (occurs k b || occurs k f || occurs k h || occurs k v) tail0 as second tail1
+            destruct neither (occurs k b) (occurs k f || occurs k h || occurs k v) tail1 as third tail2
+            destruct neither (occurs k f) (occurs k h || occurs k v) tail2 as fourth tail3
+            destruct neither (occurs k h) (occurs k v) tail3 as fifth sixth
+            exact (Lift (ty k first) (rel k second) (out k third) (fn k fourth) (respects k fifth) (value k sixth))
+
+        case QuotSound a r x y p ty rel left right proof ->
+            intro k miss
+            destruct neither (occurs k a) (occurs k r || occurs k x || occurs k y || occurs k p) miss as first tail0
+            destruct neither (occurs k r) (occurs k x || occurs k y || occurs k p) tail0 as second tail1
+            destruct neither (occurs k x) (occurs k y || occurs k p) tail1 as third tail2
+            destruct neither (occurs k y) (occurs k p) tail2 as fourth fifth
+            exact (Sound (ty k first) (rel k second) (left k third) (right k fourth) (proof k fifth))
+
+
+theorem absentRecord :
+    (r : RecApp) -> (k : Int)
+    -> occurs k (Rec r) == False
+    -> Absent k (Rec r)
+absentRecord r =
+    by
+        induction r
+        case RecApp name level ps m ms ix t params motive minors indices major ->
+            intro k miss
+            destruct neither (List.any (occurs k) ps) (occurs k m || List.any (occurs k) ms || List.any (occurs k) ix || occurs k t) miss as first tail0
+            destruct neither (occurs k m) (List.any (occurs k) ms || List.any (occurs k) ix || occurs k t) tail0 as second tail1
+            destruct neither (List.any (occurs k) ms) (List.any (occurs k) ix || occurs k t) tail1 as third tail2
+            destruct neither (List.any (occurs k) ix) (occurs k t) tail2 as fourth fifth
+            exact
+                Recurse name level (params k first) (motive k second)
+                    (minors k third) (indices k fourth) (major k fifth)
+
+
+theorem absentList :
+    (terms : List Term) -> (k : Int)
+    -> List.any (occurs k) terms == False
+    -> AbsentList k terms
+absentList terms =
+    by
+        induction terms
+        case Nil -> auto
+        case Cons t ts item rest ->
+            intro k miss
+            destruct neither (occurs k t) (List.any (occurs k) ts) miss as first later
+            exact (Prepend (item k first) (rest k later))
+
+
+-- The successor saturates at the largest exact index. These two
+-- inequalities suffice even there. No upper bound on the input term
+-- or scope assumption on the replacement is needed.
+
+
+theorem successor :
+    (k : Int) -> (room : Bool) -> (k < 9007199254740991) == room
+    -> (k <= depthUnder k) == True /\ (depthUnder k <= k + 1) == True
+successor k room =
+    by
+        cases room
+        case True ->
+            intro roomLeft
+            let
+                advanced : depthUnder k == k + 1
+                advanced =
+                    by
+                        rewrite roomLeft
+                        refl
+            in
+            rewrite advanced
+            split
+            case Left -> omega
+            case Right -> omega
+
+        case False ->
+            intro full
+            let
+                unchanged : depthUnder k == k
+                unchanged =
+                    by
+                        rewrite full
+                        refl
+            in
+            rewrite unchanged
+            split
+            case Left -> omega
+            case Right -> omega
+
+
+theorem deeper :
+    (k : Int) -> (0 <= k) == True -> (0 <= depthUnder k) == True
+deeper k valid =
+    by
+        destruct successor k (k < 9007199254740991) (Refl Bool (k < 9007199254740991)) as lower upper
+        omega
+
+
+theorem shiftVar :
+    (k : Int) -> (i : Int)
+    -> shiftAbove (depthUnder k) (-1) (Var i)
+        == Var (shiftWith Int.noGreater addIndex (depthUnder k) (-1) i)
+shiftVar k i =
+    by refl
+
+
+theorem substituteVar :
+    (k : Int) -> (i : Int) -> (x : Term)
+    -> substitute k [ x ] (Var i) == instantiate x k i
+substituteVar k i x =
+    by refl
+
+
+theorem nearer :
+    (k : Int) -> (i : Int) -> (x : Term) -> (i < k) == True
+    -> shiftAbove (depthUnder k) (-1) (Var i) == substitute k [ x ] (Var i)
+nearer k i x local =
+    by
+        destruct successor k (k < 9007199254740991) (Refl Bool (k < 9007199254740991)) as lower upper
+        let
+            kept : (depthUnder k <= i) == False
+            kept =
+                by omega
+        in
+        simp [shiftVar, shiftWith, kept, substituteVar, instantiate, local]
+
+
+theorem decrement :
+    (i : Int) -> (0 < i) == True -> addIndex i (-1) == i - 1
+decrement i =
+    by induction i
+
+
+theorem farther :
+    (k : Int) -> (i : Int) -> (x : Term)
+    -> (0 <= k) == True -> (k < i) == True
+    -> shiftAbove (depthUnder k) (-1) (Var i) == substitute k [ x ] (Var i)
+farther k i x valid outer =
+    by
+        destruct successor k (k < 9007199254740991) (Refl Bool (k < 9007199254740991)) as lower upper
+        let
+            moved : (depthUnder k <= i) == True
+            moved =
+                by omega
+
+            outside : (i < k) == False
+            outside =
+                by omega
+
+            positive : (0 < i) == True
+            positive =
+                by omega
+        in
+        simp [shiftVar, shiftWith, moved, decrement i positive, substituteVar, instantiate, outside, outer]
+
+
+-- Compare the two kernel traversals at a single target. Crossing a
+-- binder advances both cutoffs, preserving their one-step offset.
+
+
+type Removes : Int -> Action Int -> Action Int -> Int -> Int -> Prop
+    = Cut :
+        (k : Int) -> (f : Int -> Int -> Term) -> (g : Int -> Int -> Term)
+        -> (0 valid : (0 <= k) == True)
+        -> (0 local : (d : Int) -> (i : Int) -> (i < d) == True -> f (depthUnder d) i == g d i)
+        -> (0 outer : (d : Int) -> (i : Int) -> (0 <= d) == True -> (d < i) == True -> f (depthUnder d) i == g d i)
+        -> Removes k (Action f depthUnder) (Action g depthUnder) (depthUnder k) k
+
+
+theorem localIndex :
+    (0 k : Int) -> (0 f : Action Int) -> (0 g : Action Int)
+    -> (0 a : Int) -> (0 b : Int)
+    -> Removes k f g a b
+    -> (i : Int) -> (i < k) == True -> f.variable a i == g.variable b i
+localIndex k f g a b law =
+    by
+        cases law
+        case Cut target _ _ _ local _ -> exact (local target)
+
+
+theorem outerIndex :
+    (0 k : Int) -> (0 f : Action Int) -> (0 g : Action Int)
+    -> (0 a : Int) -> (0 b : Int)
+    -> Removes k f g a b
+    -> (i : Int) -> (k < i) == True -> f.variable a i == g.variable b i
+outerIndex k f g a b law =
+    by
+        cases law
+        case Cut target _ _ valid _ outer ->
+            intro i
+            exact (outer target i valid)
+
+
+theorem under :
+    (0 k : Int) -> (0 f : Action Int) -> (0 g : Action Int)
+    -> (0 a : Int) -> (0 b : Int)
+    -> Removes k f g a b
+    -> Removes (depthUnder k) f g (f.under a) (g.under b)
+under k f g a b law =
+    by
+        cases law
+        case Cut d left right valid local outer ->
+            exact (Cut (depthUnder d) left right (deeper d valid) local outer)
+
+
+theorem remove :
+    Absent k term
+    -> (0 f : Action Int) -> (0 g : Action Int)
+    -> (0 a : Int) -> (0 b : Int)
+    -> Removes k f g a b
+    -> walk f a term == walk g b term
+remove absence law =
+    by
+        induction absence
+        case Nearer d i local -> exact (localIndex law i local)
+        case Farther d i outer -> exact (outerIndex law i outer)
+        case Named _ _ -> refl
+        case Universe _ _ -> refl
+        case Product d a b q name _ _ domain body ->
+            simp [domain law, body (under law)]
+
+        case Lambda d a b q name _ _ domain body ->
+            simp [domain law, body (under law)]
+
+        case Apply d f a _ _ fn arg ->
+            simp [fn law, arg law]
+
+        case Bind d a v b name _ _ _ ty value body ->
+            simp [ty law, value law, body (under law)]
+
+        case Recurse d ps m ms ix t name level _ _ _ _ _ params motive minors indices major ->
+            simp [walk, mapChildren, RecApp, params law, motive law, minors law, indices law, major law]
+
+        case Quotient d a r _ _ ty rel ->
+            simp [ty law, rel law]
+
+        case Project d a r v _ _ _ ty rel value ->
+            simp [ty law, rel law, value law]
+
+        case Lift d a r b f h v _ _ _ _ _ _ ty rel out fn respects value ->
+            simp [ty law, rel law, out law, fn law, respects law, value law]
+
+        case Sound d a r u v p _ _ _ _ _ ty rel first second proof ->
+            simp [ty law, rel law, first law, second law, proof law]
+
+
+theorem removeList :
+    (0 k : Int) -> (0 terms : List Term)
+    -> AbsentList k terms
+    -> (0 f : Action Int) -> (0 g : Action Int)
+    -> (0 a : Int) -> (0 b : Int)
+    -> Removes k f g a b
+    -> List.map (walk f a) terms == List.map (walk g b) terms
+removeList k terms absence law =
+    by
+        induction absence
+        case EmptyList _ -> refl
+        case Prepend _ _ _ _ _ first rest ->
+            rewrite rest law
+            rewrite first law
+            refl
+
+
+theorem unusedAt :
+    (k : Int) -> (0 <= k) == True
+    -> (body : Term) -> occurs k body == False
+    -> (x : Term)
+    -> shiftAbove (depthUnder k) (-1) body == substitute k [ x ] body
+unusedAt k valid body miss x =
+    by
+        exact
+            remove (absent body k miss)
+                (Cut k
+                    (\d i -> Var (shiftWith Int.noGreater addIndex d (-1) i))
+                    (instantiate x)
+                    valid
+                    (\d i -> nearer d i x)
+                    (\d i -> farther d i x)
+                )
+
+
+theorem unused :
+    (body : Term) -> occurs 0 body == False
+    -> (x : Term)
+    -> shiftAbove 1 (-1) body == substitute 0 [ x ] body
+unused =
+    unusedAt 0 (Refl Bool True)
+
+
+-- The reverse implication supplies an independent predicate for
+-- both outcomes of the occurrence test used by the recursor.
+
+
+theorem different :
+    (i : Int) -> (k : Int) -> (equal : Bool)
+    -> Int.equal i k == equal
+    -> ((i < k) == True) \/ ((k < i) == True)
+    -> equal == False
+different i k equal =
+    by
+        cases equal
+        case False -> auto
+        case True ->
+            intro same
+            rewrite Linear.reflectEqual i k same
+            let
+                never : (k < k) == False
+                never =
+                    by omega
+            in
+            rewrite never
+            intro strict
+            cases strict
+            case _ -> auto
+
+
+theorem clear :
+    Absent k term -> occursWith depthUnder k term == False
+clear absence =
+    by
+        induction absence
+        case Nearer d i local ->
+            apply different i d (Int.equal i d) (Refl Bool (Int.equal i d))
+            left
+            exact local
+
+        case Farther d i outer ->
+            apply different i d (Int.equal i d) (Refl Bool (Int.equal i d))
+            right
+            exact outer
+
+        case Named _ _ -> refl
+        case Universe _ _ -> refl
+        case Product d a b q name _ _ domain body -> simp [occursWith, domain, body]
+        case Lambda d a b q name _ _ domain body -> simp [occursWith, domain, body]
+        case Apply d f a _ _ fn arg -> simp [occursWith, fn, arg]
+        case Bind d a v b name _ _ _ ty value body -> simp [occursWith, ty, value, body]
+        case Recurse d ps m ms ix t name level _ _ _ _ _ params motive minors indices major ->
+            simp [occursWith, RecApp, params, motive, minors, indices, major]
+
+        case Quotient d a r _ _ ty rel -> simp [occursWith, ty, rel]
+        case Project d a r v _ _ _ ty rel value -> simp [occursWith, ty, rel, value]
+        case Lift d a r b f h v _ _ _ _ _ _ ty rel out fn respects value ->
+            simp [occursWith, ty, rel, out, fn, respects, value]
+
+        case Sound d a r u v p _ _ _ _ _ ty rel first second proof ->
+            simp [occursWith, ty, rel, first, second, proof]
+
+
+theorem clearList :
+    AbsentList k terms -> List.any (occursWith depthUnder k) terms == False
+clearList absence =
+    by
+        induction absence
+        case EmptyList _ -> refl
+        case Prepend _ _ _ _ _ first rest -> simp [List.any, first, rest]
+
+
+occurrence : (body : Term) -> Bool -> Prop
+occurrence body found =
+    case found of
+        False ->
+            Absent 0 body
+
+        True ->
+            Not (Absent 0 body)
+
+
+theorem incompatible :
+    (result : Bool) -> result == True -> result == False -> Empty
+incompatible result =
+    by induction result
+
+
+theorem correctAt :
+    (body : Term) -> (found : Bool)
+    -> occurs 0 body == found
+    -> occurrence body found
+correctAt body found =
+    by
+        cases found
+        case False -> exact (absent body 0)
+        case True ->
+            intro hit missing
+            exact (incompatible (occurs 0 body) hit (clear missing))
+
+
+theorem correct : (body : Term) -> occurrence body (occurs 0 body)
+correct body =
+    by exact (correctAt body (occurs 0 body) (Refl Bool (occurs 0 body)))
+
+
+theorem skippedArgument :
+    (body : Term) -> occurrence body False
+    -> (x : Term)
+    -> shiftAbove 1 (-1) body == substitute 0 [ x ] body
+skippedArgument body missing =
+    by exact (unused body (clear 0 body missing))

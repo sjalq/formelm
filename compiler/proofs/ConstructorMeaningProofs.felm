@@ -1,0 +1,172 @@
+module ConstructorMeaningProofs exposing (..)
+
+import BranchMeaningProofs exposing (fields, parameters, select)
+import ConstructorProofs exposing (Dispatched(..))
+import EvaluationMeaningProofs exposing (dispatch, meaning, reduction)
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (RecApp, Term(..))
+import HypothesisMeaningProofs as Hypothesis exposing (Elision)
+import HypothesisProofs exposing (AppliedHypothesis)
+import MeaningProofs exposing (..)
+import MinorProofs exposing (At, Computed(..), Fields)
+import MinorSoundnessProofs exposing (hypotheses)
+import MinorSyntaxProofs exposing (Iota(..), Supply, child, supply)
+import OccurrenceProofs exposing (occurrence)
+import PushProofs exposing (push)
+import RecursorMeaningProofs exposing (Branch(..), Congruence, ConstructorLaw(..))
+import RecursorProofs exposing (Reduces)
+import SpineProofs exposing (AppliedMany)
+
+
+-- Dispatch does not inspect the major. Its answer must describe the
+-- selected minor and supplied hypotheses for every reading of the
+-- call. Only reduction requires a matching constructor at the major.
+
+
+rule : (resolve : String -> String -> Maybe Metadata) -> (r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term) -> Prop
+rule resolve r name xs rhs =
+    Iota resolve r name xs rhs
+
+
+recursor :
+    (call : Call) -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (name : String) -> (xs : List Term) -> RecApp
+recursor call ps m ms ix name xs =
+    RecApp call.indName call.motiveLevel ps m ms ix (List.foldl (\x fn -> App fn x) (Global name) xs)
+
+
+selection :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (call : Call) -> (name : String) -> (args : List Value) -> (result : Value) -> Prop
+selection resolve step d call name args result =
+    (ps : List Term) -> (m : Term) -> (ms : List Term) -> (ix : List Term) -> (xs : List Term)
+        -> Meanings d call.params ps -> Means d call.motive m -> Meanings d call.minors ms
+        -> Meanings d call.indices ix -> Meanings d args xs
+        -> Branch step (rule resolve) d (recursor call ps m ms ix name xs) name xs result
+
+
+theorem branches :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> ((r : RecApp) -> (name : String) -> (xs : List Term) -> (rhs : Term)
+        -> r.major == List.foldl (\x fn -> App fn x) (Global name) xs
+        -> Iota resolve r name xs rhs -> step (Rec r) rhs)
+    -> ConstructorLaw step d (selection resolve step d)
+branches resolve step d include =
+    Branches step d (selection resolve step d) (rule resolve) include
+        (\call name args result active selected -> selected)
+
+
+theorem unpack :
+    Dispatched resolve evaluates reduces call name args result
+    -> (goal : Prop)
+    -> ((info : Metadata)
+        -> resolve call.indName name == Just info
+        -> Computed
+            (\fn values v -> AppliedMany evaluates fn values v)
+            (hypotheses evaluates reduces info.family info.branch.parameters info.arguments call)
+            info.branch call args result
+        -> goal)
+    -> goal
+unpack dispatchProof =
+    by
+        cases dispatchProof
+        case Found _ _ _ _ _ _ _ info found computed ->
+            intro goal use
+            exact (use info found computed)
+
+
+theorem splitMinor :
+    Computed applyMany extend branch call args result
+    -> (goal : Prop)
+    -> ((minor : Value) -> (values : List Value) -> (partial : Value)
+        -> branch.family == call.indName
+        -> At branch.index call.minors minor -> Fields branch.parameters args values
+        -> applyMany minor values partial -> extend values partial result
+        -> goal)
+    -> goal
+splitMinor computed =
+    by
+        cases computed
+        case Used _ _ _ _ _ minor values partial _ member at dropped first second ->
+            intro goal use
+            exact (use minor values partial member at dropped first second)
+
+
+theorem attach :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> Congruence step -> ConstructorLaw step d (selection resolve step d)
+    -> ((a : Term) -> (b : Term) -> Elision a b -> Computes step a b)
+    -> (call : Call) -> (ps : List Term) -> (m : Term) -> (ms : List Term)
+    -> (ix : List Term) -> (name : String) -> (xs : List Term)
+    -> Meanings d call.params ps -> Means d call.motive m -> Meanings d call.minors ms
+    -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (before : Value) -> (after : Value)
+    -> AppliedHypothesis (meaning step d) (reduction (selection resolve step d))
+        occurrence call scope field indices before after
+    -> (f : Int -> Term) -> (x : Term) -> (function : Term)
+    -> Saved d scope f -> Means d field x -> Represents step d before function
+    -> Represents step d after (App function (child (recursor call ps m ms ix name xs) f x indices))
+attach resolve step d congruence law omit call ps m ms ix name xs params motive minors =
+    by
+        intro scope field indices before after attached f x function
+        exact
+            Hypothesis.supply attached step d (selection resolve step d) congruence law omit
+                (\env t v proof -> proof) (\request v proof -> proof) (\body proof -> proof)
+                ps m ms f x function params motive minors
+
+
+theorem choose :
+    (resolve : String -> String -> Maybe Metadata) -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> Congruence step -> ConstructorLaw step d (selection resolve step d)
+    -> ((a : Term) -> (b : Term) -> Elision a b -> Computes step a b)
+    -> dispatch resolve step d (selection resolve step d)
+choose resolve step d congruence law omit =
+    by
+        intro call name args result proof
+        apply unpack proof (selection resolve step d call name args result)
+        intro info found computed
+        apply splitMinor computed (selection resolve step d call name args result)
+        intro minor values partial member at dropped first second
+        intro ps m ms ix xs params motive minors indices arguments
+        apply
+            select at d ms minors
+                (Branch step (rule resolve) d (recursor call ps m ms ix name xs) name xs result)
+        intro selected foundMinor known
+        let
+            supplied =
+                fields dropped d xs arguments
+
+            applied : AppliedMany (meaning step d) minor values partial
+            applied =
+                first
+
+            started =
+                spineMeaning applied step d (\env t v p -> p) selected (List.drop info.branch.parameters xs)
+                    (directly step known) supplied
+
+            advance =
+                attach resolve step d congruence law omit call ps m ms ix name xs params motive minors
+        in
+        apply
+            supply (Direct.classify info.family info.branch.parameters)
+                (\scope field indexed before after ->
+                    AppliedHypothesis (meaning step d) (reduction (selection resolve step d))
+                        occurrence call scope field indexed before after
+                )
+                info.arguments values (List.reverse call.params) partial result second
+                step d (recursor call ps m ms ix name xs) info.family info.branch.parameters
+                (\domain -> Refl (Maybe (List Term)) (Direct.classify info.family info.branch.parameters domain))
+                advance (List.drop info.branch.parameters xs) (List.foldl push Var ps)
+                (List.foldl (\x fn -> App fn x) selected (List.drop info.branch.parameters xs))
+                supplied (parameters params) started
+                (Branch step (rule resolve) d (recursor call ps m ms ix name xs) name xs result)
+        intro rhs trace interpreted
+        exact
+            Selected step (rule resolve) d (recursor call ps m ms ix name xs) name xs result rhs
+                (Select resolve (recursor call ps m ms ix name xs) name xs rhs info selected
+                    found member foundMinor trace
+                )
+                interpreted

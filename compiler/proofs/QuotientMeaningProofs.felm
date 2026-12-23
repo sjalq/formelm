@@ -1,0 +1,275 @@
+module QuotientMeaningProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.QuotientEvaluation exposing (SoundFields)
+import FormElm.Kernel.Term exposing (Term(..))
+import MeaningProofs exposing (Body, Computes, Means(..), NeutralMeans(..), Represents(..), Saved, appliedMeaning, directly, earlier, evaluatesBody, neutral, resultOf)
+import ParallelProofs exposing (parallel)
+import QuotientEvaluationProofs as Evaluation exposing (EvaluatedLift, EvaluatedMk, EvaluatedSound, EvaluatedType, Resolved, using)
+import RecursorMeaningProofs exposing (neutralTerm)
+
+
+-- These are reductions of syntax. In particular, a soundness witness
+-- stays neutral. No rule concludes that two representatives are equal.
+-- The evaluator can run before typing, so the annotations on a lift
+-- and its argument need not yet match.
+
+
+type Syntax : (Term -> Term -> Prop) -> Term -> Term -> Prop
+    = TypeFields :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (r : Term) -> (aa : Term) -> (rr : Term)
+        -> Computes step a aa -> Computes step r rr
+        -> Syntax step (QuotType a r) (QuotType aa rr)
+    | ValueFields :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (r : Term) -> (x : Term) -> (aa : Term) -> (rr : Term) -> (xx : Term)
+        -> Computes step a aa -> Computes step r rr -> Computes step x xx
+        -> Syntax step (QuotMk a r x) (QuotMk aa rr xx)
+    | LiftFieldsStep :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+        -> (aa : Term) -> (rr : Term) -> (bb : Term) -> (ff : Term) -> (hh : Term) -> (qq : Term)
+        -> Computes step a aa -> Computes step r rr -> Computes step b bb
+        -> Computes step f ff -> Computes step h hh -> Computes step q qq
+        -> Syntax step (QuotLift a r b f h q) (QuotLift aa rr bb ff hh qq)
+    | WitnessFields :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (r : Term) -> (x : Term) -> (y : Term) -> (p : Term)
+        -> (aa : Term) -> (rr : Term) -> (xx : Term) -> (yy : Term) -> (pp : Term)
+        -> Computes step a aa -> Computes step r rr -> Computes step x xx
+        -> Computes step y yy -> Computes step p pp
+        -> Syntax step (QuotSound a r x y p) (QuotSound aa rr xx yy pp)
+    | ApplyLift :
+        (0 step : Term -> Term -> Prop)
+        -> (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term)
+        -> (source : Term) -> (relation : Term) -> (x : Term)
+        -> Syntax step (QuotLift a r b f h (QuotMk source relation x)) (App f x)
+
+
+rules : (step : Term -> Term -> Prop) -> Prop
+rules step =
+    (x : Term) -> (y : Term) -> Syntax step x y -> Computes step x y
+
+
+theorem compute :
+    Syntax step x y -> rules step -> Computes step x y
+compute reduction include =
+    include x y reduction
+
+
+bodies :
+    (step : Term -> Term -> Prop) -> (d : Int)
+    -> (relates : List Value -> Term -> Value -> Prop) -> Prop
+bodies step d relates =
+    (env : List Value) -> (term : Term) -> (value : Value)
+        -> relates env term value -> Body step d env term value
+
+
+theorem field :
+    (0 step : Term -> Term -> Prop) -> (0 d : Int) -> (0 env : List Value)
+    -> (0 f : Int -> Term) -> (term : Term) -> (value : Value)
+    -> Body step d env term value -> Saved d env f
+    -> (goal : Prop)
+    -> ((x : Term) -> Computes step (parallel f term) x -> Means d value x -> goal)
+    -> goal
+field step d env f term value body saved =
+    resultOf (evaluatesBody body saved)
+
+
+theorem readType :
+    EvaluatedType relates env a r value
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> rules step -> bodies step d relates
+    -> (f : Int -> Term) -> Saved d env f
+    -> Represents step d value (parallel f (QuotType a r))
+readType evaluated =
+    by
+        cases evaluated
+        case Evaluation.Formed _ env a r domain relation first second ->
+            intro step d include read f saved
+            apply using (Represents step d (VQuotType domain relation) (parallel f (QuotType a r)))
+            intro goal finish
+            apply field step d env f a domain (read env a domain first) saved goal
+            intro aa da ma
+            apply field step d env f r relation (read env r relation second) saved goal
+            intro rr dr mr
+            let
+                fields =
+                    TypeFields step (parallel f a) (parallel f r) aa rr da dr
+            in
+            exact
+                finish (ByComputation step d (VQuotType domain relation) (parallel f (QuotType a r))
+                    (QuotType aa rr) (compute fields include) (Quotient d domain relation aa rr ma mr)
+                )
+
+
+theorem readValue :
+    EvaluatedMk relates env a r x value
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> rules step -> bodies step d relates
+    -> (f : Int -> Term) -> Saved d env f
+    -> Represents step d value (parallel f (QuotMk a r x))
+readValue evaluated =
+    by
+        cases evaluated
+        case Evaluation.Constructed _ env a r x domain relation representative first second third ->
+            intro step d include read f saved
+            apply
+                using (Represents step d (VQuotMk domain relation representative) (parallel f (QuotMk a r x)))
+            intro goal finish
+            apply field step d env f a domain (read env a domain first) saved goal
+            intro aa da ma
+            apply field step d env f r relation (read env r relation second) saved goal
+            intro rr dr mr
+            apply field step d env f x representative (read env x representative third) saved goal
+            intro xx dx mx
+            let
+                fields =
+                    ValueFields step (parallel f a) (parallel f r) (parallel f x) aa rr xx da dr dx
+
+                meaning =
+                    Representative d domain relation representative aa rr xx ma mr mx
+            in
+            exact
+                finish (ByComputation step d (VQuotMk domain relation representative)
+                    (parallel f (QuotMk a r x)) (QuotMk aa rr xx) (compute fields include) meaning
+                )
+
+
+theorem readWitness :
+    EvaluatedSound relates env a r x y p value
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> rules step -> bodies step d relates
+    -> (f : Int -> Term) -> Saved d env f
+    -> Represents step d value (parallel f (QuotSound a r x y p))
+readWitness evaluated =
+    by
+        cases evaluated
+        case Evaluation.Witness _ env a r x y p domain relation first second proof typeValue relValue xValue yValue evidence ->
+            intro step d include read f saved
+            apply
+                using (Represents step d (VNeutral (NQuotSound (SoundFields domain relation first second proof)))
+                    (parallel f (QuotSound a r x y p))
+                )
+            intro goal finish
+            apply field step d env f a domain (read env a domain typeValue) saved goal
+            intro aa da ma
+            apply field step d env f r relation (read env r relation relValue) saved goal
+            intro rr dr mr
+            apply field step d env f x first (read env x first xValue) saved goal
+            intro xx dx mx
+            apply field step d env f y second (read env y second yValue) saved goal
+            intro yy dy my
+            apply field step d env f p proof (read env p proof evidence) saved goal
+            intro pp dp mp
+            let
+                fields =
+                    WitnessFields step
+                        (parallel f a) (parallel f r) (parallel f x) (parallel f y) (parallel f p)
+                        aa rr xx yy pp da dr dx dy dp
+
+                meaning =
+                    SuspendedSound d domain relation first second proof aa rr xx yy pp ma mr mx my mp
+            in
+            exact
+                finish (ByComputation step d (VNeutral (NQuotSound (SoundFields domain relation first second proof)))
+                    (parallel f (QuotSound a r x y p)) (QuotSound aa rr xx yy pp)
+                    (compute fields include)
+                    (neutral meaning)
+                )
+
+
+-- Inverting a constructed argument exposes the actual representative.
+-- Its source annotations are read from that value, independently of
+-- the annotations on the lift.
+
+
+theorem representative :
+    Means d value term
+    -> (source : Value) -> (relation : Value) -> (x : Value)
+    -> value == VQuotMk source relation x
+    -> (goal : Term -> Prop)
+    -> ((a : Term) -> (r : Term) -> (t : Term) -> Means d x t -> goal (QuotMk a r t))
+    -> goal term
+representative meaning =
+    by
+        cases meaning
+        case Representative depth domain rel arg a r t _ _ readable ->
+            intro source relation x same
+            injection same as first second third
+            rewrite <- third
+            intro goal use
+            exact (use a r t readable)
+
+        case _ -> auto
+
+
+theorem resolve :
+    Resolved relates domain relation target fn proof argument result
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> rules step -> bodies step d relates
+    -> (a : Term) -> (r : Term) -> (b : Term) -> (f : Term) -> (h : Term) -> (q : Term)
+    -> Means d domain a -> Means d relation r -> Means d target b
+    -> Means d fn f -> Means d proof h -> Means d argument q
+    -> Represents step d result (QuotLift a r b f h q)
+resolve resolved =
+    by
+        cases resolved
+        case Evaluation.Reduced _ domain relation target fn proof source equivalence value result applied ->
+            intro step d include read a r b f h q _ _ _ function _ argument
+            apply
+                representative argument source equivalence value (Refl Value (VQuotMk source equivalence value))
+                    (\term -> Represents step d result (QuotLift a r b f h term))
+            intro sourceTerm relationTerm x supplied
+            let
+                contract =
+                    ApplyLift step a r b f h sourceTerm relationTerm x
+
+                final =
+                    appliedMeaning applied step d read f x function supplied
+            in
+            exact (earlier final (compute contract include))
+
+        case Evaluation.Stuck _ domain relation target fn proof neu ->
+            intro step d include read a r b f h q ma mr mb mf mh mq
+            let
+                source =
+                    neutralTerm mq neu (Refl Value (VNeutral neu))
+
+                stuck =
+                    SuspendedLift d domain relation target fn proof neu a r b f h q ma mr mb mf mh source
+            in
+            exact (directly step (neutral stuck))
+
+
+theorem readLift :
+    EvaluatedLift relates env a r b f h q value
+    -> (step : Term -> Term -> Prop) -> (d : Int) -> rules step -> bodies step d relates
+    -> (g : Int -> Term) -> Saved d env g
+    -> Represents step d value (parallel g (QuotLift a r b f h q))
+readLift evaluated =
+    by
+        cases evaluated
+        case Evaluation.Lifted _ env a r b f h q domain relation target fn proof argument result typeValue relValue targetValue function evidence input resolved ->
+            intro step d include read g saved
+            apply using (Represents step d result (parallel g (QuotLift a r b f h q)))
+            intro goal finish
+            apply field step d env g a domain (read env a domain typeValue) saved goal
+            intro aa da ma
+            apply field step d env g r relation (read env r relation relValue) saved goal
+            intro rr dr mr
+            apply field step d env g b target (read env b target targetValue) saved goal
+            intro bb db mb
+            apply field step d env g f fn (read env f fn function) saved goal
+            intro ff df mf
+            apply field step d env g h proof (read env h proof evidence) saved goal
+            intro hh dh mh
+            apply field step d env g q argument (read env q argument input) saved goal
+            intro qq dq mq
+            let
+                fields =
+                    LiftFieldsStep step
+                        (parallel g a) (parallel g r) (parallel g b) (parallel g f) (parallel g h) (parallel g q)
+                        aa rr bb ff hh qq da dr db df dh dq
+
+                reduced =
+                    resolve resolved step d include read aa rr bb ff hh qq ma mr mb mf mh mq
+            in
+            exact (finish (earlier reduced (compute fields include)))

@@ -1,0 +1,500 @@
+module ReificationProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.Quotation as Quotation
+import FormElm.Kernel.Term exposing (..)
+import MeaningProofs exposing (..)
+import NeutralQuotationProofs as NQ
+import ParallelProofs exposing (extend, parallel)
+import QuotationProofs as Quote exposing (QuotesList, QuotesRec)
+import QuotientMeaningProofs as Quotient
+import ReadbackProofs as Readback exposing (BinderRules, reads)
+import RecursorMeaningProofs as Recursor exposing (Congruence(..), Each(..))
+import ValueQuotationProofs as VQ
+
+
+-- Compare the reader's syntax with a supplied meaning of the same
+-- value. The two lists have matching elements in the same order.
+
+
+neutralReads : (step : Term -> Term -> Prop) -> Int -> Neutral -> Term -> Prop
+neutralReads step depth neu target =
+    (source : Term) -> NeutralMeans depth neu source -> Computes step source target
+
+
+theorem listSteps :
+    QuotesList relates values targets
+    -> (step : Term -> Term -> Prop) -> (d : Int)
+    -> (actual : List Value) -> (sources : List Term) -> Meanings d actual sources
+    -> actual == values
+    -> ((v : Value) -> (t : Term) -> relates v t -> reads step d v t)
+    -> Each step sources targets
+listSteps quoted =
+    by
+        induction quoted
+        case Quote.NoTerms relation ->
+            intro step d actual sources meaning
+            cases meaning
+            case End _ -> auto
+            case Add _ _ _ _ _ _ _ -> auto
+
+        case Quote.NextTerm relation v values t targets first rest ih ->
+            intro step d actual sources meaning
+            cases meaning
+            case End _ -> auto
+            case Add depth head source tail others formed later ->
+                intro same
+                injection same as item items
+                intro read
+                let
+                    aligned : relation head t
+                    aligned =
+                        by
+                            rewrite item
+                            exact first
+                in
+                exact
+                    Next source others t targets (read head t aligned source formed)
+                        (ih step depth tail others later items read)
+
+
+theorem spine :
+    Each step sources targets
+    -> (fn : Term) -> (head : Term)
+    -> Computes step fn head
+    -> Computes step
+        (List.foldl (\x f -> App f x) fn sources)
+        (List.foldl (\x f -> App f x) head targets)
+spine terms =
+    by
+        induction terms
+        case None _ ->
+            intro fn head known
+            exact known
+
+        case Next rule x xs t ts first _ ih ->
+            intro fn head known
+            exact (ih (App fn x) (App head t) (Application fn head x t known first))
+
+
+theorem family :
+    Means d v source
+    -> (name : String) -> (args : List Value) -> v == VInd name args
+    -> (step : Term -> Term -> Prop) -> (0 relates : Value -> Term -> Prop)
+    -> (terms : List Term) -> QuotesList relates args terms
+    -> ((item : Value) -> (t : Term) -> relates item t -> reads step d item t)
+    -> Computes step source (List.foldl (\x f -> App f x) (Global name) terms)
+family meaning =
+    by
+        cases meaning
+        case Family depth label items syntax represented ->
+            intro name args same
+            injection same as named fields
+            rewrite <- named
+            intro step relates terms quoted read
+            exact
+                spine (listSteps quoted step depth items syntax represented fields read)
+                    (Global label) (Global label) (Same step (Global label))
+
+        case _ -> auto
+
+
+theorem constructor :
+    Means d v source
+    -> (name : String) -> (args : List Value) -> v == VCtor name args
+    -> (step : Term -> Term -> Prop) -> (0 relates : Value -> Term -> Prop)
+    -> (terms : List Term) -> QuotesList relates args terms
+    -> ((item : Value) -> (t : Term) -> relates item t -> reads step d item t)
+    -> Computes step source (List.foldl (\x f -> App f x) (Global name) terms)
+constructor meaning =
+    by
+        cases meaning
+        case Construct depth label items syntax represented ->
+            intro name args same
+            injection same as named fields
+            rewrite <- named
+            intro step relates terms quoted read
+            exact
+                spine (listSteps quoted step depth items syntax represented fields read)
+                    (Global label) (Global label) (Same step (Global label))
+
+        case _ -> auto
+
+
+theorem universe :
+    Means d v source
+    -> (u : Level) -> v == VSort u -> source == Sort u
+universe meaning =
+    by
+        cases meaning
+        case Universe _ level ->
+            intro u same
+            injection same as equal
+            rewrite <- equal
+            refl
+
+        case _ -> auto
+
+
+theorem blocked :
+    Means d v source
+    -> (n : Neutral) -> v == VNeutral n -> NeutralMeans d n source
+blocked meaning =
+    by
+        cases meaning
+        case Stuck _ _ _ witness ->
+            intro n same
+            injection same as equal
+            rewrite <- equal
+            exact witness
+
+        case _ -> auto
+
+
+theorem level :
+    NeutralMeans d n source
+    -> (l : Int) -> n == NVar l -> source == Var (reverseIndex d l)
+level meaning =
+    by
+        cases meaning
+        case LevelIndex _ _ _ _ _ ->
+            intro l same
+            injection same as equal
+            rewrite <- equal
+            refl
+
+        case _ -> auto
+
+
+theorem named :
+    NeutralMeans d n source
+    -> (name : String) -> n == NGlobal name -> source == Global name
+named meaning =
+    by
+        cases meaning
+        case Named _ _ ->
+            intro name same
+            injection same as equal
+            rewrite <- equal
+            refl
+
+        case _ -> auto
+
+
+theorem application :
+    NeutralMeans d n source
+    -> (fn : Neutral) -> (arg : Value) -> n == NApp fn arg
+    -> (step : Term -> Term -> Prop) -> (f : Term) -> (x : Term)
+    -> neutralReads step d fn f -> reads step d arg x
+    -> Computes step source (App f x)
+application meaning =
+    by
+        cases meaning
+        case Apply _ _ _ head argTerm formed supplied ->
+            intro fn arg same
+            injection same as function argument
+            rewrite <- function
+            rewrite <- argument
+            intro step f x read first
+            exact (Application head f argTerm x (read head formed) (first argTerm supplied))
+
+        case _ -> auto
+
+
+-- A stuck recursor retains its family, universe, and every field.
+-- The only rule here is congruence of the reconstructed syntax.
+
+
+theorem recursorFields :
+    NeutralMeans d n source
+    -> (r : Quotation.Stuck) -> n == NRec r
+    -> (step : Term -> Term -> Prop) -> Congruence step
+    -> (0 relates : Value -> Term -> Prop) -> (0 stuck : Neutral -> Term -> Prop)
+    -> (ps : List Term) -> (m : Term) -> (ms : List Term) -> (ix : List Term) -> (t : Term)
+    -> QuotesList relates r.params ps -> relates r.motive m
+    -> QuotesList relates r.minors ms -> QuotesList relates r.indices ix -> stuck r.major t
+    -> ((v : Value) -> (term : Term) -> relates v term -> reads step d v term)
+    -> ((neu : Neutral) -> (term : Term) -> stuck neu term -> neutralReads step d neu term)
+    -> Computes step source (Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+recursorFields meaning =
+    by
+        cases meaning
+        case Recurse depth name u args motive minors indices major xs a ys zs b x y z i j ->
+            intro r same
+            injection same as record
+            rewrite <- record
+            intro step rules
+            destruct rules as rule combine
+            intro relates stuck ps m ms ix t params family casesRead indicesRead target read head
+            exact
+                combine (RecApp name u xs a ys zs b) ps m ms ix t
+                    (listSteps params rule depth args xs x (Refl (List Value) args) read)
+                    (read motive m family a y)
+                    (listSteps casesRead rule depth minors ys z (Refl (List Value) minors) read)
+                    (listSteps indicesRead rule depth indices zs i (Refl (List Value) indices) read)
+                    (head major t target b j)
+
+        case _ -> auto
+
+
+theorem recursor :
+    QuotesRec relates stuck n term
+    -> (step : Term -> Term -> Prop) -> Congruence step -> (d : Int)
+    -> ((v : Value) -> (t : Term) -> relates v t -> reads step d v t)
+    -> ((neu : Neutral) -> (t : Term) -> stuck neu t -> neutralReads step d neu t)
+    -> neutralReads step d n term
+recursor quoted =
+    by
+        cases quoted
+        case Quote.StuckAt relates stuck r ps m ms ix t params motive minors indices major ->
+            intro step rules d read head source meaning
+            exact
+                recursorFields meaning r (Refl Neutral (NRec r)) step rules relates stuck ps m ms ix t
+                    params motive minors indices major read head
+
+
+-- Congruence inside quotient syntax is separate from the ordinary
+-- binder and recursor rules. Even the proof fields are compared.
+-- The reader only uses the four field rules of the shared syntax.
+
+
+theorem fromQuotient :
+    Means d v source
+    -> (a : Value) -> (r : Value)
+    -> v == VQuotType a r
+    -> (step : Term -> Term -> Prop) -> Quotient.rules step
+    -> (ta : Term) -> (tr : Term)
+    -> reads step d a ta -> reads step d r tr
+    -> Computes step source (QuotType ta tr)
+fromQuotient meaning =
+    by
+        cases meaning
+        case Quotient depth va vr sa sr ma mr ->
+            intro a r same
+            injection same as ea er
+            rewrite <- ea
+            rewrite <- er
+            intro step rules ta tr readA readR
+            exact
+                rules (QuotType sa sr) (QuotType ta tr)
+                    (Quotient.TypeFields step sa sr ta tr
+                        (readA sa ma) (readR sr mr)
+                    )
+
+        case _ -> auto
+
+
+theorem fromRepresentative :
+    Means d v source
+    -> (a : Value) -> (r : Value) -> (x : Value)
+    -> v == VQuotMk a r x
+    -> (step : Term -> Term -> Prop) -> Quotient.rules step
+    -> (ta : Term) -> (tr : Term) -> (tx : Term)
+    -> reads step d a ta -> reads step d r tr -> reads step d x tx
+    -> Computes step source (QuotMk ta tr tx)
+fromRepresentative meaning =
+    by
+        cases meaning
+        case Representative depth va vr vx sa sr sx ma mr mx ->
+            intro a r x same
+            injection same as ea er ex
+            rewrite <- ea
+            rewrite <- er
+            rewrite <- ex
+            intro step rules ta tr tx readA readR readX
+            exact
+                rules (QuotMk sa sr sx) (QuotMk ta tr tx)
+                    (Quotient.ValueFields step sa sr sx ta tr tx
+                        (readA sa ma) (readR sr mr) (readX sx mx)
+                    )
+
+        case _ -> auto
+
+
+theorem fromLift :
+    NeutralMeans d n source
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (f : Value)
+    -> (h : Value) -> (q : Neutral)
+    -> n == NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }
+    -> (step : Term -> Term -> Prop) -> Quotient.rules step
+    -> (ta : Term) -> (tr : Term) -> (tb : Term) -> (tf : Term) -> (th : Term) -> (tq : Term)
+    -> reads step d a ta -> reads step d r tr -> reads step d b tb
+    -> reads step d f tf -> reads step d h th -> neutralReads step d q tq
+    -> Computes step source (QuotLift ta tr tb tf th tq)
+fromLift meaning =
+    by
+        cases meaning
+        case SuspendedLift depth va vr vb vf vh vq sa sr sb sf sh sq ma mr mb mf mh mq ->
+            intro a r b f h q same
+            injection same as payload
+            injection payload as ea eb ef eh eq er
+            rewrite <- ea
+            rewrite <- er
+            rewrite <- eb
+            rewrite <- ef
+            rewrite <- eh
+            rewrite <- eq
+            intro step rules ta tr tb tf th tq readA readR readB readF readH readQ
+            exact
+                rules (QuotLift sa sr sb sf sh sq) (QuotLift ta tr tb tf th tq)
+                    (Quotient.LiftFieldsStep step sa sr sb sf sh sq ta tr tb tf th tq
+                        (readA sa ma) (readR sr mr) (readB sb mb)
+                        (readF sf mf) (readH sh mh) (readQ sq mq)
+                    )
+
+        case _ -> auto
+
+
+theorem fromSound :
+    NeutralMeans d n source
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (y : Value)
+    -> (p : Value)
+    -> n == NQuotSound { a = a, r = r, x = x, y = y, rxy = p }
+    -> (step : Term -> Term -> Prop) -> Quotient.rules step
+    -> (ta : Term) -> (tr : Term) -> (tx : Term) -> (ty : Term) -> (tp : Term)
+    -> reads step d a ta -> reads step d r tr -> reads step d x tx
+    -> reads step d y ty -> reads step d p tp
+    -> Computes step source (QuotSound ta tr tx ty tp)
+fromSound meaning =
+    by
+        cases meaning
+        case SuspendedSound depth va vr vx vy vp sa sr sx sy sp ma mr mx my mp ->
+            intro a r x y p same
+            injection same as payload
+            injection payload as ea er ep ex ey
+            rewrite <- ea
+            rewrite <- er
+            rewrite <- ex
+            rewrite <- ey
+            rewrite <- ep
+            intro step rules ta tr tx ty tp readA readR readX readY readP
+            exact
+                rules (QuotSound sa sr sx sy sp) (QuotSound ta tr tx ty tp)
+                    (Quotient.WitnessFields step sa sr sx sy sp ta tr tx ty tp
+                        (readA sa ma) (readR sr mr) (readX sx mx)
+                        (readY sy my) (readP sp mp)
+                    )
+
+        case _ -> auto
+
+
+-- A layer may consult the semantic result of a strict child call.
+-- For an opening it needs just the representation under a fresh
+-- neutral. There is no premise about the term returned by this layer.
+
+
+theorem valueLayer :
+    VQ.Quoted relates opens enters stuck d value term
+    -> (step : Term -> Term -> Prop) -> BinderRules step -> Quotient.rules step
+    -> ((v : Value) -> (t : Term) -> relates v t -> reads step d v t)
+    -> ((env : List Value) -> (body : Term) -> (v : Value)
+        -> opens (Closure env body) (VNeutral (NVar d)) v
+        -> (f : Int -> Term) -> Saved d env f
+        -> Represents step (d + 1) v (parallel (extend f) body))
+    -> ((name : String) -> (q : Quantity) -> (domain : Value) -> (v : Value) -> (t : Term)
+        -> enters name q domain v t -> reads step (d + 1) v t)
+    -> ((n : Neutral) -> (t : Term) -> stuck n t -> neutralReads step d n t)
+    -> reads step d value term
+valueLayer quoted =
+    by
+        cases quoted
+        case VQ.Universe _ _ _ _ depth u ->
+            intro step _ _ _ _ _ _ source meaning
+            rewrite universe meaning u (Refl Value (VSort u))
+            exact (Same step (Sort u))
+
+        case VQ.Product _ _ _ _ depth q name domain closure a v t typed opened child ->
+            destruct closure as env body
+            intro step binders rules read fresh under head source meaning
+            exact
+                Readback.fromProduct meaning q name domain env body
+                    (Refl Value (VPi q name domain (Closure env body)))
+                    step binders a t (read domain a typed)
+                    (\f saved ->
+                        Readback.finish (fresh env body v opened f saved) t (under name q domain v t child)
+                    )
+
+        case VQ.Lambda _ _ _ _ depth q name domain closure a v t typed opened child ->
+            destruct closure as env body
+            intro step binders rules read fresh under head source meaning
+            exact
+                Readback.fromLambda meaning q name domain env body
+                    (Refl Value (VLam q name domain (Closure env body)))
+                    step binders a t (read domain a typed)
+                    (\f saved ->
+                        Readback.finish (fresh env body v opened f saved) t (under name q domain v t child)
+                    )
+
+        case VQ.Family relates _ _ _ depth name args terms fields ->
+            intro step _ _ read _ _ _ source meaning
+            exact family meaning name args (Refl Value (VInd name args)) step relates terms fields read
+
+        case VQ.Construct relates _ _ _ depth name args terms fields ->
+            intro step _ _ read _ _ _ source meaning
+            exact constructor meaning name args (Refl Value (VCtor name args)) step relates terms fields read
+
+        case VQ.Quotient _ _ _ _ depth a r ta tr domain relation ->
+            intro step _ rules read _ _ _ source meaning
+            exact
+                fromQuotient meaning a r (Refl Value (VQuotType a r)) step rules ta tr
+                    (read a ta domain) (read r tr relation)
+
+        case VQ.Representative _ _ _ _ depth a r x ta tr tx domain relation element ->
+            intro step _ rules read _ _ _ source meaning
+            exact
+                fromRepresentative meaning a r x (Refl Value (VQuotMk a r x)) step rules ta tr tx
+                    (read a ta domain) (read r tr relation) (read x tx element)
+
+        case VQ.Blocked _ _ _ _ depth n t known ->
+            intro step _ _ _ _ _ head source meaning
+            exact (head n t known source (blocked meaning n (Refl Value (VNeutral n))))
+
+
+theorem neutralLayer :
+    NQ.Quoted locate relates stuck neu term
+    -> (step : Term -> Term -> Prop) -> Congruence step -> Quotient.rules step -> (d : Int)
+    -> ((level : Int) -> (t : Term) -> locate level t -> t == Var (reverseIndex d level))
+    -> ((v : Value) -> (t : Term) -> relates v t -> reads step d v t)
+    -> ((n : Neutral) -> (t : Term) -> stuck n t -> neutralReads step d n t)
+    -> neutralReads step d neu term
+neutralLayer quoted =
+    by
+        cases quoted
+        case NQ.Index _ _ _ l t located ->
+            intro step _ _ d index _ _ source meaning
+            rewrite level meaning l (Refl Neutral (NVar l))
+            rewrite index l t located
+            exact (Same step (Var (reverseIndex d l)))
+
+        case NQ.Named _ _ _ name ->
+            intro step _ _ d _ _ _ source meaning
+            rewrite named meaning name (Refl Neutral (NGlobal name))
+            exact (Same step (Global name))
+
+        case NQ.Apply _ _ _ fn arg f a function argument ->
+            intro step _ _ d _ read head source meaning
+            exact
+                application meaning fn arg (Refl Neutral (NApp fn arg)) step f a
+                    (head fn f function) (read arg a argument)
+
+        case NQ.Lift _ _ _ a r b f h q ta tr tb tf th tq domain relation range fn proof target ->
+            intro step _ rules d _ read head source meaning
+            exact
+                fromLift meaning a r b f h q
+                    (Refl Neutral (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }))
+                    step rules ta tr tb tf th tq
+                    (read a ta domain) (read r tr relation) (read b tb range)
+                    (read f tf fn) (read h th proof) (head q tq target)
+
+        case NQ.Sound _ _ _ a r x y p ta tr tx ty tp domain relation first second proof ->
+            intro step _ rules d _ read _ source meaning
+            exact
+                fromSound meaning a r x y p
+                    (Refl Neutral (NQuotSound { a = a, r = r, x = x, y = y, rxy = p }))
+                    step rules ta tr tx ty tp
+                    (read a ta domain) (read r tr relation)
+                    (read x tx first) (read y ty second) (read p tp proof)
+
+        case NQ.Recurse _ _ _ _ _ components ->
+            intro step rules _ d _ read head
+            exact (recursor components step rules d read head)

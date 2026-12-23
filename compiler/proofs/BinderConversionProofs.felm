@@ -1,0 +1,887 @@
+module BinderConversionProofs exposing (..)
+
+import FormElm.Kernel.BinderConversion exposing (Callbacks, applyType, argument, atFunction, compareBodies, fromGlobal, function, lambda, pi, withPi)
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.ConversionSpine exposing (Open)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Term exposing (Quantity(..))
+import FormElm.Kernel.Unfold exposing (Expose)
+import LinearProofs as Linear
+
+
+different : Quantity -> Quantity -> Bool
+different q r =
+    q /= r
+
+
+theorem sameQuantity :
+    (q : Quantity) -> different q q == False
+sameQuantity q =
+    by induction q
+
+
+theorem checkedQuantity :
+    (q : Quantity) -> (r : Quantity)
+    -> different q r == False
+    -> q == r
+checkedQuantity q =
+    by
+        induction q
+        case _ ->
+            intro r
+            induction r
+
+
+-- The domain and the first opening share a budget. Both sides use
+-- exactly the caller's fresh level. The final comparison is under the
+-- left binder, with the budget remaining after the right side.
+
+
+type Bodies :
+    Callbacks -> Int -> Quantity -> String -> Value -> Closure -> Value -> Expose -> Prop
+    = Compared :
+        (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+        -> (first : Value) -> (remaining : Int) -> (second : Value) -> (left : Int)
+        -> (0 domains : callbacks.compare fuel domain otherDomain == Ok ())
+        -> (0 opened : callbacks.open fuel body (VNeutral (NVar callbacks.depth)) == Ok ( first, remaining ))
+        -> (0 applied : right remaining (VNeutral (NVar callbacks.depth)) == Ok ( second, left ))
+        -> (0 under : callbacks.under name q domain left first second == Ok ())
+        -> Bodies callbacks fuel q name domain body otherDomain right
+
+
+theorem domainFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+    -> (reason : KernelError)
+    -> callbacks.compare fuel domain otherDomain == Err reason
+    -> compareBodies callbacks fuel q name domain body otherDomain right == Err reason
+domainFailure callbacks fuel q name domain body otherDomain right reason failed =
+    by simp [compareBodies, Result.andThen, failed]
+
+
+theorem openFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+    -> (reason : KernelError)
+    -> callbacks.compare fuel domain otherDomain == Ok ()
+    -> callbacks.open fuel body (VNeutral (NVar callbacks.depth)) == Err reason
+    -> compareBodies callbacks fuel q name domain body otherDomain right == Err reason
+openFailure callbacks fuel q name domain body otherDomain right reason domains failed =
+    by simp [compareBodies, Result.andThen, domains, failed]
+
+
+theorem rightFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+    -> (first : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> callbacks.compare fuel domain otherDomain == Ok ()
+    -> callbacks.open fuel body (VNeutral (NVar callbacks.depth)) == Ok ( first, remaining )
+    -> right remaining (VNeutral (NVar callbacks.depth)) == Err reason
+    -> compareBodies callbacks fuel q name domain body otherDomain right == Err reason
+rightFailure callbacks fuel q name domain body otherDomain right first remaining reason domains opened failed =
+    by simp [compareBodies, Result.andThen, domains, opened, failed]
+
+
+theorem underBinder :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+    -> (first : Value) -> (remaining : Int) -> (second : Value) -> (left : Int)
+    -> callbacks.compare fuel domain otherDomain == Ok ()
+    -> callbacks.open fuel body (VNeutral (NVar callbacks.depth)) == Ok ( first, remaining )
+    -> right remaining (VNeutral (NVar callbacks.depth)) == Ok ( second, left )
+    -> compareBodies callbacks fuel q name domain body otherDomain right == callbacks.under name q domain left first second
+underBinder callbacks fuel q name domain body otherDomain right first remaining second left domains opened applied =
+    by simp [compareBodies, Result.andThen, domains, opened, applied]
+
+
+theorem bodiesSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (otherDomain : Value) -> (right : Expose)
+    -> compareBodies callbacks fuel q name domain body otherDomain right == Ok ()
+    -> Bodies callbacks fuel q name domain body otherDomain right
+bodiesSound callbacks fuel q name domain body otherDomain right =
+    by
+        cases callbacks.compare fuel domain otherDomain as domains
+        case Err reason ->
+            rewrite domainFailure callbacks fuel q name domain body otherDomain right reason domains
+            auto
+
+        case Ok unit ->
+            let
+                checked : callbacks.compare fuel domain otherDomain == Ok ()
+                checked =
+                    by
+                        rewrite domains
+                        induction unit
+            in
+            cases callbacks.open fuel body (VNeutral (NVar callbacks.depth)) as opened
+            case Err reason ->
+                rewrite openFailure callbacks fuel q name domain body otherDomain right reason checked opened
+                auto
+
+            case Ok firstPair ->
+                destruct firstPair as first remaining
+                cases right remaining (VNeutral (NVar callbacks.depth)) as applied
+                case Err reason ->
+                    rewrite
+                        rightFailure callbacks fuel q name domain body otherDomain right
+                            first remaining reason checked opened applied
+                    auto
+
+                case Ok secondPair ->
+                    destruct secondPair as second left
+                    rewrite
+                        underBinder callbacks fuel q name domain body otherDomain right
+                            first remaining second left checked opened applied
+                    intro under
+                    exact
+                        Compared callbacks fuel q name domain body otherDomain right
+                            first remaining second left checked opened applied under
+
+
+theorem bodiesReplay :
+    Bodies callbacks fuel q name domain body otherDomain right
+    -> compareBodies callbacks fuel q name domain body otherDomain right == Ok ()
+bodiesReplay path =
+    by
+        cases path
+        case Compared run available qty binder dom lhs target rhs first remaining second left domains opened applied under ->
+            rewrite
+                underBinder run available qty binder dom lhs target rhs
+                    first remaining second left domains opened applied
+            exact under
+
+
+theorem exhausted :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (codomain : Closure)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (otherCodomain : Closure)
+    -> (fuel <= 0) == True
+    -> pi callbacks fuel q name domain codomain otherQ otherDomain otherCodomain == Err OutOfFuel
+exhausted callbacks fuel q name domain codomain otherQ otherDomain otherCodomain empty =
+    by simp [pi, empty]
+
+
+theorem piMismatch :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (codomain : Closure)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (otherCodomain : Closure)
+    -> (fuel <= 0) == False
+    -> different q otherQ == True
+    -> pi callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+        == Err (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name ++ "'"))
+piMismatch callbacks fuel q name domain codomain otherQ otherDomain otherCodomain positive mismatch =
+    by
+        simp [pi, positive]
+        rewrite mismatch
+        refl
+
+
+type Product :
+    Callbacks -> Int -> Quantity -> String -> Value -> Closure -> Quantity -> Value -> Closure -> Prop
+    = Aligned :
+        (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (codomain : Closure)
+        -> (otherDomain : Value) -> (otherCodomain : Closure)
+        -> (0 positive : (fuel <= 0) == False)
+        -> Bodies callbacks (fuel - 1) q name domain codomain otherDomain
+            (\(remaining : Int) (fresh : Value) -> callbacks.open remaining otherCodomain fresh)
+        -> Product callbacks fuel q name domain codomain q otherDomain otherCodomain
+
+
+theorem piStep :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (codomain : Closure)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (otherCodomain : Closure)
+    -> (fuel <= 0) == False
+    -> different q otherQ == False
+    -> pi callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+        == compareBodies callbacks (fuel - 1) q name domain codomain otherDomain
+            (\remaining fresh -> callbacks.open remaining otherCodomain fresh)
+piStep callbacks fuel q name domain codomain otherQ otherDomain otherCodomain positive matched =
+    by
+        simp [pi, positive]
+        rewrite matched
+        refl
+
+
+theorem piSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (codomain : Closure)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (otherCodomain : Closure)
+    -> pi callbacks fuel q name domain codomain otherQ otherDomain otherCodomain == Ok ()
+    -> Product callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+piSound callbacks fuel q name domain codomain otherQ otherDomain otherCodomain =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite exhausted callbacks fuel q name domain codomain otherQ otherDomain otherCodomain empty
+            auto
+
+        case False ->
+            cases different q otherQ as mismatch
+            case True ->
+                rewrite piMismatch callbacks fuel q name domain codomain otherQ otherDomain otherCodomain empty mismatch
+                auto
+
+            case False ->
+                rewrite piStep callbacks fuel q name domain codomain otherQ otherDomain otherCodomain empty mismatch
+                intro success
+                rewrite <- checkedQuantity q otherQ mismatch
+                apply Aligned callbacks fuel q name domain codomain otherDomain otherCodomain empty
+                exact
+                    bodiesSound callbacks (fuel - 1) q name domain codomain otherDomain
+                        (\remaining fresh -> callbacks.open remaining otherCodomain fresh) success
+
+
+theorem piReplay :
+    Product callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+    -> pi callbacks fuel q name domain codomain otherQ otherDomain otherCodomain == Ok ()
+piReplay path =
+    by
+        cases path
+        case Aligned run start qty binder dom cod target rhs positive bodies ->
+            rewrite piStep run start qty binder dom cod qty target rhs positive (sameQuantity qty)
+            exact (bodiesReplay bodies)
+
+
+theorem comparedDomains :
+    Bodies callbacks fuel q name domain body otherDomain right
+    -> callbacks.compare fuel domain otherDomain == Ok ()
+comparedDomains path =
+    by
+        cases path
+        case Compared _ _ _ _ _ _ _ _ _ _ _ _ checked _ _ _ ->
+            exact checked
+
+
+theorem piAgreement :
+    Product callbacks fuel q name domain codomain otherQ otherDomain otherCodomain
+    -> q == otherQ
+        /\ (fuel - 1 < fuel) == True
+        /\ callbacks.compare (fuel - 1) domain otherDomain == Ok ()
+piAgreement path =
+    by
+        cases path
+        case Aligned _ _ _ _ _ _ _ _ positive compared ->
+            split
+            case Left -> refl
+            case Right ->
+                split
+                case Left -> omega
+                case Right -> exact (comparedDomains compared)
+
+
+-- A single observation of a function type records its actual domain,
+-- codomain and remaining fuel. Neither inference nor exposure needs
+-- to decrease the incoming budget strictly.
+
+
+type Viewed :
+    Expose -> ( Value, Int ) -> Quantity -> Value -> Closure -> Int -> Prop
+    = Observed :
+        (expose : Expose) -> (ty : Value) -> (fuel : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> (remaining : Int)
+        -> (0 seen : expose fuel ty == Ok ( VPi q name domain codomain, remaining ))
+        -> Viewed expose ( ty, fuel ) q domain codomain remaining
+
+
+theorem exposureFailure :
+    (expose : Expose) -> (error : KernelError) -> (ty : Value) -> (fuel : Int)
+    -> (next : Quantity -> Value -> Closure -> Int -> Result KernelError a)
+    -> (reason : KernelError)
+    -> expose fuel ty == Err reason
+    -> withPi expose error ( ty, fuel ) next == Err reason
+exposureFailure expose error ty fuel next reason failed =
+    by simp [withPi, Result.andThen, failed]
+
+
+theorem notPi :
+    (expose : Expose) -> (error : KernelError) -> (ty : Value) -> (fuel : Int)
+    -> (next : Quantity -> Value -> Closure -> Int -> Result KernelError a)
+    -> (fn : Value) -> (remaining : Int)
+    -> expose fuel ty == Ok ( fn, remaining )
+    -> ((q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> fn == VPi q name domain codomain -> Empty)
+    -> withPi expose error ( ty, fuel ) next == Err error
+notPi expose error ty fuel next fn remaining seen =
+    by
+        rewrite seen
+        cases fn
+        case VPi q name domain codomain ->
+            intro other
+            let
+                impossible =
+                    other q name domain codomain (Refl Value (VPi q name domain codomain))
+            in
+            contradiction
+
+        case _ -> auto
+
+
+theorem observed :
+    Viewed expose current q domain codomain remaining
+    -> (error : KernelError)
+    -> (next : Quantity -> Value -> Closure -> Int -> Result KernelError a)
+    -> withPi expose error current next == next q domain codomain remaining
+observed view =
+    by
+        cases view
+        case Observed seek ty start qty name dom cod budget seen ->
+            intro error next
+            simp [withPi, Result.andThen, seen]
+
+
+theorem inspect :
+    (expose : Expose) -> (error : KernelError) -> (current : ( Value, Int ))
+    -> (next : Quantity -> Value -> Closure -> Int -> Result KernelError a)
+    -> (result : a) -> withPi expose error current next == Ok result
+    -> (0 claim : Prop)
+    -> ((q : Quantity) -> (domain : Value) -> (codomain : Closure) -> (remaining : Int)
+        -> Viewed expose current q domain codomain remaining
+        -> next q domain codomain remaining == Ok result
+        -> claim)
+    -> claim
+inspect expose error current next result =
+    by
+        destruct current as ty fuel
+        cases expose fuel ty as seen
+        case Err reason ->
+            rewrite exposureFailure expose error ty fuel next reason seen
+            auto
+
+        case Ok pair ->
+            destruct pair as fn remaining
+            cases fn
+            case VPi q name dom cod ->
+                let
+                    view =
+                        Observed expose ty fuel q name dom cod remaining seen
+                in
+                rewrite observed view error next
+                intro success claim finish
+                exact (finish q dom cod remaining view success)
+
+            case _ ->
+                rewrite seen
+                auto
+
+
+type Applied :
+    Expose -> Open -> List Value -> ( Value, Int ) -> ( Value, Int ) -> Prop
+    = NoArguments :
+        (expose : Expose) -> (open : Open) -> (current : ( Value, Int ))
+        -> Applied expose open [] current current
+
+    | Supplied :
+        (expose : Expose) -> (open : Open) -> (arg : Value) -> (rest : List Value)
+        -> (current : ( Value, Int )) -> (next : ( Value, Int )) -> (result : ( Value, Int ))
+        -> (q : Quantity) -> (domain : Value) -> (codomain : Closure) -> (remaining : Int)
+        -> Viewed expose current q domain codomain remaining
+        -> (0 opened : open remaining codomain arg == Ok next)
+        -> Applied expose open rest next result
+        -> Applied expose open (arg :: rest) current result
+
+
+theorem noArguments :
+    (expose : Expose) -> (open : Open) -> (current : ( Value, Int ))
+    -> applyType expose open [] current == Ok current
+noArguments expose open current =
+    by refl
+
+
+theorem failedArgument :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (rest : List Value)
+    -> (current : ( Value, Int )) -> (error : KernelError)
+    -> argument expose open current arg == Err error
+    -> applyType expose open (arg :: rest) current == Err error
+failedArgument expose open arg rest current error failed =
+    by
+        rewrite failed
+        refl
+
+
+theorem nextArgument :
+    (expose : Expose) -> (open : Open) -> (arg : Value) -> (rest : List Value)
+    -> (current : ( Value, Int )) -> (next : ( Value, Int ))
+    -> argument expose open current arg == Ok next
+    -> applyType expose open (arg :: rest) current == applyType expose open rest next
+nextArgument expose open arg rest current next opened =
+    by
+        rewrite opened
+        refl
+
+
+theorem supply :
+    Viewed expose current q domain codomain remaining
+    -> (open : Open) -> (arg : Value)
+    -> argument expose open current arg == open remaining codomain arg
+supply view open arg =
+    observed view (ExpectedPi "application on non-Pi")
+        (\_ _ codomain remaining -> open remaining codomain arg)
+
+
+theorem applyTypeSound :
+    (expose : Expose) -> (open : Open) -> (args : List Value)
+    -> (current : ( Value, Int )) -> (result : ( Value, Int ))
+    -> applyType expose open args current == Ok result
+    -> Applied expose open args current result
+applyTypeSound expose open args =
+    by
+        induction args
+        case Nil ->
+            intro current result success
+            injection success as same
+            rewrite <- same
+            auto
+
+        case Cons arg rest ih ->
+            intro current result
+            cases argument expose open current arg as called
+            case Err reason ->
+                rewrite failedArgument expose open arg rest current reason called
+                auto
+
+            case Ok next ->
+                rewrite nextArgument expose open arg rest current next called
+                intro later
+                apply
+                    inspect expose (ExpectedPi "application on non-Pi") current
+                        (\_ _ codomain remaining -> open remaining codomain arg) next called
+                        (Applied expose open (arg :: rest) current result)
+                intro q domain codomain remaining view opened
+                exact
+                    Supplied expose open arg rest current next result
+                        q domain codomain remaining view opened (ih next result later)
+
+
+theorem applyTypeReplay :
+    Applied expose open args current result
+    -> applyType expose open args current == Ok result
+applyTypeReplay path =
+    by
+        induction path
+        case NoArguments _ _ _ -> auto
+        case Supplied seek enter arg rest here next final q dom cod budget view opened _ ih ->
+            let
+                called : argument seek enter here arg == Ok next
+                called =
+                    by
+                        rewrite supply view enter arg
+                        exact opened
+            in
+            rewrite nextArgument seek enter arg rest here next called
+            exact ih
+
+
+theorem atPi :
+    Viewed expose current q domain codomain remaining
+    -> atFunction expose current == Ok ( q, domain, remaining )
+atPi view =
+    observed view (TypeMismatch "eta requires a function")
+        (\q domain _ remaining -> Ok ( q, domain, remaining ))
+
+
+theorem functionType :
+    (expose : Expose) -> (current : ( Value, Int ))
+    -> (q : Quantity) -> (domain : Value) -> (remaining : Int)
+    -> atFunction expose current == Ok ( q, domain, remaining )
+    -> (0 claim : Prop)
+    -> ((codomain : Closure) -> Viewed expose current q domain codomain remaining -> claim)
+    -> claim
+functionType expose current q domain remaining success claim finish =
+    by
+        apply
+            inspect expose (TypeMismatch "eta requires a function") current
+                (\qty dom _ left -> Ok ( qty, dom, left )) ( q, domain, remaining ) success claim
+        intro qty dom cod left view same
+        injection same as triple
+        injection triple as equalQ equalDomain equalFuel
+        apply finish cod
+        rewrite <- equalQ
+        rewrite <- equalDomain
+        rewrite <- equalFuel
+        exact view
+
+
+theorem missingFunction :
+    (expose : Expose) -> (ty : Value) -> (fuel : Int) -> (fn : Value) -> (remaining : Int)
+    -> expose fuel ty == Ok ( fn, remaining )
+    -> ((q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> fn == VPi q name domain codomain -> Empty)
+    -> atFunction expose ( ty, fuel ) == Err (TypeMismatch "eta requires a function")
+missingFunction expose ty fuel fn remaining seen other =
+    notPi expose (TypeMismatch "eta requires a function") ty fuel
+        (\q dom _ left -> Ok ( q, dom, left )) fn remaining seen other
+
+
+theorem tooManyArguments :
+    (expose : Expose) -> (open : Open) -> (ty : Value) -> (fuel : Int)
+    -> (arg : Value) -> (rest : List Value) -> (fn : Value) -> (remaining : Int)
+    -> expose fuel ty == Ok ( fn, remaining )
+    -> ((q : Quantity) -> (name : String) -> (domain : Value) -> (codomain : Closure)
+        -> fn == VPi q name domain codomain -> Empty)
+    -> applyType expose open (arg :: rest) ( ty, fuel ) == Err (ExpectedPi "application on non-Pi")
+tooManyArguments expose open ty fuel arg rest fn remaining seen other =
+    by
+        apply failedArgument expose open arg rest ( ty, fuel ) (ExpectedPi "application on non-Pi")
+        exact
+            notPi expose (ExpectedPi "application on non-Pi") ty fuel
+                (\_ _ cod budget -> open budget cod arg) fn remaining seen other
+
+
+-- A constructor or inductive can already carry arguments. Its
+-- remaining function type is exposed after instantiating every one.
+
+
+type GlobalFunction :
+    Callbacks -> Int -> String -> List Value -> Quantity -> Value -> Int -> Prop
+    = Inferred :
+        (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+        -> (start : ( Value, Int )) -> (current : ( Value, Int ))
+        -> (q : Quantity) -> (domain : Value) -> (codomain : Closure) -> (remaining : Int)
+        -> (0 found : callbacks.inferGlobal fuel global == Ok start)
+        -> Applied callbacks.expose callbacks.open args start current
+        -> Viewed callbacks.expose current q domain codomain remaining
+        -> GlobalFunction callbacks fuel global args q domain remaining
+
+
+theorem globalFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+    -> (error : KernelError)
+    -> callbacks.inferGlobal fuel global == Err error
+    -> fromGlobal callbacks fuel global args == Err error
+globalFailure callbacks fuel global args error failed =
+    by simp [fromGlobal, Result.andThen, failed]
+
+
+theorem argumentsFailed :
+    (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+    -> (start : ( Value, Int )) -> (error : KernelError)
+    -> callbacks.inferGlobal fuel global == Ok start
+    -> applyType callbacks.expose callbacks.open args start == Err error
+    -> fromGlobal callbacks fuel global args == Err error
+argumentsFailed callbacks fuel global args start error found failed =
+    by simp [fromGlobal, Result.andThen, found, failed]
+
+
+theorem globalType :
+    (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+    -> (start : ( Value, Int )) -> (current : ( Value, Int ))
+    -> callbacks.inferGlobal fuel global == Ok start
+    -> applyType callbacks.expose callbacks.open args start == Ok current
+    -> fromGlobal callbacks fuel global args == atFunction callbacks.expose current
+globalType callbacks fuel global args start current found applied =
+    by simp [fromGlobal, Result.andThen, found, applied]
+
+
+theorem globalSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+    -> (q : Quantity) -> (domain : Value) -> (remaining : Int)
+    -> fromGlobal callbacks fuel global args == Ok ( q, domain, remaining )
+    -> GlobalFunction callbacks fuel global args q domain remaining
+globalSound callbacks fuel global args q domain remaining =
+    by
+        cases callbacks.inferGlobal fuel global as found
+        case Err reason ->
+            rewrite globalFailure callbacks fuel global args reason found
+            auto
+
+        case Ok start ->
+            cases applyType callbacks.expose callbacks.open args start as applied
+            case Err reason ->
+                rewrite argumentsFailed callbacks fuel global args start reason found applied
+                auto
+
+            case Ok current ->
+                rewrite globalType callbacks fuel global args start current found applied
+                intro success
+                apply
+                    functionType callbacks.expose current q domain remaining success
+                        (GlobalFunction callbacks fuel global args q domain remaining)
+                intro codomain view
+                exact
+                    Inferred callbacks fuel global args start current q domain codomain remaining found
+                        (applyTypeSound callbacks.expose callbacks.open args start current applied) view
+
+
+theorem globalReplay :
+    GlobalFunction callbacks fuel global args q domain remaining
+    -> fromGlobal callbacks fuel global args == Ok ( q, domain, remaining )
+globalReplay path =
+    by
+        cases path
+        case Inferred run available name values start current qty dom cod budget found applied view ->
+            rewrite globalType run available name values start current found (applyTypeReplay applied)
+            exact (atPi view)
+
+
+type FunctionAt :
+    Callbacks -> Int -> Value -> Quantity -> Value -> Int -> Prop
+    = LambdaHead :
+        (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (body : Closure)
+        -> FunctionAt callbacks fuel (VLam q name domain body) q domain fuel
+
+    | NeutralHead :
+        (callbacks : Callbacks) -> (fuel : Int) -> (neutral : Neutral) -> (current : ( Value, Int ))
+        -> (q : Quantity) -> (domain : Value) -> (codomain : Closure) -> (remaining : Int)
+        -> (0 found : callbacks.inferNeutral fuel neutral == Ok current)
+        -> Viewed callbacks.expose current q domain codomain remaining
+        -> FunctionAt callbacks fuel (VNeutral neutral) q domain remaining
+
+    | FamilyHead :
+        (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+        -> (q : Quantity) -> (domain : Value) -> (remaining : Int)
+        -> GlobalFunction callbacks fuel global args q domain remaining
+        -> FunctionAt callbacks fuel (VInd global args) q domain remaining
+
+    | ConstructorHead :
+        (callbacks : Callbacks) -> (fuel : Int) -> (global : String) -> (args : List Value)
+        -> (q : Quantity) -> (domain : Value) -> (remaining : Int)
+        -> GlobalFunction callbacks fuel global args q domain remaining
+        -> FunctionAt callbacks fuel (VCtor global args) q domain remaining
+
+
+theorem neutralFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (neutral : Neutral) -> (reason : KernelError)
+    -> callbacks.inferNeutral fuel neutral == Err reason
+    -> function callbacks fuel (VNeutral neutral) == Err reason
+neutralFailure callbacks fuel neutral reason failed =
+    by simp [function, Result.andThen, failed]
+
+
+theorem neutralType :
+    (callbacks : Callbacks) -> (fuel : Int) -> (neutral : Neutral) -> (current : ( Value, Int ))
+    -> callbacks.inferNeutral fuel neutral == Ok current
+    -> function callbacks fuel (VNeutral neutral) == atFunction callbacks.expose current
+neutralType callbacks fuel neutral current found =
+    by simp [function, Result.andThen, found]
+
+
+theorem functionSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (other : Value)
+    -> (q : Quantity) -> (domain : Value) -> (remaining : Int)
+    -> function callbacks fuel other == Ok ( q, domain, remaining )
+    -> FunctionAt callbacks fuel other q domain remaining
+functionSound callbacks fuel other q domain remaining =
+    by
+        cases other
+        case VLam qty name dom body ->
+            intro success
+            injection success as triple
+            injection triple as sameQ sameDomain sameFuel
+            rewrite <- sameQ
+            rewrite <- sameDomain
+            rewrite <- sameFuel
+            auto
+
+        case VNeutral neutral ->
+            cases callbacks.inferNeutral fuel neutral as found
+            case Err reason ->
+                rewrite neutralFailure callbacks fuel neutral reason found
+                auto
+
+            case Ok current ->
+                rewrite neutralType callbacks fuel neutral current found
+                intro seen
+                apply
+                    functionType callbacks.expose current q domain remaining seen
+                        (FunctionAt callbacks fuel (VNeutral neutral) q domain remaining)
+                intro codomain view
+                exact (NeutralHead callbacks fuel neutral current q domain codomain remaining found view)
+
+        case VInd global args ->
+            intro success
+            apply FamilyHead callbacks fuel global args q domain remaining
+            exact (globalSound callbacks fuel global args q domain remaining success)
+
+        case VCtor global args ->
+            intro success
+            apply ConstructorHead callbacks fuel global args q domain remaining
+            exact (globalSound callbacks fuel global args q domain remaining success)
+
+        case _ -> auto
+
+
+theorem functionReplay :
+    FunctionAt callbacks fuel other q domain remaining
+    -> function callbacks fuel other == Ok ( q, domain, remaining )
+functionReplay path =
+    by
+        cases path
+        case LambdaHead _ _ _ _ _ _ -> auto
+        case NeutralHead run start neutral current qty dom cod budget found view ->
+            rewrite neutralType run start neutral current found
+            exact (atPi view)
+
+        case FamilyHead _ _ _ _ _ _ _ checked -> exact (globalReplay checked)
+        case ConstructorHead _ _ _ _ _ _ _ checked -> exact (globalReplay checked)
+
+
+theorem functionFailure :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value) -> (reason : KernelError)
+    -> function callbacks fuel other == Err reason
+    -> lambda callbacks fuel q name domain body other == Err reason
+functionFailure callbacks fuel q name domain body other reason failed =
+    by
+        simp [lambda, Result.andThen]
+        rewrite failed
+        refl
+
+
+theorem lambdaMismatch :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (available : Int)
+    -> function callbacks fuel other == Ok ( otherQ, otherDomain, available )
+    -> different otherQ q == True
+    -> lambda callbacks fuel q name domain body other
+        == Err (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name ++ "'"))
+lambdaMismatch callbacks fuel q name domain body other otherQ otherDomain available found mismatch =
+    by
+        simp [lambda, Result.andThen]
+        rewrite found
+        rewrite mismatch
+        refl
+
+
+theorem lambdaStep :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> (otherQ : Quantity) -> (otherDomain : Value) -> (available : Int)
+    -> function callbacks fuel other == Ok ( otherQ, otherDomain, available )
+    -> different otherQ q == False
+    -> lambda callbacks fuel q name domain body other
+        == compareBodies callbacks available q name domain body otherDomain
+            (\remaining fresh -> callbacks.apply remaining other fresh)
+lambdaStep callbacks fuel q name domain body other otherQ otherDomain available found matched =
+    by
+        simp [lambda, Result.andThen]
+        rewrite found
+        rewrite matched
+        refl
+
+
+-- The quantity from the other function is the same index as the
+-- lambda quantity. Its domain is compared before either side runs.
+
+
+type Eta :
+    Callbacks -> Int -> Quantity -> String -> Value -> Closure -> Value -> Prop
+    = AppliedAtFresh :
+        (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+        -> (domain : Value) -> (body : Closure) -> (other : Value)
+        -> (otherDomain : Value) -> (available : Int)
+        -> FunctionAt callbacks fuel other q otherDomain available
+        -> Bodies callbacks available q name domain body otherDomain
+            (\(remaining : Int) (fresh : Value) -> callbacks.apply remaining other fresh)
+        -> Eta callbacks fuel q name domain body other
+
+
+theorem lambdaSound :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> lambda callbacks fuel q name domain body other == Ok ()
+    -> Eta callbacks fuel q name domain body other
+lambdaSound callbacks fuel q name domain body other =
+    by
+        cases function callbacks fuel other as found
+        case Err reason ->
+            rewrite functionFailure callbacks fuel q name domain body other reason found
+            auto
+
+        case Ok triple ->
+            destruct triple as otherQ otherDomain available
+            cases different otherQ q as mismatch
+            case True ->
+                rewrite lambdaMismatch callbacks fuel q name domain body other otherQ otherDomain available found mismatch
+                auto
+
+            case False ->
+                rewrite lambdaStep callbacks fuel q name domain body other otherQ otherDomain available found mismatch
+                intro success
+                let
+                    aligned : FunctionAt callbacks fuel other q otherDomain available
+                    aligned =
+                        by
+                            rewrite <- checkedQuantity otherQ q mismatch
+                            exact (functionSound callbacks fuel other otherQ otherDomain available found)
+                in
+                apply AppliedAtFresh callbacks fuel q name domain body other otherDomain available aligned
+                exact
+                    bodiesSound callbacks available q name domain body otherDomain
+                        (\remaining fresh -> callbacks.apply remaining other fresh) success
+
+
+theorem lambdaReplay :
+    Eta callbacks fuel q name domain body other
+    -> lambda callbacks fuel q name domain body other == Ok ()
+lambdaReplay path =
+    by
+        cases path
+        case AppliedAtFresh run initial qty binder dom lhs rhs target budget functionView compared ->
+            rewrite lambdaStep run initial qty binder dom lhs rhs qty target budget (functionReplay functionView) (sameQuantity qty)
+            exact (bodiesReplay compared)
+
+
+-- Unlike a product, a lambda receives the already-debited budget.
+-- Use the actual amount returned by inference and exposure.
+
+
+theorem lambdaAgreement :
+    Eta callbacks fuel q name domain body other
+    -> (0 claim : Prop)
+    -> ((otherDomain : Value) -> (available : Int)
+        -> FunctionAt callbacks fuel other q otherDomain available
+        -> callbacks.compare available domain otherDomain == Ok ()
+        -> claim)
+    -> claim
+lambdaAgreement path =
+    by
+        cases path
+        case AppliedAtFresh _ _ _ _ _ _ _ target budget functionView compared ->
+            intro claim finish
+            exact (finish target budget functionView (comparedDomains compared))
+
+
+theorem requiresFunction :
+    Eta callbacks fuel q name domain body other
+    -> ((otherDomain : Value) -> (available : Int)
+        -> FunctionAt callbacks fuel other q otherDomain available -> Empty)
+    -> Empty
+requiresFunction path =
+    by
+        cases path
+        case AppliedAtFresh _ _ _ _ _ _ _ target budget functionView _ ->
+            intro missing
+            exact (missing target budget functionView)
+
+
+theorem rejects :
+    (callbacks : Callbacks) -> (fuel : Int) -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> ((otherDomain : Value) -> (available : Int)
+        -> FunctionAt callbacks fuel other q otherDomain available -> Empty)
+    -> (0 claim : Prop)
+    -> ((reason : KernelError) -> lambda callbacks fuel q name domain body other == Err reason -> claim)
+    -> claim
+rejects callbacks fuel q name domain body other missing claim finish =
+    by
+        cases lambda callbacks fuel q name domain body other as tested
+        case Err reason -> exact (finish reason tested)
+        case Ok unit ->
+            let
+                success : lambda callbacks fuel q name domain body other == Ok ()
+                success =
+                    by
+                        rewrite tested
+                        induction unit
+
+                impossible =
+                    requiresFunction (lambdaSound callbacks fuel q name domain body other success) missing
+            in
+            contradiction

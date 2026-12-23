@@ -1,0 +1,114 @@
+module DispatchExampleProofs exposing (..)
+
+import FormElm.Kernel.Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Minor exposing (Branch)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorWork exposing (begin)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..))
+import FormElm.Kernel.Work exposing (Instruction(..), State(..), next)
+import WorkProgressProofs exposing (Runs(..))
+
+
+-- The second branch collects its two arguments so both the child
+-- and the result of recursion remain visible in the final value.
+
+
+family : String -> Maybe ()
+family name =
+    if name == "T" then
+        Just ()
+
+    else
+        Nothing
+
+
+constructor : String -> Maybe Metadata
+constructor name =
+    if name == "Z" then
+        Just (Metadata (Branch "T" 0 0) "T" [])
+
+    else if name == "W" then
+        Just (Metadata (Branch "T" 1 0) "T" [ ( QMany, "child", Global "T" ) ])
+
+    else
+        Nothing
+
+
+resolve : String -> String -> Maybe Metadata
+resolve ind name =
+    if ind == "T" then
+        constructor name
+
+    else
+        Nothing
+
+
+request : Call
+request =
+    Call "T" LProp [] (VSort LProp) [ VSort LProp, VCtor "W" [] ] []
+        (VCtor "W" [ VCtor "Z" [] ])
+
+
+answer : Value
+answer =
+    VCtor "W" [ VCtor "Z" [], VSort LProp ]
+
+
+-- Replace one pending instruction by exactly the next state. On a
+-- finished state no work remains and no additional step is taken.
+
+
+move : (Int -> Call -> Instruction Call Value) -> State Call Value -> State Call Value
+move dispatch state =
+    case state of
+        Pending rest task ->
+            next dispatch rest task
+
+        Finished outcome ->
+            Finished outcome
+
+
+theorem before :
+    (dispatch : Int -> Call -> Instruction Call Value)
+    -> (state : State Call Value) -> (outcome : Result KernelError ( Value, Int ))
+    -> Runs Call Value dispatch (move dispatch state) outcome
+    -> Runs Call Value dispatch state outcome
+before dispatch state outcome =
+    by
+        cases state
+        case Pending rest task ->
+            intro later
+            exact (Advance Call Value dispatch rest task outcome later)
+
+        case Finished _ -> auto
+
+
+-- One request, the child's return, one deferred continuation, and
+-- the final return. No premise about an evaluator or a loop is needed.
+
+
+theorem four :
+    (dispatch : Int -> Call -> Instruction Call Value)
+    -> (start : State Call Value) -> (outcome : Result KernelError ( Value, Int ))
+    -> Runs Call Value dispatch (move dispatch (move dispatch (move dispatch (move dispatch start)))) outcome
+    -> Runs Call Value dispatch start outcome
+four dispatch start outcome final =
+    before dispatch start outcome
+        (before dispatch (move dispatch start) outcome
+            (before dispatch (move dispatch (move dispatch start)) outcome
+                (before dispatch (move dispatch (move dispatch (move dispatch start))) outcome final)
+            )
+        )
+
+
+theorem trace :
+    (evaluate : Evaluator)
+    -> Runs Call Value (begin resolve evaluate)
+        (Pending [] (begin resolve evaluate 3 request)) (Ok ( answer, 1 ))
+trace evaluate =
+    by
+        apply four (begin resolve evaluate) (Pending [] (begin resolve evaluate 3 request)) (Ok ( answer, 1 ))
+        exact (Stop (begin resolve evaluate) (Ok ( answer, 1 )))

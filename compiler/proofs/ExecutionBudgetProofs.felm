@@ -1,0 +1,83 @@
+module ExecutionBudgetProofs exposing (..)
+
+import BudgetProofs exposing (failure, keeps, spend)
+import ConstructorBudgetProofs exposing (reduction)
+import EvaluationBudgetProofs exposing (instruction, safe)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, run, step, stop, term)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Term)
+import IterationProofs
+
+
+-- The two entry points share an invariant for all integer inputs,
+-- including zero and negative budgets. It concerns successful results.
+
+
+bounded : (global : Global) -> (resolve : Resolve) -> (execute : Run) -> Prop
+bounded global resolve execute =
+    safe (term execute global resolve) /\ keeps Call (call execute global resolve)
+
+
+theorem stopped :
+    (global : Global) -> (resolve : Resolve)
+    -> bounded global resolve stop
+stopped global resolve =
+    by
+        split
+        case Left ->
+            intro fuel env syntax
+            exact (failure Value OutOfFuel)
+
+        case Right ->
+            intro fuel request
+            exact (failure Value OutOfFuel)
+
+
+theorem advance :
+    (global : Global) -> (resolve : Resolve) -> (next : Run)
+    -> bounded global resolve next
+    -> bounded global resolve (step next)
+advance global resolve next prior =
+    by
+        destruct prior as evaluated reduced
+        split
+        case Left ->
+            exact
+                instruction global (term next global resolve) (call next global resolve)
+                    evaluated reduced
+
+        case Right ->
+            exact
+                reduction resolve (term next global resolve) evaluated (call next global resolve)
+
+
+theorem bounds :
+    (global : Global) -> (resolve : Resolve)
+    -> bounded global resolve run
+bounds global resolve =
+    IterationProofs.closed (bounded global resolve) step (advance global resolve)
+        stop (stopped global resolve)
+
+
+theorem termBudget :
+    (global : Global) -> (resolve : Resolve) -> (fuel : Int)
+    -> (env : List Value) -> (syntax : Term) -> (value : Value) -> (left : Int)
+    -> term run global resolve fuel env syntax == Ok ( value, left )
+    -> (0 <= left) == True
+termBudget global resolve fuel env syntax value left success =
+    by
+        destruct bounds global resolve as evaluated _
+        exact (evaluated fuel env syntax value left success)
+
+
+theorem callBudget :
+    (global : Global) -> (resolve : Resolve) -> (fuel : Int)
+    -> (request : Call) -> (value : Value) -> (left : Int)
+    -> call run global resolve fuel request == Ok ( value, left )
+    -> (0 <= left) == True
+callBudget global resolve fuel request value left success =
+    by
+        destruct bounds global resolve as _ reduced
+        exact (spend (call run global resolve) reduced fuel request value left success)

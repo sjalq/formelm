@@ -1,0 +1,888 @@
+module ConversionPlanProofs exposing (..)
+
+import BinderConversionProofs exposing (different)
+import ConversionWorkProofs exposing (Answers(..), Runs, choose, retried, sequenced, waited)
+import DirectProofs exposing (sameName)
+import FormElm.Kernel.BinderConversion as Binder
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Conversion as Compare
+import FormElm.Kernel.ConversionDispatch as Direct exposing (Request(..), Run, Services, at, binders, heads, neutrals)
+import FormElm.Kernel.ConversionPlan as Plan
+import FormElm.Kernel.ConversionSpine as Spine
+import FormElm.Kernel.ConversionWork exposing (Deferred, Instruction(..), State(..), after, next, onSuccess, recover, retry, wait)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.HeadConversion as Head
+import FormElm.Kernel.Irrelevance as Irrelevance
+import FormElm.Kernel.NeutralConversion as NeutralConversion
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Term exposing (Level(..), Quantity)
+import FormElm.Kernel.Unfold exposing (Expose)
+import FuelProofs exposing (strong)
+import NeutralConversionProofs as Neutral
+
+
+theorem call :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> Answers run (Plan.call svc ctx fuel x y) (at run svc ctx fuel x y)
+call svc run ctx fuel x y =
+    Entered run (Request svc ctx fuel x y)
+
+
+theorem typed :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Answers run (Plan.typed svc ctx fuel ty x y) (Direct.typed svc run ctx fuel ty x y)
+typed svc run ctx fuel ty x y =
+    by
+        cases (fuel <= 0) as spent
+        case True ->
+            simp [Plan.typed, Direct.typed, Irrelevance.convert, spent]
+            exact (Returned run (Err OutOfFuel))
+
+        case False ->
+            cases svc.classify ctx fuel ty as classified
+            case Err reason ->
+                simp [Plan.typed, Direct.typed, Irrelevance.convert, Result.andThen, spent, classified]
+                exact (Returned run (Err reason))
+
+            case Ok proof ->
+                simp [Plan.typed, Direct.typed, Irrelevance.convert, Result.andThen, spent, classified]
+                cases proof
+                case True -> exact (Returned run (Ok ()))
+                case False -> exact (call svc run ctx fuel x y)
+
+
+theorem thenDo :
+    (run : Run) -> (initial : Instruction) -> (reply : Result KernelError Unit)
+    -> (resume : Deferred) -> (answer : Result KernelError Unit)
+    -> Answers run initial reply
+    -> Answers run (onSuccess resume reply) answer
+    -> Answers run (after resume initial) answer
+thenDo run initial reply resume answer plan continuation =
+    waited plan (onSuccess resume) answer continuation
+
+
+-- The plain list and the dependent spine differ only in their
+-- state and what they do at one pair of arguments.
+
+
+theorem walk :
+    (run : Run)
+    -> (visit : state -> Value -> Value -> (state -> Instruction) -> Instruction)
+    -> (step : state -> Value -> Value -> Result KernelError state)
+    -> (0 visits :
+            (here : state) -> (x : Value) -> (y : Value)
+            -> (resume : state -> Instruction) -> (rest : state -> Result KernelError Unit)
+            -> ((later : state) -> Answers run (resume later) (rest later))
+            -> Answers run (visit here x y resume) (Result.andThen rest (step here x y))
+       )
+    -> (xs : List Value) -> (ys : List Value) -> (current : state)
+    -> Answers run (Plan.walk visit xs ys current) (Spine.walk step xs ys current)
+walk run visit step visits xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys current
+            cases ys
+            case Nil -> exact (Returned run (Ok ()))
+            case Cons _ _ -> exact (Returned run (Err (TypeMismatch "argument list length mismatch")))
+
+        case Cons x xr ih ->
+            intro ys current
+            cases ys
+            case Nil -> exact (Returned run (Err (TypeMismatch "argument list length mismatch")))
+            case Cons y yr ->
+                apply
+                    visits current x y
+                        (\later -> Delay (\_ -> Plan.walk visit xr yr later))
+                        (Spine.walk step xr yr)
+                intro later
+                exact
+                    Delayed run (\_ -> Plan.walk visit xr yr later)
+                        (Spine.walk step xr yr later) (ih yr later)
+
+
+theorem compareOne :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> (resume : Int -> Instruction) -> (rest : Int -> Result KernelError Unit)
+    -> ((later : Int) -> Answers run (resume later) (rest later))
+    -> Answers run
+        (Plan.compareOne svc ctx fuel x y resume)
+        (Result.andThen rest (Spine.compareOne (at run svc ctx) fuel x y))
+compareOne svc run ctx fuel x y resume rest continuation =
+    by
+        apply
+            thenDo run (Plan.call svc ctx fuel x y) (at run svc ctx fuel x y)
+                (\_ -> Plan.paid fuel resume)
+                (Result.andThen rest (Spine.compareOne (at run svc ctx) fuel x y))
+                (call svc run ctx fuel x y)
+        cases run (Request svc ctx fuel x y) as compared
+        case Err reason ->
+            simp [Spine.compareOne, at, Result.andThen, onSuccess, compared]
+            exact (Returned run (Err reason))
+
+        case Ok unit ->
+            simp [Spine.compareOne, at, Result.andThen, onSuccess, compared]
+            cases unit
+            case _ ->
+                cases (fuel <= 0) as spent
+                case True ->
+                    simp [Plan.paid, spent, Result.andThen]
+                    exact (Returned run (Err OutOfFuel))
+
+                case False ->
+                    simp [Plan.paid, spent, Result.andThen]
+                    exact (continuation (fuel - 1))
+
+
+theorem list :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (xs : List Value) -> (ys : List Value)
+    -> Answers run (Plan.list svc ctx fuel xs ys) (Spine.list (at run svc ctx) fuel xs ys)
+list svc run ctx fuel xs ys =
+    walk run (Plan.compareOne svc ctx) (Spine.compareOne (at run svc ctx))
+        (compareOne svc run ctx) xs ys fuel
+
+
+-- Many direct definitions scrutinize unit before evaluating the
+-- continuation. Keep that same match in the comparison law.
+
+
+follow : Result KernelError () -> Result KernelError a -> Result KernelError a
+follow checked later =
+    Result.andThen (\() -> later) checked
+
+
+theorem advance :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (name : String)
+    -> (current : ( Value, Int )) -> (x : Value) -> (y : Value)
+    -> (resume : ( Value, Int ) -> Instruction) -> (rest : ( Value, Int ) -> Result KernelError Unit)
+    -> ((later : ( Value, Int )) -> Answers run (resume later) (rest later))
+    -> Answers run
+        (Plan.advance svc ctx name current x y resume)
+        (Result.andThen rest
+            (Spine.advance (svc.expose ctx) (Direct.typed svc run ctx) svc.open name current x y)
+        )
+advance svc run ctx name current x y resume rest continuation =
+    by
+        destruct current as ty fuel
+        cases svc.expose ctx fuel ty as exposed
+        case Err reason ->
+            simp [Plan.advance, Spine.advance, exposed, Result.andThen]
+            exact (Returned run (Err reason))
+
+        case Ok output ->
+            destruct output as fn remaining
+            simp [Plan.advance, Spine.advance, exposed, Result.andThen]
+            cases fn
+            case VPi q binder domain codomain ->
+                apply
+                    thenDo run (Plan.typed svc ctx remaining domain x y)
+                        (Direct.typed svc run ctx remaining domain x y)
+                        (\_ -> Plan.openAt svc remaining codomain x resume)
+                        (Result.andThen rest
+                            (follow (Direct.typed svc run ctx remaining domain x y)
+                                (svc.open remaining codomain x)
+                            )
+                        )
+                        (typed svc run ctx remaining domain x y)
+                cases Direct.typed svc run ctx remaining domain x y as compared
+                case Err reason ->
+                    simp [follow, Result.andThen, compared, onSuccess]
+                    exact (Returned run (Err reason))
+
+                case Ok unit ->
+                    simp [follow, Result.andThen, compared, onSuccess]
+                    cases unit
+                    case _ ->
+                        cases svc.open remaining codomain x as opened
+                        case Err reason ->
+                            simp [Plan.openAt, opened, Result.andThen]
+                            exact (Returned run (Err reason))
+
+                        case Ok later ->
+                            simp [Plan.openAt, opened, Result.andThen]
+                            exact (continuation later)
+
+            case _ ->
+                exact (Returned run (Err (ExpectedPi ("too many arguments to " ++ name))))
+
+
+theorem spine :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (name : String) -> (xs : List Value) -> (ys : List Value)
+    -> Answers run (Plan.spine svc ctx fuel name xs ys) (Direct.spine svc run ctx fuel name xs ys)
+spine svc run ctx fuel name xs ys =
+    by
+        cases svc.inferGlobal fuel name as found
+        case Err reason ->
+            simp [Plan.spine, Direct.spine, Spine.spine, found, Result.andThen]
+            exact (Returned run (Err reason))
+
+        case Ok current ->
+            simp [Plan.spine, Direct.spine, Spine.spine, found, Result.andThen]
+            exact
+                walk run (Plan.advance svc ctx name)
+                    (Spine.advance (svc.expose ctx) (Direct.typed svc run ctx) svc.open name)
+                    (advance svc run ctx name) xs ys current
+
+
+theorem continued :
+    (resume : Deferred)
+    -> Answers run first checked
+    -> Answers run (resume ()) later
+    -> Answers run (after resume first) (follow checked later)
+continued resume plan continuation =
+    by
+        apply thenDo run first checked resume (follow checked later) plan
+        cases checked
+        case Err reason -> exact (Returned run (Err reason))
+        case Ok unit ->
+            cases unit
+            case _ -> exact continuation
+
+
+-- Finding the other function's domain can inspect a type and
+-- specialize a spine. It never invokes a comparison callback.
+
+
+theorem function :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int) -> (other : Value)
+    -> Binder.function (binders svc Direct.run ctx) fuel other
+        == Binder.function (binders svc run ctx) fuel other
+function svc run ctx fuel other =
+    by
+        cases other
+        case _ -> refl
+
+
+theorem bodies :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure)
+    -> (target : Value) -> (right : Expose)
+    -> Answers run
+        (Plan.bodies svc ctx fuel q name domain body target right)
+        (Binder.compareBodies (binders svc run ctx) fuel q name domain body target right)
+bodies svc run ctx fuel q name domain body target right =
+    by
+        apply
+            thenDo run (Plan.call svc ctx fuel domain target) (at run svc ctx fuel domain target)
+                (\_ -> Plan.opened svc ctx fuel q name domain body right)
+                (Binder.compareBodies (binders svc run ctx) fuel q name domain body target right)
+                (call svc run ctx fuel domain target)
+        cases run (Request svc ctx fuel domain target) as compared
+        case Err reason ->
+            simp [onSuccess, Binder.compareBodies, binders, at, Result.andThen, compared]
+            exact (Returned run (Err reason))
+
+        case Ok unit ->
+            simp [onSuccess, Binder.compareBodies, binders, at, Result.andThen, compared]
+            cases unit
+            case _ ->
+                cases svc.open fuel body (VNeutral (NVar ctx.depth)) as entered
+                case Err reason ->
+                    simp [onSuccess, Plan.opened, Result.andThen, entered]
+                    exact (Returned run (Err reason))
+
+                case Ok output ->
+                    destruct output as first remaining
+                    simp [onSuccess, Plan.opened, Result.andThen, entered]
+                    cases right remaining (VNeutral (NVar ctx.depth)) as applied
+                    case Err reason ->
+                        rewrite applied
+                        exact (Returned run (Err reason))
+
+                    case Ok result ->
+                        destruct result as second left
+                        rewrite applied
+                        exact (call svc run (extendCtx name q domain Nothing ctx) left first second)
+
+
+theorem lambda :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> Answers run
+        (Plan.lambda svc ctx fuel q name domain body other)
+        (Binder.lambda (binders svc run ctx) fuel q name domain body other)
+lambda svc run ctx fuel q name domain body other =
+    by
+        rewrite function svc run ctx fuel other
+        cases Binder.function (binders svc run ctx) fuel other as known
+        case Err reason ->
+            rewrite known
+            exact (Returned run (Err reason))
+
+        case Ok output ->
+            destruct output as otherQ target available
+            rewrite known
+            cases different otherQ q as mismatch
+            case True ->
+                rewrite mismatch
+                exact (Returned run (Err (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name ++ "'"))))
+
+            case False ->
+                rewrite mismatch
+                exact
+                    bodies svc run ctx available q name domain body target
+                        (\remaining fresh -> svc.apply remaining other fresh)
+
+
+theorem argument :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (fn : Neutral) -> (x : Value) -> (y : Value)
+    -> Answers run
+        (Plan.argument svc ctx fuel fn x y)
+        (Neutral.argument (neutrals svc run ctx) fuel fn x y)
+argument svc run ctx fuel fn x y =
+    by
+        cases svc.inferNeutral ctx fuel fn as inferred
+        case Err reason ->
+            simp [Plan.argument, Neutral.argument, neutrals, Result.andThen, inferred]
+            exact (Returned run (Err reason))
+
+        case Ok output ->
+            destruct output as ty available
+            simp [Plan.argument, Neutral.argument, neutrals, Result.andThen, inferred]
+            cases svc.expose ctx available ty as exposed
+            case Err reason ->
+                rewrite exposed
+                exact (Returned run (Err reason))
+
+            case Ok result ->
+                destruct result as head remaining
+                rewrite exposed
+                cases head
+                case VPi q name domain body -> exact (typed svc run ctx remaining domain x y)
+                case _ -> exact (Returned run (Err (ExpectedPi "neutral application on non-Pi")))
+
+
+theorem minors :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int) -> (r : Stuck) -> (s : Stuck)
+    -> Answers run
+        (Plan.minors svc ctx fuel r s)
+        (Neutral.minors (neutrals svc run ctx) fuel r.motiveLevel r.minors s.minors)
+minors svc run ctx fuel r s =
+    by
+        cases Neutral.sameLevel r.motiveLevel LProp as proof
+        case True ->
+            rewrite proof
+            exact (Returned run (Ok ()))
+
+        case False ->
+            rewrite proof
+            exact (list svc run ctx fuel r.minors s.minors)
+
+
+theorem recursor :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int) -> (r : Stuck) -> (s : Stuck)
+    -> (first : Instruction)
+    -> Answers run first (Neutral.major (neutrals svc run ctx) fuel r s)
+    -> Answers run (Plan.recursor svc ctx fuel r s first) (Neutral.parts (neutrals svc run ctx) fuel r s)
+recursor svc run ctx fuel r s first checked =
+    by
+        let
+            arguments =
+                continued
+                    (\_ -> Plan.spine svc ctx fuel r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+                    checked
+                    (spine svc run ctx fuel r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+
+            motive =
+                continued (\_ -> Plan.call svc ctx fuel r.motive s.motive) arguments
+                    (call svc run ctx fuel r.motive s.motive)
+        in
+        exact
+            continued (\_ -> Plan.minors svc ctx fuel r s) motive (minors svc run ctx fuel r s)
+
+
+theorem four :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (a : Value) -> (aa : Value) -> (b : Value) -> (bb : Value)
+    -> (c : Value) -> (cc : Value) -> (d : Value) -> (dd : Value)
+    -> Answers run
+        (after (\_ -> Plan.call svc ctx fuel d dd)
+            (after (\_ -> Plan.call svc ctx fuel c cc)
+                (after (\_ -> Plan.call svc ctx fuel b bb) (Plan.call svc ctx fuel a aa))
+            )
+        )
+        (Neutral.four (neutrals svc run ctx) fuel a aa b bb c cc d dd)
+four svc run ctx fuel a aa b bb c cc d dd =
+    by
+        let
+            pair =
+                continued (\_ -> Plan.call svc ctx fuel b bb)
+                    (call svc run ctx fuel a aa) (call svc run ctx fuel b bb)
+
+            triple =
+                continued (\_ -> Plan.call svc ctx fuel c cc) pair (call svc run ctx fuel c cc)
+        in
+        exact (continued (\_ -> Plan.call svc ctx fuel d dd) triple (call svc run ctx fuel d dd))
+
+
+theorem major :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int) -> (r : Stuck) -> (s : Stuck)
+    -> Answers run
+        (Plan.neutral svc ctx fuel r.major s.major)
+        (NeutralConversion.convert (neutrals svc run ctx) fuel r.major s.major)
+    -> Answers run
+        (Plan.major svc r.indName (\_ -> Plan.neutral svc ctx fuel r.major s.major))
+        (Neutral.major (neutrals svc run ctx) fuel r s)
+major svc run ctx fuel r s child =
+    by
+        cases svc.isProp r.indName as proof
+        case True ->
+            simp [Plan.major, Neutral.major, neutrals, proof]
+            exact (Returned run (Ok ()))
+
+        case False ->
+            simp [Plan.major, Neutral.major, neutrals, proof]
+            exact
+                Delayed run (\_ -> Plan.neutral svc ctx fuel r.major s.major)
+                    (NeutralConversion.convert (neutrals svc run ctx) fuel r.major s.major)
+                    child
+
+
+theorem depleted :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> (fuel <= 0) == True -> Plan.neutral svc ctx fuel x y == Return (Err OutOfFuel)
+depleted svc ctx fuel =
+    by induction fuel
+
+
+wrongRecursor : Stuck -> Stuck -> Bool
+wrongRecursor r s =
+    r.indName /= s.indName || r.motiveLevel /= s.motiveLevel
+
+
+reject : Bool -> KernelError -> Instruction -> Instruction
+reject bad reason action =
+    if bad then
+        Return (Err reason)
+
+    else
+        action
+
+
+refuse : Bool -> KernelError -> Result KernelError () -> Result KernelError ()
+refuse bad reason result =
+    if bad then
+        Err reason
+
+    else
+        result
+
+
+theorem guarded :
+    (bad : Bool) -> (reason : KernelError) -> Answers run action result
+    -> Answers run (reject bad reason action) (refuse bad reason result)
+guarded bad reason action =
+    by
+        cases bad
+        case True -> exact (Returned run (Err reason))
+        case False -> exact action
+
+
+theorem paired :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (fuel <= 0) == False
+    -> (r : Stuck) -> (s : Stuck)
+    -> Answers run
+        (Plan.neutral svc ctx (fuel - 1) r.major s.major)
+        (NeutralConversion.convert (neutrals svc run ctx) (fuel - 1) r.major s.major)
+    -> Answers run
+        (Plan.neutral svc ctx fuel (NRec r) (NRec s))
+        (NeutralConversion.convert (neutrals svc run ctx) fuel (NRec r) (NRec s))
+paired svc run ctx fuel available r s child =
+    by
+        rewrite available
+        exact
+            guarded (wrongRecursor r s) (TypeMismatch "recursor head mismatch")
+                (recursor svc run ctx (fuel - 1) r s
+                    (Plan.major svc r.indName (\_ -> Plan.neutral svc ctx (fuel - 1) r.major s.major))
+                    (major svc run ctx (fuel - 1) r s child)
+                )
+
+
+agrees : (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int) -> Prop
+agrees svc run ctx fuel =
+    (x : Neutral) -> (y : Neutral) ->
+        Answers run
+            (Plan.neutral svc ctx fuel x y)
+            (NeutralConversion.convert (neutrals svc run ctx) fuel x y)
+
+
+theorem node :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (fuel <= 0) == False
+    -> ((a : Neutral) -> (b : Neutral)
+        -> Answers run
+            (Plan.neutral svc ctx (fuel - 1) a b)
+            (NeutralConversion.convert (neutrals svc run ctx) (fuel - 1) a b)
+       )
+    -> agrees svc run ctx fuel
+node svc run ctx fuel available smaller =
+    by
+        intro x y
+        cases x
+        case NVar i ->
+            cases y
+            case NVar j ->
+                rewrite available
+                cases Int.equal i j as same
+                case True ->
+                    rewrite same
+                    exact (Returned run (Ok ()))
+                case False ->
+                    rewrite same
+                    exact (Returned run (Err (TypeMismatch "neutral variable mismatch")))
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+        case NGlobal name ->
+            cases y
+            case NGlobal other ->
+                rewrite available
+                cases sameName name other as same
+                case True ->
+                    rewrite same
+                    exact (Returned run (Ok ()))
+                case False ->
+                    rewrite same
+                    exact (Returned run (Err (TypeMismatch ("global mismatch: " ++ name ++ " vs " ++ other))))
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+        case NApp f a ->
+            cases y
+            case NApp g b ->
+                rewrite available
+                exact
+                    continued (\_ -> Plan.argument svc ctx (fuel - 1) f a b)
+                        (Delayed run (\_ -> Plan.neutral svc ctx (fuel - 1) f g)
+                            (NeutralConversion.convert (neutrals svc run ctx) (fuel - 1) f g)
+                            (smaller f g)
+                        )
+                        (argument svc run ctx (fuel - 1) f a b)
+
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+        case NRec r ->
+            cases y
+            case NRec s ->
+                exact (paired svc run ctx fuel available r s (smaller r.major s.major))
+
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+        case NQuotLift a ->
+            cases y
+            case NQuotLift b ->
+                rewrite available
+                exact
+                    continued (\_ -> Delay (\_ -> Plan.neutral svc ctx (fuel - 1) a.q b.q))
+                        (four svc run ctx (fuel - 1) a.a b.a a.r b.r a.b b.b a.f b.f)
+                        (Delayed run (\_ -> Plan.neutral svc ctx (fuel - 1) a.q b.q)
+                            (NeutralConversion.convert (neutrals svc run ctx) (fuel - 1) a.q b.q)
+                            (smaller a.q b.q)
+                        )
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+        case NQuotSound a ->
+            cases y
+            case NQuotSound b ->
+                rewrite available
+                exact (four svc run ctx (fuel - 1) a.a b.a a.r b.r a.x b.x a.y b.y)
+
+            case _ ->
+                rewrite available
+                exact (Returned run (Err (TypeMismatch "neutral mismatch")))
+
+
+theorem neutral :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (x : Neutral) -> (y : Neutral)
+    -> Answers run
+        (Plan.neutral svc ctx fuel x y)
+        (NeutralConversion.convert (neutrals svc run ctx) fuel x y)
+neutral svc run ctx fuel =
+    by
+        let
+            base : (n : Int) -> (n <= 0) == True -> agrees svc run ctx n
+            base n spent =
+                by
+                    intro x y
+                    rewrite depleted svc ctx n x y spent
+                    rewrite Neutral.exhausted (neutrals svc run ctx) n x y spent
+                    exact (Returned run (Err OutOfFuel))
+
+            grow :
+                (n : Int) -> (0 < n) == True
+                -> ((less : Int) -> (less < n) == True -> agrees svc run ctx less)
+                -> agrees svc run ctx n
+            grow n positive known =
+                by
+                    let
+                        available : (n <= 0) == False
+                        available =
+                            by omega
+
+                        paid : (n - 1 < n) == True
+                        paid =
+                            by omega
+                    in
+                    exact (node svc run ctx n available (known (n - 1) paid))
+        in
+        exact (strong (agrees svc run ctx) base grow fuel)
+
+
+theorem named :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (kind : String) -> (fuel : Int)
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> Answers run
+        (Plan.named svc ctx kind fuel name xs other ys)
+        (Head.named (heads svc run ctx) kind fuel name xs other ys)
+named svc run ctx kind fuel name xs other ys =
+    by
+        cases (sameName name other && Int.equal (List.length xs) (List.length ys)) as matched
+        case True ->
+            rewrite matched
+            exact (spine svc run ctx fuel name xs ys)
+
+        case False ->
+            rewrite matched
+            exact (Returned run (Err (TypeMismatch (kind ++ " mismatch: " ++ name ++ " vs " ++ other))))
+
+
+theorem quotient :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> Answers run
+        (Plan.quotient svc ctx fuel a r b s)
+        (Head.quotient (at run svc ctx) fuel a r b s)
+quotient svc run ctx fuel a r b s =
+    continued (\_ -> Plan.call svc ctx fuel r s)
+        (call svc run ctx fuel a b) (call svc run ctx fuel r s)
+
+
+theorem product :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (fuel <= 0) == False
+    -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure)
+    -> (otherQ : Quantity) -> (target : Value) -> (rhs : Closure)
+    -> Answers run
+        (reject (different q otherQ) (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name ++ "'"))
+            (Plan.bodies svc ctx (fuel - 1) q name dom body target
+                (\remaining fresh -> svc.open remaining rhs fresh))
+        )
+        (Binder.pi (binders svc run ctx) fuel q name dom body otherQ target rhs)
+product svc run ctx fuel spent q name dom body otherQ target rhs =
+    by
+        rewrite spent
+        exact
+            guarded (different q otherQ) (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name ++ "'"))
+                (bodies svc run ctx (fuel - 1) q name dom body target
+                    (\remaining fresh -> svc.open remaining rhs fresh)
+                )
+
+
+theorem head :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
+    -> (left : Value) -> (right : Value)
+    -> Answers run
+        (Plan.head svc ctx fuel left right)
+        (Head.convert (heads svc run ctx) fuel left right)
+head svc run ctx fuel left right =
+    by
+        cases (fuel <= 0) as spent
+        case True ->
+            simp [Plan.head, Head.convert, spent]
+            exact (Returned run (Err OutOfFuel))
+
+        case False ->
+            simp [Plan.head, Head.convert, spent]
+            cases left
+            case VLam q name domain body ->
+                cases right
+                case VSort l -> exact (lambda svc run ctx (fuel - 1) q name domain body (VSort l))
+                case VPi r n d c -> exact (lambda svc run ctx (fuel - 1) q name domain body (VPi r n d c))
+                case VLam r n d c -> exact (lambda svc run ctx (fuel - 1) q name domain body (VLam r n d c))
+                case VInd fam xs -> exact (lambda svc run ctx (fuel - 1) q name domain body (VInd fam xs))
+                case VCtor con xs -> exact (lambda svc run ctx (fuel - 1) q name domain body (VCtor con xs))
+                case VQuotType a r -> exact (lambda svc run ctx (fuel - 1) q name domain body (VQuotType a r))
+                case VQuotMk a r x -> exact (lambda svc run ctx (fuel - 1) q name domain body (VQuotMk a r x))
+                case VNeutral x -> exact (lambda svc run ctx (fuel - 1) q name domain body (VNeutral x))
+
+            case VSort x ->
+                cases right
+                case VSort y -> exact (Returned run (Head.sorts svc.describe x y))
+                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VSort x))
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VPi q name dom body ->
+                cases right
+                case VPi otherQ _ target rhs ->
+                    exact (product svc run ctx fuel spent q name dom body otherQ target rhs)
+
+                case VLam qty binder ty rhs ->
+                    exact (lambda svc run ctx (fuel - 1) qty binder ty rhs (VPi q name dom body))
+
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VInd name xs ->
+                cases right
+                case VInd other ys -> exact (named svc run ctx "inductive" (fuel - 1) name xs other ys)
+                case VLam q label dom body -> exact (lambda svc run ctx (fuel - 1) q label dom body (VInd name xs))
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VCtor name xs ->
+                cases right
+                case VCtor other ys -> exact (named svc run ctx "constructor" (fuel - 1) name xs other ys)
+                case VLam q label dom body -> exact (lambda svc run ctx (fuel - 1) q label dom body (VCtor name xs))
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VQuotType a r ->
+                cases right
+                case VQuotType b s -> exact (quotient svc run ctx (fuel - 1) a r b s)
+                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VQuotType a r))
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VQuotMk a r x ->
+                cases right
+                case VQuotMk b s y ->
+                    exact
+                        continued (\_ -> Plan.typed svc ctx (fuel - 1) a x y)
+                            (quotient svc run ctx (fuel - 1) a r b s) (typed svc run ctx (fuel - 1) a x y)
+
+                case VLam q name dom body ->
+                    exact (lambda svc run ctx (fuel - 1) q name dom body (VQuotMk a r x))
+
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+            case VNeutral x ->
+                cases right
+                case VNeutral y -> exact (neutral svc run ctx (fuel - 1) x y)
+                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VNeutral x))
+                case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
+
+
+theorem slow :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> Answers run (Plan.slow svc ctx fuel left right)
+        (Compare.slow (svc.expose ctx) (Head.convert (heads svc run ctx)) fuel left right)
+slow svc run ctx fuel left right =
+    by
+        cases svc.expose ctx fuel left as found
+        case Err reason ->
+            simp [Plan.slow, Compare.slow, Result.andThen, found]
+            exact (Returned run (Err reason))
+
+        case Ok output ->
+            destruct output as first remaining
+            simp [Plan.slow, Compare.slow, Result.andThen, found]
+            cases svc.expose ctx remaining right as other
+            case Err reason ->
+                rewrite other
+                exact (Returned run (Err reason))
+
+            case Ok result ->
+                destruct result as second final
+                rewrite other
+                exact (head svc run ctx final first second)
+
+
+theorem fast :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> Answers run
+        (retry (\_ -> Plan.slow svc ctx fuel (VNeutral x) (VNeutral y)) (Plan.neutral svc ctx fuel x y))
+        (Compare.fast (NeutralConversion.convert (neutrals svc run ctx))
+            (svc.expose ctx) (Head.convert (heads svc run ctx)) fuel x y
+        )
+fast svc run ctx fuel x y =
+    retried run (Plan.neutral svc ctx fuel x y) (NeutralConversion.convert (neutrals svc run ctx) fuel x y)
+        (\_ -> Plan.slow svc ctx fuel (VNeutral x) (VNeutral y))
+        (Compare.slow (svc.expose ctx) (Head.convert (heads svc run ctx)) fuel (VNeutral x) (VNeutral y))
+        (neutral svc run ctx fuel x y)
+        (slow svc run ctx fuel (VNeutral x) (VNeutral y))
+
+
+theorem issued :
+    (svc : Services) -> (run : Run) -> (ctx : Ctx)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> Answers run (Plan.issue (Request svc ctx fuel left right))
+        (Direct.step run (Request svc ctx fuel left right))
+issued svc run ctx fuel left right =
+    by
+        cases (fuel <= 0) as spent
+        case True ->
+            simp [Plan.issue, Direct.step, Compare.compare, spent]
+            exact (Returned run (Err OutOfFuel))
+
+        case False ->
+            simp [Plan.issue, Direct.step, Compare.compare, spent]
+            cases left
+            case VNeutral x ->
+                cases right
+                case VNeutral y -> exact (fast svc run ctx (fuel - 1) x y)
+                case VSort l -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VSort l))
+                case VPi q n d c -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VPi q n d c))
+                case VLam q n d c -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VLam q n d c))
+                case VInd name xs -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VInd name xs))
+                case VCtor name xs -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VCtor name xs))
+                case VQuotType a r -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VQuotType a r))
+                case VQuotMk a r z -> exact (slow svc run ctx (fuel - 1) (VNeutral x) (VQuotMk a r z))
+
+            case VSort l -> exact (slow svc run ctx (fuel - 1) (VSort l) right)
+            case VPi q n d c -> exact (slow svc run ctx (fuel - 1) (VPi q n d c) right)
+            case VLam q n d c -> exact (slow svc run ctx (fuel - 1) (VLam q n d c) right)
+            case VInd name xs -> exact (slow svc run ctx (fuel - 1) (VInd name xs) right)
+            case VCtor name xs -> exact (slow svc run ctx (fuel - 1) (VCtor name xs) right)
+            case VQuotType a r -> exact (slow svc run ctx (fuel - 1) (VQuotType a r) right)
+            case VQuotMk a r z -> exact (slow svc run ctx (fuel - 1) (VQuotMk a r z) right)
+
+
+theorem issue :
+    (run : Run) -> (job : Request)
+    -> Answers run (Plan.issue job) (Direct.step run job)
+issue run job =
+    by
+        cases job
+        case Request svc ctx n x y -> exact (issued svc run ctx n x y)
+
+
+-- Every finite run agrees with any solution of the direct equation.
+theorem loop :
+    (run : Run) -> ((input : Request) -> run input == Direct.step run input)
+    -> (job : Request) -> (reply : Result KernelError Unit)
+    -> Runs Plan.issue (Pending [] (Plan.issue job)) reply
+    -> reply == run job
+loop run law job reply path =
+    by
+        let
+            computes : (input : Request) -> Answers run (Plan.issue input) (run input)
+            computes input =
+                by
+                    rewrite law input
+                    exact (issue run input)
+        in
+        exact (ConversionWorkProofs.result Plan.issue run computes job reply path)
+
+
+-- Conversely the graph of a complete collection of finite runs
+-- satisfies the direct equation, errors included.
+theorem direct :
+    (run : Run) -> ((job : Request) -> Runs Plan.issue (Pending [] (Plan.issue job)) (run job))
+    -> (job : Request) -> run job == Direct.step run job
+direct run executions job =
+    ConversionWorkProofs.equation Plan.issue run executions job (Direct.step run job) (issue run job)

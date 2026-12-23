@@ -1,0 +1,575 @@
+module ValueQuotationProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Quotation exposing (Quote, quoteList)
+import FormElm.Kernel.Term exposing (Level, Quantity, Term(..))
+import FormElm.Kernel.ValueQuotation exposing (Open, Under, binder, quote, spine)
+import NeutralQuotationProofs exposing (extend, finish, more, start)
+import QuotationProofs exposing (FuelPath, QuotesList, Stops, quoteListComplete, quoteListFails, quoteListSound)
+import RecursorArgumentsProofs exposing (within)
+
+
+-- Each rule describes a value and the syntax produced for it. The
+-- caller chooses the meaning of reading children, opening closures,
+-- reading under binders, and handling neutrals. Quotient cases only
+-- record the constructor and its arguments in order.
+
+
+type Quoted :
+    (Value -> Term -> Prop) -> (Closure -> Value -> Value -> Prop)
+    -> (String -> Quantity -> Value -> Value -> Term -> Prop)
+    -> (Neutral -> Term -> Prop) -> Int -> Value -> Term -> Prop
+    = Universe :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (level : Level)
+        -> Quoted reads opens enters stuck depth (VSort level) (Sort level)
+
+    | Product :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+        -> (annotation : Term) -> (body : Value) -> (result : Term)
+        -> (0 typed : reads domain annotation)
+        -> (0 opened : opens closure (VNeutral (NVar depth)) body)
+        -> (0 quoted : enters name q domain body result)
+        -> Quoted reads opens enters stuck depth (VPi q name domain closure) (Pi q name annotation result)
+
+    | Lambda :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+        -> (annotation : Term) -> (body : Value) -> (result : Term)
+        -> (0 typed : reads domain annotation)
+        -> (0 opened : opens closure (VNeutral (NVar depth)) body)
+        -> (0 quoted : enters name q domain body result)
+        -> Quoted reads opens enters stuck depth (VLam q name domain closure) (Lam q name annotation result)
+
+    | Family :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (name : String) -> (args : List Value) -> (terms : List Term)
+        -> QuotesList reads args terms
+        -> Quoted reads opens enters stuck depth (VInd name args)
+            (List.foldl (\x fn -> App fn x) (Global name) terms)
+
+    | Construct :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (name : String) -> (args : List Value) -> (terms : List Term)
+        -> QuotesList reads args terms
+        -> Quoted reads opens enters stuck depth (VCtor name args)
+            (List.foldl (\x fn -> App fn x) (Global name) terms)
+
+    | Quotient :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (a : Value) -> (r : Value) -> (domain : Term) -> (relation : Term)
+        -> (0 first : reads a domain) -> (0 second : reads r relation)
+        -> Quoted reads opens enters stuck depth (VQuotType a r) (QuotType domain relation)
+
+    | Representative :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (domain : Term) -> (relation : Term) -> (element : Term)
+        -> (0 first : reads a domain) -> (0 second : reads r relation) -> (0 third : reads x element)
+        -> Quoted reads opens enters stuck depth (VQuotMk a r x) (QuotMk domain relation element)
+
+    | Blocked :
+        (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+        -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+        -> (0 stuck : Neutral -> Term -> Prop) -> (depth : Int)
+        -> (neu : Neutral) -> (term : Term)
+        -> (0 quoted : stuck neu term)
+        -> Quoted reads opens enters stuck depth (VNeutral neu) term
+
+
+theorem sort :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (level : Level)
+    -> quote read open under neutral depth fuel (VSort level) == Ok ( Sort level, fuel )
+sort read open under neutral depth fuel level =
+    by refl
+
+
+theorem spineSound :
+    (read : Quote Value) -> (fuel : Int)
+    -> (0 reads : Value -> Term -> Prop)
+    -> ((available : Int) -> (value : Value) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> read available value == Ok ( term, left )
+        -> reads value term /\ (left <= available) == True
+       )
+    -> (name : String) -> (args : List Value) -> (term : Term) -> (left : Int)
+    -> spine read fuel name args == Ok ( term, left )
+    -> (0 claim : Prop)
+    -> ((terms : List Term)
+        -> QuotesList reads args terms
+        -> term == List.foldl (\x fn -> App fn x) (Global name) terms
+        -> (left <= fuel) == True
+        -> claim
+       )
+    -> claim
+spineSound read fuel reads sound name args term left =
+    by
+        cases quoteList read fuel args as quoted
+        case Err _ ->
+            rewrite quoted
+            auto
+
+        case Ok pair ->
+            destruct pair as terms remaining
+            rewrite quoted
+            intro success
+            injection success as output
+            injection output as same kept
+            rewrite <- same
+            rewrite <- kept
+            intro claim use
+            destruct quoteListSound read fuel reads sound args terms remaining quoted as valid bound
+            exact (use terms valid (Refl Term (List.foldl (\x fn -> App fn x) (Global name) terms)) bound)
+
+
+-- A fresh neutral uses the old depth. The domain value, quantity
+-- and binder name carry through to the body reader.
+
+
+theorem binderSound :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (depth : Int) -> (fuel : Int)
+    -> (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+    -> ((available : Int) -> (value : Value) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> read available value == Ok ( term, left )
+        -> reads value term /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (closure : Closure) -> (body : Value) -> (left : Int)
+        -> (available <= fuel) == True
+        -> open available closure (VNeutral (NVar depth)) == Ok ( body, left )
+        -> opens closure (VNeutral (NVar depth)) body /\ (left <= available) == True
+       )
+    -> ((name : String) -> (q : Quantity) -> (domain : Value)
+        -> (available : Int) -> (body : Value) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> under name q domain available body == Ok ( term, left )
+        -> enters name q domain body term /\ (left <= available) == True
+       )
+    -> (build : Quantity -> String -> Term -> Term -> Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (term : Term) -> (left : Int)
+    -> binder read open under depth fuel build q name domain closure == Ok ( term, left )
+    -> (0 claim : Prop)
+    -> ((annotation : Term) -> (body : Value) -> (result : Term)
+        -> reads domain annotation
+        -> opens closure (VNeutral (NVar depth)) body
+        -> enters name q domain body result
+        -> term == build q name annotation result
+        -> (left <= fuel) == True
+        -> claim
+       )
+    -> claim
+binderSound read open under depth fuel reads opens enters sound opening inside build q name domain closure term left =
+    by
+        cases read fuel domain as domainRead
+        case Err _ ->
+            rewrite domainRead
+            auto
+
+        case Ok first ->
+            destruct first as annotation available
+            rewrite domainRead
+            cases open available closure (VNeutral (NVar depth)) as called
+            case Err _ ->
+                rewrite called
+                auto
+
+            case Ok second ->
+                destruct second as body remaining
+                rewrite called
+                cases under name q domain remaining body as bodyRead
+                case Err _ ->
+                    rewrite bodyRead
+                    auto
+
+                case Ok last ->
+                    destruct last as result final
+                    rewrite bodyRead
+                    intro success
+                    injection success as output
+                    injection output as same kept
+                    rewrite <- same
+                    rewrite <- kept
+                    intro claim use
+                    let
+                        enough : (fuel <= fuel) == True
+                        enough =
+                            by omega
+                    in
+                    destruct sound fuel domain annotation available enough domainRead as typed firstBound
+                    destruct opening available closure body remaining firstBound called as opened secondBound
+                    let
+                        room =
+                            within secondBound firstBound
+                    in
+                    destruct
+                        inside name q domain remaining body result final room bodyRead
+                        as quoted thirdBound
+                    exact
+                        use annotation body result typed opened quoted
+                            (Refl Term (build q name annotation result)) (within thirdBound room)
+
+
+-- All callbacks are restricted to the head's budget or less. The
+-- enclosing quotation step has already paid for this value.
+
+
+theorem quoteSound :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int)
+    -> (0 reads : Value -> Term -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> (0 enters : String -> Quantity -> Value -> Value -> Term -> Prop)
+    -> (0 stuck : Neutral -> Term -> Prop)
+    -> ((available : Int) -> (value : Value) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> read available value == Ok ( term, left )
+        -> reads value term /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (closure : Closure) -> (body : Value) -> (left : Int)
+        -> (available <= fuel) == True
+        -> open available closure (VNeutral (NVar depth)) == Ok ( body, left )
+        -> opens closure (VNeutral (NVar depth)) body /\ (left <= available) == True
+       )
+    -> ((name : String) -> (q : Quantity) -> (domain : Value)
+        -> (available : Int) -> (body : Value) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> under name q domain available body == Ok ( term, left )
+        -> enters name q domain body term /\ (left <= available) == True
+       )
+    -> ((available : Int) -> (neu : Neutral) -> (term : Term) -> (left : Int)
+        -> (available <= fuel) == True
+        -> neutral available neu == Ok ( term, left )
+        -> stuck neu term /\ (left <= available) == True
+       )
+    -> (value : Value) -> (term : Term) -> (left : Int)
+    -> quote read open under neutral depth fuel value == Ok ( term, left )
+    -> Quoted reads opens enters stuck depth value term /\ (left <= fuel) == True
+quoteSound read open under neutral depth fuel reads opens enters stuck sound opening inside blocked value term left =
+    by
+        cases value
+        case VSort level ->
+            rewrite sort read open under neutral depth fuel level
+            intro success
+            injection success as pair
+            injection pair as same kept
+            rewrite <- same
+            rewrite <- kept
+            auto
+
+        case VPi q name domain closure ->
+            intro success
+            apply
+                binderSound read open under depth fuel reads opens enters sound opening inside
+                    Pi q name domain closure term left success
+                    (Quoted reads opens enters stuck depth (VPi q name domain closure) term /\ (left <= fuel) == True)
+            intro annotation body result typed opened quoted same kept
+            rewrite same
+            exact
+                MkAnd
+                    (Product reads opens enters stuck depth q name domain closure
+                        annotation body result typed opened quoted
+                    )
+                    kept
+
+        case VLam q name domain closure ->
+            intro success
+            apply
+                binderSound read open under depth fuel reads opens enters sound opening inside
+                    Lam q name domain closure term left success
+                    (Quoted reads opens enters stuck depth (VLam q name domain closure) term /\ (left <= fuel) == True)
+            intro annotation body result typed opened quoted same kept
+            rewrite same
+            exact
+                MkAnd
+                    (Lambda reads opens enters stuck depth q name domain closure
+                        annotation body result typed opened quoted
+                    )
+                    kept
+
+        case VInd name args ->
+            intro success
+            apply
+                spineSound read fuel reads sound name args term left success
+                    (Quoted reads opens enters stuck depth (VInd name args) term /\ (left <= fuel) == True)
+            intro terms valid same kept
+            rewrite same
+            exact (MkAnd (Family reads opens enters stuck depth name args terms valid) kept)
+
+        case VCtor name args ->
+            intro success
+            apply
+                spineSound read fuel reads sound name args term left success
+                    (Quoted reads opens enters stuck depth (VCtor name args) term /\ (left <= fuel) == True)
+            intro terms valid same kept
+            rewrite same
+            exact (MkAnd (Construct reads opens enters stuck depth name args terms valid) kept)
+
+        case VQuotType a r ->
+            let
+                provide :
+                    (domain : Term) -> reads a domain -> (relation : Term) -> reads r relation
+                    -> Quoted reads opens enters stuck depth (VQuotType a r) (QuotType domain relation)
+                provide domain first relation second =
+                    Quotient reads opens enters stuck depth a r domain relation first second
+
+                initial =
+                    start fuel QuotType
+                        (more reads a (more reads r (\t -> Quoted reads opens enters stuck depth (VQuotType a r) t)))
+                        provide
+
+                domainRead =
+                    extend initial read sound
+
+                both =
+                    extend domainRead read sound
+            in
+            exact (finish both term left)
+
+        case VQuotMk a r x ->
+            let
+                provide :
+                    (domain : Term) -> reads a domain -> (relation : Term) -> reads r relation
+                    -> (element : Term) -> reads x element
+                    -> Quoted reads opens enters stuck depth (VQuotMk a r x) (QuotMk domain relation element)
+                provide domain first relation second element third =
+                    Representative reads opens enters stuck depth a r x domain relation element first second third
+
+                initial =
+                    start fuel QuotMk
+                        (more reads a
+                            (more reads r
+                                (more reads x (\t -> Quoted reads opens enters stuck depth (VQuotMk a r x) t))
+                            )
+                        )
+                        provide
+
+                domainRead =
+                    extend initial read sound
+
+                relationRead =
+                    extend domainRead read sound
+
+                all =
+                    extend relationRead read sound
+            in
+            exact (finish all term left)
+
+        case VNeutral neu ->
+            intro success
+            let
+                enough : (fuel <= fuel) == True
+                enough =
+                    by omega
+            in
+            destruct blocked fuel neu term left enough success as quoted kept
+            exact (MkAnd (Blocked reads opens enters stuck depth neu term quoted) kept)
+
+
+-- The exact endpoints also go in the other direction. Successful
+-- child runs determine both the output term and the final balance.
+
+
+theorem binders :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (annotation : Term) -> (available : Int) -> (body : Value) -> (remaining : Int)
+    -> (term : Term) -> (left : Int)
+    -> read fuel domain == Ok ( annotation, available )
+    -> open available closure (VNeutral (NVar depth)) == Ok ( body, remaining )
+    -> under name q domain remaining body == Ok ( term, left )
+    -> quote read open under neutral depth fuel (VPi q name domain closure)
+        == Ok ( Pi q name annotation term, left )
+        /\ quote read open under neutral depth fuel (VLam q name domain closure)
+            == Ok ( Lam q name annotation term, left )
+binders read open under neutral depth fuel q name domain closure annotation available body remaining term left =
+    by
+        intro typed opened quoted
+        rewrite typed
+        rewrite opened
+        rewrite quoted
+        auto
+
+
+theorem spines :
+    QuotesList reads args terms
+    -> (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (0 permits : Int -> Value -> Int -> Prop)
+    -> ((start : Int) -> (v : Value) -> (term : Term) -> (remaining : Int)
+        -> reads v term -> permits start v remaining -> read start v == Ok ( term, remaining )
+       )
+    -> (depth : Int) -> (fuel : Int) -> (name : String) -> (left : Int)
+    -> FuelPath permits fuel args left
+    -> quote read open under neutral depth fuel (VInd name args)
+        == Ok ( List.foldl (\x fn -> App fn x) (Global name) terms, left )
+        /\ quote read open under neutral depth fuel (VCtor name args)
+            == Ok ( List.foldl (\x fn -> App fn x) (Global name) terms, left )
+spines quoted read open under neutral permits complete depth fuel name left path =
+    by
+        let
+            success =
+                quoteListComplete quoted read permits complete fuel left path
+        in
+        rewrite success
+        auto
+
+
+theorem quotientType :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (a : Value) -> (r : Value)
+    -> (domain : Term) -> (available : Int) -> (relation : Term) -> (left : Int)
+    -> read fuel a == Ok ( domain, available )
+    -> read available r == Ok ( relation, left )
+    -> quote read open under neutral depth fuel (VQuotType a r)
+        == Ok ( QuotType domain relation, left )
+quotientType read open under neutral depth fuel a r domain available relation left first second =
+    by
+        rewrite first
+        rewrite second
+        refl
+
+
+theorem representative :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (a : Value) -> (r : Value) -> (x : Value)
+    -> (domain : Term) -> (available : Int) -> (relation : Term) -> (remaining : Int)
+    -> (element : Term) -> (left : Int)
+    -> read fuel a == Ok ( domain, available )
+    -> read available r == Ok ( relation, remaining )
+    -> read remaining x == Ok ( element, left )
+    -> quote read open under neutral depth fuel (VQuotMk a r x)
+        == Ok ( QuotMk domain relation element, left )
+representative read open under neutral depth fuel a r x domain available relation remaining element left =
+    by
+        intro first second third
+        rewrite first
+        rewrite second
+        rewrite third
+        refl
+
+
+theorem neutralHead :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (neu : Neutral)
+    -> quote read open under neutral depth fuel (VNeutral neu) == neutral fuel neu
+neutralHead read open under neutral depth fuel neu =
+    by refl
+
+
+-- A failing child stops the traversal. Preserve its error even if
+-- subsequent children could be quoted with the original budget.
+
+
+theorem domainFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (depth : Int) -> (fuel : Int)
+    -> (build : Quantity -> String -> Term -> Term -> Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (reason : KernelError)
+    -> read fuel domain == Err reason
+    -> binder read open under depth fuel build q name domain closure == Err reason
+domainFails read open under depth fuel build q name domain closure reason failed =
+    by
+        rewrite failed
+        refl
+
+
+theorem openingFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (depth : Int) -> (fuel : Int)
+    -> (build : Quantity -> String -> Term -> Term -> Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (annotation : Term) -> (available : Int) -> (reason : KernelError)
+    -> read fuel domain == Ok ( annotation, available )
+    -> open available closure (VNeutral (NVar depth)) == Err reason
+    -> binder read open under depth fuel build q name domain closure == Err reason
+openingFails read open under depth fuel build q name domain closure annotation available reason typed failed =
+    by
+        rewrite typed
+        rewrite failed
+        refl
+
+
+theorem bodyFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (depth : Int) -> (fuel : Int)
+    -> (build : Quantity -> String -> Term -> Term -> Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (annotation : Term) -> (available : Int) -> (body : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> read fuel domain == Ok ( annotation, available )
+    -> open available closure (VNeutral (NVar depth)) == Ok ( body, remaining )
+    -> under name q domain remaining body == Err reason
+    -> binder read open under depth fuel build q name domain closure == Err reason
+bodyFails read open under depth fuel build q name domain closure annotation available body remaining reason =
+    by
+        intro typed opened failed
+        rewrite typed
+        rewrite opened
+        rewrite failed
+        refl
+
+
+theorem spineFails :
+    Stops read fuel args reason
+    -> (name : String) -> spine read fuel name args == Err reason
+spineFails stopped name =
+    by
+        rewrite quoteListFails stopped
+        refl
+
+
+theorem carrierFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (a : Value) -> (r : Value) -> (x : Value) -> (reason : KernelError)
+    -> read fuel a == Err reason
+    -> quote read open under neutral depth fuel (VQuotType a r) == Err reason
+        /\ quote read open under neutral depth fuel (VQuotMk a r x) == Err reason
+carrierFails read open under neutral depth fuel a r x reason failed =
+    by
+        rewrite failed
+        auto
+
+
+theorem relationFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (a : Value) -> (r : Value) -> (x : Value)
+    -> (domain : Term) -> (available : Int) -> (reason : KernelError)
+    -> read fuel a == Ok ( domain, available )
+    -> read available r == Err reason
+    -> quote read open under neutral depth fuel (VQuotType a r) == Err reason
+        /\ quote read open under neutral depth fuel (VQuotMk a r x) == Err reason
+relationFails read open under neutral depth fuel a r x domain available reason typed failed =
+    by
+        rewrite typed
+        rewrite failed
+        auto
+
+
+theorem elementFails :
+    (read : Quote Value) -> (open : Open) -> (under : Under) -> (neutral : Quote Neutral)
+    -> (depth : Int) -> (fuel : Int) -> (a : Value) -> (r : Value) -> (x : Value)
+    -> (domain : Term) -> (available : Int) -> (relation : Term) -> (remaining : Int) -> (reason : KernelError)
+    -> read fuel a == Ok ( domain, available )
+    -> read available r == Ok ( relation, remaining )
+    -> read remaining x == Err reason
+    -> quote read open under neutral depth fuel (VQuotMk a r x) == Err reason
+elementFails read open under neutral depth fuel a r x domain available relation remaining reason first second failed =
+    by
+        rewrite first
+        rewrite second
+        rewrite failed
+        refl

@@ -1,0 +1,503 @@
+module QuotientHeadProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.QuotientEvaluation exposing (LiftFields)
+import FormElm.Kernel.QuotientHead exposing (Apply, Inspect, head)
+import FormElm.Kernel.Unfold exposing (Expose)
+import LinearProofs as Linear
+
+
+theorem preserved :
+    (lift : LiftFields) -> (neutral : Neutral)
+    -> { lift | q = neutral } == LiftFields lift.a lift.r lift.b lift.f lift.h neutral
+preserved lift =
+    by induction lift
+
+
+theorem exhausted :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (fuel <= 0) == True
+    -> head inspect apply resume fuel lift == Err OutOfFuel
+exhausted inspect apply resume fuel lift empty =
+    by simp [head, empty]
+
+
+theorem failedInspection :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields) -> (reason : KernelError)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Err reason
+    -> head inspect apply resume fuel lift == Err reason
+failedInspection inspect apply resume fuel lift reason positive failed =
+    by simp [head, Result.andThen, positive, failed]
+
+
+theorem suspended :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields) -> (neutral : Neutral) -> (remaining : Int)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( VNeutral neutral, remaining )
+    -> head inspect apply resume fuel lift
+        == Ok ( VNeutral (NQuotLift (LiftFields lift.a lift.r lift.b lift.f lift.h neutral)), remaining )
+suspended inspect apply resume fuel lift neutral remaining positive found =
+    by simp [head, Result.andThen, positive, found, preserved lift neutral]
+
+
+theorem failedApplication :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int) -> (reason : KernelError)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining )
+    -> apply remaining lift.f x == Err reason
+    -> head inspect apply resume fuel lift == Err reason
+failedApplication inspect apply resume fuel lift a r x remaining reason positive found failed =
+    by simp [head, Result.andThen, positive, found, failed]
+
+
+theorem applied :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int)
+    -> (result : Value) -> (left : Int)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining )
+    -> apply remaining lift.f x == Ok ( result, left )
+    -> head inspect apply resume fuel lift == resume left result
+applied inspect apply resume fuel lift a r x remaining result left positive found called =
+    by simp [head, Result.andThen, positive, found, called]
+
+
+theorem zero :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose) -> (lift : LiftFields)
+    -> head inspect apply resume 0 lift == Err OutOfFuel
+zero inspect apply resume lift =
+    by refl
+
+
+theorem lastUnit :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose) -> (lift : LiftFields)
+    -> inspect 0 lift.q == Err OutOfFuel
+    -> head inspect apply resume 1 lift == Err OutOfFuel
+lastUnit inspect apply resume lift none =
+    by
+        apply failedInspection inspect apply resume 1 lift OutOfFuel (Refl Bool False)
+        exact none
+
+
+theorem failedResume :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int)
+    -> (result : Value) -> (left : Int) -> (reason : KernelError)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining )
+    -> apply remaining lift.f x == Ok ( result, left )
+    -> resume left result == Err reason
+    -> head inspect apply resume fuel lift == Err reason
+failedResume inspect apply resume fuel lift a r x remaining result left reason positive found called failed =
+    by
+        rewrite applied inspect apply resume fuel lift a r x remaining result left positive found called
+        exact failed
+
+
+theorem invalidTarget :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields) -> (value : Value) -> (remaining : Int)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( value, remaining )
+    -> ((a : Value) -> (r : Value) -> (x : Value) -> value == VQuotMk a r x -> Empty)
+    -> ((neutral : Neutral) -> value == VNeutral neutral -> Empty)
+    -> head inspect apply resume fuel lift == Err (TypeMismatch "Quot.lift target is not a Quot value")
+invalidTarget inspect apply resume fuel lift value remaining positive =
+    by
+        cases value
+        case VQuotMk a r x ->
+            intro _ notConstructed _
+            let
+                impossible =
+                    notConstructed a r x (Refl Value (VQuotMk a r x))
+            in
+            contradiction
+
+        case VNeutral neutral ->
+            intro _ _ notNeutral
+            let
+                impossible =
+                    notNeutral neutral (Refl Value (VNeutral neutral))
+            in
+            contradiction
+
+        case _ ->
+            intro found _ _
+            simp [head, Result.andThen, positive, found]
+
+
+-- A complete trace records the first failure or the exact inputs to
+-- the final continuation. No equations between representatives are used.
+
+
+type Trace :
+    Inspect -> Apply -> Expose -> Int -> LiftFields -> Result KernelError ( Value, Int ) -> Prop
+    = Exhausted :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields)
+        -> (0 empty : (fuel <= 0) == True)
+        -> Trace inspect apply resume fuel lift (Err OutOfFuel)
+
+    | InspectionFailed :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields) -> (reason : KernelError)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 failed : inspect (fuel - 1) lift.q == Err reason)
+        -> Trace inspect apply resume fuel lift (Err reason)
+
+    | Suspended :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields) -> (neutral : Neutral) -> (remaining : Int)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 found : inspect (fuel - 1) lift.q == Ok ( VNeutral neutral, remaining ))
+        -> Trace inspect apply resume fuel lift
+            (Ok ( VNeutral (NQuotLift (LiftFields lift.a lift.r lift.b lift.f lift.h neutral)), remaining ))
+
+    | Invalid :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields) -> (value : Value) -> (remaining : Int)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 found : inspect (fuel - 1) lift.q == Ok ( value, remaining ))
+        -> (0 notConstructed : (a : Value) -> (r : Value) -> (x : Value) -> value == VQuotMk a r x -> Empty)
+        -> (0 notNeutral : (neutral : Neutral) -> value == VNeutral neutral -> Empty)
+        -> Trace inspect apply resume fuel lift (Err (TypeMismatch "Quot.lift target is not a Quot value"))
+
+    | ApplicationFailed :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int) -> (reason : KernelError)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 found : inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining ))
+        -> (0 failed : apply remaining lift.f x == Err reason)
+        -> Trace inspect apply resume fuel lift (Err reason)
+
+    | Resumed :
+        (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+        -> (fuel : Int) -> (lift : LiftFields)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int)
+        -> (result : Value) -> (left : Int)
+        -> (0 positive : (fuel <= 0) == False)
+        -> (0 found : inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining ))
+        -> (0 called : apply remaining lift.f x == Ok ( result, left ))
+        -> Trace inspect apply resume fuel lift (resume left result)
+
+
+theorem replay :
+    Trace inspect apply resume fuel lift result
+    -> head inspect apply resume fuel lift == result
+replay trace =
+    by
+        cases trace
+        case Exhausted seek run finish start fields empty ->
+            exact (exhausted seek run finish start fields empty)
+
+        case InspectionFailed seek run finish start fields reason positive failed ->
+            exact (failedInspection seek run finish start fields reason positive failed)
+
+        case Suspended seek run finish start fields neutral remaining positive found ->
+            exact (suspended seek run finish start fields neutral remaining positive found)
+
+        case Invalid seek run finish start fields target remaining positive found other concrete ->
+            exact (invalidTarget seek run finish start fields target remaining positive found other concrete)
+
+        case ApplicationFailed seek run finish start fields a r x remaining reason positive found failed ->
+            exact (failedApplication seek run finish start fields a r x remaining reason positive found failed)
+
+        case Resumed seek run finish start fields a r x remaining value left positive found called ->
+            exact (applied seek run finish start fields a r x remaining value left positive found called)
+
+
+theorem refused :
+    (0 value : Value) -> (0 remaining : Int)
+    -> (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( value, remaining )
+    -> (((a : Value) -> (r : Value) -> (x : Value) -> value == VQuotMk a r x -> Empty)
+        /\ ((neutral : Neutral) -> value == VNeutral neutral -> Empty))
+    -> Trace inspect apply resume fuel lift (head inspect apply resume fuel lift)
+refused inspect apply resume fuel lift positive found other =
+    by
+        destruct other as notConstructed notNeutral
+        let
+            trace =
+                Invalid inspect apply resume fuel lift value remaining positive found notConstructed notNeutral
+        in
+        rewrite replay trace
+        exact trace
+
+
+theorem afterApplication :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (a : Value) -> (r : Value) -> (x : Value) -> (remaining : Int) -> (pair : ( Value, Int ))
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok ( VQuotMk a r x, remaining )
+    -> apply remaining lift.f x == Ok pair
+    -> Trace inspect apply resume fuel lift (head inspect apply resume fuel lift)
+afterApplication inspect apply resume fuel lift a r x remaining pair =
+    by
+        destruct pair as result left
+        intro positive found called
+        rewrite applied inspect apply resume fuel lift a r x remaining result left positive found called
+        exact (Resumed inspect apply resume fuel lift a r x remaining result left positive found called)
+
+
+theorem afterInspection :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields) -> (pair : ( Value, Int ))
+    -> (fuel <= 0) == False
+    -> inspect (fuel - 1) lift.q == Ok pair
+    -> Trace inspect apply resume fuel lift (head inspect apply resume fuel lift)
+afterInspection inspect apply resume fuel lift pair =
+    by
+        destruct pair as value remaining
+        cases value
+        case VNeutral neutral ->
+            intro positive found
+            rewrite suspended inspect apply resume fuel lift neutral remaining positive found
+            exact (Suspended inspect apply resume fuel lift neutral remaining positive found)
+
+        case VQuotMk a r x ->
+            intro positive found
+            cases apply remaining lift.f x as called
+            case Err reason ->
+                rewrite failedApplication inspect apply resume fuel lift a r x remaining reason positive found called
+                exact (ApplicationFailed inspect apply resume fuel lift a r x remaining reason positive found called)
+
+            case Ok output ->
+                exact (afterApplication inspect apply resume fuel lift a r x remaining output positive found called)
+
+        case _ ->
+            intro positive found
+            apply refused inspect apply resume fuel lift positive found
+            split
+            case Left ->
+                intro a r x impossible
+                discriminate impossible
+
+            case Right ->
+                intro neutral impossible
+                discriminate impossible
+
+
+theorem observe :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> Trace inspect apply resume fuel lift (head inspect apply resume fuel lift)
+observe inspect apply resume fuel lift =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite exhausted inspect apply resume fuel lift empty
+            auto
+
+        case False ->
+            cases inspect (fuel - 1) lift.q as found
+            case Err reason ->
+                rewrite failedInspection inspect apply resume fuel lift reason empty found
+                exact (InspectionFailed inspect apply resume fuel lift reason empty found)
+
+            case Ok output ->
+                exact (afterInspection inspect apply resume fuel lift output empty found)
+
+
+theorem errorSource :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields) -> (reason : KernelError)
+    -> head inspect apply resume fuel lift == Err reason
+    -> Trace inspect apply resume fuel lift (Err reason)
+errorSource inspect apply resume fuel lift reason failed =
+    by
+        rewrite <- failed
+        exact (observe inspect apply resume fuel lift)
+
+
+-- Relate callbacks to one operational step without mentioning a fuel
+-- representation, a conversion rule or an axiom about quotients.
+
+
+type Reduced :
+    (Neutral -> Value -> Prop) -> (Value -> Value -> Value -> Prop) -> (Value -> Value -> Prop)
+    -> LiftFields -> Value -> Prop
+    = Stuck :
+        (0 observes : Neutral -> Value -> Prop)
+        -> (0 applies : Value -> Value -> Value -> Prop)
+        -> (0 resumes : Value -> Value -> Prop)
+        -> (lift : LiftFields) -> (neutral : Neutral)
+        -> (0 found : observes lift.q (VNeutral neutral))
+        -> Reduced observes applies resumes lift
+            (VNeutral (NQuotLift (LiftFields lift.a lift.r lift.b lift.f lift.h neutral)))
+
+    | Lifted :
+        (0 observes : Neutral -> Value -> Prop)
+        -> (0 applies : Value -> Value -> Value -> Prop)
+        -> (0 resumes : Value -> Value -> Prop)
+        -> (lift : LiftFields) -> (a : Value) -> (r : Value) -> (x : Value)
+        -> (intermediate : Value) -> (value : Value)
+        -> (0 found : observes lift.q (VQuotMk a r x))
+        -> (0 called : applies lift.f x intermediate)
+        -> (0 finished : resumes intermediate value)
+        -> Reduced observes applies resumes lift value
+
+
+theorem paid :
+    (0 fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < fuel) == True
+paid positive =
+    by omega
+
+
+theorem below :
+    (0 remaining : Int) -> (0 available : Int) -> (0 fuel : Int)
+    -> (remaining <= available) == True
+    -> (available < fuel) == True
+    -> (remaining < fuel) == True
+below spent smaller =
+    by omega
+
+
+theorem traceSound :
+    Trace inspect apply resume fuel lift result
+    -> (0 observes : Neutral -> Value -> Prop)
+    -> (0 applies : Value -> Value -> Value -> Prop)
+    -> (0 resumes : Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Neutral) -> (value : Value) -> (remaining : Int)
+            -> inspect available arg == Ok ( value, remaining )
+            -> observes arg value /\ (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (fn : Value) -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> apply available fn arg == Ok ( value, remaining )
+            -> applies fn arg value /\ (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> resumes arg value /\ (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> result == Ok ( value, left )
+    -> Reduced observes applies resumes lift value /\ (left < fuel) == True
+traceSound trace =
+    by
+        cases trace
+        case Suspended seek call next start fields neutral remaining positive found ->
+            intro observes applies resumes reveal run finish value left success
+            destruct
+                reveal (start - 1) (paid positive) fields.q (VNeutral neutral) remaining found
+                as meaning spent
+            injection success as pair
+            injection pair as same kept
+            rewrite <- same
+            rewrite <- kept
+            split
+            case Left -> exact (Stuck observes applies resumes fields neutral meaning)
+            case Right -> exact (below spent (paid positive))
+
+        case Resumed seek call next start fields a r x remaining intermediate budget positive found called ->
+            intro observes applies resumes reveal run finish value left success
+            destruct
+                reveal (start - 1) (paid positive) fields.q (VQuotMk a r x) remaining found
+                as target spent
+            destruct
+                run remaining (below spent (paid positive)) fields.f x intermediate budget called
+                as applied used
+            destruct
+                finish budget (below used (below spent (paid positive))) intermediate value left success
+                as final kept
+            split
+            case Left ->
+                exact (Lifted observes applies resumes fields a r x intermediate value target applied final)
+
+            case Right -> omega
+
+        case _ ->
+            intro observes applies resumes reveal run finish value left impossible
+            discriminate impossible
+
+
+theorem headSound :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (0 observes : Neutral -> Value -> Prop)
+    -> (0 applies : Value -> Value -> Value -> Prop)
+    -> (0 resumes : Value -> Value -> Prop)
+    -> (0 reveal :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Neutral) -> (value : Value) -> (remaining : Int)
+            -> inspect available arg == Ok ( value, remaining )
+            -> observes arg value /\ (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (fn : Value) -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> apply available fn arg == Ok ( value, remaining )
+            -> applies fn arg value /\ (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> resumes arg value /\ (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> head inspect apply resume fuel lift == Ok ( value, left )
+    -> Reduced observes applies resumes lift value /\ (left < fuel) == True
+headSound inspect apply resume fuel lift =
+    traceSound (observe inspect apply resume fuel lift)
+
+
+theorem decreases :
+    (inspect : Inspect) -> (apply : Apply) -> (resume : Expose)
+    -> (fuel : Int) -> (lift : LiftFields)
+    -> (0 reveal :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Neutral) -> (value : Value) -> (remaining : Int)
+            -> inspect available arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 run :
+            (available : Int) -> (available < fuel) == True
+            -> (fn : Value) -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> apply available fn arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (0 finish :
+            (available : Int) -> (available < fuel) == True
+            -> (arg : Value) -> (value : Value) -> (remaining : Int)
+            -> resume available arg == Ok ( value, remaining )
+            -> (remaining <= available) == True
+       )
+    -> (value : Value) -> (left : Int)
+    -> head inspect apply resume fuel lift == Ok ( value, left )
+    -> (left < fuel) == True
+decreases inspect apply resume fuel lift reveal run finish value left success =
+    by
+        destruct
+            headSound inspect apply resume fuel lift
+                (\_ _ -> TrueProp) (\_ _ _ -> TrueProp) (\_ _ -> TrueProp)
+                (\available lower arg v remaining found ->
+                    MkAnd Triv (reveal available lower arg v remaining found)
+                )
+                (\available lower fn arg v remaining called ->
+                    MkAnd Triv (run available lower fn arg v remaining called)
+                )
+                (\available lower arg v remaining resumed ->
+                    MkAnd Triv (finish available lower arg v remaining resumed)
+                )
+                value left success
+            as _ spent
+        exact spent

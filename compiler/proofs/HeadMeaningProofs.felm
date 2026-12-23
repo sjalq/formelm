@@ -1,0 +1,535 @@
+module HeadMeaningProofs exposing (..)
+
+import BinderConversionProofs as Seen
+import BinderMeaningProofs as Binder
+import ConversionProofs as Conversion
+import FormElm.Kernel.Context exposing (Closure, Neutral, Value(..))
+import FormElm.Kernel.Conversion exposing (compare)
+import FormElm.Kernel.HeadConversion exposing (Callbacks, convert)
+import FormElm.Kernel.Term exposing (Level, Quantity)
+import FormElm.Kernel.Unfold exposing (Expose)
+import HeadConversionProofs as Head
+
+
+-- A spine starts at its global's declared type. Typed comparison of
+-- representatives always uses the carrier on the left.
+
+
+type Check
+    = Spine String (List Value) (List Value)
+    | Neutrals Neutral Neutral
+    | TypedAt Value Value Value
+    | Exposes Value Value
+    | HasType Value Value
+
+
+-- Every premise concerns a child at a smaller budget. A function
+-- view can spend zero fuel. The application premise receives the
+-- domain comparison and the quantity of this very function.
+
+
+type Safe : Callbacks -> (Binder.Check -> Prop) -> (Check -> Prop) -> Int -> Prop
+    = Checked :
+        (0 cb : Callbacks) -> (0 bind : Binder.Check -> Prop)
+        -> (0 valid : Check -> Prop) -> (0 limit : Int)
+        -> Binder.Safe cb.binder bind limit
+        -> (0 expected :
+                (n : Int) -> (n < limit) == True
+                -> (fn : Value) -> (q : Quantity) -> (target : Value) -> (left : Int)
+                -> Seen.FunctionAt cb.binder n fn q target left
+                -> bind (Binder.Expected fn q target) /\ (left <= n) == True
+           )
+        -> (0 apply :
+                (n : Int) -> (n < limit) == True
+                -> (fn : Value) -> (q : Quantity) -> (domain : Value) -> (target : Value)
+                -> bind (Binder.Expected fn q target) -> bind (Binder.Equal domain target)
+                -> (result : Value) -> (left : Int)
+                -> cb.binder.apply n fn (Binder.fresh cb.binder.depth) == Ok ( result, left )
+                -> bind (Binder.Applied q fn (Binder.fresh cb.binder.depth) result) /\ (left <= n) == True
+           )
+        -> (0 spine :
+                (n : Int) -> (n < limit) == True
+                -> (name : String) -> (xs : List Value) -> (ys : List Value)
+                -> List.length xs == List.length ys
+                -> cb.spine n name xs ys == Ok ()
+                -> valid (Spine name xs ys)
+           )
+        -> (0 neutral :
+                (n : Int) -> (n < limit) == True -> (x : Neutral) -> (y : Neutral)
+                -> cb.neutral n x y == Ok ()
+                -> valid (Neutrals x y)
+           )
+        -> (0 typed :
+                (n : Int) -> (n < limit) == True -> (a : Value) -> (x : Value) -> (y : Value)
+                -> cb.typed n a x y == Ok ()
+                -> valid (TypedAt a x y)
+           )
+        -> Safe cb bind valid limit
+
+
+theorem binders :
+    Safe cb bind valid limit
+    -> Binder.Safe cb.binder bind limit
+binders safe =
+    by induction safe
+
+
+theorem domain :
+    Binder.Safe cb bind limit
+    -> (n : Int) -> (n < limit) == True -> (x : Value) -> (y : Value)
+    -> cb.compare n x y == Ok ()
+    -> bind (Binder.Equal x y)
+domain safe =
+    by induction safe
+
+
+theorem expansion :
+    Safe cb bind valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure) -> (other : Value)
+    -> Seen.Eta cb.binder n q name dom body other
+    -> Binder.Expansion bind cb.binder.depth q name dom body other
+expansion safe =
+    by
+        cases safe
+        case Checked run binder spec bound common expected apply _ _ _ ->
+            intro n smaller q name dom body other path
+            exact
+                Binder.eta path binder bound smaller common expected
+                    (\amount enough -> apply amount enough other q dom)
+
+
+theorem arguments :
+    Safe cb bind valid limit
+    -> (n : Int) -> (n < limit) == True
+    -> (name : String) -> (xs : List Value) -> (ys : List Value)
+    -> List.length xs == List.length ys
+    -> cb.spine n name xs ys == Ok ()
+    -> valid (Spine name xs ys)
+arguments safe =
+    by induction safe
+
+
+theorem neutrals :
+    Safe cb bind valid limit
+    -> (n : Int) -> (n < limit) == True -> (x : Neutral) -> (y : Neutral)
+    -> cb.neutral n x y == Ok ()
+    -> valid (Neutrals x y)
+neutrals safe =
+    by induction safe
+
+
+theorem typedAt :
+    Safe cb bind valid limit
+    -> (n : Int) -> (n < limit) == True -> (a : Value) -> (x : Value) -> (y : Value)
+    -> cb.typed n a x y == Ok ()
+    -> valid (TypedAt a x y)
+typedAt safe =
+    by induction safe
+
+
+theorem sharedHead :
+    Head.Named cb paid name xs other ys
+    -> name == other /\ List.length xs == List.length ys /\ cb.spine paid name xs ys == Ok ()
+sharedHead named =
+    by induction named
+
+
+-- Congruence contains no fuel or kernel callbacks. Both directions
+-- of eta retain the lambda's original binder and fresh level.
+
+
+type Congruent :
+    (Binder.Check -> Prop) -> (Check -> Prop) -> Int -> Value -> Value -> Prop
+    = SameLevel :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (level : Level)
+        -> Congruent bind valid depth (VSort level) (VSort level)
+
+    | Products :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (q : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+        -> (otherName : String) -> (target : Value) -> (rhs : Closure)
+        -> Binder.Agreement bind depth q name dom cod target (Binder.Opened rhs)
+        -> Congruent bind valid depth (VPi q name dom cod) (VPi q otherName target rhs)
+
+    | EtaLeft :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure) -> (other : Value)
+        -> Binder.Expansion bind depth q name dom body other
+        -> Congruent bind valid depth (VLam q name dom body) other
+
+    | EtaRight :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure) -> (other : Value)
+        -> Binder.Expansion bind depth q name dom body other
+        -> Congruent bind valid depth other (VLam q name dom body)
+
+    | Families :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (name : String) -> (xs : List Value) -> (ys : List Value)
+        -> (0 arity : List.length xs == List.length ys)
+        -> (0 compared : valid (Spine name xs ys))
+        -> Congruent bind valid depth (VInd name xs) (VInd name ys)
+
+    | Constructors :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (name : String) -> (xs : List Value) -> (ys : List Value)
+        -> (0 arity : List.length xs == List.length ys)
+        -> (0 compared : valid (Spine name xs ys))
+        -> Congruent bind valid depth (VCtor name xs) (VCtor name ys)
+
+    | Quotients :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+        -> (0 domains : bind (Binder.Equal a b))
+        -> (0 relations : bind (Binder.Equal r s))
+        -> Congruent bind valid depth (VQuotType a r) (VQuotType b s)
+
+    | Representatives :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+        -> (0 domains : bind (Binder.Equal a b))
+        -> (0 relations : bind (Binder.Equal r s))
+        -> (0 terms : valid (TypedAt a x y))
+        -> Congruent bind valid depth (VQuotMk a r x) (VQuotMk b s y)
+
+    | Stuck :
+        (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop) -> (depth : Int)
+        -> (x : Neutral) -> (y : Neutral)
+        -> (0 compared : valid (Neutrals x y))
+        -> Congruent bind valid depth (VNeutral x) (VNeutral y)
+
+
+theorem routed :
+    Head.Routed cb fuel paid left right
+    -> (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop)
+    -> (paid < fuel) == True -> Safe cb bind valid fuel
+    -> Congruent bind valid cb.binder.depth left right
+routed path =
+    by
+        cases path
+        case Head.Universe run _ _ level ->
+            intro bind valid _ _
+            exact (SameLevel bind valid run.binder.depth level)
+
+        case Head.Product run _ _ q name dom cod otherQ otherName target rhs compared ->
+            intro bind valid _ safe
+            destruct Binder.product compared bind (binders safe) as same agreement
+            rewrite <- same
+            exact (Products bind valid run.binder.depth q name dom cod otherName target rhs agreement)
+
+        case Head.LeftLambda run _ amount q name dom body other compared ->
+            intro bind valid smaller safe
+            exact
+                EtaLeft bind valid run.binder.depth q name dom body other
+                    (expansion safe amount smaller q name dom body other compared)
+
+        case Head.RightLambda run _ amount q name dom body other _ compared ->
+            intro bind valid smaller safe
+            exact
+                EtaRight bind valid run.binder.depth q name dom body other
+                    (expansion safe amount smaller q name dom body other compared)
+
+        case Head.Inductive run _ amount name xs other ys named ->
+            intro bind valid smaller safe
+            destruct sharedHead named as same rest
+            destruct rest as arity compared
+            rewrite <- same
+            exact
+                Families bind valid run.binder.depth name xs ys arity
+                    (arguments safe amount smaller name xs ys arity compared)
+
+        case Head.Constructor run _ amount name xs other ys named ->
+            intro bind valid smaller safe
+            destruct sharedHead named as same rest
+            destruct rest as arity compared
+            rewrite <- same
+            exact
+                Constructors bind valid run.binder.depth name xs ys arity
+                    (arguments safe amount smaller name xs ys arity compared)
+
+        case Head.Quotient run _ amount a r b s domains relations ->
+            intro bind valid smaller safe
+            exact
+                Quotients bind valid run.binder.depth a r b s
+                    (domain (binders safe) amount smaller a b domains)
+                    (domain (binders safe) amount smaller r s relations)
+
+        case Head.Representative run _ amount a r x b s y domains relations terms ->
+            intro bind valid smaller safe
+            exact
+                Representatives bind valid run.binder.depth a r x b s y
+                    (domain (binders safe) amount smaller a b domains)
+                    (domain (binders safe) amount smaller r s relations)
+                    (typedAt safe amount smaller a x y terms)
+
+        case Head.NeutralHeads run _ amount x y checked ->
+            intro bind valid smaller safe
+            exact
+                Stuck bind valid run.binder.depth x y
+                    (neutrals safe amount smaller x y checked)
+
+
+theorem congruent :
+    Head.Converted cb fuel left right
+    -> (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop)
+    -> Safe cb bind valid fuel
+    -> Congruent bind valid cb.binder.depth left right
+congruent path =
+    by
+        cases path
+        case Head.Paid _ _ _ _ positive compared ->
+            intro bind valid safe
+            exact (routed compared bind valid (Binder.paid positive) safe)
+
+
+-- A model supplies the congruence and eta rules. Product
+-- congruence consumes the two openings under the same fresh binder.
+-- Eta needs an expected function and an admissible fresh application.
+-- The representative rule only lifts typed equality of the terms.
+
+
+theorem interpret :
+    Congruent bind valid depth left right
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> (0 universe : (level : Level) -> equivalent (VSort level) (VSort level))
+    -> (0 product :
+            (q : Quantity) -> (name : String) -> (dom : Value) -> (cod : Closure)
+            -> (otherName : String) -> (target : Value) -> (rhs : Closure)
+            -> Binder.Agreement bind depth q name dom cod target (Binder.Opened rhs)
+            -> equivalent (VPi q name dom cod) (VPi q otherName target rhs)
+       )
+    -> (0 eta :
+            (q : Quantity) -> (name : String) -> (dom : Value) -> (body : Closure) -> (other : Value)
+            -> Binder.Expansion bind depth q name dom body other
+            -> equivalent (VLam q name dom body) other
+       )
+    -> (0 symmetric : (x : Value) -> (y : Value) -> equivalent x y -> equivalent y x)
+    -> (0 family :
+            (name : String) -> (xs : List Value) -> (ys : List Value)
+            -> List.length xs == List.length ys -> valid (Spine name xs ys)
+            -> equivalent (VInd name xs) (VInd name ys)
+       )
+    -> (0 constructor :
+            (name : String) -> (xs : List Value) -> (ys : List Value)
+            -> List.length xs == List.length ys -> valid (Spine name xs ys)
+            -> equivalent (VCtor name xs) (VCtor name ys)
+       )
+    -> (0 quotient :
+            (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+            -> bind (Binder.Equal a b) -> bind (Binder.Equal r s)
+            -> equivalent (VQuotType a r) (VQuotType b s)
+       )
+    -> (0 representative :
+            (a : Value) -> (r : Value) -> (x : Value) -> (b : Value) -> (s : Value) -> (y : Value)
+            -> bind (Binder.Equal a b) -> bind (Binder.Equal r s) -> valid (TypedAt a x y)
+            -> equivalent (VQuotMk a r x) (VQuotMk b s y)
+       )
+    -> (0 neutral :
+            (x : Neutral) -> (y : Neutral) -> valid (Neutrals x y)
+            -> equivalent (VNeutral x) (VNeutral y)
+       )
+    -> equivalent left right
+interpret evidence =
+    by induction evidence
+
+
+-- A caller may discharge all smaller obligations once. In particular,
+-- exposing both heads need not consume both their budgets.
+
+
+theorem earlier :
+    (0 n : Int) -> (0 available : Int) -> (0 limit : Int)
+    -> (n < available) == True -> (available < limit) == True
+    -> (n < limit) == True
+earlier step smaller =
+    by omega
+
+
+theorem restrictBinders :
+    Binder.Safe cb bind limit
+    -> (available : Int) -> (available < limit) == True
+    -> Binder.Safe cb bind available
+restrictBinders safe =
+    by
+        cases safe
+        case Binder.Checked run spec _ compare open under ->
+            intro available smaller
+            exact
+                Binder.Checked run spec available
+                    (\n step -> compare n (earlier step smaller))
+                    (\n step -> open n (earlier step smaller))
+                    (\n step -> under n (earlier step smaller))
+
+
+theorem restrict :
+    Safe cb bind valid limit
+    -> (available : Int) -> (available < limit) == True
+    -> Safe cb bind valid available
+restrict safe =
+    by
+        cases safe
+        case Checked run binder spec _ common expected apply spine neutral typed ->
+            intro available smaller
+            exact
+                Checked run binder spec available (restrictBinders common available smaller)
+                    (\n step -> expected n (earlier step smaller))
+                    (\n step -> apply n (earlier step smaller))
+                    (\n step -> spine n (earlier step smaller))
+                    (\n step -> neutral n (earlier step smaller))
+                    (\n step -> typed n (earlier step smaller))
+
+
+-- Product comparison checks its domains directly. A separate issue
+-- arises when a client knows the type of an expression before weak
+-- head reduction and wants to use that type to justify eta. To recover
+-- the original quantity and domain, that client needs preservation of
+-- typing, uniqueness up to conversion and injectivity of products.
+
+
+theorem comparedDomains :
+    Binder.Agreement bind depth q name dom body target right
+    -> bind (Binder.Equal dom target)
+comparedDomains agreement =
+    by
+        cases agreement
+        case Binder.Agreed _ _ _ _ _ _ _ _ _ _ equal _ _ _ -> exact equal
+
+
+theorem etaAlignment :
+    Binder.Expansion bind depth q name dom body other
+    -> (0 valid : Check -> Prop) -> (0 equivalent : Value -> Value -> Prop)
+    -> (source : Value) -> (qty : Quantity) -> (binder : String) -> (expected : Value) -> (cod : Closure)
+    -> valid (HasType source (VPi qty binder expected cod))
+    -> valid (Exposes source other)
+    -> (0 functionType :
+            (fn : Value) -> (quantity : Quantity) -> (target : Value)
+            -> bind (Binder.Expected fn quantity target)
+            -> (0 claim : Prop)
+            -> ((label : String) -> (rhs : Closure)
+                -> valid (HasType fn (VPi quantity label target rhs)) -> claim)
+            -> claim
+       )
+    -> (0 subjectReduction :
+            (x : Value) -> (head : Value) -> (ty : Value)
+            -> valid (HasType x ty) -> valid (Exposes x head) -> valid (HasType head ty)
+       )
+    -> (0 unique :
+            (x : Value) -> (a : Value) -> (b : Value)
+            -> valid (HasType x a) -> valid (HasType x b) -> equivalent a b
+       )
+    -> (0 injective :
+            (p : Quantity) -> (label : String) -> (a : Value) -> (first : Closure)
+            -> (r : Quantity) -> (otherName : String) -> (b : Value) -> (second : Closure)
+            -> equivalent (VPi p label a first) (VPi r otherName b second)
+            -> p == r /\ equivalent a b
+       )
+    -> (0 equal : (x : Value) -> (y : Value) -> bind (Binder.Equal x y) -> equivalent x y)
+    -> (0 transitive :
+            (x : Value) -> (y : Value) -> (z : Value)
+            -> equivalent x y -> equivalent y z -> equivalent x z
+       )
+    -> q == qty /\ equivalent dom expected
+etaAlignment expansion =
+    by
+        cases expansion
+        case Binder.Expanded _ _ quantity _ domain _ fn target known agreement ->
+            intro valid equivalent source qty binder expected cod typed exposed
+            intro functionType subjectReduction unique injective equal transitive
+            apply functionType fn quantity target known (quantity == qty /\ equivalent domain expected)
+            intro label rhs inferred
+            let
+                preserved =
+                    subjectReduction source fn (VPi qty binder expected cod) typed exposed
+
+                sameType =
+                    unique fn (VPi quantity label target rhs) (VPi qty binder expected cod) inferred preserved
+            in
+            destruct injective quantity label target rhs qty binder expected cod sameType as same compatible
+            split
+            case Left -> exact same
+            case Right ->
+                exact
+                    transitive domain target expected
+                        (equal domain target (comparedDomains agreement)) compatible
+
+
+-- The congruence premise is entirely semantic. It can be discharged
+-- by interpret, one rule per constructor, without running the kernel.
+
+
+theorem headSound :
+    (cb : Callbacks) -> (fuel : Int)
+    -> (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop)
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> Safe cb bind valid fuel
+    -> (0 lift :
+            (x : Value) -> (y : Value)
+            -> Congruent bind valid cb.binder.depth x y
+            -> equivalent x y
+       )
+    -> (left : Value) -> (right : Value)
+    -> convert cb fuel left right == Ok ()
+    -> equivalent left right
+headSound cb fuel bind valid equivalent safe lift left right success =
+    lift left right
+        (congruent (Head.convertSound cb fuel left right success) bind valid safe)
+
+
+-- Weak-head exposure must preserve conversion and return no extra fuel.
+-- Both the direct neutral path and the exposed path use the same laws.
+
+
+theorem comparison :
+    (cb : Callbacks) -> (expose : Expose)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> (0 bind : Binder.Check -> Prop) -> (0 valid : Check -> Prop)
+    -> (0 equivalent : Value -> Value -> Prop)
+    -> Safe cb bind valid fuel
+    -> (0 lift :
+            (x : Value) -> (y : Value)
+            -> Congruent bind valid cb.binder.depth x y
+            -> equivalent x y
+       )
+    -> (0 read :
+            (n : Int) -> (n < fuel) == True
+            -> (x : Value) -> (head : Value) -> (remaining : Int)
+            -> expose n x == Ok ( head, remaining )
+            -> valid (Exposes x head) /\ (remaining <= n) == True
+       )
+    -> (0 preserves :
+            (x : Value) -> (head : Value)
+            -> valid (Exposes x head) -> equivalent x head
+       )
+    -> (0 symmetric : (x : Value) -> (y : Value) -> equivalent x y -> equivalent y x)
+    -> (0 transitive :
+            (x : Value) -> (y : Value) -> (z : Value)
+            -> equivalent x y -> equivalent y z -> equivalent x z
+       )
+    -> compare cb.neutral expose (convert cb) fuel left right == Ok ()
+    -> equivalent left right
+comparison cb expose fuel left right bind valid equivalent safe lift read preserves symmetric transitive success =
+    by
+        let
+            reduction :
+                (n : Int) -> (n < fuel) == True
+                -> (x : Value) -> (head : Value) -> (remaining : Int)
+                -> expose n x == Ok ( head, remaining )
+                -> equivalent x head /\ (remaining <= n) == True
+            reduction n smaller x head remaining exposed =
+                by
+                    destruct read n smaller x head remaining exposed as shown spent
+                    split
+                    case Left -> exact (preserves x head shown)
+                    case Right -> exact spent
+        in
+        exact
+            Conversion.conversion cb.neutral expose (convert cb) fuel left right equivalent
+                (\n smaller x y checked ->
+                    lift (VNeutral x) (VNeutral y)
+                        (Stuck bind valid cb.binder.depth x y (neutrals safe n smaller x y checked))
+                )
+                reduction
+                (\n smaller -> headSound cb n bind valid equivalent (restrict safe n smaller) lift)
+                symmetric transitive success

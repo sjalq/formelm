@@ -1,0 +1,304 @@
+module FieldsProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Fields exposing (apply)
+import FormElm.Kernel.Term exposing (Quantity, Term)
+
+
+-- The same rules describe the exact callback trace on (value, fuel)
+-- pairs and the resulting mathematical derivation on values alone.
+
+
+type Applied state :
+    (Term -> Maybe (List Term))
+    -> (List Value -> Value -> List Term -> state -> state -> Prop)
+    -> List ( Quantity, String, Term ) -> List Value -> List Value -> state -> state -> Prop
+    = Done :
+        (0 classify : Term -> Maybe (List Term))
+        -> (0 step : List Value -> Value -> List Term -> state -> state -> Prop)
+        -> (scope : List Value) -> (current : state)
+        -> Applied state classify step [] [] scope current current
+    | Plain :
+        (0 classify : Term -> Maybe (List Term))
+        -> (0 step : List Value -> Value -> List Term -> state -> state -> Prop)
+        -> (q : Quantity) -> (name : String) -> (domain : Term)
+        -> (more : List ( Quantity, String, Term ))
+        -> (field : Value) -> (rest : List Value) -> (scope : List Value)
+        -> (current : state) -> (result : state)
+        -> (0 skipped : classify domain == Nothing)
+        -> Applied state classify step more rest (field :: scope) current result
+        -> Applied state classify step (( q, name, domain ) :: more) (field :: rest) scope current result
+    | Recursive :
+        (0 classify : Term -> Maybe (List Term))
+        -> (0 step : List Value -> Value -> List Term -> state -> state -> Prop)
+        -> (q : Quantity) -> (name : String) -> (domain : Term)
+        -> (more : List ( Quantity, String, Term ))
+        -> (field : Value) -> (rest : List Value) -> (scope : List Value)
+        -> (current : state) -> (next : state) -> (result : state)
+        -> (indices : List Term)
+        -> (0 direct : classify domain == Just indices)
+        -> (0 called : step scope field indices current next)
+        -> Applied state classify step more rest (field :: scope) next result
+        -> Applied state classify step (( q, name, domain ) :: more) (field :: rest) scope current result
+
+
+theorem sameArity :
+    (0 step : List Value -> Value -> List Term -> state -> state -> Prop)
+    -> (0 current : state) -> (0 result : state)
+    -> Applied state classify step args fields scope current result
+    -> List.length args == List.length fields
+sameArity applied =
+    by
+        induction applied
+        case Done _ _ _ _ -> auto
+        case _ ->
+            simp [List.length]
+            cong Int.next
+            auto
+
+
+theorem empty :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (scope : List Value) -> (current : ( Value, Int ))
+    -> apply classify run ind [] [] scope current == Ok current
+empty classify run ind scope current =
+    by refl
+
+
+theorem extraField :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (field : Value) -> (rest : List Value)
+    -> (scope : List Value) -> (current : ( Value, Int ))
+    -> apply classify run ind [] (field :: rest) scope current
+        == Err (InvalidRecursorArity ("wrong number of fields for '" ++ ind ++ ".rec'"))
+extraField classify run ind field rest scope current =
+    by refl
+
+
+theorem missingField :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (arg : ( Quantity, String, Term )) -> (more : List ( Quantity, String, Term ))
+    -> (scope : List Value) -> (current : ( Value, Int ))
+    -> apply classify run ind (arg :: more) [] scope current
+        == Err (InvalidRecursorArity ("wrong number of fields for '" ++ ind ++ ".rec'"))
+missingField classify run ind arg =
+    by induction arg
+
+
+theorem failed :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (q : Quantity) -> (name : String) -> (domain : Term)
+    -> (more : List ( Quantity, String, Term ))
+    -> (field : Value) -> (rest : List Value) -> (scope : List Value)
+    -> (current : ( Value, Int )) -> (indices : List Term) -> (error : KernelError)
+    -> classify domain == Just indices
+    -> run scope field indices current == Err error
+    -> apply classify run ind (( q, name, domain ) :: more) (field :: rest) scope current == Err error
+failed classify run ind q name domain more field rest scope current indices error direct failure =
+    by
+        rewrite direct
+        rewrite failure
+        refl
+
+
+calls :
+    (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> List Value -> Value -> List Term -> ( Value, Int ) -> ( Value, Int ) -> Prop
+calls run scope field indices current next =
+    run scope field indices current == Ok next
+
+
+theorem trace :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (args : List ( Quantity, String, Term ))
+    -> (fields : List Value) -> (scope : List Value)
+    -> (current : ( Value, Int )) -> (result : ( Value, Int ))
+    -> apply classify run ind args fields scope current == Ok result
+    -> Applied ( Value, Int ) classify (calls run) args fields scope current result
+trace classify run ind args =
+    by
+        induction args
+        case Nil ->
+            intro fields
+            cases fields
+            case Nil ->
+                intro scope current result success
+                injection success as same
+                rewrite <- same
+                auto
+
+            case Cons _ _ -> auto
+
+        case Cons arg more ih ->
+            cases arg
+            case MkTriple q name domain ->
+                intro fields
+                cases fields
+                case Nil -> auto
+                case Cons field rest ->
+                    intro scope current result
+                    cases classify domain as choice
+                    case Nothing ->
+                        rewrite choice
+                        intro later
+                        exact
+                            Plain q name domain more field rest scope current result
+                                choice (ih rest (field :: scope) current result later)
+
+                    case Just indices ->
+                        cases run scope field indices current as called
+                        case Err error ->
+                            rewrite choice
+                            rewrite called
+                            auto
+
+                        case Ok next ->
+                            rewrite choice
+                            rewrite called
+                            intro later
+                            exact
+                                Recursive q name domain more field rest scope current next result indices
+                                    choice called (ih rest (field :: scope) next result later)
+
+
+theorem arity :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (ind : String) -> (args : List ( Quantity, String, Term ))
+    -> (fields : List Value) -> (scope : List Value)
+    -> (current : ( Value, Int )) -> (result : ( Value, Int ))
+    -> apply classify run ind args fields scope current == Ok result
+    -> List.length args == List.length fields
+arity classify run ind args fields scope current result success =
+    by exact (sameArity (trace classify run ind args fields scope current result success))
+
+
+-- The reverse direction needs only the calls listed in the path.
+-- Unselected fields impose no condition on the callback.
+
+
+theorem complete :
+    (0 step : List Value -> Value -> List Term -> ( Value, Int ) -> ( Value, Int ) -> Prop)
+    -> (0 current : ( Value, Int )) -> (0 result : ( Value, Int ))
+    -> Applied ( Value, Int ) classify step args fields scope current result
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> ((prior : List Value) -> (field : Value) -> (indices : List Term)
+        -> (start : ( Value, Int )) -> (next : ( Value, Int ))
+        -> step prior field indices start next
+        -> run prior field indices start == Ok next
+       )
+    -> (ind : String)
+    -> apply classify run ind args fields scope current == Ok result
+complete step current result applied =
+    by
+        induction applied
+        case Done _ _ _ _ -> auto
+        case Plain _ _ _ _ _ _ _ _ _ _ _ skipped _ ih ->
+            intro run implements ind
+            rewrite skipped
+            exact (ih run implements ind)
+
+        case Recursive _ _ _ _ _ _ field _ prior start next _ indices direct called _ ih ->
+            intro run implements ind
+            rewrite direct
+            rewrite implements prior field indices start next called
+            exact (ih run implements ind)
+
+
+valueOf : ( Value, Int ) -> Value
+valueOf ( fn, _ ) =
+    fn
+
+
+fuelOf : ( Value, Int ) -> Int
+fuelOf ( _, fuel ) =
+    fuel
+
+
+-- Each callback only needs to be sound up to the original fuel.
+-- Its local bound allows the next callback to use the same premise.
+
+
+theorem interpret :
+    (0 step : List Value -> Value -> List Term -> ( Value, Int ) -> ( Value, Int ) -> Prop)
+    -> (0 current : ( Value, Int )) -> (0 result : ( Value, Int ))
+    -> Applied ( Value, Int ) classify step args fields scope current result
+    -> (0 describes : List Value -> Value -> List Term -> Value -> Value -> Prop)
+    -> (0 initial : Int)
+    -> (fuelOf current <= initial) == True
+    -> ((prior : List Value) -> (field : Value) -> (indices : List Term)
+        -> (start : ( Value, Int )) -> (next : ( Value, Int ))
+        -> (fuelOf start <= initial) == True
+        -> step prior field indices start next
+        -> describes prior field indices (valueOf start) (valueOf next)
+            /\ (fuelOf next <= fuelOf start) == True
+       )
+    -> Applied Value classify describes args fields scope (valueOf current) (valueOf result)
+        /\ (fuelOf result <= fuelOf current) == True
+interpret step current result applied =
+    by
+        induction applied
+        case Done _ _ _ _ -> auto
+        case Plain _ _ q name domain more field rest prior start result skipped _ ih ->
+            intro describes initial within sound
+            let
+                tail =
+                    ih describes initial within sound
+            in
+            destruct tail as later bound
+            auto
+
+        case Recursive _ _ q name domain more field rest prior start next result indices direct called _ ih ->
+            intro describes initial within sound
+            let
+                first =
+                    sound prior field indices start next within called
+            in
+            destruct first as child bound
+            let
+                smaller : (fuelOf next <= initial) == True
+                smaller =
+                    by omega
+
+                tail =
+                    ih describes initial smaller sound
+            in
+            destruct tail as later remaining
+            auto
+
+
+theorem applySound :
+    (classify : Term -> Maybe (List Term))
+    -> (run : List Value -> Value -> List Term -> ( Value, Int ) -> Result KernelError ( Value, Int ))
+    -> (0 describes : List Value -> Value -> List Term -> Value -> Value -> Prop)
+    -> (initial : Int)
+    -> ((prior : List Value) -> (field : Value) -> (indices : List Term)
+        -> (fn : Value) -> (available : Int) -> (available <= initial) == True
+        -> (next : Value) -> (left : Int)
+        -> run prior field indices ( fn, available ) == Ok ( next, left )
+        -> describes prior field indices fn next /\ (left <= available) == True
+       )
+    -> (ind : String) -> (args : List ( Quantity, String, Term ))
+    -> (fields : List Value) -> (scope : List Value)
+    -> (fn : Value) -> (fuel : Int) -> (fuel <= initial) == True
+    -> (result : Value) -> (left : Int)
+    -> apply classify run ind args fields scope ( fn, fuel ) == Ok ( result, left )
+    -> Applied Value classify describes args fields scope fn result /\ (left <= fuel) == True
+applySound classify run describes initial sound ind args fields scope fn fuel within result left success =
+    by
+        let
+            path =
+                trace classify run ind args fields scope ( fn, fuel ) ( result, left ) success
+        in
+        apply interpret (calls run) ( fn, fuel ) ( result, left ) path describes initial within
+        intro prior field indices start next
+        destruct start as current available
+        destruct next as value remaining
+        intro enough
+        exact (sound prior field indices current available enough value remaining)
