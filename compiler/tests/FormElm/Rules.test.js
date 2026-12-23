@@ -73,7 +73,7 @@ mutation("IntegerProofs", "add x (negate y)", "add x y", "subtractMeaning", inte
 mutation("IntegerProofs", "negative (subtract x y)", "positive (subtract x y)", "belowMeaning", integer);
 
 const term = "src/FormElm/Kernel/Term.elm";
-mutation("BindingProofs", "(depthUnder depth)", "depth", ["weakenLambda", "cancel"], term);
+mutation("BindingProofs", "(action.under state)", "state", ["weakenLambda", "cancel"], term);
 mutation("BindingProofs", "depth + 1", "depth", "weakenLambda", term);
 mutation("BindingProofs", "Var (index - 1)", "Var index", "outer", term);
 mutation("BindingProofs", "minors = List.map same r.minors", "minors = r.minors", "shiftRec", term);
@@ -108,7 +108,7 @@ mutation("VariableProofs", "Ok (Var index)", "Ok (Var level)", "quoteAt", variab
 mutation("VariableProofs", "reverseIndex ctx.depth level", "level", "inferAt", variable);
 mutation("VariableProofs", "if fuel <= 0 then", "if fuel < 0 then", "exhausted", variable);
 
-mutation("ScopeProofs", "(depthUnder depth)", "depth", "mapScope, mapList", term);
+mutation("ScopeProofs", "(action.under state)", "state", "mapScope, mapList", term);
 mutation("ScopeProofs", "indices = List.map same r.indices", "indices = r.indices", "mapScope, mapList", term);
 mutation("ScopeProofs", "QuotSound (same a) (same r)", "QuotSound (same a) r", "mapScope, mapList", term);
 mutation("WeakeningProofs", "Rules.shiftWith (<=)", "Rules.shiftWith (<)", "action", term);
@@ -146,4 +146,23 @@ test("rewriting under a binder handles all three cases of variable substitution"
     const errors = app.verify(file, "--proof-fuel=2200");
     assert.ok(errors.some(e => e.message.startsWith("theorem replaceIndex ")), JSON.stringify(errors));
   }
+});
+
+mutation("FusionProofs", "App (same fn) (same arg)", "App (same arg) (same fn)",
+  ["fuse", "preserve"], term);
+mutation("FusionProofs", "action.variable state i", "action.variable state 0",
+  ["fuse, fuseRecord, fuseList", "preserve, preserveRecord, preserveList"], term);
+
+test("letting the equation introduce changing parameters preserves the explicit proof", t => {
+  const file = "src/FusionProofs.felm";
+  const files = suiteFiles("FusionProofs");
+  const app = project(t, files);
+  const inferred = app.certificate(file);
+  const expanded = files[file].replace(/^(fuse\w* \w+) law =([\s\S]*?)(?=\n\n\ntheorem)/gm, (_, header, body) =>
+    header + " =" + body.replace(/^(        case .* ->)$/gm,
+      "$1\n            intro xType yType zType one two three x0 y0 z0 law"));
+  assert.notEqual(expanded, files[file]);
+  app.write(file, expanded.replace("domain law", "domain xType yType zType one two three x0 y0 z0 law"));
+  const explicit = app.certificate(file);
+  assert.deepEqual(inferred.proof.declarations, explicit.proof.declarations);
 });

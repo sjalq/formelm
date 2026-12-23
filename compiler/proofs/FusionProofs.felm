@@ -1,0 +1,247 @@
+module FusionProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+
+
+-- Applying two variable actions in succession agrees with one action
+-- if the variable case agrees and entering a binder preserves the law.
+
+
+type Fuses a b c : Action a -> Action b -> Action c -> a -> b -> c -> Prop
+    = Fuse :
+        (first : Action a) -> (second : Action b) -> (both : Action c)
+        -> (f : a) -> (g : b) -> (h : c)
+        -> (0 relates : a -> b -> c -> Prop)
+        -> (0 here : relates f g h)
+        -> (0 variable :
+            (x : a) -> (y : b) -> (z : c) -> relates x y z
+            -> (i : Int) -> walk second y (first.variable x i) == both.variable z i
+           )
+        -> (0 deeper :
+            (x : a) -> (y : b) -> (z : c) -> relates x y z
+            -> relates (first.under x) (second.under y) (both.under z)
+           )
+        -> Fuses a b c first second both f g h
+
+
+theorem atVariable :
+    (0 a : Type) -> (0 b : Type) -> (0 c : Type)
+    -> (0 first : Action a) -> (0 second : Action b) -> (0 both : Action c)
+    -> (0 f : a) -> (0 g : b) -> (0 h : c)
+    -> Fuses a b c first second both f g h
+    -> (i : Int)
+    -> walk second g (first.variable f i) == both.variable h i
+atVariable law i =
+    by
+        cases law
+        case Fuse one two three x y z rel here var step ->
+            exact (var x y z here i)
+
+
+theorem atBinder :
+    (0 a : Type) -> (0 b : Type) -> (0 c : Type)
+    -> (0 first : Action a) -> (0 second : Action b) -> (0 both : Action c)
+    -> (0 f : a) -> (0 g : b) -> (0 h : c)
+    -> Fuses a b c first second both f g h
+    -> Fuses a b c first second both (first.under f) (second.under g) (both.under h)
+atBinder law =
+    by
+        cases law
+        case Fuse one two three x y z rel here var step ->
+            exact
+                Fuse one two three (one.under x) (two.under y) (three.under z)
+                    rel (step x y z here) var step
+
+
+theorem fuse :
+    (t : Term)
+    -> (0 a : Type) -> (0 b : Type) -> (0 c : Type)
+    -> (0 first : Action a) -> (0 second : Action b) -> (0 both : Action c)
+    -> (0 f : a) -> (0 g : b) -> (0 h : c)
+    -> Fuses a b c first second both f g h
+    -> walk second g (walk first f t) == walk both h t
+fuse t law =
+    by
+        induction t
+        case Var i ->
+            exact (atVariable law i)
+
+        case Global name ->
+            refl
+
+        case Sort level ->
+            refl
+
+        case Pi q name a b domain body ->
+            simp [ domain law, body (atBinder law) ]
+
+        case Lam q name a b domain body ->
+            simp [ domain law, body (atBinder law) ]
+
+        case App f x fn arg ->
+            simp [ fn law, arg law ]
+
+        case Let name a v b domain value body ->
+            simp [ domain law, value law, body (atBinder law) ]
+
+        case Rec r rec ->
+            exact (rec law)
+
+        case QuotType a r ty rel ->
+            simp [ ty law, rel law ]
+
+        case QuotMk a r v ty rel value ->
+            simp [ ty law, rel law, value law ]
+
+        case QuotLift a r b f h v ty rel out fn respects value ->
+            simp [ ty law, rel law, out law, fn law, respects law, value law ]
+
+        case QuotSound a r x y p ty rel left right proof ->
+            simp [ ty law, rel law, left law, right law, proof law ]
+
+
+theorem fuseRecord :
+    (r : RecApp)
+    -> (0 a : Type) -> (0 b : Type) -> (0 c : Type)
+    -> (0 first : Action a) -> (0 second : Action b) -> (0 both : Action c)
+    -> (0 f : a) -> (0 g : b) -> (0 h : c)
+    -> Fuses a b c first second both f g h
+    -> walk second g (walk first f (Rec r)) == walk both h (Rec r)
+fuseRecord r law =
+    by
+        induction r
+        case RecApp name level ps m ms indicesIn t params motive minors indices major ->
+            simp [ walk, mapChildren, RecApp, params law, motive law, minors law, indices law, major law ]
+
+
+theorem fuseList :
+    (terms : List Term)
+    -> (0 a : Type) -> (0 b : Type) -> (0 c : Type)
+    -> (0 first : Action a) -> (0 second : Action b) -> (0 both : Action c)
+    -> (0 f : a) -> (0 g : b) -> (0 h : c)
+    -> Fuses a b c first second both f g h
+    -> List.map (walk second g) (List.map (walk first f) terms) == List.map (walk both h) terms
+fuseList terms law =
+    by
+        induction terms
+        case Nil ->
+            refl
+
+        case Cons t rest first others ->
+            rewrite others law
+            rewrite first law
+            refl
+
+
+-- An action that preserves every index, including under a binder,
+-- leaves the entire term unchanged.
+
+
+type Preserves a : Action a -> a -> Prop
+    = Preserve :
+        (action : Action a) -> (state : a)
+        -> (0 valid : a -> Prop)
+        -> (0 here : valid state)
+        -> (0 variable :
+            (x : a) -> valid x
+            -> (i : Int) -> action.variable x i == Var i
+           )
+        -> (0 deeper :
+            (x : a) -> valid x -> valid (action.under x)
+           )
+        -> Preserves a action state
+
+
+theorem stays :
+    (0 a : Type) -> (0 action : Action a) -> (0 state : a)
+    -> Preserves a action state
+    -> (i : Int)
+    -> action.variable state i == Var i
+stays law i =
+    by
+        cases law
+        case Preserve act value valid here var step ->
+            exact (var value here i)
+
+
+theorem still :
+    (0 a : Type) -> (0 action : Action a) -> (0 state : a)
+    -> Preserves a action state
+    -> Preserves a action (action.under state)
+still law =
+    by
+        cases law
+        case Preserve act value valid here var step ->
+            exact (Preserve act (act.under value) valid (step value here) var step)
+
+
+theorem preserve :
+    (t : Term)
+    -> (0 a : Type) -> (0 action : Action a) -> (0 state : a)
+    -> Preserves a action state
+    -> walk action state t == t
+preserve t law =
+    by
+        induction t
+        case Var i ->
+            exact (stays law i)
+
+        case Global name ->
+            refl
+
+        case Sort level ->
+            refl
+
+        case Pi q name a b domain body ->
+            simp [ domain law, body (still law) ]
+
+        case Lam q name a b domain body ->
+            simp [ domain law, body (still law) ]
+
+        case App f x fn arg ->
+            simp [ fn law, arg law ]
+
+        case Let name a v b domain value body ->
+            simp [ domain law, value law, body (still law) ]
+
+        case Rec r rec ->
+            exact (rec law)
+
+        case QuotType a r ty rel ->
+            simp [ ty law, rel law ]
+
+        case QuotMk a r v ty rel value ->
+            simp [ ty law, rel law, value law ]
+
+        case QuotLift a r b f h v ty rel out fn respects value ->
+            simp [ ty law, rel law, out law, fn law, respects law, value law ]
+
+        case QuotSound a r x y p ty rel left right proof ->
+            simp [ ty law, rel law, left law, right law, proof law ]
+
+
+theorem preserveRecord :
+    (r : RecApp)
+    -> (0 a : Type) -> (0 action : Action a) -> (0 state : a)
+    -> Preserves a action state
+    -> walk action state (Rec r) == Rec r
+preserveRecord r law =
+    by
+        induction r
+        case RecApp name level ps m ms indicesIn t params motive minors indices major ->
+            simp [ params law, motive law, minors law, indices law, major law ]
+
+
+theorem preserveList :
+    (terms : List Term)
+    -> (0 a : Type) -> (0 action : Action a) -> (0 state : a)
+    -> Preserves a action state
+    -> List.map (walk action state) terms == terms
+preserveList terms law =
+    by
+        induction terms
+        case Nil ->
+            refl
+
+        case Cons t rest first others ->
+            simp [ first law, others law ]

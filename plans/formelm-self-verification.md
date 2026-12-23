@@ -1024,6 +1024,37 @@ theorems and no declared assumptions. All 136 Elm and 357 CLI tests passed.
 Queue and Multiverse checked and the last two JavaScript bootstrap stages
 matched byte for byte.
 
+### Composing traversals of the kernel syntax
+
+The production `mapVariables` now uses [`walk`](../compiler/src/FormElm/Kernel/Term.elm).
+Its state is a cutoff, its variable rule is the supplied replacement
+function and its binder rule is `depthUnder`. The previous scope,
+cancellation and variable theorems keep their statements.
+
+[FusionProofs](../compiler/proofs/FusionProofs.felm) proves two laws for
+arbitrary states. Two walks agree with one when they agree on variables
+in related states and the relation survives entering a binder. A walk
+that fixes every index in an invariant set of states preserves the term.
+Both proofs use joint induction on the actual `Term`, `RecApp` and
+`List Term`. They do not assume scope or an index bound.
+
+A joint proof can now name the changing parameters once in its equation.
+Both local induction hypotheses and global theorems can recover arguments
+determined by evidence. The explicit and inferred proofs of traversal
+composition have identical checked declarations. Record aliases keep
+their source field order, including the corresponding hypotheses. The
+kernel and replay check the underlying recursor and every recursive call.
+
+During weak head reduction the kernel now carries pending arguments through
+a wrapper, a case result or a transparent alias. A newly exposed recursive
+function still requires an actual constructor in each guarded position.
+The argument being inspected has its own spine. Tests check both a complete
+application and a blocked one. Swapping the function and argument of an
+application or returning the wrong variable breaks both traversal laws.
+The 21 suites check and replay 490 theorems without assumptions.
+All 136 Elm and 364 CLI tests passed. Queue and Multiverse verified and
+the final two JavaScript bootstrap stages matched byte for byte.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

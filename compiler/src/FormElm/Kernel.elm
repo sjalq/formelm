@@ -1822,14 +1822,24 @@ whnf fuel env val =
 
 
 whnfIn : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError ( Value, Int )
-whnfIn fuel env ctx val =
+whnfIn =
+    whnfWith []
+
+
+{-| Keep the pending arguments of the head across reductions. A wrapper
+can return a partially applied recursive definition. Its guard may be an
+argument supplied by the caller. Reducing the scrutinee or an argument
+starts a separate spine.
+-}
+whnfWith : List Value -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError ( Value, Int )
+whnfWith pending fuel env ctx val =
     if fuel <= 0 then
         Err OutOfFuel
 
     else
         case val of
             VNeutral neu ->
-                whnfNeutralIn fuel env ctx neu
+                whnfNeutralWith pending fuel env ctx neu
 
             _ ->
                 Ok ( val, fuel )
@@ -1915,7 +1925,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                         let
                             unfold budget =
                                 evalWithFuel (budget - 1) env [] def.body
-                                    |> Result.andThen (\( v, f1 ) -> whnfIn f1 env ctx v)
+                                    |> Result.andThen (\( v, f1 ) -> whnfWith pending f1 env ctx v)
                         in
                         if not def.transparent then
                             Ok ( VNeutral neu, fuel )
@@ -1948,7 +1958,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                                     let
                                         use ( v, f ) =
                                             evalClosure f env cl v
-                                                |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+                                                |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
                                     in
                                     case ( q, ty, arg ) of
                                         ( QMany, VInd _ _, VNeutral _ ) ->
@@ -1989,7 +1999,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                                         , indices = r.indices
                                         , major = majorVal
                                         }
-                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+                                        |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
 
                                 VNeutral majorNeu ->
                                     -- Guarded Eq.rec reduction when endpoints x and y are definitionally equal
@@ -1999,7 +2009,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                                             ( [ _, xVal ], [ yVal ], [ minorVal ] ) ->
                                                 case convertNoIrrel (f1 - 1) env ctx xVal yVal of
                                                     Ok () ->
-                                                        whnfIn (f1 - 1) env ctx minorVal
+                                                        whnfWith pending (f1 - 1) env ctx minorVal
 
                                                     Err (TypeMismatch _) ->
                                                         Ok ( VNeutral (NRec { r | major = majorNeu }), f1 )
@@ -2027,7 +2037,7 @@ whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
                             case qVal of
                                 VQuotMk _ _ xVal ->
                                     vApp f1 env ql.f xVal
-                                        |> Result.andThen (\( res, f2 ) -> whnfIn f2 env ctx res)
+                                        |> Result.andThen (\( res, f2 ) -> whnfWith pending f2 env ctx res)
 
                                 VNeutral qNeu ->
                                     Ok ( VNeutral (NQuotLift { ql | q = qNeu }), f1 )

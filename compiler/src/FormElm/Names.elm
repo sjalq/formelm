@@ -9,6 +9,7 @@ module FormElm.Names exposing
     , local
     , matchesBuiltinNat
     , resolve
+    , sameAlias
     , proofNames
     , scope
     , typeKey
@@ -46,6 +47,19 @@ typeKey home name =
 valueKey : Canonical -> String -> String
 valueKey home name =
     Module.toComparableCanonical home ++ ":value:" ++ name
+
+
+{-| A record alias and its constructor have separate keys. A pattern
+must refer to the value in the same package and module as the type.
+-}
+sameAlias : String -> String -> Bool
+sameAlias tipe ctor =
+    case String.split ":" tipe of
+        [ package, home, "type", name ] ->
+            ctor == String.join ":" [ package, home, "value", name ]
+
+        _ ->
+            False
 
 
 local : String -> String

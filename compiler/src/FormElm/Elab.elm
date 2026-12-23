@@ -688,7 +688,11 @@ elabAs asType env ctx maybeExpected sterm =
                     case findLocal fnName ctx of
                         Just idx ->
                             inferCoreInElabCtx env ctx (Var idx)
-                                |> Result.andThen (\ty -> elabArguments env ctx (Var idx) ty args)
+                                |> Result.andThen
+                                    (\ty ->
+                                        elabArguments env ctx (Var idx) ty args
+                                            |> applyEvidence env ctx (Var idx) ty args
+                                    )
 
                         Nothing ->
                             case ctx.definition of
@@ -1105,18 +1109,29 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
             in
             elabArguments env ctx fn remaining sArgs
                 |> Result.map (specialize env ctx maybeExpected)
-                |> applyEvidence env ctx gName gTy sArgs
+                |> applyEvidence env ctx (Global gName) gTy sArgs
 
 
 {-| A supplied proof can determine the earlier arguments of a theorem.
 For example, h : Represents z x y determines all three arguments in
 doubleBalance h. Preserve valid partial applications. Inspect only the
 types of evidence and check the completed application before choosing it.
-This rule is never used for a computational definition.
+Induction hypotheses are local proofs and follow the same rule.
 -}
-applyEvidence : K.VerifiedEnv -> ElabCtx -> String -> Term -> List STerm -> Result String Term -> Result String Term
-applyEvidence env ctx name signature supplied normal =
+applyEvidence : K.VerifiedEnv -> ElabCtx -> Term -> Term -> List STerm -> Result String Term -> Result String Term
+applyEvidence env ctx head signature supplied normal =
     let
+        isProof ref =
+            case ref of
+                Global name ->
+                    K.lookupTheorem name env /= Nothing
+
+                Var _ ->
+                    K.sortInCtx env ctx.locals signature == Ok LProp
+
+                _ ->
+                    False
+
         missing =
             countPis signature - List.length supplied
 
@@ -1124,7 +1139,7 @@ applyEvidence env ctx name signature supplied normal =
             inferCoreInElabCtx env ctx proof
                 |> Result.andThen
                     (\ty ->
-                        K.checkFactInCtx env ctx.locals name ty proof
+                        K.checkFactInCtx env ctx.locals (formatCoreTerm ctx head) ty proof
                             |> Result.mapError K.errorToString
                             |> Result.map (always proof)
                     )
@@ -1138,7 +1153,7 @@ applyEvidence env ctx name signature supplied normal =
                     case inferCoreInElabCtx env ctx arg of
                         Ok actual ->
                             if K.sortInCtx env ctx.locals actual == Ok LProp then
-                                unifyTypeArgs missing prior template actual known
+                                unifyTypeArgs env missing prior template actual known
 
                             else
                                 known
@@ -1152,11 +1167,11 @@ applyEvidence env ctx name signature supplied normal =
             List.range 0 (missing - 1)
                 |> List.map (\i -> lookupAssoc i solutions)
                 |> sequenceMaybes
-                |> Maybe.map (\args -> List.foldl (\arg fn -> App fn arg) (Global name) (args ++ values))
+                |> Maybe.map (\args -> List.foldl (\arg fn -> App fn arg) head (args ++ values))
                 |> Maybe.map (specialize env ctx Nothing)
                 |> Maybe.andThen (checked >> Result.toMaybe)
     in
-    if missing <= 0 || K.lookupTheorem name env == Nothing then
+    if missing <= 0 || not (isProof head) then
         normal
 
     else
@@ -1232,7 +1247,7 @@ implicitArguments env ctx signature args expected =
                 fromResult =
                     case expected of
                         Just target ->
-                            unifyTypeArgs n supplied result target []
+                            unifyTypeArgs env n supplied result target []
 
                         Nothing ->
                             []
@@ -1244,7 +1259,7 @@ implicitArguments env ctx signature args expected =
                     else
                         case infer arg of
                             Just actual ->
-                                unifyTypeArgs n prior template actual known
+                                unifyTypeArgs env n prior template actual known
 
                             Nothing ->
                                 known
@@ -1266,7 +1281,7 @@ implicitArguments env ctx signature args expected =
                         case ( arg, template ) of
                             ( SFunction names body, Pi _ _ _ _ ) ->
                                 lambdaType env ctx (n + prior) names body (partialType n prior known template)
-                                    |> Maybe.map (\actual -> unifyTypeArgs n prior template actual known)
+                                    |> Maybe.map (\actual -> unifyTypeArgs env n prior template actual known)
                                     |> Maybe.withDefault known
 
                             ( _, Pi _ _ _ _ ) ->
@@ -1274,7 +1289,7 @@ implicitArguments env ctx signature args expected =
 
                             ( SApp _ _, _ ) ->
                                 inferNested env ctx infer arg
-                                    |> Maybe.map (\( depth, shape ) -> unifyOpenArgs n prior depth template shape known)
+                                    |> Maybe.map (\( depth, shape ) -> unifyOpenArgs env n prior depth template shape known)
                                     |> Maybe.withDefault known
 
                             _ ->
@@ -1294,11 +1309,11 @@ implicitArguments env ctx signature args expected =
                                     partialType n prior known template
 
                                 inferred =
-                                    unifyOpenArgs count 0 (n + prior) body partial []
+                                    unifyOpenArgs env count 0 (n + prior) body partial []
                             in
                             case List.range 0 (count - 1) |> List.map (\i -> lookupAssoc i inferred) |> sequenceMaybes of
                                 Just params ->
-                                    unifyTypeArgs n prior template (Term.substitute 0 params body) known
+                                    unifyTypeArgs env n prior template (Term.substitute 0 params body) known
 
                                 Nothing ->
                                     known
@@ -1516,12 +1531,12 @@ inferNested env ctx infer arg =
                         learn ( input, ( prior, domain ) ) known =
                             case inferNested env ctx infer input of
                                 Just ( extra, nested ) ->
-                                    unifyOpenArgs count prior extra domain nested known
+                                    unifyOpenArgs env count prior extra domain nested known
 
                                 Nothing ->
                                     case infer input of
                                         Just ty ->
-                                            unifyTypeArgs count prior domain ty known
+                                            unifyTypeArgs env count prior domain ty known
 
                                         Nothing ->
                                             known
@@ -1621,14 +1636,14 @@ instantiateTypes env reference signature actual arguments =
             else
                 case inferCoreInElabCtx env emptyElabCtx arg of
                     Ok precise ->
-                        unifyTypeArgs count prior domain precise known
+                        unifyTypeArgs env count prior domain precise known
 
                     Err _ ->
                         known
 
         inferred =
             List.foldl refine
-                (unifyTypeArgs count 0 (elmShape env template) actual [])
+                (unifyTypeArgs env count 0 (elmShape env template) actual [])
                 (List.map2 Tuple.pair arguments domains)
     in
     List.range 0 (count - 1)
@@ -2086,14 +2101,24 @@ peelPiDomains n ty =
 function. Only variables in its initial type telescope are implicit. When
 matching under further binders a solution cannot depend on those binders.
 -}
-unifyTypeArgs : Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
-unifyTypeArgs count prior =
-    unifyOpenArgs count prior 0
+unifyTypeArgs : K.VerifiedEnv -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
+unifyTypeArgs env count prior =
+    unifyOpenArgs env count prior 0
 
 
-unifyOpenArgs : Int -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
-unifyOpenArgs count prior initial =
+unifyOpenArgs : K.VerifiedEnv -> Int -> Int -> Int -> Term -> Term -> List ( Int, Term ) -> List ( Int, Term )
+unifyOpenArgs env count prior initial =
     let
+        -- The solver expands a record alias on a constructor field.
+        -- The corresponding proof argument can still carry its alias.
+        -- Unfold only a checked type, never an index computation.
+        alias name term =
+            if String.contains ":type:" name then
+                unfoldTypeAlias env term
+
+            else
+                term
+
         match depth extra template actual acc =
             case ( template, actual ) of
                 ( Var idx, _ ) ->
@@ -2120,7 +2145,18 @@ unifyOpenArgs count prior initial =
                                 List.foldl (\( x, y ) -> match depth extra x y) acc (List.map2 Tuple.pair xs ys)
 
                             else
-                                acc
+                                let
+                                    left =
+                                        alias f template
+
+                                    right =
+                                        alias g actual
+                                in
+                                if left == template && right == actual then
+                                    acc
+
+                                else
+                                    match depth extra left right acc
 
                         _ ->
                             acc

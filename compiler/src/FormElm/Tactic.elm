@@ -1462,7 +1462,83 @@ runCases env ctx goalTy varName withIH arms =
 
         Just ( varIdx, rawVarTy ) ->
             normalizeTerm env ctx rawVarTy
-                |> Result.andThen (casesUsing env ctx goalTy varName withIH arms varIdx)
+                |> Result.andThen
+                    (\varTy ->
+                        casesUsing env ctx goalTy varName withIH (List.map (recordArm env ctx rawVarTy varTy) arms) varIdx varTy
+                    )
+
+
+{-| Accept the constructor of the scrutinee's record alias. The source
+orders both fields and induction hypotheses by declaration. The checked
+record recursor expects both in alphabetical field order.
+-}
+recordArm : K.VerifiedEnv -> ElabCtx -> Term -> Term -> CaseArm -> CaseArm
+recordArm env ctx source normal arm =
+    let
+        fromAlias alias shape types =
+            let
+                field ( q, name, _ ) =
+                    if q == QZero then
+                        Nothing
+
+                    else
+                        Just name
+
+                names =
+                    K.lookupDef arm.ctorName env
+                        |> Maybe.map (.ty >> Eliminate.telescope >> Tuple.first >> List.filterMap field)
+                        |> Maybe.withDefault []
+
+                sorted =
+                    List.sort names
+
+                hasMotive ( name, ty ) =
+                    if List.any (\motive -> inferArguments motive.parameters motive.subject ty /= Nothing) ctx.motives then
+                        Just name
+
+                    else
+                        Nothing
+
+                children =
+                    List.map2 Tuple.pair sorted types |> List.filterMap hasMotive
+
+                hypotheses =
+                    List.filter (\name -> List.member name children) names
+
+                reorder keys values =
+                    List.map2 Tuple.pair keys (values ++ List.repeat (List.length keys) "_")
+                        |> List.sortBy Tuple.first
+                        |> List.map Tuple.second
+
+                extra =
+                    List.drop (List.length names) arm.binders
+            in
+            if Names.sameAlias alias arm.ctorName && shape == Elab.recordIndName sorted && List.length extra <= List.length children then
+                { arm
+                    | ctorName = Elab.recordCtorName sorted
+                    , binders =
+                        reorder names arm.binders
+                            ++ (if List.isEmpty extra then
+                                    []
+
+                                else
+                                    reorder hypotheses extra
+                               )
+                }
+
+            else
+                arm
+    in
+    case ( unrollCoreApp source, unrollCoreApp normal ) of
+        ( ( Global alias, _ ), ( Global shape, types ) ) ->
+            if String.startsWith "$Rec:" shape then
+                fromAlias alias shape types
+
+            else
+                arm
+
+        _ ->
+            arm
 
 
 casesUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Int -> Term -> Result String Term

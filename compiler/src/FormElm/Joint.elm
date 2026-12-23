@@ -20,6 +20,7 @@ type alias Goal =
     { name : String
     , ty : Term
     , script : List Tactic
+    , original : List Tactic
     , motive : Motive
     , fields : List Term
     }
@@ -49,6 +50,55 @@ subject names tactics =
             Nothing
 
 
+{-| If an equation names arguments after the induction subject, each
+branch introduces those arguments. The hypotheses stay general. Match
+only a complete equation, leaving explicit tactic introductions alone.
+-}
+equation : List Eliminate.Binder -> List Tactic -> Maybe ( Int, List Tactic )
+equation binders script =
+    case script of
+        [ TIntro names, TAt line (TInduction target arms) ] ->
+            let
+                split before pending =
+                    case pending of
+                        [] ->
+                            Nothing
+
+                        n :: more ->
+                            if n /= target then
+                                split (before + 1) more
+
+                            else
+                                let
+                                    rest =
+                                        List.drop (before + 1) binders
+
+                                    count =
+                                        List.length rest - List.length more
+
+                                    omitted =
+                                        List.take count rest
+
+                                    enter arm =
+                                        { arm | tactics = TIntro (List.repeat count "_" ++ more) :: arm.tactics }
+                                in
+                                if count < 0 || List.member n more || List.any (\( q, _, _ ) -> q /= QZero) omitted then
+                                    Nothing
+
+                                else
+                                    Just
+                                        ( before
+                                        , [ TIntro (List.take (before + 1) names)
+                                          , TAt line (TInduction target (List.map enter arms))
+                                          ]
+                                        )
+            in
+            split 0 names
+
+        _ ->
+            Nothing
+
+
 {-| A branch can supply all arguments before the subject by matching
 its type. Arguments after it stay quantified in the hypothesis.
 -}
@@ -58,8 +108,17 @@ candidate env ctx level decl =
         S.TheoremDecl { name, ty, proof } ->
             case proof of
                 S.TacticProof script ->
-                    subject [] script
-                        |> Maybe.andThen (\index -> prepare env ctx level name ty index script)
+                    case subject [] script of
+                        Just index ->
+                            prepare env ctx level name ty script (always (Just ( index, script )))
+
+                        Nothing ->
+                            case script of
+                                [ TIntro _, TAt _ (TInduction _ _) ] ->
+                                    prepare env ctx level name ty script (\binders -> equation binders script)
+
+                                _ ->
+                                    Nothing
 
                 S.TermProof _ ->
                     Nothing
@@ -68,10 +127,10 @@ candidate env ctx level decl =
             Nothing
 
 
-prepare : K.VerifiedEnv -> ElabCtx -> Int -> String -> S.STerm -> Int -> List Tactic -> Maybe Goal
-prepare env ctx level name ty explicit script =
+prepare : K.VerifiedEnv -> ElabCtx -> Int -> String -> S.STerm -> List Tactic -> (List Eliminate.Binder -> Maybe ( Int, List Tactic )) -> Maybe Goal
+prepare env ctx level name ty original selectSubject =
     let
-        build ( hidden, signature ) =
+        build ( hidden, signature ) ( explicit, script ) =
             let
                 index =
                     List.length hidden + explicit
@@ -82,13 +141,20 @@ prepare env ctx level name ty explicit script =
                 result =
                     Eliminate.wrap Pi (List.drop (index + 1) binders) body
 
-                goal ( _, _, domain ) =
+                -- Constructor fields carry the expanded type. In a
+                -- companion signature the very same type can be named.
+                goal ( _, _, raw ) =
+                    let
+                        domain =
+                            Elab.unfoldTypeAlias env raw
+                    in
                     fieldsOf env domain
                         |> Maybe.map
                             (\fields ->
                                 { name = name
                                 , ty = signature
                                 , script = TIntro hidden :: script
+                                , original = TIntro hidden :: original
                                 , motive = Motive level index domain result
                                 , fields = fields
                                 }
@@ -100,7 +166,16 @@ prepare env ctx level name ty explicit script =
             else
                 Nothing
     in
-    Elab.elabSignature env ctx Signature.Theorem ty |> Result.toMaybe |> Maybe.andThen build
+    Elab.elabSignature env ctx Signature.Theorem ty
+        |> Result.toMaybe
+        |> Maybe.andThen
+            (\(( hidden, signature ) as header) ->
+                Eliminate.telescope signature
+                    |> Tuple.first
+                    |> List.drop (List.length hidden)
+                    |> selectSubject
+                    |> Maybe.andThen (build header)
+            )
 
 
 fieldsOf : K.VerifiedEnv -> Term -> Maybe (List Term)
@@ -188,6 +263,22 @@ select env ctx declarations =
 
 check : (String -> String) -> K.VerifiedEnv -> ElabCtx -> Group -> Result String K.VerifiedEnv
 check key env ctx group =
+    case checkScripts .script key env ctx group of
+        Err problem ->
+            -- An earlier proof may use the ordinary induction hypothesis
+            -- at one fixed parameter. Keep that interpretation available.
+            if List.any (\goal -> goal.script /= goal.original) group.goals then
+                checkScripts .original key env ctx group |> Result.mapError (always problem)
+
+            else
+                Err problem
+
+        ok ->
+            ok
+
+
+checkScripts : (Goal -> List Tactic) -> (String -> String) -> K.VerifiedEnv -> ElabCtx -> Group -> Result String K.VerifiedEnv
+checkScripts script key env ctx group =
     let
         local =
             List.foldl (\g -> Elab.extendElabCtx g.name QZero g.ty) ctx group.goals
@@ -200,13 +291,27 @@ check key env ctx group =
                 companions =
                     group.goals |> List.filter (\other -> other.name /= goal.name) |> List.map .motive
 
+                -- Keep the author's statement. Expose the inductive
+                -- family on the lambda whose children justify descent.
+                subjectType remaining term =
+                    case term of
+                        Lam q name domain body ->
+                            if remaining == 0 then
+                                Lam q name goal.motive.subject body
+
+                            else
+                                Lam q name domain (subjectType (remaining - 1) body)
+
+                        _ ->
+                            term
+
                 close proof rest =
-                    ( key goal.name, goal.ty, Term.substitute 0 references proof ) :: rest
+                    ( key goal.name, goal.ty, Term.substitute 0 references (subjectType goal.motive.parameters proof) ) :: rest
             in
             previous
                 |> Result.andThen
                     (\rev ->
-                        Tactic.runInCtx env { local | motives = companions } goal.ty goal.script
+                        Tactic.runInCtx env { local | motives = companions } goal.ty (script goal)
                             |> Result.mapError (\err -> "theorem " ++ goal.name ++ " proof error: " ++ err)
                             |> Result.map (\proof -> close proof rev)
                     )

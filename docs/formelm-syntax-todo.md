@@ -254,8 +254,16 @@ copyChildren trees =
 Name the fields first, then the hypotheses in field order. The `Node`
 case gets `ih` for the whole list. In `Cons`, `first` proves the property
 for the first tree and `others` proves it for the remaining list. Put any
-arguments that vary in recursive calls after the induction subject and
-introduce them inside the branches. Ordinary `cases` only supplies fields.
+arguments that vary in recursive calls after the induction subject.
+Name them once in the theorem equation or introduce them in each branch.
+Ordinary `cases` only supplies fields.
+
+A record alias can be an induction subject too. Use its constructor and
+name the fields in Elm declaration order. The [composition proof](../compiler/proofs/FusionProofs.felm)
+uses `case RecApp` to reach the lists inside a recursor. In `fuse t law`,
+`law` determines the types and states of the traversals. Each branch
+inherits it. Under a binder, `body (atBinder law)` uses the same hypothesis
+with the new states.
 
 See the [binding proofs](../compiler/proofs/BindingProofs.felm) for a
 joint induction with indices and several lists in one constructor.

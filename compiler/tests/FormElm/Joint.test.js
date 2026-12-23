@@ -187,3 +187,100 @@ test("the actual binding theorem covers every constructor, and its range premise
     assert.match(JSON.stringify(app.verify("src/Applied.felm")), /canShiftLast kernel rejected/);
   }
 });
+
+const recordSource = `module Grove exposing (..)
+
+type Tree a
+    = Leaf a
+    | Node (Branch a)
+
+
+type alias Branch a =
+    { right : List (Tree a)
+    , tag : Bool
+    , left : Tree a
+    }
+
+
+copy : Tree a -> Tree a
+copy tree =
+    case tree of
+        Leaf a ->
+            Leaf a
+
+        Node branch ->
+            Node (Branch (List.map copy branch.right) branch.tag (copy branch.left))
+`;
+
+const recordProofs = `module Laws exposing (..)
+
+import Grove exposing (..)
+
+
+theorem copyTree : (tree : Tree a) -> copy tree == tree
+copyTree tree =
+    by
+        induction tree
+        case Leaf x -> refl
+        case Node branch ih -> exact ih
+
+
+theorem copyBranch : (branch : Branch a) -> copy (Node branch) == Node branch
+copyBranch branch =
+    by
+        induction branch
+        case Branch right tag left copiesRight copiesLeft ->
+            simp [ copiesRight, copiesLeft ]
+
+
+theorem copyTrees : (trees : List (Tree a)) -> List.map copy trees == trees
+copyTrees trees =
+    by
+        induction trees
+        case Nil -> refl
+        case Cons tree rest first others ->
+            simp [ first, others ]
+`;
+
+test("record fields and hypotheses follow Elm declaration order in a joint induction", t => {
+  const app = project(t, { "src/Grove.elm": recordSource, "src/Laws.felm": recordProofs });
+  const { proof } = app.certificate("src/Laws.felm");
+  assert.equal(joint(proof).length, 3);
+  const hole = recordProofs.replace("simp [ copiesRight, copiesLeft ]", "?branches");
+  app.write("src/Laws.felm", hole);
+  const [error] = app.verify("src/Laws.felm");
+  assert.match(error.message, /copiesRight : .*map .*copy.*right.* == right/);
+  assert.match(error.message, /copiesLeft : .*copy .*left.* == left/);
+});
+
+test("a different record alias cannot stand in for the induction subject", t => {
+  const other = recordSource.replace("copy : Tree", "type alias Other a = { right : List (Tree a), tag : Bool, left : Tree a }\n\n\ncopy : Tree");
+  const app = project(t, { "src/Grove.elm": other, "src/Laws.felm": recordProofs.replace("case Branch", "case Other") });
+  const [error] = app.verify("src/Laws.felm");
+  assert.match(error.message, /unknown constructor.*Other/);
+});
+
+test("a parameter can stay fixed when adjacent inductions already work independently", t => {
+  const statements = `module Laws exposing (..)
+
+import Trees exposing (..)
+
+
+theorem fixedTree : (tree : Tree Bool) -> (flag : Bool) -> flag == flag
+fixedTree tree flag =
+    by
+        induction tree
+        case Leaf item -> refl
+        case Node contents -> refl
+
+
+theorem fixedList : (trees : List (Tree Bool)) -> (flag : Bool) -> flag == flag
+fixedList trees flag =
+    by
+        induction trees
+        case Nil -> refl
+        case Cons item rest ih -> exact ih
+`;
+  const app = project(t, { "src/Trees.elm": source, "src/Laws.felm": statements });
+  app.certificate("src/Laws.felm");
+});

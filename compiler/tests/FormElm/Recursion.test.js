@@ -127,3 +127,46 @@ test("a v9 archive without recursive definitions still replays", t => {
   proof.format = "formelm-core-v9";
   audit(proof);
 });
+
+test("guarded recursion sees arguments supplied after a wrapper, a branch or an alias", t => {
+  const wrappers = source + `
+
+through : List a -> Bool
+through =
+    evenLength
+
+
+choose : Bool -> List a -> Bool
+choose even =
+    if even then
+        evenLength
+
+    else
+        oddLength
+
+
+partial : Bool -> List a -> Bool
+partial _ =
+    oddLength
+`;
+  const visible = laws + `
+
+theorem alias : through [ True, False ] == True = by refl
+
+
+theorem branch : choose False [ True ] == True = by refl
+
+
+theorem wrapper : partial True [ True ] == True = by refl
+
+
+theorem waiting : (xs : List Bool) -> choose True xs == evenLength xs
+waiting xs =
+    by refl
+`;
+  const app = project(t, { [program]: wrappers, [file]: visible });
+  app.certificate(file);
+  app.write(file, visible.replace("choose True xs == evenLength xs", "choose True xs == True"));
+  const errors = app.verify(file, "--proof-fuel=600");
+  assert.ok(errors.some(e => /waiting.*refl/.test(e.message)), JSON.stringify(errors));
+});

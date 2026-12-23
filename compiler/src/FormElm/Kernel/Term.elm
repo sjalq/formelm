@@ -1,5 +1,6 @@
 module FormElm.Kernel.Term exposing
-    ( Level(..)
+    ( Action
+    , Level(..)
     , Quantity(..)
     , RecApp
     , Term(..)
@@ -12,6 +13,7 @@ module FormElm.Kernel.Term exposing
     , previousIndex
     , shiftAbove
     , substitute
+    , walk
     )
 
 {-| The kernel's syntax and binding operations. Both the executable checker
@@ -124,14 +126,29 @@ depthUnder depth =
         depth
 
 
-mapVariables : (Int -> Int -> Term) -> Int -> Term -> Term
-mapVariables replace depth term =
+{-| A variable action specifies how to interpret an index and how the
+interpretation changes under a binder. The production operations use the
+cutoff as state. A simultaneous substitution can use a whole environment.
+-}
+type alias Action a =
+    { variable : a -> Int -> Term
+    , under : a -> a
+    }
+
+
+walk : Action a -> a -> Term -> Term
+walk action state term =
     case term of
-        Var index ->
-            replace depth index
+        Var i ->
+            action.variable state i
 
         _ ->
-            mapChildren (mapVariables replace depth) (mapVariables replace (depthUnder depth)) term
+            mapChildren (walk action state) (walk action (action.under state)) term
+
+
+mapVariables : (Int -> Int -> Term) -> Int -> Term -> Term
+mapVariables replace =
+    walk (Action replace depthUnder)
 
 
 {-| Keep invalid shifts out of the context. In particular, overflowing
