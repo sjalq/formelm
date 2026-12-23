@@ -6,9 +6,11 @@ are strings. Every other term is a tagged array with a fixed arity. A
 consumer can reconstruct all types without the parser or tactic engine.
 -}
 
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Json.Encode as E
 import Dict
 import FormElm.Kernel as K
+import FormElm.Names as Names
 import FormElm.Verify exposing (VerifyReport)
 
 
@@ -34,7 +36,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v1" )
+    [ ( "format", E.string "formelm-core-v2" )
     , ( "modules", E.list moduleReport reports )
     ]
 
@@ -48,18 +50,20 @@ moduleReport report =
         theorem name =
             E.object
                 [ ( "name", E.string name )
-                , ( "type", Dict.get name statements |> Maybe.map term |> Maybe.withDefault E.null )
+                , ( "type", Dict.get (Names.valueKey report.home name) statements |> Maybe.map term |> Maybe.withDefault E.null )
                 ]
     in
     E.object
         [ ( "name", E.string report.moduleName )
+        , ( "identity", E.string (ModuleName.toComparableCanonical report.home) )
+        , ( "recordConstructors", E.list E.string report.recordConstructors )
         , ( "imports", E.list E.string report.imports )
         , ( "certified", E.list E.string report.certifiedDefs )
         , ( "uncertified", E.list (\( n, reason ) -> E.array [ E.string n, E.string reason ]) report.uncertifiedDefs )
         , ( "indexed", E.list E.string report.verifiedInductives )
         , ( "definitions", E.list E.string report.verifiedDefinitions )
         , ( "theorems", E.list theorem report.verifiedTheorems )
-        , ( "refinements", E.list E.string report.checkedRefinements )
+        , ( "refinements", E.list E.string report.refinementKeys )
         , ( "assumptions"
           , E.list E.string
                 (if K.usesQuotient report.env then

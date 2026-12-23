@@ -3,6 +3,8 @@ module FormElm.Elab exposing
     , emptyElabCtx
     , extendElabCtx
     , elabTerm
+    , elabType
+    , scoped
     , elabTermWithExpected
     , elabIndexedType
     , instantiateTypes
@@ -32,21 +34,27 @@ All elaborated terms are untrusted until independently verified by `FormElm.Kern
 -}
 
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Names as Names
 import FormElm.Surface as S exposing (STerm(..))
 
 
 type alias ElabCtx =
-    List ( String, Quantity, Term )
+    { locals : List ( String, Quantity, Term ), names : Names.Scope }
 
 
 emptyElabCtx : ElabCtx
 emptyElabCtx =
-    []
+    scoped Names.empty
+
+
+scoped : Names.Scope -> ElabCtx
+scoped names =
+    { names = names, locals = [] }
 
 
 extendElabCtx : String -> Quantity -> Term -> ElabCtx -> ElabCtx
 extendElabCtx name qty ty ctx =
-    ( name, qty, ty ) :: ctx
+    { ctx | locals = ( name, qty, ty ) :: ctx.locals }
 
 
 {-| Injective canonical inductive name for a closed record shape with sorted field names.
@@ -76,6 +84,25 @@ elabTerm env ctx sterm =
 
 elabTermWithExpected : K.VerifiedEnv -> ElabCtx -> Maybe Term -> STerm -> Result String Term
 elabTermWithExpected env ctx maybeExpected sterm =
+    case maybeExpected of
+        Just (Sort _) ->
+            elabAs True env ctx maybeExpected sterm
+
+        _ ->
+            elabAs False env ctx maybeExpected sterm
+
+
+elabType : K.VerifiedEnv -> ElabCtx -> STerm -> Result String Term
+elabType env ctx =
+    elabAs True env ctx Nothing
+
+
+elabAs : Bool -> K.VerifiedEnv -> ElabCtx -> Maybe Term -> STerm -> Result String Term
+elabAs asType env ctx maybeExpected sterm =
+    let
+        global name =
+            Names.resolve ctx.names asType name |> Result.map (mapSurfaceGlobal env)
+    in
     case sterm of
         SHole holeName ->
             Err
@@ -97,22 +124,22 @@ elabTermWithExpected env ctx maybeExpected sterm =
                     Ok (Var idx)
 
                 Nothing ->
-                    let
-                        coreName =
-                            mapSurfaceGlobal env name
-                    in
-                    case maybeExpected of
-                        Just expTy ->
-                            maybeInsertImplicitForNullary env ctx coreName expTy
+                    global name
+                        |> Result.andThen
+                            (\coreName ->
+                                case maybeExpected of
+                                    Just expTy ->
+                                        maybeInsertImplicitForNullary env ctx coreName expTy
 
-                        Nothing ->
-                            Ok (Global coreName)
+                                    Nothing ->
+                                        Ok (Global coreName)
+                            )
 
         SPi q name dom cod ->
-            elabTerm env ctx dom
+            elabType env ctx dom
                 |> Result.andThen
                     (\cDom ->
-                        elabTerm env (extendElabCtx name q cDom ctx) cod
+                        elabType env (extendElabCtx name q cDom ctx) cod
                             |> Result.map (\cCod -> Pi q name cDom cCod)
                     )
 
@@ -125,7 +152,7 @@ elabTermWithExpected env ctx maybeExpected sterm =
                     Err "A function with untyped arguments needs a signature. Add a type annotation or write a typed lambda."
 
         SLam q name ty body ->
-            elabTerm env ctx ty
+            elabType env ctx ty
                 |> Result.andThen
                     (\cTy ->
                         let
@@ -142,7 +169,7 @@ elabTermWithExpected env ctx maybeExpected sterm =
                     )
 
         SLet name ty val body ->
-            elabTerm env ctx ty
+            elabType env ctx ty
                 |> Result.andThen
                     (\cTy ->
                         elabTermWithExpected env ctx (Just cTy) val
@@ -221,14 +248,14 @@ elabTermWithExpected env ctx maybeExpected sterm =
         SAnd p q ->
             Result.map2
                 (\cp cq -> App (App (Global "And") cp) cq)
-                (elabTerm env ctx p)
-                (elabTerm env ctx q)
+                (elabType env ctx p)
+                (elabType env ctx q)
 
         SOr p q ->
             Result.map2
                 (\cp cq -> App (App (Global "Or") cp) cq)
-                (elabTerm env ctx p)
-                (elabTerm env ctx q)
+                (elabType env ctx p)
+                (elabType env ctx q)
 
         SRecord rawFields ->
             let
@@ -448,7 +475,7 @@ elabTermWithExpected env ctx maybeExpected sterm =
                                 |> Result.andThen (\ty -> elabArguments env ctx (Var idx) ty args)
 
                         Nothing ->
-                            elabGlobalApp env ctx maybeExpected (mapSurfaceGlobal env fnName) args
+                            global fnName |> Result.andThen (\g -> elabGlobalApp env ctx maybeExpected g args)
 
                 _ ->
                     elabTerm env ctx head
@@ -603,7 +630,7 @@ elabNormalGlobalApp env ctx maybeExpected gName sArgs =
                             (List.map2 Tuple.pair sArgs paramDomTys)
 
                     fallbackTypeVar =
-                        ctx
+                        ctx.locals
                             |> List.indexedMap (\i ( _, _, t ) -> if t == Sort (LType 0) then Just (Var i) else Nothing)
                             |> List.filterMap identity
                             |> List.head
@@ -698,6 +725,7 @@ instantiateTypes name signature actual =
 
 elabIndexedType :
     K.VerifiedEnv
+    -> ElabCtx
     ->
         { name : String
         , params : List ( Quantity, String, STerm )
@@ -706,7 +734,7 @@ elabIndexedType :
         , ctors : List S.SCtor
         }
     -> Result String K.IndDecl
-elabIndexedType env decl =
+elabIndexedType env outer decl =
     let
         elabTele binders ctx acc =
             case binders of
@@ -714,13 +742,13 @@ elabIndexedType env decl =
                     Ok ( List.reverse acc, ctx )
 
                 ( q, n, st ) :: rest ->
-                    elabTerm env ctx st
+                    elabType env ctx st
                         |> Result.andThen
                             (\ct ->
                                 elabTele rest (extendElabCtx n q ct ctx) (( q, n, ct ) :: acc)
                             )
     in
-    elabTele decl.params emptyElabCtx []
+    elabTele decl.params outer []
         |> Result.andThen
             (\( cParams, ctxParams ) ->
                 elabTele decl.indices ctxParams []
@@ -763,7 +791,7 @@ inferCoreInElabCtx : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 inferCoreInElabCtx env ctx term =
     case term of
         Var idx ->
-            case listGet idx ctx of
+            case listGet idx ctx.locals of
                 Just ( _, _, ty ) ->
                     Ok (shiftCore 0 (idx + 1) ty)
 
@@ -782,7 +810,7 @@ inferCoreInElabCtx env ctx term =
             Ok (Sort (K.levelSucc lvl))
 
         Pi _ _ _ _ ->
-            Ok (Sort (LType 0))
+            K.sortInCtx env ctx.locals term |> Result.map Sort |> Result.mapError K.errorToString
 
         Lam q name ty body ->
             inferCoreInElabCtx env (extendElabCtx name q ty ctx) body
@@ -896,7 +924,7 @@ formatGoal : ElabCtx -> Term -> String
 formatGoal ctx goalTy =
     let
         ctxRev =
-            List.reverse ctx
+            List.reverse ctx.locals
 
         hypLines =
             List.indexedMap
@@ -917,7 +945,7 @@ formatGoal ctx goalTy =
                                 ""
 
                         subCtx =
-                            List.drop (List.length ctx - i) ctx
+                            { ctx | locals = List.drop (List.length ctx.locals - i) ctx.locals }
                     in
                     prefix ++ formatCoreTerm subCtx ty ++ suffix
                 )
@@ -936,7 +964,7 @@ formatCoreTerm : ElabCtx -> Term -> String
 formatCoreTerm ctx term =
     case term of
         Var idx ->
-            case listGet idx ctx of
+            case listGet idx ctx.locals of
                 Just ( n, _, _ ) ->
                     n
 
@@ -944,7 +972,7 @@ formatCoreTerm ctx term =
                     "#" ++ String.fromInt idx
 
         Global g ->
-            g
+            Names.display g
 
         Sort LProp ->
             "Prop"
@@ -1229,7 +1257,7 @@ findLocal target ctx =
                     else
                         go rest (i + 1)
     in
-    go ctx 0
+    go ctx.locals 0
 
 
 findFieldIndex : String -> List ( Quantity, String, Term ) -> Maybe Int

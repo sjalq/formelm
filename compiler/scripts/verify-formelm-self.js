@@ -21,8 +21,9 @@ function proofFiles(dir, prefix = "") {
 function checkModule(module, expected, prelude) {
   const { name } = expected;
   assert.equal(module.name, name, "Wrong module for " + name);
+  assert.equal(module.identity, (expected.package || "author/project") + ":" + name, "Wrong owner for " + name);
   assert.deepEqual(module.imports, prelude.concat(expected.imports || []), name + " imports changed");
-  for (const field of ["certified", "indexed", "definitions", "refinements", "uncertified", "assumptions"]) {
+  for (const field of ["certified", "recordConstructors", "indexed", "definitions", "refinements", "uncertified", "assumptions"]) {
     assert.deepEqual(module[field], expected[field] || [], name + " has unexpected " + field);
   }
 

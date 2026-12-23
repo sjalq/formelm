@@ -30,6 +30,7 @@ import Data.Map
 import Dict exposing (Dict)
 import FormElm.Elab as Elab
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Names as Names
 import Set exposing (Set)
 
 
@@ -128,40 +129,55 @@ liftWithIndexed indexed env0 (Can.Module modData) annotations nodeTypes =
                             ( accEnv, accCerts )
 
                         Just union ->
-                            case K.lookupInd uName accEnv of
-                                Just existingInd ->
-                                    if List.member uName indexed && unionMatchesErasure union existingInd then
-                                        ( accEnv, accCerts )
+                            let
+                                key =
+                                    Names.typeKey modData.name uName
 
-                                    else if uName == "Nat" && matchesBuiltinNat modData.name union then
-                                        ( accEnv, Dict.insert uName CertifiedTotal accCerts )
+                                checked =
+                                    if List.member uName indexed then
+                                        case K.lookupInd key accEnv of
+                                            Just existing ->
+                                                if unionMatchesErasure union existing then
+                                                    Ok accEnv
+
+                                                else
+                                                    Err (UnsupportedConstruct ("erasure of '" ++ uName ++ "' differs from its indexed declaration"))
+
+                                            Nothing ->
+                                                Err (UsesUncertified uName)
+
+                                    else if uName == "Nat" && Names.matchesBuiltinNat modData.name union then
+                                        K.checkDef accEnv { name = key, ty = Sort (LType 0), body = Global "Nat", transparent = True }
+                                            |> Result.mapError KernelRejected
+
+                                    else if uName == "Empty" || uName == "Nat" then
+                                        Err (UnsupportedConstruct ("type '" ++ uName ++ "' collides with FormElm builtin"))
 
                                     else
-                                        ( accEnv, Dict.insert uName (Uncertified (UnsupportedConstruct ("type '" ++ uName ++ "' collides with FormElm builtin"))) accCerts )
+                                        liftUnion modData.name accEnv key union
+                                            |> Result.andThen (K.checkInductive accEnv >> Result.mapError (K.errorToString >> NonPositiveType))
+                            in
+                            case checked of
+                                Err reason ->
+                                    ( accEnv, Dict.insert uName (Uncertified reason) accCerts )
 
-                                Nothing ->
-                                    case liftUnion accEnv uName union of
-                                        Err reason ->
-                                            ( accEnv, Dict.insert uName (Uncertified reason) accCerts )
+                                Ok nextEnv ->
+                                    if List.member uName indexed then
+                                        ( nextEnv, accCerts )
 
-                                        Ok indDecl ->
-                                            case K.checkInductive accEnv indDecl of
-                                                Ok nextEnv ->
-                                                    ( nextEnv, Dict.insert uName CertifiedTotal accCerts )
-
-                                                Err err ->
-                                                    ( accEnv, Dict.insert uName (Uncertified (NonPositiveType (K.errorToString err))) accCerts )
+                                    else
+                                        ( nextEnv, Dict.insert uName CertifiedTotal accCerts )
                 )
                 ( envWithRecords, recordIssues )
                 unionNames
 
         -- 1.5. Register closed `type alias` definitions as transparent Core type defs
         ( envAfterAliases, typeCerts ) =
-            liftAliases envAfterUnions unionCerts modData.aliases
+            liftAliases modData.name envAfterUnions unionCerts modData.aliases
 
         -- 2. Lift top-level decls in source/canonical order
         ( finalEnv, finalCerts ) =
-            liftDecls modData.decls annotations nodeTypes envAfterAliases typeCerts
+            liftDecls modData.name modData.decls annotations nodeTypes envAfterAliases typeCerts
     in
     { env = finalEnv, certifications = finalCerts }
 
@@ -374,8 +390,8 @@ typeRefs ty =
             []
 
 
-liftUnion : K.VerifiedEnv -> Name -> Can.Union -> Result UncertifiedReason K.IndDecl
-liftUnion env uName (Can.Union u) =
+liftUnion : ModuleName.Canonical -> K.VerifiedEnv -> Name -> Can.Union -> Result UncertifiedReason K.IndDecl
+liftUnion home env uName (Can.Union u) =
     let
         params =
             List.map (\v -> ( QZero, v, Sort (LType 0) )) u.vars
@@ -399,7 +415,7 @@ liftUnion env uName (Can.Union u) =
                                     )
             in
             liftArgs c.args 0 []
-                |> Result.map (\coreArgs -> { name = c.name, args = coreArgs, indexArgs = [] })
+                |> Result.map (\coreArgs -> { name = Names.valueKey home c.name, args = coreArgs, indexArgs = [] })
     in
     traverseResult liftCtor u.alts
         |> Result.map
@@ -414,8 +430,8 @@ liftUnion env uName (Can.Union u) =
 
 
 
-liftAliases : K.VerifiedEnv -> Dict Name Certification -> Dict Name Can.Alias -> ( K.VerifiedEnv, Dict Name Certification )
-liftAliases env0 certs0 aliases =
+liftAliases : ModuleName.Canonical -> K.VerifiedEnv -> Dict Name Certification -> Dict Name Can.Alias -> ( K.VerifiedEnv, Dict Name Certification )
+liftAliases home env0 certs0 aliases =
     Dict.foldl
         (\aName (Can.Alias tvars bodyCanTy) ( accEnv, certs ) ->
             let
@@ -431,18 +447,76 @@ liftAliases env0 certs0 aliases =
                         aliasBody =
                             List.foldr (\tv acc -> Lam QMany tv (Sort (LType 0)) acc) coreBody tvars
                     in
-                    case K.checkDef accEnv { name = aName, ty = aliasTy, body = aliasBody, transparent = True } of
+                    case K.checkDef accEnv { name = Names.typeKey home aName, ty = aliasTy, body = aliasBody, transparent = True }
+                        |> Result.mapError KernelRejected
+                        |> Result.andThen (liftAliasConstructor home aName tvars bodyCanTy coreBody) of
                         Ok nextEnv ->
                             ( nextEnv, Dict.insert aName CertifiedTotal certs )
 
                         Err err ->
-                            ( accEnv, Dict.insert aName (Uncertified (KernelRejected err)) certs )
+                            ( accEnv, Dict.insert aName (Uncertified err) certs )
 
                 Err reason ->
                     ( accEnv, Dict.insert aName (Uncertified reason) certs )
         )
         ( env0, certs0 )
         aliases
+
+
+{-| Elm takes arguments in declaration order. The interned record shape
+orders fields by name. Compute the permutation once from the alias, before
+the type solver drops source positions.
+-}
+liftAliasConstructor : ModuleName.Canonical -> Name -> List Name -> Can.Type Name -> Term -> K.VerifiedEnv -> Result UncertifiedReason K.VerifiedEnv
+liftAliasConstructor home name tvars source result env =
+    case source of
+        Can.TRecord fields Nothing ->
+            let
+                sorted =
+                    Dict.toList fields |> List.sortBy Tuple.first
+
+                count =
+                    List.length sorted
+
+                varEnv =
+                    List.map (\v -> "$tv_" ++ v) (List.reverse tvars)
+
+                field ( n, Can.FieldType position ty ) =
+                    liftCanType env varEnv ty |> Result.map (\t -> { name = n, index = position, ty = t })
+
+                constructor args =
+                    let
+                        params =
+                            List.map (\v -> ( QZero, v, Sort (LType 0) )) tvars
+
+                        binders =
+                            params ++ (args |> List.sortBy .index |> List.map (\a -> ( QMany, a.name, K.shiftAbove 0 a.index a.ty )))
+
+                        types =
+                            List.map (\a -> K.shiftAbove 0 count a.ty) args
+
+                        values =
+                            List.map (\a -> Var (count - a.index - 1)) args
+
+                        ctor =
+                            Global (Elab.recordCtorName (List.map .name args))
+                    in
+                    if List.sort (List.map .index args) /= List.range 0 (count - 1) then
+                        Err (UnsupportedConstruct ("invalid field order for " ++ name))
+
+                    else
+                        K.checkDef env
+                            { name = Names.valueKey home name
+                            , ty = List.foldr (\( q, n, t ) -> Pi q n t) (K.shiftAbove 0 count result) binders
+                            , body = wrapLams binders (List.foldl (\a fn -> App fn a) ctor (types ++ values))
+                            , transparent = True
+                            }
+                            |> Result.mapError KernelRejected
+            in
+            traverseResult field sorted |> Result.andThen constructor
+
+        _ ->
+            Ok env
 
 
 -- ====== CANONICAL TYPE LIFTING ======
@@ -498,7 +572,7 @@ liftCanTypeWithSelf env selfInd varEnv ty =
         Can.TType home name args ->
             let
                 coreName =
-                    mapCoreTypeName home name
+                    Names.typeName env home name
             in
             if coreName == selfInd || K.lookupInd coreName env /= Nothing || K.lookupOpaque coreName env /= Nothing then
                 traverseResult (liftCanTypeWithSelf env selfInd varEnv) args
@@ -536,40 +610,11 @@ liftCanTypeWithSelf env selfInd varEnv ty =
             Err (UnsupportedConstruct "extensible records not yet lifted")
 
 
-mapCoreTypeName : ModuleName.Canonical -> String -> String
-mapCoreTypeName home name =
-    if home == ModuleName.basics && name == "Never" then
-        "Empty"
-
-    else
-        name
-
-
-{-| Only the explicit Peano encoding may reuse the proof kernel's Nat.
-Constructor names and arities alone would also admit Succ Bool.
--}
-matchesBuiltinNat : ModuleName.Canonical -> Can.Union -> Bool
-matchesBuiltinNat home (Can.Union u) =
-    case ( u.vars, u.alts ) of
-        ( [], [ Can.Ctor zero, Can.Ctor succ ] ) ->
-            zero.name == "Zero" && List.isEmpty zero.args && succ.name == "Succ"
-                && (case succ.args of
-                        [ Can.TType owner "Nat" [] ] ->
-                            owner == home
-
-                        _ ->
-                            False
-                   )
-
-        _ ->
-            False
-
-
 unionMatchesErasure : Can.Union -> K.IndDecl -> Bool
 unionMatchesErasure (Can.Union u) ind =
     let
         matches (Can.Ctor c) ctor =
-            c.name == ctor.name
+            c.name == Names.local ctor.name
                 && List.length c.args == List.length (List.filter (\( q, _, _ ) -> q /= QZero) ctor.args)
     in
     List.length u.vars == List.length ind.params
@@ -612,13 +657,14 @@ substCanType subst ty =
 
 
 liftDecls :
-    Can.Decls
+    ModuleName.Canonical
+    -> Can.Decls
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> K.VerifiedEnv
     -> Dict String Certification
     -> ( K.VerifiedEnv, Dict String Certification )
-liftDecls decls annotations nodeTypes env certs =
+liftDecls home decls annotations nodeTypes env certs =
     let
         declare recursive def rest =
             let
@@ -627,14 +673,14 @@ liftDecls decls annotations nodeTypes env certs =
 
                 checked =
                     liftOneDef recursive env annotations nodeTypes def
-                        |> Result.andThen (K.checkDef env >> Result.mapError KernelRejected)
+                        |> Result.andThen (\d -> K.checkDef env { d | name = Names.valueKey home name } |> Result.mapError KernelRejected)
             in
             case checked of
                 Ok next ->
-                    liftDecls rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
+                    liftDecls home rest annotations nodeTypes next (Dict.insert name CertifiedTotal certs)
 
                 Err reason ->
-                    liftDecls rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
+                    liftDecls home rest annotations nodeTypes env (Dict.insert name (Uncertified reason) certs)
     in
     case decls of
         Can.SaveTheEnvironment ->
@@ -651,7 +697,7 @@ liftDecls decls annotations nodeTypes env certs =
                 nextCerts =
                     List.foldl (\def -> Dict.insert (defName def) (Uncertified MutualRecursion)) certs (first :: others)
             in
-            liftDecls rest annotations nodeTypes env nextCerts
+            liftDecls home rest annotations nodeTypes env nextCerts
 
 
 defName : Can.Def -> Name
@@ -1150,18 +1196,26 @@ liftExpr ctx (A.At _ info) =
                 Nothing ->
                     Err (UnsupportedConstruct ("unbound local '" ++ v ++ "'"))
 
-        Can.VarTopLevel _ name ->
+        Can.VarTopLevel home name ->
             if isSelfRef ctx name then
                 Err NonStructuralRecursion
 
             else
-                liftGlobalWithTypeArgs ctx info.id name
+                liftGlobalWithTypeArgs ctx info.id (Names.valueKey home name)
 
         Can.VarForeign home name _ ->
-            liftGlobalWithTypeArgs ctx info.id (mapBuiltinGlobal home name |> Maybe.withDefault name)
+            liftGlobalWithTypeArgs ctx info.id (Names.valueName ctx.env home name)
 
-        Can.VarCtor _ _ ctorName _ _ ->
-            liftCtorWithTypeArgs ctx info.id ctorName
+        Can.VarCtor _ home ctorName _ _ ->
+            let
+                key =
+                    Names.valueName ctx.env home ctorName
+            in
+            if K.lookupCtor key ctx.env == Nothing then
+                liftGlobalWithTypeArgs ctx info.id key
+
+            else
+                liftCtorWithTypeArgs ctx info.id key
 
         Can.VarDebug _ name _ ->
             Err (UsesDebug name)
@@ -1537,46 +1591,6 @@ liftExpr ctx (A.At _ info) =
             Err (UnsupportedConstruct "expression form not in total fragment")
 
 
-mapBuiltinGlobal : ModuleName.Canonical -> String -> Maybe String
-mapBuiltinGlobal home name =
-    if home == ModuleName.basics then
-        case name of
-            "not" ->
-                Just "notBool"
-
-            "and" ->
-                Just "andBool"
-
-            "or" ->
-                Just "orBool"
-
-            "identity" ->
-                Just "Basics.identity"
-
-            "always" ->
-                Just "Basics.always"
-
-            _ ->
-                Nothing
-
-    else if home == ModuleName.tuple then
-        case name of
-            "first" ->
-                Just "tupleFirst"
-
-            "second" ->
-                Just "tupleSecond"
-
-            "pair" ->
-                Just "tuplePair"
-
-            _ ->
-                Nothing
-
-    else
-        Nothing
-
-
 pruneRecInfo : List String -> Maybe RecInfo -> Maybe RecInfo
 pruneRecInfo boundNames maybeRec =
     maybeRec
@@ -1657,8 +1671,12 @@ buildStructuralEqTerm env varEnv canTy lhs rhs =
             else
                 Err (UnsupportedConstruct "structural (==) not supported for custom Bool")
 
-        Can.TType _ "Nat" [] ->
-            Ok (App (App (Global "eqNatBool") lhs) rhs)
+        Can.TType home "Nat" [] ->
+            if Names.typeName env home "Nat" == "Nat" then
+                Ok (App (App (Global "eqNatBool") lhs) rhs)
+
+            else
+                Err (UsesUncertified "Nat")
 
         Can.TAlias _ _ _ (Can.Filled inner) ->
             buildStructuralEqTerm env varEnv inner lhs rhs
@@ -1669,7 +1687,7 @@ buildStructuralEqTerm env varEnv canTy lhs rhs =
         Can.TType home name [] ->
             let
                 coreName =
-                    mapCoreTypeName home name
+                    Names.typeName env home name
             in
             case K.lookupInd coreName env of
                 Just indDecl ->
@@ -2257,7 +2275,7 @@ ctorFieldCanTypes indDecl paramCanTys scrutCanTy ctor rows =
                                     data.alts
                                         |> List.filterMap
                                             (\(Can.Ctor candidate) ->
-                                                if candidate.name == ctor.name then
+                                                if candidate.name == Names.local ctor.name then
                                                     Just (List.map (substCanType params) candidate.args)
 
                                                 else
@@ -2410,7 +2428,7 @@ specializePatForCtor ctor col0 totalShift (A.At region pInfo) =
             Ok (Just ( subPats, [] ))
 
         Can.PCtor r ->
-            if r.name == ctor.name then
+            if r.name == Names.local ctor.name then
                 Ok (Just ( List.map (\(Can.PatternCtorArg _ _ sub) -> sub) r.args, [] ))
 
             else
@@ -2497,7 +2515,7 @@ extractInductiveFromCanType env ty =
         Can.TType home name args ->
             let
                 coreName =
-                    mapCoreTypeName home name
+                    Names.typeName env home name
             in
             K.lookupInd coreName env |> Maybe.map (\ind -> ( coreName, ind, args ))
 

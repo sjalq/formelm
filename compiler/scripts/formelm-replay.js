@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// A second implementation of the axiom-free fragment of formelm-core-v1.
+// A second implementation of the axiom-free fragment of FormElm Core.
 // It uses fresh symbols, capture-free substitution and direct reduction.
 // It knows nothing about Elm syntax, tactics or the compiler's evaluator.
 const assert = require("node:assert/strict");
@@ -497,7 +497,48 @@ function digest(text) {
   return require("node:crypto").createHash("sha256").update(text).digest("hex");
 }
 
-function checkReport(module, entries) {
+// Check every declaration's owner and namespace before comparing the short
+// names in the per-module report. Only interned records belong to no source.
+function ownedEntries(module, entries) {
+  const home = module.identity;
+  requireThat(typeof home === "string" && /^[^:/]+\/[^:/]+:[^:]+$/.test(home)
+    && home.split(":")[1] === module.name, "Invalid module identity " + home);
+  const local = (id, role) => {
+    const prefix = home + ":" + role + ":";
+    requireThat(typeof id === "string" && id.startsWith(prefix) && id.length > prefix.length
+      && !id.slice(prefix.length).includes(":"), "Wrong declaration identity " + id + " in " + home);
+    return id.slice(prefix.length);
+  };
+  const constructors = new Set(list(module.recordConstructors));
+  requireThat(constructors.size === module.recordConstructors.length, "Duplicate record constructors");
+  const result = [];
+  for (const [tag, id, ...rest] of entries) {
+    if (tag === "ind" && id.startsWith("$Rec:")) {
+      const ctors = list(rest[3]);
+      requireThat(ctors.length === 1 && ctors[0][0] === "$MkRec:" + id.slice(5), "Wrong record constructor");
+      result.push([tag, id, ...rest]);
+      continue;
+    }
+    if (tag === "ind") {
+      for (const ctor of list(rest[3])) local(ctor[0], "value");
+    }
+    const role = tag === "ind" || (tag === "def" && id.startsWith(home + ":type:")) ? "type" : "value";
+    const name = local(id, role);
+    if (role === "value" && tag === "def" && constructors.delete(name)) {
+      requireThat(entries.some(d => d[0] === "def" && d[1] === home + ":type:" + name),
+        "Missing record alias " + id);
+      continue;
+    }
+    if (tag === "def") {
+      requireThat((role === "type") === /^\p{Lu}/u.test(name), "Wrong namespace for " + id);
+    }
+    result.push([tag, name, ...rest]);
+  }
+  requireThat(!constructors.size, "Missing record constructors");
+  return result;
+}
+
+function checkReport(module, entries, legacy) {
   const { name, certified, definitions, indexed, theorems, assumptions, uncertified } = module;
   assert.deepEqual(assumptions, [], name + " requires assumptions");
   assert.deepEqual(uncertified, [], name + " has uncertified declarations");
@@ -509,7 +550,7 @@ function checkReport(module, entries) {
     }
   }
   // A matching data declaration may reuse the primitive Peano family.
-  if (expected.get("Nat") === "source") expected.delete("Nat");
+  if (legacy && expected.get("Nat") === "source") expected.delete("Nat");
   const claims = [];
   for (const [tag, id, type] of entries) {
     if (tag === "theorem") {
@@ -528,7 +569,8 @@ function checkReport(module, entries) {
 }
 
 function audit(certificate) {
-  requireThat(certificate.format === "formelm-core-v1", "Unsupported certificate version");
+  const legacy = certificate.format === "formelm-core-v1";
+  requireThat(legacy || certificate.format === "formelm-core-v2", "Unsupported certificate version");
   const declarations = list(certificate.declarations);
   const modules = list(certificate.modules);
   requireThat(modules.length > 0, "Missing modules");
@@ -545,7 +587,8 @@ function audit(certificate) {
     const end = module.through;
     requireThat(Number.isInteger(end) && offset <= end && end <= declarations.length,
       "Invalid declaration boundary");
-    checkReport(module, declarations.slice(offset, end));
+    const entries = declarations.slice(offset, end);
+    checkReport(module, legacy ? entries : ownedEntries(module, entries), legacy);
     offset = end;
   }
   requireThat(offset === declarations.length, "Trailing declarations");

@@ -21,6 +21,7 @@ import Compiler.IR.Canonical as Can
 import Data.Map
 import Dict exposing (Dict)
 import FormElm.Kernel as K exposing (Term(..))
+import FormElm.Names as Names
 import Set exposing (Set)
 
 
@@ -102,15 +103,15 @@ checkDef env specs def =
 checkExpr : K.VerifiedEnv -> Dict String RefineSpec -> String -> Set String -> Can.Expr -> List RefineError
 checkExpr env specs caller knownNonEmpty (A.At _ info) =
     case info.node of
-        Can.VarTopLevel _ name ->
-            if Dict.member name specs then
+        Can.VarTopLevel home name ->
+            if Dict.member (Names.valueKey home name) specs then
                 [ UncheckedRefinedEscape caller name ]
 
             else
                 []
 
-        Can.VarForeign _ name _ ->
-            if Dict.member name specs then
+        Can.VarForeign home name _ ->
+            if Dict.member (Names.valueKey home name) specs then
                 [ UncheckedRefinedEscape caller name ]
 
             else
@@ -230,11 +231,11 @@ checkExpr env specs caller knownNonEmpty (A.At _ info) =
 extractRefinedCallee : Dict String RefineSpec -> Can.Expr -> Maybe RefineSpec
 extractRefinedCallee specs (A.At _ info) =
     case info.node of
-        Can.VarTopLevel _ name ->
-            Dict.get name specs
+        Can.VarTopLevel home name ->
+            Dict.get (Names.valueKey home name) specs
 
-        Can.VarForeign _ name _ ->
-            Dict.get name specs
+        Can.VarForeign home name _ ->
+            Dict.get (Names.valueKey home name) specs
 
         _ ->
             Nothing

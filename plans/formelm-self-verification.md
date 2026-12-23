@@ -395,6 +395,22 @@ Occurrence detection and generation of the expected parameter variables
 are still part of the kernel trust boundary. The independent checker
 continues to reject nested recursion in certificates.
 
+Source identifiers now include the package, module and type or value
+namespace. Proof terms respect aliases and exposing lists. A same-package
+`Foo.Proofs` companion importing `Foo` can refer to a private helper by
+qualified name in a theorem. The exception does not apply to executable
+definitions. Record alias constructors permute arguments from declaration
+order to the kernel's sorted fields. The independent checker reads both
+versions of certificates and checks declaration owners in v2. Renaming
+every global in the v1 compiler certificates reproduced all 105 v2
+statements, proof terms and definition bodies. The only additional
+declaration binds the checked Peano encoding to the primitive `Nat`.
+The 94 Elm and 79 CLI tests include two modules defining the same type,
+constructor and functions, a changed implementation, and a record compared
+with optimized JS. These tests cover the identity and privacy work in C003,
+C025 and C026. The JS bootstrap passed all four checks and converged
+byte for byte. Project discovery and proof-only erasure for builds follow.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

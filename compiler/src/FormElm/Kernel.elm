@@ -32,6 +32,7 @@ module FormElm.Kernel exposing
     , whnf
     , convert
     , convertInCtx
+    , sortInCtx
     , normalizeInCtx
     , occursVar
     , mapChildren
@@ -2203,6 +2204,15 @@ contextFromTerms fuel env entries =
                         |> Result.andThen (\( v, f ) -> build f (extendCtx name q v Nothing ctx) rest)
     in
     build fuel emptyCtx (List.reverse entries)
+
+
+{-| Get the actual sort of a type during elaboration. Open contexts are
+advisory. The kernel checks every closed declaration again in its own context.
+-}
+sortInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Result KernelError Level
+sortInCtx env entries term =
+    contextFromTerms defaultFuel env entries
+        |> Result.andThen (\( ctx, _ ) -> inferSort env ctx term)
 
 
 convertInCtx : VerifiedEnv -> List ( String, Quantity, Term ) -> Term -> Term -> Result KernelError ()

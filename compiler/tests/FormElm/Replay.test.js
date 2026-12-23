@@ -34,7 +34,7 @@ function reject(title, edit, reason, suite = "QttSoundnessProofs") {
   test("replay rejects " + title, () => {
     const certificate = getProof(suite);
     const named = name => {
-      const decl = certificate.declarations.find(d => d[1] === name);
+      const decl = certificate.declarations.find(d => d[1].split(":").at(-1) === name);
       assert.ok(decl, name + " is missing");
       return decl;
     };
@@ -45,8 +45,13 @@ function reject(title, edit, reason, suite = "QttSoundnessProofs") {
 
 test("the checked dependency list includes the actual rule and proof constructors", () => {
   const checked = audit(getProof("QttSoundnessProofs"));
-  const lemma = checked.find(d => d.name === "erasedVarBlockedInComp");
-  assert.deepEqual(lemma.dependencies, ["Bool", "CheckMode", "Eq", "Qty", "canUseVar"]);
+  const lemma = checked.find(d => d.name === "author/project:QttSoundnessProofs:value:erasedVarBlockedInComp");
+  assert.deepEqual(lemma.dependencies, [
+    "Bool", "Eq",
+    "author/project:FormElm.CoreRules:type:CheckMode",
+    "author/project:FormElm.CoreRules:type:Qty",
+    "author/project:FormElm.CoreRules:value:canUseVar",
+  ]);
   assert.deepEqual(lemma.assumptions, []);
 });
 
@@ -62,6 +67,15 @@ reject("assumptions", cert => {
   cert.modules[0].assumptions.push("quotient");
 }, /assumptions/);
 
+reject("a theorem moved into another module", (_, named) => {
+  named("erasedVarBlockedInComp")[1] = "author/project:Other:value:erasedVarBlockedInComp";
+}, /declaration identity/);
+
+reject("a constructor moved into the type namespace", (_, named) => {
+  const ctor = named("Qty")[5][0];
+  ctor[0] = ctor[0].replace(":value:", ":type:");
+}, /declaration identity/);
+
 reject("a changed claim without its derivation", cert => {
   cert.modules.at(-1).theorems[0].type = "TrueProp";
 }, /derivations/);
@@ -73,7 +87,7 @@ reject("a proof of a different proposition", (_, named) => {
 reject("a false conclusion even when both copies agree", (cert, named) => {
   const claim = named("erasedVarBlockedInComp");
   claim[2][2] = "True";
-  cert.modules.at(-1).theorems.find(t => t.name === claim[1]).type = claim[2];
+  cert.modules.at(-1).theorems.find(t => t.name === claim[1].split(":").at(-1)).type = claim[2];
 }, /Type mismatch/);
 
 reject("a missing declaration", cert => {
@@ -130,7 +144,7 @@ reject("storing a universe in a smaller family", (_, named) => {
 }, /exceeds universe/);
 
 reject("negative recursion", (_, named) => {
-  named("Qty")[5][0][1] = [["many", ["pi", "many", "Qty", "Bool"]]];
+  named("Qty")[5][0][1] = [["many", ["pi", "many", named("Qty")[1], "Bool"]]];
 }, /Non-positive/);
 
 reject("a nonuniform recursive parameter", (_, named) => {
@@ -145,15 +159,16 @@ test("replay validates proof indices in the type and in stuck eliminations", () 
   const c = getProof("ScopedTermGadtProofs");
   const mod = c.modules.at(-1);
   const app = (fn, ...args) => args.reduce((f, x) => ["app", f, x], fn);
-  const tagged = h => app("Tagged", "TrueProp", h);
+  const family = mod.identity + ":type:Tagged";
+  const tagged = h => app(family, "TrueProp", h);
   const under = (tag, body) => [tag, 0, "TrueProp", [tag, 0, "TrueProp", [tag, "many", tagged(1), body]]];
-  const eliminate = h => ["rec", "Tagged", 0, ["TrueProp"],
+  const eliminate = h => ["rec", family, 0, ["TrueProp"],
     ["lam", 0, "TrueProp", ["lam", "many", tagged(0), "Bool"]],
     [["lam", 0, "TrueProp", "True"]], [h], 0];
   const claim = under("pi", app("Eq", "Bool", eliminate(2), eliminate(1)));
   const term = under("lam", app("Refl", "Bool", eliminate(2)));
-  c.declarations.push(["ind", "Tagged", [[0, ["sort", "Prop"]]], [[0, 0]], 0,
-    [["Tag", [[0, 0]], [0]]]], ["theorem", "proofIndices", claim, term]);
+  c.declarations.push(["ind", family, [[0, ["sort", "Prop"]]], [[0, 0]], 0,
+    [[mod.identity + ":value:Tag", [[0, 0]], [0]]]], ["theorem", mod.identity + ":value:proofIndices", claim, term]);
   mod.through += 2;
   mod.indexed.push("Tagged");
   mod.theorems.push({ name: "proofIndices", type: claim });
@@ -182,13 +197,15 @@ reject("an impossible callback erasing an unrelated resource in an application",
 test("replay enters a minor's fields but stops at the closure it returns", () => {
   const c = getProof("ScopedTermGadtProofs");
   const mod = c.modules.at(-1);
-  const rec = (result, yes, no) => ["rec", "Choice", 0, [],
-    ["lam", "many", "Choice", result], [yes, ["lam", 0, "Empty", no]], [], 1];
-  const def = (result, yes, no) => ["def", "get",
-    ["pi", "many", "Choice", ["pi", 1, "Bool", result]],
-    ["lam", "many", "Choice", ["lam", 1, "Bool", rec(result, yes, no)]], true];
-  c.declarations.push(["ind", "Choice", [], [], 0,
-    [["Available", [], []], ["Unavailable", [[0, "Empty"]], []]]], def("Bool", 0, contradiction));
+  const choice = mod.identity + ":type:Choice";
+  const value = n => mod.identity + ":value:" + n;
+  const rec = (result, yes, no) => ["rec", choice, 0, [],
+    ["lam", "many", choice, result], [yes, ["lam", 0, "Empty", no]], [], 1];
+  const def = (result, yes, no) => ["def", value("get"),
+    ["pi", "many", choice, ["pi", 1, "Bool", result]],
+    ["lam", "many", choice, ["lam", 1, "Bool", rec(result, yes, no)]], true];
+  c.declarations.push(["ind", choice, [], [], 0,
+    [[value("Available"), [], []], [value("Unavailable"), [[0, "Empty"]], []]]], def("Bool", 0, contradiction));
   mod.indexed.push("Choice");
   mod.definitions.push("get");
   mod.through += 2;

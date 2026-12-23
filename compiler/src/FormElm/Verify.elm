@@ -57,6 +57,7 @@ import Dict exposing (Dict)
 import FormElm.Bridge as Bridge
 import FormElm.Elab as Elab
 import FormElm.Kernel as K
+import FormElm.Names as Names
 import FormElm.Parse as FParse
 import FormElm.Refine as Refine
 import FormElm.Surface as S
@@ -65,6 +66,8 @@ import FormElm.Tactic as Tactic
 
 type alias VerifyReport =
     { moduleName : String
+    , home : ModuleName.Canonical
+    , recordConstructors : List String
     , certifiedDefs : List String
     , uncertifiedDefs : List ( String, String )
     , imports : List String
@@ -72,6 +75,7 @@ type alias VerifyReport =
     , verifiedTheorems : List String
     , verifiedInductives : List String
     , checkedRefinements : List String
+    , refinementKeys : List String
     , env : K.VerifiedEnv
     }
 
@@ -164,7 +168,7 @@ verifySource :
     -> Result (List String) VerifyReport
 verifySource pkg ifaces source =
     initialize
-        |> Result.andThen (\env -> verifySourceIn pkg ifaces env Dict.empty "<companion>" source)
+        |> Result.andThen (\env -> verifySourceIn pkg ifaces (Dict.map Names.fromDependency ifaces) env Dict.empty "<companion>" source)
         |> Result.map (\r -> r.report)
 
 
@@ -184,7 +188,7 @@ verifySources pkg initialIfaces modules =
             accRes
                 |> Result.andThen
                     (\st ->
-                        verifySourceIn pkg st.ifaces st.env st.refines label src
+                        verifySourceIn pkg st.ifaces st.scopes st.env st.refines label src
                             |> Result.mapError (List.map (\e -> label ++ ": " ++ e))
                             |> Result.andThen
                                 (\res ->
@@ -194,6 +198,7 @@ verifySources pkg initialIfaces modules =
                                     else
                                         Ok
                                             { ifaces = Dict.insert res.report.moduleName res.iface st.ifaces
+                                            , scopes = Dict.insert res.report.moduleName res.scope st.scopes
                                             , env = res.report.env
                                             , refines = res.refines
                                             , reports = res.report :: st.reports
@@ -202,7 +207,7 @@ verifySources pkg initialIfaces modules =
                     )
     in
     List.foldl step
-        (Result.map (\env -> { ifaces = initialIfaces, env = env, refines = Dict.empty, reports = [] }) initialize)
+        (Result.map (\env -> { ifaces = initialIfaces, scopes = Dict.map Names.fromDependency initialIfaces, env = env, refines = Dict.empty, reports = [] }) initialize)
         modules
         |> Result.map (\st -> List.reverse st.reports)
 
@@ -210,12 +215,13 @@ verifySources pkg initialIfaces modules =
 verifySourceIn :
     Pkg.Name
     -> Dict ModuleName.Raw I.Interface
+    -> Dict ModuleName.Raw Names.Interface
     -> K.VerifiedEnv
     -> Dict String Refine.RefineSpec
     -> String
     -> String
-    -> Result (List String) { report : VerifyReport, iface : I.Interface, refines : Dict String Refine.RefineSpec }
-verifySourceIn pkg ifaces env0 refines0 label source =
+    -> Result (List String) { report : VerifyReport, iface : I.Interface, scope : Names.Interface, refines : Dict String Refine.RefineSpec }
+verifySourceIn pkg ifaces scopes env0 refines0 label source =
     case parseElm pkg label source of
         Err err ->
             Err [ err ]
@@ -235,7 +241,7 @@ verifySourceIn pkg ifaces env0 refines0 label source =
                 Err [ "Unresolved imports for " ++ Src.getName srcMod ++ ": " ++ String.join ", " missing ]
 
             else
-                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces srcMod) of
+                case ReportingResult.run (Canonicalize.canonicalize pkg ifaces (Names.runtimeModule scopes parsed.surface srcMod)) of
                     Err canErrs ->
                         let
                             (NE.Nonempty firstErr restErrs) =
@@ -289,8 +295,18 @@ verifySourceIn pkg ifaces env0 refines0 label source =
                                         Err (List.map (\e -> renderEcoReport (PatternError.toReport codeSource e)) (firstErr :: restErrs))
 
                                     Ok () ->
-                                        verifyCanonicalWith env0 refines0 (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
-                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports }, iface = iface, refines = nextRefines })
+                                        let
+                                            (A.At _ exports) =
+                                                data.exports
+
+                                            self =
+                                                Names.fromSource canMod (Dict.keys solvedAnns) parsed.surface exports
+
+                                            names inProof =
+                                                Elab.scoped (Names.scope inProof scopes data.imports self)
+                                        in
+                                        verifyCanonicalWith env0 refines0 (names False) (names True) (Src.getName srcMod) canMod solvedAnns nodeTypesDict parsed.surface
+                                            |> Result.map (\( rep, nextRefines ) -> { report = { rep | imports = imports }, iface = iface, scope = self, refines = nextRefines })
 
 
 {-| Read the same parsed import list for dependency discovery and checking. -}
@@ -334,22 +350,34 @@ verifyCanonical :
     -> S.Module
     -> Result (List String) VerifyReport
 verifyCanonical modName canMod annotations nodeTypes surface =
+    let
+        self =
+            Names.fromSource canMod (Dict.keys annotations) surface (Src.Open [] [])
+
+        ctx =
+            Elab.scoped (Names.scope False Dict.empty [] self)
+    in
     initialize
-        |> Result.andThen (\env -> verifyCanonicalWith env Dict.empty modName canMod annotations nodeTypes surface)
+        |> Result.andThen (\env -> verifyCanonicalWith env Dict.empty ctx ctx modName canMod annotations nodeTypes surface)
         |> Result.map Tuple.first
 
 
 verifyCanonicalWith :
     K.VerifiedEnv
     -> Dict String Refine.RefineSpec
+    -> Elab.ElabCtx
+    -> Elab.ElabCtx
     -> String
     -> Can.Module
     -> Dict Name (Can.Annotation Name)
     -> Dict Int (Can.Type Name)
     -> S.Module
     -> Result (List String) ( VerifyReport, Dict String Refine.RefineSpec )
-verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
+verifyCanonicalWith env0 refines0 ctx proofCtx modName ((Can.Module moduleData) as canMod) annotations nodeTypes surface =
     let
+        value =
+            Names.valueKey moduleData.name
+
         -- 1. First elaborate and check any IndexedTypeDecl (GADTs) so they are in VerifiedEnv
         --    before lifting Elm functions or theorems.
         indexedResult =
@@ -360,7 +388,11 @@ verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) an
                             accRes
                                 |> Result.andThen
                                     (\( env, names ) ->
-                                        Elab.elabIndexedType env indSurf
+                                        Elab.elabIndexedType env ctx
+                                            { indSurf
+                                                | name = Names.typeKey moduleData.name indSurf.name
+                                                , ctors = List.map (\c -> { c | name = value c.name }) indSurf.ctors
+                                            }
                                             |> Result.andThen
                                                 (\indDecl ->
                                                     K.checkInductive env indDecl
@@ -407,27 +439,45 @@ verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) an
                                     }
 
                         S.RefineDecl { name, ty } ->
-                            if not (Dict.member name bridgeRes.certifications) && K.lookupDef name st.env == Nothing then
-                                { st | errs = ("refine " ++ name ++ ": unknown function '" ++ name ++ "'") :: st.errs }
+                            let
+                                target =
+                                    Names.resolve ctx.names False name
+                                        |> Result.andThen
+                                            (\key ->
+                                                K.lookupDef key st.env
+                                                    |> Result.fromMaybe ("unknown function '" ++ name ++ "'")
+                                            )
+                            in
+                            case Result.map2 Tuple.pair target (Elab.elabType st.env ctx ty) of
+                                Err e ->
+                                    { st | errs = ("refine " ++ name ++ ": " ++ e) :: st.errs }
 
-                            else
-                                case Elab.elabTerm st.env Elab.emptyElabCtx ty of
-                                    Err e ->
-                                        { st | errs = ("refine " ++ name ++ ": " ++ e) :: st.errs }
-
-                                    Ok cTy ->
-                                        let
-                                            spec =
-                                                { name = name
-                                                , valueArity = countValuePis cTy
-                                                , preconditionName = "NonEmpty"
-                                                , fullType = cTy
-                                                }
-                                        in
-                                        { st | refines = Dict.insert name spec st.refines }
+                                Ok ( declInfo, cTy ) ->
+                                    let
+                                        spec =
+                                            { name = name
+                                            , valueArity = countValuePis cTy
+                                            , preconditionName = "NonEmpty"
+                                            , fullType = cTy
+                                            }
+                                    in
+                                    { st | refines = Dict.insert declInfo.name spec st.refines }
 
                         S.TheoremDecl { name, ty, proof } ->
-                            case Elab.elabTerm st.env Elab.emptyElabCtx ty of
+                            let
+                                checkStatement t =
+                                    K.sortInCtx st.env [] t
+                                        |> Result.andThen
+                                            (\level ->
+                                                if level == K.LProp then
+                                                    Ok t
+
+                                                else
+                                                    Err (K.TheoremMustBeProp name)
+                                            )
+                                        |> Result.mapError K.errorToString
+                            in
+                            case Elab.elabType st.env proofCtx ty |> Result.andThen checkStatement of
                                 Err e ->
                                     { st | errs = ("theorem " ++ name ++ " type error: " ++ e) :: st.errs }
 
@@ -436,17 +486,17 @@ verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) an
                                         proofTermResult =
                                             case proof of
                                                 S.TermProof sProof ->
-                                                    Elab.elabTermWithExpected st.env Elab.emptyElabCtx (Just coreTy) sProof
+                                                    Elab.elabTermWithExpected st.env proofCtx (Just coreTy) sProof
 
                                                 S.TacticProof tactics ->
-                                                    Tactic.runTactics st.env coreTy tactics
+                                                    Tactic.runInCtx st.env proofCtx coreTy tactics
                                     in
                                     case proofTermResult of
                                         Err e ->
                                             { st | errs = ("theorem " ++ name ++ " proof error: " ++ e) :: st.errs }
 
                                         Ok coreProof ->
-                                            case K.checkTheorem st.env name coreTy coreProof of
+                                            case K.checkTheorem st.env (value name) coreTy coreProof of
                                                 Ok nextEnv ->
                                                     { st | env = nextEnv, thms = name :: st.thms }
 
@@ -454,17 +504,17 @@ verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) an
                                                     { st | errs = ("theorem " ++ name ++ " kernel rejected: " ++ K.errorToString kErr) :: st.errs }
 
                         S.DepDefDecl { name, ty, body } ->
-                            case Elab.elabTerm st.env Elab.emptyElabCtx ty of
+                            case Elab.elabType st.env ctx ty of
                                 Err e ->
                                     { st | errs = ("def " ++ name ++ " type error: " ++ e) :: st.errs }
 
                                 Ok coreTy ->
-                                    case Elab.elabTermWithExpected st.env Elab.emptyElabCtx (Just coreTy) body of
+                                    case Elab.elabTermWithExpected st.env ctx (Just coreTy) body of
                                         Err e ->
                                             { st | errs = ("def " ++ name ++ " body error: " ++ e) :: st.errs }
 
                                         Ok coreBody ->
-                                            case K.checkDef st.env { name = name, ty = coreTy, body = coreBody, transparent = True } of
+                                            case K.checkDef st.env { name = value name, ty = coreTy, body = coreBody, transparent = True } of
                                                 Ok nextEnv ->
                                                     { st | env = nextEnv, defs = name :: st.defs }
 
@@ -541,13 +591,18 @@ verifyCanonicalWith env0 refines0 modName ((Can.Module moduleData) as canMod) an
                 in
                 Ok
                     ( { moduleName = modName
+                      , home = moduleData.name
+                      , recordConstructors =
+                            Dict.keys moduleData.aliases
+                                |> List.filter (\n -> K.lookupDef (value n) bridgeRes.env /= Nothing)
                       , certifiedDefs = certified
                       , imports = []
                       , verifiedDefinitions = List.reverse stepResult.defs
                       , uncertifiedDefs = uncertified ++ effectIssues
                       , verifiedTheorems = List.reverse verifiedThmsRev
                       , verifiedInductives = List.reverse gadtNamesRev
-                      , checkedRefinements = Dict.keys refineSpecs
+                      , checkedRefinements = Dict.values refineSpecs |> List.map .name
+                      , refinementKeys = Dict.keys refineSpecs
                       , env = finalEnv
                       }
                     , refineSpecs

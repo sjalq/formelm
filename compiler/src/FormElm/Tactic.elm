@@ -1,5 +1,6 @@
 module FormElm.Tactic exposing
     ( runTactics
+    , runInCtx
     , normalizeTerm
     )
 
@@ -29,6 +30,7 @@ Supported tactics:
 
 import FormElm.Elab as Elab exposing (ElabCtx)
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Names as Names
 import FormElm.Surface as S exposing (CaseArm, Tactic(..))
 
 
@@ -211,7 +213,7 @@ runRefl env ctx goalTy =
             proveReflexive env ctx goalTy
 
         Nothing ->
-            K.normalizeInCtx K.defaultFuel env ctx goalTy
+            K.normalizeInCtx K.defaultFuel env ctx.locals goalTy
                 |> Result.mapError K.errorToString
                 |> Result.andThen (proveReflexive env ctx)
 
@@ -220,7 +222,7 @@ proveReflexive : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 proveReflexive env ctx normGoal =
     case extractEq normGoal of
         Just ( eqTy, lhs, rhs ) ->
-            case K.convertInCtx env ctx lhs rhs of
+            case K.convertInCtx env ctx.locals lhs rhs of
                 Ok () ->
                     Ok (App (App (Global "Refl") eqTy) lhs)
 
@@ -711,7 +713,7 @@ runContradiction : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 runContradiction env ctx goalTy =
     let
         indexedCtx =
-            List.indexedMap (\i ( n, _, ty ) -> ( i, n, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx
+            List.indexedMap (\i ( n, _, ty ) -> ( i, n, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx.locals
 
         mkExFalso emptyProof =
             Rec
@@ -868,7 +870,7 @@ solveLeNat depth env ctx a b =
     else
         let
             leHyps =
-                List.indexedMap (\i ( _, _, ty ) -> ( i, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx
+                List.indexedMap (\i ( _, _, ty ) -> ( i, normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty) )) ctx.locals
                     |> List.filterMap
                         (\( i, ty ) ->
                             case ty of
@@ -1097,6 +1099,17 @@ runRewrite env ctx goalTy reversed sTerm rest =
 
 runInduction : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Result String Term
 runInduction env ctx goalTy varName withIH arms =
+    let
+        resolve arm =
+            Names.resolve ctx.names False arm.ctorName
+                |> Result.map (\name -> { arm | ctorName = name })
+    in
+    traverseResult resolve arms
+        |> Result.andThen (runCases env ctx goalTy varName withIH)
+
+
+runCases : K.VerifiedEnv -> ElabCtx -> Term -> String -> Bool -> List CaseArm -> Result String Term
+runCases env ctx goalTy varName withIH arms =
     case findInCtx varName ctx of
         Nothing ->
             Err ("induction/cases: variable '" ++ varName ++ "' not found in context")
@@ -1226,7 +1239,7 @@ runDecide budget env ctx goalTy =
                                 let
                                     freshName =
                                         if name == "_" then
-                                            "_d" ++ String.fromInt (List.length ctx)
+                                            "_d" ++ String.fromInt (List.length ctx.locals)
 
                                         else
                                             name
@@ -1335,7 +1348,7 @@ findSplittableFiniteVar env ctx goalTerm =
                             _ ->
                                 go rest (i + 1)
     in
-    go ctx 0
+    go ctx.locals 0
 
 
 hasDupStrings : List String -> Bool
@@ -1784,7 +1797,7 @@ the original syntax. Only the kernel can accept the resulting proof.
 -}
 normalizeTerm : K.VerifiedEnv -> ElabCtx -> Term -> Term
 normalizeTerm env ctx term =
-    K.normalizeInCtx K.defaultFuel env ctx term |> Result.withDefault term
+    K.normalizeInCtx K.defaultFuel env ctx.locals term |> Result.withDefault term
 
 
 abstractTerm : Term -> Int -> Term -> Term
@@ -1842,7 +1855,7 @@ findInCtx name ctx =
                     else
                         go rest (i + 1)
     in
-    go ctx 0
+    go ctx.locals 0
 
 
 findArm : String -> List CaseArm -> Maybe CaseArm
