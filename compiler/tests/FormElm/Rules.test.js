@@ -48,3 +48,7 @@ mutation("ScopedTermGadtProofs", "resolveIndex previous (\\_ -> Nothing) Just",
   "resolveIndex previous (\\_ -> Nothing) (\\_ -> Nothing)", "lookupInside");
 mutation("ScopedTermGadtProofs", "ctxLookupWith predecessor", "ctxLookupWith (\\_ -> Nothing)", "lookupEncoding");
 mutation("ScopedTermGadtProofs", "Succ (ctxDepth rest)", "ctxDepth rest", "entriesHaveDepth");
+
+mutation("ScopedTermGadtProofs", "found x", "outer index", "newestLookupWith");
+mutation("ScopedTermGadtProofs", "resolveIndex previous outer found prior rest",
+  "resolveIndex previous outer found index rest", "outerLookupWith");

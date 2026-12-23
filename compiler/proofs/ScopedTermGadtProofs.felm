@@ -516,3 +516,77 @@ theorem weakenLookup :
     -> ctxLookup (position (FS i)) (entries (VCons x xs)) == ctxLookup (position i) (entries xs)
 weakenLookup x xs i =
     by refl
+
+-- A nonempty scope supplies the binding and the remaining scope.
+-- These functions erase to operations on a pair of their fields.
+
+
+newest : Vec a (Succ n) -> a
+newest context =
+    case context of
+        VCons x _ ->
+            x
+
+
+outer : Vec a (Succ n) -> Vec a n
+outer context =
+    case context of
+        VCons _ rest ->
+            rest
+
+
+theorem newestLookup :
+    (xs : Vec a (Succ n))
+    -> ctxLookup Zero (entries xs) == Just (newest xs)
+newestLookup xs =
+    by
+        cases xs
+        case VCons x rest -> refl
+
+
+theorem outerLookup :
+    (xs : Vec a (Succ n))
+    -> (i : Fin n)
+    -> ctxLookup (Succ (position i)) (entries xs) == ctxLookup (position i) (entries (outer xs))
+outerLookup xs i =
+    by
+        cases xs
+        case VCons x rest -> refl
+
+
+theorem restoreContext :
+    (xs : Vec a (Succ n))
+    -> VCons (newest xs) (outer xs) == xs
+restoreContext xs =
+    by
+        cases xs
+        case VCons x rest -> refl
+
+
+theorem newestLookupWith :
+    (previous : index -> Maybe index)
+    -> (zero : index)
+    -> (xs : Vec a (Succ n))
+    -> previous zero == Nothing
+    -> ctxLookupWith previous zero (entries xs) == Just (newest xs)
+newestLookupWith previous zero xs base =
+    by
+        cases xs
+        case VCons x rest ->
+            rewrite base
+            refl
+
+
+theorem outerLookupWith :
+    (previous : index -> Maybe index)
+    -> (i : index)
+    -> (j : index)
+    -> (xs : Vec a (Succ n))
+    -> previous i == Just j
+    -> ctxLookupWith previous i (entries xs) == ctxLookupWith previous j (entries (outer xs))
+outerLookupWith previous i j xs step =
+    by
+        cases xs
+        case VCons x rest ->
+            rewrite step
+            refl

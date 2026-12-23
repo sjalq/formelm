@@ -493,6 +493,31 @@ now verifies strictly. An imported Elm helper changed to return its input
 invalidates the theorem in the consumer. All 94 Elm and 166 CLI tests
 passed, with the compiler's 119 statements unchanged.
 
+C004 now includes computations whose fixed natural index forces a
+constructor. The value recursor computes its result type by the length.
+A proof can also specialize its predicate to the value, bringing other
+variables that depend on the index into the corresponding branch.
+A checked equation that takes a nonempty vector erases to a function
+on the pair of head and tail. Ordinary Elm callers must supply that
+pair. The checked language can use the original constructor. If the
+fields cannot be recovered, the definition stays logical.
+
+The kernel checks an application of the actual definition to a
+reconstructed input, checks its normalized implementation and compares
+them. Certificate v3 records the two terms, their type and which
+definitions have no runtime projection. Replay checks the declaration
+identity, constructor choice, projections in field order, quantities and
+conversion. Versions 1 and 2 still replay with their original scope.
+Two Boolean fields swapped together with a matching, wrong result still
+fail replay. Parsing and printing the eventual Elm remain trusted.
+
+Five new compiler laws cover reconstructing a nonempty context, lookup
+at zero and lookup in the tail for both naturals and the production
+helper. The build requires both context adapters. All 124 statements
+passed each JS stage and the final stages matched. All 94 Elm and 171
+CLI tests passed. A further test compiles the tutorial directly from
+the syntax guide and observes its output.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

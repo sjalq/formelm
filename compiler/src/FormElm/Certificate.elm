@@ -10,6 +10,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Json.Encode as E
 import Dict
 import FormElm.Contract as Contract
+import FormElm.Fibre as Fibre
 import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Verify exposing (VerifyReport)
@@ -49,7 +50,7 @@ export reports =
 
 header : List VerifyReport -> List ( String, E.Value )
 header reports =
-    [ ( "format", E.string "formelm-core-v2" )
+    [ ( "format", E.string "formelm-core-v3" )
     , ( "modules", E.list moduleReport reports )
     ]
 
@@ -75,6 +76,8 @@ moduleReport report =
         , ( "uncertified", E.list (\( n, reason ) -> E.array [ E.string n, E.string reason ]) report.uncertifiedDefs )
         , ( "indexed", E.list E.string report.verifiedInductives )
         , ( "definitions", E.list E.string report.verifiedDefinitions )
+        , ( "logical", E.list (Tuple.first >> E.string) report.logicalDefinitions )
+        , ( "adapters", E.list adapter report.adapters )
         , ( "theorems", E.list theorem report.verifiedTheorems )
         , ( "refinements", E.list (.target >> E.string) report.contracts )
         , ( "contracts", E.list contract report.contracts )
@@ -89,6 +92,16 @@ moduleReport report =
                 )
           )
         , ( "through", E.int (List.length (K.declarations report.env)) )
+        ]
+
+
+adapter : Fibre.Adapter -> E.Value
+adapter a =
+    E.object
+        [ ( "target", E.string a.target )
+        , ( "type", term a.ty )
+        , ( "via", term a.via )
+        , ( "result", term a.result )
         ]
 
 

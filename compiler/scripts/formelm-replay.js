@@ -631,9 +631,101 @@ function checkContracts(checker, modules, declarations) {
   }
 }
 
+// A fixed natural index can force a single constructor. Verify both
+// representations and independently check that the adapter passes every
+// field of the input product to that constructor, in order.
+function forced(checker, domain) {
+  const [name, args] = spine(domain);
+  const family = checker.families.get(name);
+  if (!family || family.indices.length !== 1 || family.indices[0].type !== "Nat") return;
+  const natural = t => t === "Zero" ? 0 : is(t, "app") && t[1] === "Succ" ? 1 : undefined;
+  const index = natural(args[family.params.length]);
+  if (index === undefined) return;
+  const possible = family.ctors.filter(c => natural(c.indices[0]) !== 1 - index);
+  if (possible.length === 1 && natural(possible[0].indices[0]) === index) {
+    return [family, possible[0]];
+  }
+}
+
+function checkInjection(checker, ctx, field, binding, [family, ctor]) {
+  const [name, values] = spine(field);
+  requireThat(name === ctor.name, "Wrong constructor in adapter");
+  const fields = ctor.fields.map((f, i) => [f, values[family.params.length + i]]);
+  const visible = fields.filter(([f]) => f.q !== 0);
+  for (const [f] of fields) {
+    if (f.q === 0) {
+      const [head, args] = spine(ctor.indices[0]);
+      requireThat(head === "Succ" && args[0] === f.id, "Unconstrained erased field in adapter");
+    }
+  }
+  let { type, id } = binding;
+  if (!visible.length) requireThat(type === "Unit", "Expected the empty product");
+  for (const [i, [, actual]] of visible.entries()) {
+    if (i === visible.length - 1) {
+      requireThat(checker.equal(ctx, actual, id), "Wrong final adapter field");
+    } else {
+      const [pair, types] = spine(type);
+      requireThat(pair === "Pair" && types.length === 2, "Expected a product in adapter");
+      requireThat(checker.equal(ctx, actual, apply("tupleFirst", [...types, id])), "Wrong adapter field");
+      id = apply("tupleSecond", [...types, id]);
+      type = types[1];
+    }
+  }
+}
+
+function checkAdapters(checker, modules) {
+  for (const module of modules) {
+    const remaining = new Map();
+    const logical = new Set(list(module.logical));
+    requireThat(logical.size === module.logical.length, "Duplicate proof-only name");
+    for (const name of module.definitions) {
+      if (logical.delete(name)) continue;
+      const key = module.identity + ":value:" + name;
+      let signature = checker.globals.get(key).type;
+      const domains = [];
+      while (is(signature, "pi")) {
+        domains.push({ q: signature[1], shape: signature[1] === 0 ? null : forced(checker, signature[2]) });
+        signature = signature[4];
+      }
+      if (domains.some(d => d.shape)) remaining.set(key, domains);
+    }
+    requireThat(!logical.size, "Unknown proof-only definition");
+    for (const adapter of list(module.adapters)) {
+      const { target } = adapter;
+      const domains = remaining.get(target);
+      requireThat(remaining.delete(target), "Unexpected adapter for " + target);
+      const type = checker.term(adapter.type, []);
+      requireThat(checker.sortOf(EMPTY, type) !== PROP, "Cannot execute a proof");
+      const via = checker.term(adapter.via, []);
+      const result = checker.term(adapter.result, []);
+      unrestricted(checker.check(EMPTY, via, type, false));
+      unrestricted(checker.check(EMPTY, result, type, false));
+      let ctx = EMPTY, body = via;
+      const variables = [];
+      while (is(body, "lam")) {
+        const param = { q: body[1], type: body[2], id: body[3] };
+        variables.push(param);
+        ctx = extend(ctx, param);
+        body = body[4];
+      }
+      const [head, args] = spine(body);
+      requireThat(head === target && args.length === variables.length &&
+        args.length === domains.findLastIndex(d => d.shape) + 1, "Incorrect adapter target or arity");
+      for (const [i, x] of variables.entries()) {
+        requireThat(x.q === domains[i].q, "Changed argument quantity");
+        if (domains[i].shape) checkInjection(checker, ctx, args[i], x, domains[i].shape);
+        else requireThat(args[i] === x.id, "Adapter replaced a parameter");
+      }
+      requireThat(checker.equal(EMPTY, via, result), "Adapter does not implement " + target);
+    }
+    requireThat(!remaining.size, "Missing adapter for " + [...remaining.keys()].join(", "));
+  }
+}
+
 function audit(certificate) {
   const legacy = certificate.format === "formelm-core-v1";
-  requireThat(legacy || certificate.format === "formelm-core-v2", "Unsupported certificate version");
+  const executable = certificate.format === "formelm-core-v3";
+  requireThat(legacy || executable || certificate.format === "formelm-core-v2", "Unsupported certificate version");
   const declarations = list(certificate.declarations);
   const modules = list(certificate.modules);
   requireThat(modules.length > 0, "Missing modules");
@@ -667,6 +759,7 @@ function audit(certificate) {
     }
   });
   checkContracts(checker, modules, declarations);
+  if (executable) checkAdapters(checker, modules);
   return checked;
 }
 

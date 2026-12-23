@@ -573,7 +573,7 @@ elabCase env ctx expected scrutinee arms =
                                 )
                     )
 
-        build split ( ctor, arm ) =
+        build restricted split ( ctor, arm ) =
             let
                 branch =
                     Eliminate.branch split ctor
@@ -591,7 +591,13 @@ elabCase env ctx expected scrutinee arms =
                             next =
                                 { inner | definition = Maybe.map (Match.enter (List.length inner.locals) split branch) ctx.definition }
                         in
-                        elabTermWithExpected env next (Just branch.target) arm.body
+                        (if restricted then
+                            K.normalizeInCtx K.defaultFuel env next.locals branch.target |> Result.mapError K.errorToString
+
+                         else
+                            Ok branch.target
+                        )
+                            |> Result.andThen (\target -> elabTermWithExpected env next (Just target) arm.body)
                             |> Result.map (Eliminate.wrap Lam binders)
                     )
                 |> Result.mapError (\e -> "In the " ++ Names.local ctor.name ++ " branch. " ++ e)
@@ -601,9 +607,34 @@ elabCase env ctx expected scrutinee arms =
                 split =
                     Eliminate.plan env family args value level expected
             in
-            Match.select ctx.names family arms
-                |> Result.andThen (traverseResult (build split))
-                |> Result.map (Eliminate.finish split)
+            case Match.select ctx.names family arms of
+                Ok selected ->
+                    traverseResult (build False split) selected |> Result.map (Eliminate.finish split)
+
+                Err problem ->
+                    case Eliminate.restrict env expected split of
+                        Nothing ->
+                            Err problem
+
+                        Just ( possible, restricted ) ->
+                            let
+                                minor arm ctor =
+                                    if ctor.name == possible.name then
+                                        build True restricted ( ctor, arm )
+
+                                    else
+                                        let
+                                            branch =
+                                                Eliminate.branch restricted ctor
+                                        in
+                                        Ok (Eliminate.wrap Lam (branch.fields ++ branch.hypotheses) (Global "TT"))
+                            in
+                            case Match.select ctx.names { family | ctors = [ possible ] } arms of
+                                Ok [ ( _, arm ) ] ->
+                                    traverseResult (minor arm) family.ctors |> Result.map (Eliminate.finish restricted)
+
+                                _ ->
+                                    Err problem
     in
     Result.map2 Tuple.pair
         (elabTerm env ctx scrutinee |> Result.andThen prepare)

@@ -87,6 +87,9 @@ The compiler checks that `x` is used once. The type parameter `a` is erased.
 For an indexed type like `Vec a n`, the compiler can also infer the
 length parameter. A recursive equation with the signature
 `map : (a -> b) -> Vec a n -> Vec b n` promises to preserve length.
+A `head : Vec a (Succ n) -> a` equation can match just `VCons`.
+The exported Elm function takes a pair so that even an ordinary caller
+must supply a first element.
 Explicit `def` and direct proof terms still work. See the
 [syntax examples](docs/formelm-syntax-todo.md) and
 [verified queue](examples/formelm/verified-queue-app/src/VerifiedQueue.felm).

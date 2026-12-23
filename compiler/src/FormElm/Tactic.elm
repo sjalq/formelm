@@ -1163,7 +1163,7 @@ runCases env ctx goalTy varName withIH arms =
                                     wildArm =
                                         findArm "_" arms
 
-                                    buildArm ctor =
+                                    buildArm reintroduce current ctor =
                                         let
                                             explicit =
                                                 findArm ctor.name arms
@@ -1175,14 +1175,104 @@ runCases env ctx goalTy varName withIH arms =
 
                                                     Nothing ->
                                                         wildArm
+
+                                            intro arm =
+                                                { arm | tactics = TIntro reintroduce :: arm.tactics }
                                         in
-                                        buildInductionMinor env ctx split ctor selected withIH
+                                        buildInductionMinor env ctx current ctor (Maybe.map intro selected) withIH
+
+                                    normal =
+                                        traverseResult (buildArm [] split) indDecl.ctors
+                                            |> Result.map (Eliminate.finish split)
+
+                                    specialized reintroduce possible current ctor =
+                                        if ctor.name == possible.name then
+                                            buildArm reintroduce current ctor
+
+                                        else
+                                            let
+                                                branch =
+                                                    Eliminate.branch current ctor
+                                            in
+                                            Ok (Eliminate.wrap Lam (branch.fields ++ branch.hypotheses) (Global "Triv"))
                                 in
-                                traverseResult buildArm indDecl.ctors
-                                    |> Result.map (Eliminate.finish split)
+                                case normal of
+                                    Ok _ ->
+                                        normal
+
+                                    Err _ ->
+                                        let
+                                            ( property, parameters ) =
+                                                abstractDependents ctx split goalTy
+
+                                            reintroduce =
+                                                List.map Tuple.second parameters
+
+                                            restore proof =
+                                                List.foldl (\( i, _ ) f -> App f (Var i)) proof parameters
+                                        in
+                                        case Eliminate.restrictProof env property split of
+                                            Just ( possible, current ) ->
+                                                if withIH || List.any ((/=) possible.name) nonWildNames then
+                                                    normal
+
+                                                else
+                                                    traverseResult (specialized reintroduce possible current) indDecl.ctors
+                                                        |> Result.map (Eliminate.finish current >> restore)
+
+                                            Nothing ->
+                                                normal
 
                 _ ->
                     Err ("induction/cases: '" ++ varName ++ "' does not have an inductive type")
+
+
+{-| A variable such as i : Fin n must follow the new n inside a case
+on xs : Vec a (Succ n). Quantify those variables in dependency order,
+then apply the resulting proof to the original variables.
+-}
+abstractDependents : ElabCtx -> Eliminate.Plan -> Term -> ( Term, List ( Int, String ) )
+abstractDependents ctx split goal =
+    let
+        bind previous term =
+            let
+                depth =
+                    List.length previous
+
+                replace ( target, ( source, _ ) ) =
+                    abstractTerm (Var (depth + source)) target
+            in
+            List.foldl replace (K.shiftAbove 0 depth term) (List.indexedMap Tuple.pair previous)
+
+        collect index subject ( i, ( n, q, ty ) ) previous =
+            let
+                full =
+                    K.shiftAbove 0 (i + 1) ty
+
+                depends =
+                    List.any (\j -> K.occursVar j full) (index :: subject :: List.map Tuple.first previous)
+            in
+            if i /= subject && depends then
+                ( i, ( q, n, bind previous full ) ) :: previous
+
+            else
+                previous
+    in
+    case ( split.indices, split.major ) of
+        ( [ App (Global "Succ") (Var index) ], Var subject ) ->
+            let
+                previous =
+                    List.take index ctx.locals |> List.indexedMap Tuple.pair |> List.foldr (collect index subject) []
+
+                ordered =
+                    List.reverse previous
+            in
+            ( Eliminate.wrap Pi (List.map Tuple.second ordered) (bind previous goal)
+            , List.map (\( i, ( _, name, _ ) ) -> ( i, name )) ordered
+            )
+
+        _ ->
+            ( goal, [] )
 
 
 {-| Bounded finite-domain decision procedure (`decide`):

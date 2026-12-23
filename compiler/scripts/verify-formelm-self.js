@@ -23,9 +23,12 @@ function checkModule(module, expected, prelude) {
   assert.equal(module.name, name, "Wrong module for " + name);
   assert.equal(module.identity, (expected.package || "author/project") + ":" + name, "Wrong owner for " + name);
   assert.deepEqual(module.imports, prelude.concat(expected.imports || []), name + " imports changed");
-  for (const field of ["certified", "recordConstructors", "indexed", "definitions", "refinements", "uncertified", "assumptions"]) {
+  for (const field of ["certified", "recordConstructors", "indexed", "definitions", "logical", "refinements", "uncertified", "assumptions"]) {
     assert.deepEqual(module[field], expected[field] || [], name + " has unexpected " + field);
   }
+
+  assert.deepEqual(module.adapters.map(a => a.target),
+    (expected.adapters || []).map(n => module.identity + ":value:" + n), name + " adapters changed");
 
   const claims = expected.theorems || [];
   const names = claims.map(([n]) => n);

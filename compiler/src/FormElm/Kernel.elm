@@ -20,6 +20,7 @@ module FormElm.Kernel exposing
     , checkInductive
     , checkOpaqueType
     , checkDef
+    , checkBody
     , checkTheorem
     , lookupInd
     , recursorMotive
@@ -3934,32 +3935,35 @@ checkDef ((VerifiedEnv envData) as env) def =
         Err (DuplicateGlobal def.name)
 
     else
-        inferSort env emptyCtx def.ty
-            |> Result.andThen
-                (\_ ->
-                    eval env [] def.ty
-                        |> Result.andThen
-                            (\tyVal ->
-                                checkIn env emptyCtx Computational def.body tyVal
-                                    |> Result.map
-                                        (\_ ->
-                                            let
-                                                nextQUsers =
-                                                    if termUsesQuotient envData.quotientUsers def.ty || termUsesQuotient envData.quotientUsers def.body then
-                                                        Set.insert def.name envData.quotientUsers
+        checkBody env def.ty def.body
+            |> Result.map
+                (\() ->
+                    let
+                        nextQUsers =
+                            if termUsesQuotient envData.quotientUsers def.ty || termUsesQuotient envData.quotientUsers def.body then
+                                Set.insert def.name envData.quotientUsers
 
-                                                    else
-                                                        envData.quotientUsers
-                                            in
-                                            VerifiedEnv
-                                                { envData
-                                                    | defs = Dict.insert def.name def envData.defs
-                                                    , history = Definition def :: envData.history
-                                                    , quotientUsers = nextQUsers
-                                                }
-                                        )
-                            )
+                            else
+                                envData.quotientUsers
+                    in
+                    VerifiedEnv
+                        { envData
+                            | defs = Dict.insert def.name def envData.defs
+                            , history = Definition def :: envData.history
+                            , quotientUsers = nextQUsers
+                        }
                 )
+
+
+{-| Check a closed computation without adding it to the environment.
+Used for intermediate terms during representation changes.
+-}
+checkBody : VerifiedEnv -> Term -> Term -> Result KernelError ()
+checkBody env ty body =
+    inferSort env emptyCtx ty
+        |> Result.andThen (\_ -> eval env [] ty)
+        |> Result.andThen (checkIn env emptyCtx Computational body)
+        |> Result.map (always ())
 
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv

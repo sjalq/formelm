@@ -1,4 +1,4 @@
-module FormElm.Eliminate exposing (Binder, Branch, Plan, abstractTerm, branch, finish, plan, telescope, wrap)
+module FormElm.Eliminate exposing (Binder, Branch, Plan, abstractTerm, branch, finish, forced, plan, restrict, restrictProof, telescope, wrap)
 
 {-| Build a recursor from its checked family telescope. A branch is
 specialized at its constructor's result indices. Each recursive hypothesis
@@ -142,6 +142,149 @@ plan env family args major level goal =
     , motive = wrap Lam binders result
     , evidence = List.map (\( _, index ) -> App (App (Global "Refl") (Global "Nat")) index) constraints
     }
+
+
+{-| A fixed natural index selects a constructor only if every other
+constructor returns the opposite head. A variable or an unreduced
+expression in a constructor result prevents that conclusion.
+-}
+forced : K.IndDecl -> List Term -> Maybe K.CtorDecl
+forced family indices =
+    let
+        successor terms =
+            case terms of
+                [ App (Global "Succ") _ ] ->
+                    Just True
+
+                [ Global "Zero" ] ->
+                    Just False
+
+                _ ->
+                    Nothing
+    in
+    case ( family.indices, successor indices ) of
+        ( [ ( _, _, Global "Nat" ) ], Just isSucc ) ->
+            case List.filter (\c -> successor c.indexArgs /= Just (not isSucc)) family.ctors of
+                [ ctor ] ->
+                    if successor ctor.indexArgs == Just isSucc then
+                        Just ctor
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        _ ->
+            Nothing
+
+
+{-| When one constructor is possible, compute the return type by
+eliminating the length. The other fibre has type Unit. Its minor can
+never supply an element of the requested type. Both the type-level
+elimination and the full value-level recursor go through the kernel.
+-}
+restrict : K.VerifiedEnv -> Term -> Plan -> Maybe ( K.CtorDecl, Plan )
+restrict env goal split =
+    let
+        ( binders, _ ) =
+            telescope (K.recursorMotive env split.family split.level split.params)
+
+        depth =
+            List.length binders
+
+        succ body =
+            Lam QMany "n" (Global "Nat") (Lam QMany "ih" (Sort (LType 0)) body)
+
+        motive zero step =
+            wrap Lam binders
+                (Rec
+                    { indName = "Nat"
+                    , params = []
+                    , indices = []
+                    , motiveLevel = LType 1
+                    , motive = Lam QMany "_" (Global "Nat") (Sort (LType 0))
+                    , minors = [ zero, succ step ]
+                    , major = Var 1
+                    }
+                )
+
+        unit =
+            Global "Unit"
+    in
+    case ( split.level, forced split.family split.indices, split.indices ) of
+        ( LType 0, Just ctor, [ Global "Zero" ] ) ->
+            Just ( ctor, { split | motive = motive (K.shiftAbove 0 depth goal) unit } )
+
+        ( LType 0, Just ctor, [ App (Global "Succ") predecessor ] ) ->
+            let
+                shift =
+                    K.shiftAbove 0 (depth + 2)
+
+                step =
+                    case predecessor of
+                        Var _ ->
+                            abstractTerm (shift predecessor) 1 (shift goal)
+
+                        _ ->
+                            shift goal
+            in
+            Just ( ctor, { split | motive = motive unit step } )
+
+        _ ->
+            Nothing
+
+
+{-| Eliminate the length before the value, so a property of a nonempty
+vector can compute directly on the constructor. At each length k the
+natural-number recursor produces a predicate on the corresponding family
+at k. At zero the predicate is True. At a successor it is the original
+goal at the predecessor and the current value.
+-}
+restrictProof : K.VerifiedEnv -> Term -> Plan -> Maybe ( K.CtorDecl, Plan )
+restrictProof env goal split =
+    case ( split.indices, forced split.family split.indices ) of
+        ( [ App (Global "Succ") ((Var _) as predecessor) ], Just possible ) ->
+            let
+                ( binders, _ ) =
+                    telescope (K.recursorMotive env split.family LProp split.params)
+
+                at depth index =
+                    List.foldl (\a f -> App f a) (Global split.family.name)
+                        (List.map (K.shiftAbove 0 depth) split.params ++ [ index ])
+
+                predicate =
+                    Pi QZero "_value" (at 3 (Var 0)) (Sort LProp)
+
+                shift =
+                    K.shiftAbove 0 5
+
+                body =
+                    shift goal
+                        |> abstractTerm (shift split.major) 0
+                        |> abstractTerm (shift predecessor) 2
+
+                step =
+                    Lam QMany "_n" (Global "Nat")
+                        (Lam QMany "_ih" predicate
+                            (Lam QZero "_value" (at 4 (App (Global "Succ") (Var 1))) body)
+                        )
+
+                byLength =
+                    Rec
+                        { indName = "Nat"
+                        , params = []
+                        , indices = []
+                        , motiveLevel = LType 0
+                        , motive = Lam QMany "_n" (Global "Nat") predicate
+                        , minors = [ Lam QZero "_value" (at 2 (Global "Zero")) (Global "TrueProp"), step ]
+                        , major = Var 1
+                        }
+            in
+            Just ( possible, { split | motive = wrap Lam binders (App byLength (Var 0)), evidence = [] } )
+
+        _ ->
+            Nothing
 
 
 transport : K.IndDecl -> List Term -> Int -> Int -> List ( Int, Term ) -> Term

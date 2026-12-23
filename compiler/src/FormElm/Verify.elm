@@ -61,6 +61,7 @@ import FormElm.Bridge as Bridge
 import FormElm.Contract as Contract
 import FormElm.Elab as Elab
 import FormElm.Erase as Erase
+import FormElm.Fibre as Fibre
 import FormElm.Kernel as K
 import FormElm.Names as Names
 import FormElm.Parse as FParse
@@ -82,6 +83,7 @@ type alias VerifyReport =
     , uncertifiedDefs : List ( String, String )
     , imports : List String
     , verifiedDefinitions : List String
+    , adapters : List Fibre.Adapter
     , logicalDefinitions : List ( String, String )
     , verifiedTheorems : List String
     , verifiedInductives : List String
@@ -403,7 +405,7 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
                     let
                         projection =
                             if List.isEmpty pass.report.verifiedDefinitions then
-                                Runtime.Projection [] [] ""
+                                Runtime.Projection [] [] [] ""
 
                             else
                                 Runtime.project pass.report.env (names False) self scopes pass.report.verifiedDefinitions
@@ -419,6 +421,7 @@ verifyResolved pkg ifaces scopes env0 refines0 { parsed, modul, projectType } =
                                 { report
                                     | imports = imports
                                     , erasedElm = output.text
+                                    , adapters = List.reverse projection.adapters
                                     , logicalDefinitions = projection.logical
                                 }
                             , source = Refine.Source canonical annotations base.nodeTypes report.verifiedDefinitions
@@ -925,6 +928,7 @@ verifyCanonicalWith graph env0 refines0 ctx proofCtx modName ((Can.Module module
                   , certifiedDefs = certified
                   , imports = []
                   , verifiedDefinitions = List.reverse stepResult.defs
+                  , adapters = []
                   , logicalDefinitions = []
                   , uncertifiedDefs = uncertified ++ effectIssues
                   , verifiedTheorems = List.reverse verifiedThmsRev

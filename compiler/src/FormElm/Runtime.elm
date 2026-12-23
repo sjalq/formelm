@@ -12,6 +12,7 @@ The caller parses, solves and exhaustiveness-checks the resulting module.
 import Compiler.Lexer.Identifier as Identifier
 import Dict exposing (Dict)
 import FormElm.Elab as Elab
+import FormElm.Fibre as Fibre
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Names as Names
 import Set exposing (Set)
@@ -19,6 +20,7 @@ import Set exposing (Set)
 
 type alias Projection =
     { emitted : List String
+    , adapters : List Fibre.Adapter
     , logical : List ( String, String )
     , source : String
     }
@@ -84,21 +86,23 @@ project env elab self imports definitions =
                     Names.valueKey self.home name
 
                 render def =
-                    encode scope name def
+                    Fibre.adapt env def
+                        |> Result.andThen (\( target, adapter ) -> encode scope name target |> Result.map (Tuple.pair adapter))
             in
             case K.lookupDef key env |> Result.fromMaybe "Missing checked definition." |> Result.andThen render of
                 Err reason ->
                     ( scope, { projection | logical = ( name, reason ) :: projection.logical } )
 
-                Ok source ->
+                Ok ( adapter, source ) ->
                     ( { scope | values = Dict.insert key name scope.values }
                     , { projection
                         | emitted = name :: projection.emitted
+                        , adapters = Maybe.map (\a -> a :: projection.adapters) adapter |> Maybe.withDefault projection.adapters
                         , source = projection.source ++ "\n\n" ++ source ++ "\n"
                       }
                     )
     in
-    List.foldl add ( ctx, Projection [] [] "" ) definitions |> Tuple.second
+    List.foldl add ( ctx, Projection [] [] [] "" ) definitions |> Tuple.second
 
 
 spellings : Dict String (Result String String) -> Dict String String
@@ -302,7 +306,16 @@ signature ctx precedence ty =
                                 Err "Proofs have no Elm type."
 
                             else
-                                traverse (signature ctx 2) (List.take (List.length family.params) args)
+                                traverse
+                                    (signature ctx
+                                        (if name == "Pair" || name == "Triple" then
+                                            0
+
+                                         else
+                                            2
+                                        )
+                                    )
+                                    (List.take (List.length family.params) args)
                                     |> Result.andThen (applyType ctx precedence name)
 
                         Nothing ->
@@ -409,10 +422,10 @@ expression ctx term =
                             Pi QZero _ _ _ ->
                                 expression ctx fn
 
-                            Pi _ _ _ _ ->
+                            Pi _ _ domain _ ->
                                 Result.map2 call
                                     (expression ctx fn)
-                                    (expression ctx arg)
+                                    (Fibre.argument ctx.env ctx.elab.locals fn domain arg |> Result.andThen (expression ctx))
 
                             _ ->
                                 Err "Missing function type for runtime application."
@@ -541,7 +554,10 @@ recursion ctx direct r =
             Err "Unknown recursor."
 
         Just family ->
-            if family.resultLevel == LProp || List.isEmpty family.ctors || List.length r.minors /= List.length family.ctors then
+            if Fibre.restricted r then
+                Err "An indexed case needs its constructor fields at the function boundary."
+
+            else if family.resultLevel == LProp || List.isEmpty family.ctors || List.length r.minors /= List.length family.ctors then
                 Err "This elimination needs a logical witness."
 
             else

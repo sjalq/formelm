@@ -184,6 +184,50 @@ remaining field. The compiler generalizes free type variables and indices
 whose domains follow from the family declaration, including imported
 families. Bind ordinary values and hypotheses explicitly.
 
+## Leave out an impossible case
+
+```elm
+head : Vec a (Succ n) -> a
+head xs =
+    case xs of
+        VCons x _ ->
+            x
+
+
+firstAfter : (a -> b) -> Vec a (Succ n) -> b
+firstAfter f xs =
+    head (map f xs)
+
+
+theorem headOfCons :
+    (x : a)
+    -> (xs : Vec a n)
+    -> head (VCons x xs) == x
+headOfCons x xs =
+    by refl
+```
+
+The successor in the signature rules out `VNil`. Change the signature
+to `Vec a n -> a` and the compiler asks for the missing branch. A checked
+equation can call `head (singleton x)` directly. After erasure, an ordinary
+Elm caller supplies the first element and the rest as a pair.
+
+```elm
+head : ( a, Vec a ) -> a
+head xs =
+    case xs of
+        ( x, _ ) ->
+            x
+```
+
+This representation makes `head VNil` a type error in both languages.
+The compiler can make this choice when a fixed natural index forces one
+constructor and the fields have an Elm representation. It checks the
+function on the reconstructed input and its simplified implementation.
+The independent checker verifies the constructor, field order, argument
+quantities and equality of these computations. No runtime test, exception
+or extra word in the source is needed.
+
 ## Run an equation
 
 A computational equation with an Elm representation can be used by

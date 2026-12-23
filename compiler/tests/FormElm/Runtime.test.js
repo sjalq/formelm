@@ -77,7 +77,7 @@ function check(t, source, name = "Vectors") {
   const certificate = JSON.parse(fs.readFileSync(path.join(app.dir, "proof.json"), "utf8"));
   assert.equal(replay(certificate), certificate.declarations.length);
   const erased = fs.readFileSync(path.join(app.dir, "Erased.elm"), "utf8");
-  return { app, erased, report };
+  return { app, erased, report, certificate };
 }
 
 test("execute a length-preserving equation and consume it from another module", async t => {
@@ -260,4 +260,198 @@ theorem visible : result == [ True, False ] = by refl
   assert.equal(replay(cert), cert.declarations.length);
   app.write("src/Flags.elm", "module Flags exposing (turn)\nturn flag = flag\n");
   assert.match(JSON.stringify(app.verify("src/Consumer.felm")), /visible/);
+});
+
+const nonempty = `module Nonempty exposing (..)
+
+type Vec a : Nat -> Type
+    = VNil : Vec a Zero
+    | VCons : (0 n : Nat) -> a -> Vec a n -> Vec a (Succ n)
+
+
+singleton : a -> Vec a (Succ Zero)
+singleton x =
+    VCons x VNil
+
+
+map : (a -> b) -> Vec a n -> Vec b n
+map f xs =
+    case xs of
+        VNil ->
+            VNil
+
+        VCons x rest ->
+            VCons (f x) (map f rest)
+
+
+theorem mapIdentity :
+    (xs : Vec a n)
+    -> map identity xs == xs
+mapIdentity xs =
+    by
+        induction xs
+        case VNil -> refl
+        case VCons x rest ih ->
+            rewrite ih
+            refl
+
+entries : Vec a n -> List a
+entries xs =
+    case xs of
+        VNil ->
+            []
+
+        VCons x rest ->
+            x :: entries rest
+head : Vec a (Succ n) -> a
+head xs =
+    case xs of
+        VCons x rest ->
+            x
+
+
+tail : Vec a (Succ n) -> Vec a n
+tail xs =
+    case xs of
+        VCons x rest ->
+            rest
+
+
+theorem headOfCons :
+    (x : a)
+    -> (xs : Vec a n)
+    -> head (VCons x xs) == x
+headOfCons x xs =
+    by refl
+
+
+theorem tailOfCons :
+    (x : a)
+    -> (xs : Vec a n)
+    -> tail (VCons x xs) == xs
+tailOfCons x xs =
+    by refl
+
+firstAfter : (a -> b) -> Vec a (Succ n) -> b
+firstAfter f xs =
+    head (map f xs)
+
+
+observe : (x : Bool) -> Bool
+observe x =
+    firstAfter not (singleton x)
+
+
+theorem observeTrue : observe True == False =
+    by refl
+
+`;
+
+test("an indexed head consumes a first element and a tail, with no empty branch at runtime", async t => {
+  const { app, erased, report } = check(t, nonempty, "Nonempty");
+  assert.deepEqual(report.proofOnly, []);
+  assert.deepEqual(report.modules[0].adapters.map(a => a.target.split(":").at(-1)), ["head", "tail", "firstAfter"]);
+  const end = erased.slice(erased.indexOf("head :"));
+  assert.match(end, /head : \( a, Vec a \) -> a/);
+  assert.match(end, /tail : \( a, Vec a \) -> Vec a/);
+  assert.doesNotMatch(end, /VNil ->|Debug|crash|todo/);
+  app.write("src/Main.felm", worker("[ observe True, observe False ]", "import Nonempty exposing (observe)"));
+  assert.deepEqual(await app.output("src/Main.felm"), [false, true]);
+
+  app.write("src/Use.felm", `module Use exposing (..)
+import Nonempty as N
+
+select : (v : Bool) -> Bool
+select v =
+    N.head (N.singleton v)
+
+
+theorem selected : (b : Bool) -> select b == b
+selected b =
+    by refl
+`);
+  assert.deepEqual(app.verify("src/Use.felm"), []);
+  app.write("src/Main.felm", worker("select True", "import Use exposing (select)", "Bool"));
+  assert.equal(await app.output("src/Main.felm"), true);
+});
+
+test("the kernel rejects an empty head, and plain Elm cannot supply one after erasure", t => {
+  const { app, erased } = check(t, nonempty, "Nonempty");
+  const input = "src/Nonempty.felm";
+  for (const [extra, failure] of [
+    ["bad : (b : Bool) -> Bool\nbad b = head VNil", /type mismatch/i],
+    ["bad = head VNil", /TYPE MISMATCH/i],
+    ["bad : Vec a n -> a\nbad xs =\n    case xs of\n        VCons x _ -> x", /Missing case for VNil/],
+    ["bad : Vec a Zero -> a\nbad xs =\n    case xs of\n        VCons x _ -> x", /Missing case for VNil/],
+  ]) {
+    app.write(input, nonempty + "\n\n" + extra + "\n");
+    const result = app.run("verify", input, "--report=json");
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stdout, failure);
+  }
+  fs.unlinkSync(path.join(app.dir, input));
+  app.write("src/Nonempty.elm", erased + "\n\nbad = head VNil\n");
+  const plain = app.run("make", "src/Nonempty.elm", "--output=/dev/null");
+  assert.notEqual(plain.status, 0);
+  assert.match(plain.stdout + plain.stderr, /TYPE MISMATCH/);
+});
+
+test("replay checks the product, constructor field order and computation independently", t => {
+  const { certificate } = check(t, `module Signals exposing (..)
+
+type Signals : Nat -> Type
+    = None : Signals Zero
+    | Two : Bool -> Bool -> Signals (Succ Zero)
+
+
+left : Signals (Succ Zero) -> Bool
+left pair =
+    case pair of
+        Two a _ -> a
+
+
+right : Signals (Succ Zero) -> Bool
+right pair =
+    case pair of
+        Two _ b -> b
+
+
+theorem different : left (Two True False) /= right (Two True False) =
+    by
+        intro same
+        discriminate same
+`, "Signals");
+  function reject(edit, problem) {
+    const tampered = structuredClone(certificate);
+    edit(tampered.modules[0].adapters);
+    assert.throws(() => replay(tampered), problem);
+  }
+  reject(adapters => adapters.pop(), /Missing adapter/);
+  reject(([left, right]) => { left.result = right.result; }, /does not implement/);
+  // The wrong adapter and its result agree, and every involved field has
+  // the right type. Only the constructor-to-product correspondence is wrong.
+  reject(([left, right]) => {
+    const original = left.via[3][2];
+    [original[1][2], original[2]] = [original[2], original[1][2]];
+    left.result = right.result;
+  }, /Wrong adapter field/);
+  reject(([left, right]) => {
+    left.via = right.via;
+    left.result = right.result;
+  }, /Incorrect adapter target/);
+});
+
+test("the vector tutorial is a strictly checked executable program", async t => {
+  const guide = fs.readFileSync(path.resolve(__dirname, "../../../docs/formelm-syntax-todo.md"), "utf8");
+  const sections = ["Work with indices", "Leave out an impossible case", "Run an equation"];
+  const source = sections.map(title => {
+    const section = guide.split("## " + title + "\n")[1];
+    assert.ok(section, "Missing section " + title);
+    return section.split("```elm\n")[1].split("```")[0];
+  }).join("\n\n");
+  const { app, report } = check(t, "module Guide exposing (..)\n\n" + source, "Guide");
+  assert.deepEqual(report.proofOnly, []);
+  assert.deepEqual(report.modules[0].theorems.map(d => d.name), ["onlyEmpty", "mapIdentity", "headOfCons", "exampleWorks"]);
+  app.write("src/Main.felm", worker("Guide.example", "import Guide"));
+  assert.deepEqual(await app.output("src/Main.felm"), [false, true]);
 });
