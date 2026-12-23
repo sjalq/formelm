@@ -204,9 +204,16 @@ entries xs =
 example : List Bool
 example =
     entries (map not (VCons True (singleton False)))
+
+
+theorem exampleWorks : example == [ False, True ] =
+    by refl
 ```
 
-The result is `[ False, True ]`. The exported Elm signature of `map` is
+This example verifies in strict mode. Elm's solver supplies the element
+types, and FormElm recovers the length from the checked arguments. The
+theorem still works if you name the intermediate vector. The exported
+Elm signature of `map` is
 `(a -> b) -> Vec a -> Vec b`. Use `verify Vectors.felm --erase=Vectors.elm`
 to read that code or compile it with ordinary Elm tools. Put the output
 outside the original source tree to keep module names unique.

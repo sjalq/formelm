@@ -484,6 +484,15 @@ byte for byte. Reconstructing erased indices at ordinary calls, eliminating
 unreachable cases in computations and proving projection correctness are
 separate obligations.
 
+Elm callers of indexed operations can recover an index from the types
+of their checked arguments. The ordinary solved function type supplies
+uniform types. The kernel checks the proposed complete application. A
+named intermediate can also retain its inferred result index when the
+erased signature agrees with Elm. The documented list of two booleans
+now verifies strictly. An imported Elm helper changed to return its input
+invalidates the theorem in the consumer. All 94 Elm and 166 CLI tests
+passed, with the compiler's 119 statements unchanged.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

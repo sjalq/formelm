@@ -209,3 +209,55 @@ subject =
   app.write("src/Main.felm", worker("entries (map not (singleton True))", "import Vectors exposing (entries, map, singleton)"));
   assert.deepEqual(await app.output("src/Main.felm"), [false]);
 });
+
+test("ordinary Elm applications recover the length from checked terms, including named intermediates", async t => {
+  const source = vectors + `
+
+make x =
+    VCons x (singleton False)
+
+
+stored =
+    make True
+
+
+example : List Bool
+example =
+    entries (map not stored)
+
+
+theorem result : example == [ False, True ] =
+    by refl
+`;
+  const { app, report } = check(t, source.replace("Vec(..),", "example, Vec(..),"));
+  assert.deepEqual(report.modules[0].certified, ["example", "make", "stored"]);
+  app.write("src/Main.felm", worker("V.example", "import Vectors as V"));
+  assert.deepEqual(await app.output("src/Main.felm"), [false, true]);
+  app.write("src/Vectors.felm", source.replace("make True", "make False"));
+  assert.match(JSON.stringify(app.verify("src/Vectors.felm")), /result/);
+});
+
+test("an unchanged Elm helper passed through an imported indexed operation is part of the proof", t => {
+  const customer = `module Consumer exposing (..)
+
+import Flags
+import Vectors as V exposing (Vec(..))
+
+
+result =
+    V.entries (V.map Flags.turn (VCons False (V.singleton True)))
+
+
+theorem visible : result == [ True, False ] = by refl
+`;
+  const app = project(t, {
+    "src/Vectors.felm": vectors,
+    "src/Consumer.felm": customer,
+    "src/Flags.elm": "module Flags exposing (turn)\nturn flag = not flag\n",
+  });
+  assert.deepEqual(app.verify("src/Consumer.felm", "--certificate=proof.json"), []);
+  const cert = JSON.parse(fs.readFileSync(path.join(app.dir, "proof.json"), "utf8"));
+  assert.equal(replay(cert), cert.declarations.length);
+  app.write("src/Flags.elm", "module Flags exposing (turn)\nturn flag = flag\n");
+  assert.match(JSON.stringify(app.verify("src/Consumer.felm")), /visible/);
+});

@@ -31,6 +31,7 @@ module FormElm.Kernel exposing
     , lookupCtor
     , lookupDef
     , listTheorems
+    , lookupTheorem
     , listDefs
     , eval
     , whnf
@@ -534,6 +535,11 @@ lookupCtor name (VerifiedEnv env) =
 lookupDef : String -> VerifiedEnv -> Maybe DefDecl
 lookupDef name (VerifiedEnv env) =
     Dict.get name env.defs
+
+
+lookupTheorem : String -> VerifiedEnv -> Maybe Term
+lookupTheorem name (VerifiedEnv env) =
+    Dict.get name env.theorems
 
 
 listTheorems : VerifiedEnv -> List ( String, Term )

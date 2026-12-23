@@ -10,6 +10,8 @@ module FormElm.Elab exposing
     , elabSignature
     , elabIndexedType
     , instantiateTypes
+    , lookupValueType
+    , elmShape
     , inferCoreInElabCtx
     , shiftCore
     , substCore0
@@ -971,37 +973,76 @@ maybeInsertImplicitForNullary env ctx gName expTy =
                 )
 
 
-{-| Match the actual function type against the checked declaration. This
-also handles imported definitions whose Elm interface renamed its type
-variables, and functions passed as values.
+{-| Elm's solver sees the uniform family parameters but no indices. Use
+that shape to infer the type arguments. The checked terms of actual
+arguments still retain their indices. Only they can fill an erased index.
+The kernel checks the resulting full application, including quantities.
 -}
-instantiateTypes : String -> Term -> Term -> Maybe Term
-instantiateTypes name signature actual =
+instantiateTypes : K.VerifiedEnv -> String -> Term -> Term -> List Term -> Maybe Term
+instantiateTypes env name signature actual arguments =
     let
-        ( parameters, template ) =
-            peelLeadingTypeImplicits signature
-
-        count =
-            List.length parameters
-
-        -- Solved ordinary Elm arrows cannot carry linear annotations.
-        -- Match their shape for inference only. The application below
-        -- still names the original global with its exact quantities.
-        elmArrows t =
-            case t of
-                Pi QOne n d c ->
-                    Pi QMany n (elmArrows d) (elmArrows c)
+        leading n ty =
+            case ty of
+                Pi QZero _ _ cod ->
+                    leading (n + 1) cod
 
                 _ ->
-                    K.mapChildren elmArrows elmArrows t
+                    ( n, ty )
+
+        ( count, template ) =
+            leading 0 signature
+
+        ( domains, _ ) =
+            peelPiDomains (List.length arguments) template
+
+        refine ( arg, ( prior, domain ) ) known =
+            if List.length known == count then
+                known
+
+            else
+                case inferCoreInElabCtx env emptyElabCtx arg of
+                    Ok precise ->
+                        unifyTypeArgs count prior domain precise known
+
+                    Err _ ->
+                        known
 
         inferred =
-            unifyTypeArgs count 0 (elmArrows template) actual []
+            List.foldl refine
+                (unifyTypeArgs count 0 (elmShape env template) actual [])
+                (List.map2 Tuple.pair arguments domains)
     in
     List.range 0 (count - 1)
         |> List.map (\k -> lookupAssoc k inferred)
         |> sequenceMaybes
         |> Maybe.map (List.foldl (\arg fn -> App fn arg) (Global name))
+
+
+elmShape : K.VerifiedEnv -> Term -> Term
+elmShape env term =
+    case term of
+        Pi QZero n dom cod ->
+            Pi QZero n (elmShape env dom) (elmShape env cod)
+
+        Pi _ _ dom cod ->
+            Pi QMany "_" (elmShape env dom) (elmShape env cod)
+
+        App _ _ ->
+            case K.unrollApp term of
+                ( Global name, args ) ->
+                    case K.lookupInd name env of
+                        Just family ->
+                            List.take (List.length family.params) args
+                                |> List.foldl (\arg fn -> App fn (elmShape env arg)) (Global name)
+
+                        Nothing ->
+                            K.mapChildren (elmShape env) (elmShape env) term
+
+                _ ->
+                    K.mapChildren (elmShape env) (elmShape env) term
+
+        _ ->
+            term
 
 
 elabIndexedType :
@@ -1150,51 +1191,52 @@ betaReduceHead term =
 
 lookupGlobalCoreType : K.VerifiedEnv -> String -> Maybe Term
 lookupGlobalCoreType env name =
+    case lookupValueType env name of
+        Just ty ->
+            Just ty
+
+        Nothing ->
+            case K.lookupInd name env of
+                Just ind ->
+                    Just (Eliminate.wrap Pi (ind.params ++ ind.indices) (Sort ind.resultLevel))
+
+                Nothing ->
+                    K.lookupTheorem name env
+
+
+lookupValueType : K.VerifiedEnv -> String -> Maybe Term
+lookupValueType env name =
     case K.lookupDef name env of
         Just def ->
             Just def.ty
 
         Nothing ->
-            case List.filter (\( n, _ ) -> n == name) (K.listTheorems env) of
-                ( _, ty ) :: _ ->
-                    Just ty
+            case K.lookupCtor name env of
+                Just ctorInfo ->
+                    K.lookupInd ctorInfo.indName env
+                        |> Maybe.map
+                            (\ind ->
+                                let
+                                    numParams =
+                                        List.length ind.params
 
-                [] ->
-                    case K.lookupInd name env of
-                        Just ind ->
-                            Just
-                                (List.foldr (\( q, n, t ) acc -> Pi q n t acc)
-                                    (List.foldr (\( q, n, t ) acc -> Pi q n t acc) (Sort ind.resultLevel) ind.indices)
+                                    numArgs =
+                                        List.length ctorInfo.ctor.args
+
+                                    paramVars =
+                                        List.range 0 (numParams - 1)
+                                            |> List.map (\k -> Var (numArgs + numParams - 1 - k))
+
+                                    ret =
+                                        List.foldl (\a f -> App f a) (Global ind.name) (paramVars ++ ctorInfo.ctor.indexArgs)
+                                in
+                                List.foldr (\( q, n, t ) acc -> Pi q n t acc)
+                                    (List.foldr (\( q, n, t ) acc -> Pi q n t acc) ret ctorInfo.ctor.args)
                                     ind.params
-                                )
+                            )
 
-                        Nothing ->
-                            case K.lookupCtor name env of
-                                Just ctorInfo ->
-                                    K.lookupInd ctorInfo.indName env
-                                        |> Maybe.map
-                                            (\ind ->
-                                                let
-                                                    numParams =
-                                                        List.length ind.params
-
-                                                    numArgs =
-                                                        List.length ctorInfo.ctor.args
-
-                                                    paramVars =
-                                                        List.range 0 (numParams - 1)
-                                                            |> List.map (\k -> Var (numArgs + numParams - 1 - k))
-
-                                                    ret =
-                                                        List.foldl (\a f -> App f a) (Global ind.name) (paramVars ++ ctorInfo.ctor.indexArgs)
-                                                in
-                                                List.foldr (\( q, n, t ) acc -> Pi q n t acc)
-                                                    (List.foldr (\( q, n, t ) acc -> Pi q n t acc) ret ctorInfo.ctor.args)
-                                                    ind.params
-                                            )
-
-                                Nothing ->
-                                    Nothing
+                Nothing ->
+                    Nothing
 
 
 

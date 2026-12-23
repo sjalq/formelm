@@ -910,7 +910,11 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                                                         withTvars =
                                                             List.foldr (\tv acc -> Lam QZero tv (Sort (LType 0)) acc) withArgs tvars
                                                     in
-                                                    { name = name, ty = coreTy, body = withTvars, transparent = True }
+                                                    { name = name
+                                                    , ty = resultWithIndices env coreTy withTvars
+                                                    , body = withTvars
+                                                    , transparent = True
+                                                    }
                                                 )
 
                                     else
@@ -918,6 +922,43 @@ liftOneDef isSelfRec env annotations nodeTypes def =
                                             |> Result.map (\coreBody -> { name = name, ty = coreTy, body = coreBody, transparent = True })
                                 )
                     )
+
+
+{-| A named intermediate result should retain the same indices as an
+inline call. Only refine an indexed result if erasing the inferred type
+agrees with the solved Elm signature. The kernel checks the proposed
+signature and its implementation together.
+-}
+resultWithIndices : K.VerifiedEnv -> Term -> Term -> Term
+resultWithIndices env solved body =
+    let
+        indexedResult ty =
+            case ty of
+                Pi _ _ _ result ->
+                    indexedResult result
+
+                _ ->
+                    case K.unrollApp ty of
+                        ( Global name, _ ) ->
+                            K.lookupInd name env |> Maybe.map (.indices >> List.isEmpty >> not) |> Maybe.withDefault False
+
+                        _ ->
+                            False
+    in
+    if indexedResult solved then
+        case Elab.inferCoreInElabCtx env Elab.emptyElabCtx body of
+            Ok actual ->
+                if Elab.elmShape env actual == Elab.elmShape env solved then
+                    actual
+
+                else
+                    solved
+
+            Err _ ->
+                solved
+
+    else
+        solved
 
 
 peelCanArrows : Int -> Can.Type Name -> ( List (Can.Type Name), Can.Type Name )
@@ -1317,21 +1358,13 @@ liftExpr ctx (A.At _ info) =
                 Err NonStructuralRecursion
 
             else
-                liftGlobalWithTypeArgs ctx info.id (Names.valueKey home name)
+                liftReference ctx info.id (Names.valueKey home name) []
 
         Can.VarForeign home name _ ->
-            liftGlobalWithTypeArgs ctx info.id (Names.valueName ctx.env home name)
+            liftReference ctx info.id (Names.valueName ctx.env home name) []
 
         Can.VarCtor _ home ctorName _ _ ->
-            let
-                key =
-                    Names.valueName ctx.env home ctorName
-            in
-            if K.lookupCtor key ctx.env == Nothing then
-                liftGlobalWithTypeArgs ctx info.id key
-
-            else
-                liftCtorWithTypeArgs ctx info.id key
+            liftReference ctx info.id (Names.valueName ctx.env home ctorName) []
 
         Can.VarDebug _ name _ ->
             Err (UsesDebug name)
@@ -2013,72 +2046,55 @@ extractRecordFields ty =
 
 
 liftNormalCall : LiftCtx -> Can.Expr -> List Can.Expr -> Result UncertifiedReason Term
-liftNormalCall ctx fnExpr args =
-    liftExpr ctx fnExpr
+liftNormalCall ctx ((A.At _ info) as fnExpr) args =
+    let
+        function coreArgs =
+            case info.node of
+                Can.VarTopLevel home n ->
+                    if isSelfRef ctx n then
+                        Err NonStructuralRecursion
+
+                    else
+                        liftReference ctx info.id (Names.valueKey home n) coreArgs
+
+                Can.VarForeign home n _ ->
+                    liftReference ctx info.id (Names.valueName ctx.env home n) coreArgs
+
+                Can.VarCtor _ home n _ _ ->
+                    liftReference ctx info.id (Names.valueName ctx.env home n) coreArgs
+
+                _ ->
+                    liftExpr ctx fnExpr
+    in
+    traverseResult (liftExpr ctx) args
         |> Result.andThen
-            (\cFn ->
-                traverseResult (liftExpr ctx) args
-                    |> Result.map (\cArgs -> List.foldl (\a f -> App f a) cFn cArgs)
+            (\coreArgs ->
+                function coreArgs
+                    |> Result.map (\fn -> List.foldl (\a f -> App f a) fn coreArgs)
             )
 
 
-liftGlobalWithTypeArgs : LiftCtx -> Int -> String -> Result UncertifiedReason Term
-liftGlobalWithTypeArgs ctx nodeId name =
-    case K.lookupDef name ctx.env of
+liftReference : LiftCtx -> Int -> String -> List Term -> Result UncertifiedReason Term
+liftReference ctx nodeId name args =
+    case Elab.lookupValueType ctx.env name of
         Nothing ->
             Err (UsesUncertified name)
 
-        Just decl ->
-            case decl.ty of
-                Pi QZero _ (Sort (LType 0)) _ ->
-                    case Dict.get nodeId ctx.nodeTypes of
-                        Nothing ->
-                            Err (UnsupportedConstruct ("missing solved type for '" ++ name ++ "'"))
-
-                        Just actual ->
-                            liftCanType ctx.env ctx.varEnv actual
-                                |> Result.andThen
-                                    (\ty ->
-                                        Elab.instantiateTypes name decl.ty ty
-                                            |> Result.fromMaybe (UnsupportedConstruct ("could not infer type arguments for '" ++ name ++ "'"))
-                                    )
-
-                _ ->
-                    Ok (Global name)
-
-
-liftCtorWithTypeArgs : LiftCtx -> Int -> String -> Result UncertifiedReason Term
-liftCtorWithTypeArgs ctx nodeId ctorName =
-    case K.lookupCtor ctorName ctx.env of
-        Nothing ->
-            Err (UsesUncertified ctorName)
-
-        Just ctorInfo ->
-            case K.lookupInd ctorInfo.indName ctx.env of
+        Just ((Pi QZero _ _ _) as signature) ->
+            case Dict.get nodeId ctx.nodeTypes of
                 Nothing ->
-                    Err (UsesUncertified ctorInfo.indName)
+                    Err (UnsupportedConstruct ("missing solved type for '" ++ name ++ "'"))
 
-                Just indDecl ->
-                    if List.isEmpty indDecl.params then
-                        Ok (Global ctorName)
+                Just actual ->
+                    liftCanType ctx.env ctx.varEnv actual
+                        |> Result.andThen
+                            (\ty ->
+                                Elab.instantiateTypes ctx.env name signature ty args
+                                    |> Result.fromMaybe (UnsupportedConstruct ("could not infer type arguments or indices for '" ++ name ++ "'"))
+                            )
 
-                    else
-                        case Dict.get nodeId ctx.nodeTypes of
-                            Just actualTy ->
-                                let
-                                    ( _, retCanTy ) =
-                                        peelCanArrows (List.length ctorInfo.ctor.args) actualTy
-                                in
-                                case extractInductiveFromCanType ctx.env retCanTy of
-                                    Just ( _, _, paramCanTys ) ->
-                                        traverseResult (liftCanType ctx.env ctx.varEnv) paramCanTys
-                                            |> Result.map (\cParams -> List.foldl (\a f -> App f a) (Global ctorName) cParams)
-
-                                    Nothing ->
-                                        Err (UnsupportedConstruct ("could not extract params for ctor '" ++ ctorName ++ "'"))
-
-                            Nothing ->
-                                Err (UnsupportedConstruct ("missing nodeType for ctor '" ++ ctorName ++ "'"))
+        Just _ ->
+            Ok (Global name)
 
 
 
