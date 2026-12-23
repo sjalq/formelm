@@ -15,6 +15,7 @@ indexed GADT `type`, dependent definitions, and `by` tactic scripts).
 -}
 
 import FormElm.Kernel as K
+import FormElm.Literal as Literal
 
 
 type alias Module =
@@ -70,6 +71,7 @@ type ProofBody
 type STerm
     = SVar String
     | SInt Int
+    | SLiteral Literal.Value
     | SNegate STerm
     | SInfix String STerm STerm
     | SSort K.Level

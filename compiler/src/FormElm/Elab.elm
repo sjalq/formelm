@@ -42,6 +42,8 @@ import FormElm.Eliminate as Eliminate
 import FormElm.Kernel as K exposing (Level(..), Quantity(..), Term(..), listGet)
 import FormElm.Levels as Levels
 import FormElm.Machine as Machine
+import FormElm.Characters as Characters
+import FormElm.Literal as Literal
 import FormElm.Interfaces as Interfaces
 import FormElm.Match as Match
 import FormElm.Names as Names
@@ -150,6 +152,9 @@ elabAs asType env ctx maybeExpected sterm =
         SSort lvl ->
             Ok (Sort lvl)
 
+        SLiteral value ->
+            Characters.encode value
+
         SInt n ->
             Machine.encode n
 
@@ -161,7 +166,16 @@ elabAs asType env ctx maybeExpected sterm =
                 |> Result.map (App (Global (Machine.value "negate")))
 
         SInfix "++" lhs rhs ->
-            elabNormalGlobalApp env ctx maybeExpected (Interfaces.sequenceName "append") [ lhs, rhs ]
+            case elabTerm env ctx lhs |> Result.andThen (inferCoreInElabCtx env ctx) of
+                Ok (Global key) ->
+                    if key == Characters.string then
+                        elabNormalGlobalApp env ctx maybeExpected (Characters.value "append") [ lhs, rhs ]
+
+                    else
+                        Err "Use (++) with strings or lists."
+
+                _ ->
+                    elabNormalGlobalApp env ctx maybeExpected (Interfaces.sequenceName "append") [ lhs, rhs ]
 
         SInfix op lhs rhs ->
             elabTerm env ctx lhs
@@ -791,7 +805,16 @@ elabGlobalApp env ctx maybeExpected gName sArgs =
                     )
 
         _ ->
-            elabNormalGlobalApp env ctx maybeExpected gName sArgs
+            if gName == Characters.split then
+                case sArgs of
+                    SLiteral (Literal.Text sep) :: rest ->
+                        elabNormalGlobalApp env ctx maybeExpected (Characters.value "splitOn") (SLiteral (Literal.Character sep) :: rest)
+
+                    _ ->
+                        Err "Use a one-character string literal as the separator for String.split."
+
+            else
+                elabNormalGlobalApp env ctx maybeExpected gName sArgs
 
 
 {-| Specialize the primitive family after elaborating its arguments. The
@@ -1677,7 +1700,12 @@ formatCoreTerm ctx term =
             String.fromInt n
 
         Nothing ->
-            formatHelp ctx term
+            case Characters.render term of
+                Just value ->
+                    value
+
+                Nothing ->
+                    formatHelp ctx term
 
 
 formatHelp : ElabCtx -> Term -> String
@@ -1948,6 +1976,12 @@ mapSurfaceGlobal env name =
     case name of
         "Int" ->
             Machine.tipe
+
+        "Char" ->
+            Characters.character
+
+        "String" ->
+            Characters.string
 
         "Never" ->
             "Empty"

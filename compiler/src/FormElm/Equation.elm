@@ -11,6 +11,7 @@ import Compiler.Parse.Error as E
 import Compiler.Parse.Expression as Expression
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
+import FormElm.Literal as Literal
 import FormElm.Surface as S exposing (STerm(..))
 
 
@@ -32,7 +33,7 @@ parse line text =
             fresh "formelmHole_"
 
         source =
-            String.trim text |> String.replace "?" prefix
+            String.trim text |> Literal.holes prefix
     in
     P.fromByteString Expression.expression E.Start source
         |> Result.mapError (\_ -> { line = line, message = "I expected an Elm expression. Align the branches under the first pattern and indent their bodies." })
@@ -195,6 +196,12 @@ expression start prefix (A.At (A.Region (A.Position row _) _) node) =
 
         Src.VarQual _ home name ->
             Ok (SVar (home ++ "." ++ name))
+
+        Src.Chr value ->
+            Ok (SLiteral (Literal.Character value))
+
+        Src.Str value _ ->
+            Ok (SLiteral (Literal.Text value))
 
         Src.Int n digits ->
             if n >= 0 && String.fromInt n == digits then

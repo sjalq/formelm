@@ -73,9 +73,19 @@ function checkProofs(compilerDir, args) {
 
   const counts = { suites: 0, theorems: 0, indexed: 0, definitions: 0, assumptions: 0 };
   const covered = new Set();
+  const companions = new Map();
+  for (const file of suites) {
+    const suite = inventory.suites[file];
+    assert.ok(!companions.has(suite.name) && !inventory.sources[suite.name], "Ambiguous source " + suite.name);
+    companions.set(suite.name, { ...suite, imports: suite.imports || suite.sources, file: path.join("proofs", file) });
+  }
   for (const file of suites) {
     const suite = inventory.suites[file];
     const sources = suite.sources.map(name => {
+      // A companion may use theorems from another reviewed suite.
+      // Check its complete statement inventory again in this environment.
+      if (companions.has(name)) return companions.get(name);
+      assert.ok(inventory.sources[name], "Unknown source " + name);
       covered.add(name);
       return { ...inventory.sources[name], name };
     });
@@ -87,9 +97,13 @@ function checkProofs(compilerDir, args) {
     sources.forEach((source, i) => {
       const module = report.modules[i];
       checkModule(module, source, inventory.prelude);
-      const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
-      assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
-      const declarations = report.declarations.slice(offset, module.through);
+      const dependency = companions.has(source.name);
+      if (!dependency) {
+        const text = fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n");
+        assert.equal(digest(text), source.sourceSha256, source.name + " source changed");
+      }
+      const entries = report.declarations.slice(offset, module.through);
+      const declarations = dependency ? entries.filter(([tag]) => tag !== "theorem") : entries;
       assert.equal(digest(JSON.stringify(declarations)), source.coreSha256, source.name + " lifted code changed");
       const model = embedded(report.declarations, source.name);
       if (model) {

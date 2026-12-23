@@ -33,6 +33,8 @@ import Compiler.IR.Canonical as Can
 import Data.Map
 import Dict exposing (Dict)
 import FormElm.Bounds as Bounds
+import FormElm.Characters as Characters
+import FormElm.Literal as Literal
 import FormElm.Elab as Elab
 import FormElm.Interfaces as Interfaces
 import FormElm.Machine as Machine
@@ -1376,6 +1378,12 @@ liftExpression env nodeTypes varEnv expr =
 liftExpr : LiftCtx -> Can.Expr -> Result UncertifiedReason Term
 liftExpr ctx (A.At _ info) =
     case info.node of
+        Can.Str raw ->
+            Characters.encode (Literal.Text raw) |> Result.mapError UnsupportedConstruct
+
+        Can.Chr raw ->
+            Characters.encode (Literal.Character raw) |> Result.mapError UnsupportedConstruct
+
         Can.Int n wide ->
             if wide /= Nothing || n < 0 then
                 Err (UnsupportedConstruct "Integer literal exceeds the exact Elm range.")
@@ -1594,6 +1602,26 @@ liftExpr ctx (A.At _ info) =
 
         Can.Call (A.At _ fnInfo) args ->
             case ( fnInfo.node, ctx.recInfo ) of
+                ( Can.VarForeign home "split" _, _ ) ->
+                    if home == ModuleName.string then
+                        case args of
+                            (A.At _ { node }) :: rest ->
+                                case node of
+                                    Can.Str raw ->
+                                        Result.map2
+                                            (\sep items -> List.foldl (\a f -> App f a) (App (Global (Characters.value "splitOn")) sep) items)
+                                            (Characters.encode (Literal.Character raw) |> Result.mapError UnsupportedConstruct)
+                                            (traverseResult (liftExpr ctx) rest)
+
+                                    _ ->
+                                        Err (UnsupportedConstruct "String.split needs a one-character string literal as its separator.")
+
+                            [] ->
+                                Err (UnsupportedConstruct "Missing String.split separator.")
+
+                    else
+                        liftNormalCall ctx (A.At A.zero fnInfo) args
+
                 ( Can.VarOperator op home operation _, _ ) ->
                     case args of
                         [ left, right ] ->
@@ -1922,8 +1950,17 @@ liftBinop ctx nodeId op lExpr rExpr =
                                     (liftExpr ctx lExpr)
                                     (liftExpr ctx rExpr)
 
+                            Global key ->
+                                if key == Characters.string then
+                                    Result.map2 (App << App (Global (Characters.value "append")))
+                                        (liftExpr ctx lExpr)
+                                        (liftExpr ctx rExpr)
+
+                                else
+                                    Err (UnsupportedConstruct "Use (++) on lists or strings.")
+
                             _ ->
-                                Err (UnsupportedConstruct "The append operation needs a concrete list type.")
+                                Err (UnsupportedConstruct "Use (++) on lists or strings.")
                     )
 
         "==" ->
@@ -1957,6 +1994,20 @@ liftStructuralEq ctx lExpr rExpr =
 buildStructuralEqTerm : K.VerifiedEnv -> List String -> Can.Type Name -> Term -> Term -> Result UncertifiedReason Term
 buildStructuralEqTerm env varEnv canTy lhs rhs =
     case canTy of
+        Can.TType home "String" [] ->
+            if home == ModuleName.string then
+                Ok (App (App (Global (Characters.value "equal")) lhs) rhs)
+
+            else
+                Err (UnsupportedConstruct "Expected the String type from elm/core.")
+
+        Can.TType home "Char" [] ->
+            if home == ModuleName.char then
+                Ok (App (App (Global (Characters.value "equalLetters")) lhs) rhs)
+
+            else
+                Err (UnsupportedConstruct "Expected the Char type from elm/core.")
+
         Can.TType home "Int" [] ->
             if home == ModuleName.basics then
                 Machine.binary "==" lhs rhs |> Result.mapError UnsupportedConstruct
@@ -2350,69 +2401,63 @@ compileMatrix ctx freshCounter retCoreTy cols rows =
                     wrapBindings (List.reverse firstRow.bindings) ctx 0
 
                 col0 :: restCols ->
-                    -- Validate every pattern in column 0 first (ZERO silent fallthrough!)
-                    case validateColPatterns rows of
-                        Err reason ->
-                            Err reason
+                    if List.all isWildcardHead rows then
+                        -- Every row is a wildcard/var in col 0: bind any PVar/PAlias and drop col 0
+                        let
+                            nextRows =
+                                List.map (consumeWildcardCol col0) rows
+                        in
+                        compileMatrix ctx freshCounter retCoreTy restCols nextRows
 
-                        Ok () ->
-                            if List.all isWildcardHead rows then
-                                -- Every row is a wildcard/var in col 0: bind any PVar/PAlias and drop col 0
-                                let
-                                    nextRows =
-                                        List.map (consumeWildcardCol col0) rows
-                                in
-                                compileMatrix ctx freshCounter retCoreTy restCols nextRows
+                    else if List.any startsWithLiteral rows then
+                        literalColumn ctx freshCounter retCoreTy col0 restCols rows
 
-                            else if List.any startsWithLiteral rows then
-                                literalColumn ctx freshCounter retCoreTy col0 restCols rows
+                    else
+                        -- Split column 0 on its inductive type's constructors!
+                        case extractInductiveFromCanType ctx.env col0.canTy of
+                            Nothing ->
+                                Err (UnsupportedConstruct "pattern match on non-inductive type")
 
-                            else
-                                -- Split column 0 on its inductive type's constructors!
-                                case extractInductiveFromCanType ctx.env col0.canTy of
-                                    Nothing ->
-                                        Err (UnsupportedConstruct "pattern match on non-inductive type")
+                            Just ( indName, indDecl, paramCanTys ) ->
+                                traverseResult (liftCanType ctx.env ctx.varEnv) paramCanTys
+                                    |> Result.andThen
+                                        (\paramCoreTys ->
+                                            case findIndex col0.varName ctx.varEnv of
+                                                Nothing ->
+                                                    Err (UnsupportedConstruct ("missing matrix scrutinee '" ++ col0.varName ++ "'"))
 
-                                    Just ( indName, indDecl, paramCanTys ) ->
-                                        traverseResult (liftCanType ctx.env ctx.varEnv) paramCanTys
-                                            |> Result.andThen
-                                                (\paramCoreTys ->
-                                                    case findIndex col0.varName ctx.varEnv of
-                                                        Nothing ->
-                                                            Err (UnsupportedConstruct ("missing matrix scrutinee '" ++ col0.varName ++ "'"))
+                                                Just scrutIdx ->
+                                                    let
+                                                        motiveTerm =
+                                                            Lam QMany "_m" col0.coreTy (K.shiftAbove 0 1 retCoreTy)
 
-                                                        Just scrutIdx ->
-                                                            let
-                                                                motiveTerm =
-                                                                    Lam QMany "_m" col0.coreTy (K.shiftAbove 0 1 retCoreTy)
-
-                                                                buildCtorMinor ctorIdx ctor =
-                                                                    compileMatrixCtorMinor
-                                                                        ctx
-                                                                        (freshCounter + 100 + ctorIdx * 20)
-                                                                        indDecl
-                                                                        paramCanTys
-                                                                        paramCoreTys
-                                                                        retCoreTy
-                                                                        col0
-                                                                        restCols
-                                                                        rows
-                                                                        ctor
-                                                            in
-                                                            traverseResult identity (List.indexedMap buildCtorMinor indDecl.ctors)
-                                                                |> Result.map
-                                                                    (\minors ->
-                                                                        Rec
-                                                                            { indName = indName
-                                                                            , motiveLevel = LType 0
-                                                                            , params = paramCoreTys
-                                                                            , motive = motiveTerm
-                                                                            , minors = minors
-                                                                            , indices = []
-                                                                            , major = Var scrutIdx
-                                                                            }
-                                                                    )
-                                                )
+                                                        buildCtorMinor ctorIdx ctor =
+                                                            compileMatrixCtorMinor
+                                                                ctx
+                                                                (freshCounter + 100 + ctorIdx * 20)
+                                                                indDecl
+                                                                paramCanTys
+                                                                paramCoreTys
+                                                                retCoreTy
+                                                                col0
+                                                                restCols
+                                                                rows
+                                                                ctor
+                                                    in
+                                                    traverseResult identity (List.indexedMap buildCtorMinor indDecl.ctors)
+                                                        |> Result.map
+                                                            (\minors ->
+                                                                Rec
+                                                                    { indName = indName
+                                                                    , motiveLevel = LType 0
+                                                                    , params = paramCoreTys
+                                                                    , motive = motiveTerm
+                                                                    , minors = minors
+                                                                    , indices = []
+                                                                    , major = Var scrutIdx
+                                                                    }
+                                                            )
+                                        )
 
 
 startsWithLiteral : MatrixRow -> Bool
@@ -2423,6 +2468,12 @@ startsWithLiteral row =
                 Can.PAlias inner _ ->
                     literal inner
 
+                Can.PStr _ _ ->
+                    True
+
+                Can.PChr _ ->
+                    True
+
                 Can.PInt _ ->
                     True
 
@@ -2432,7 +2483,7 @@ startsWithLiteral row =
     List.head row.pats |> Maybe.map literal |> Maybe.withDefault False
 
 
-{-| An integer column has infinitely many possible values. Split on
+{-| A literal column needs an explicit fallback. Split on
 the literals mentioned by the program and require a default for all
 other values. Every split retains the original order of the rows,
 including wildcards, so later columns still participate in selection.
@@ -2453,6 +2504,16 @@ literalColumn ctx fresh ret col rest rows =
 
                 Can.PAlias sub name ->
                     classify (bind name row) sub
+
+                Can.PStr raw _ ->
+                    Characters.encode (Literal.Text raw)
+                        |> Result.mapError UnsupportedConstruct
+                        |> Result.map (\v -> ( Just v, row ))
+
+                Can.PChr raw ->
+                    Characters.encode (Literal.Character raw)
+                        |> Result.mapError UnsupportedConstruct
+                        |> Result.map (\v -> ( Just v, row ))
 
                 Can.PInt n ->
                     Machine.encode n
@@ -2842,33 +2903,10 @@ specializePatForCtor ctor col0 totalShift (A.At region pInfo) =
             Err (UnsupportedConstruct "Expected Int for this literal pattern.")
 
         Can.PStr _ _ ->
-            Err (UnsupportedConstruct "String literal pattern not in total fragment")
+            Err (UnsupportedConstruct "Expected String for this literal pattern.")
 
         Can.PChr _ ->
-            Err (UnsupportedConstruct "Char literal pattern not in total fragment")
-
-
-validateColPatterns : List MatrixRow -> Result UncertifiedReason ()
-validateColPatterns rows =
-    case rows of
-        [] ->
-            Ok ()
-
-        row :: rest ->
-            case row.pats of
-                (A.At _ pInfo) :: _ ->
-                    case pInfo.node of
-                        Can.PStr _ _ ->
-                            Err (UnsupportedConstruct "String literal pattern not in total fragment")
-
-                        Can.PChr _ ->
-                            Err (UnsupportedConstruct "Char literal pattern not in total fragment")
-
-                        _ ->
-                            validateColPatterns rest
-
-                [] ->
-                    Ok ()
+            Err (UnsupportedConstruct "Expected Char for this literal pattern.")
 
 
 isWildcardHead : MatrixRow -> Bool

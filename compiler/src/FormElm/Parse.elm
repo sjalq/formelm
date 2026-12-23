@@ -19,6 +19,7 @@ import Dict exposing (Dict)
 import FormElm.Equation as Equation
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
+import FormElm.Literal as Literal
 import FormElm.Portable as Portable
 import FormElm.Surface as S exposing (CaseArm, Decl(..), ProofBody(..), SCtor, STerm(..), Tactic(..))
 import Set exposing (Set)
@@ -671,7 +672,12 @@ stripComments input =
 
                 c :: rest ->
                     if depth == 0 then
-                        go depth rest (c :: acc)
+                        case Literal.take chars of
+                            Just token ->
+                                go depth token.after (List.reverse (String.toList token.raw) ++ acc)
+
+                            Nothing ->
+                                go depth rest (c :: acc)
 
                     else
                         go depth rest acc
@@ -1192,6 +1198,7 @@ type Tok
     | TBackward
     | TBackslash
     | TNumber Int
+    | TLiteral Literal.Value
     | TSemi
     | TAndProp
     | TOrProp
@@ -1325,6 +1332,14 @@ tokenize lineNum input =
                 c :: rest ->
                     if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
                         go rest acc
+
+                    else if c == '"' || c == '\'' then
+                        case Literal.take cs of
+                            Just token ->
+                                go token.after (TLiteral token.value :: acc)
+
+                            Nothing ->
+                                Err { line = lineNum, message = "I expected an Elm character or string literal with a closing quote and valid escapes." }
 
                     else if Char.isDigit c then
                         let
@@ -1791,6 +1806,9 @@ canStartAtom toks =
         TIdent _ :: _ ->
             True
 
+        TLiteral _ :: _ ->
+            True
+
         TNumber _ :: _ ->
             True
 
@@ -1841,6 +1859,9 @@ parseAtom lineNum toks =
 
             else
                 Err { line = lineNum, message = "Invalid universe level " ++ String.fromInt n ++ "." }
+
+        TLiteral value :: rest ->
+            Ok ( SLiteral value, rest )
 
         TNumber n :: rest ->
             Ok ( SInt n, rest )
@@ -2219,7 +2240,7 @@ parseInlineTactics : Int -> String -> Result ParseError (List Tactic)
 parseInlineTactics lineNum str =
     let
         parts =
-            String.split ";" str |> List.map String.trim |> List.filter (not << String.isEmpty)
+            Literal.splitSteps str |> List.map String.trim |> List.filter (not << String.isEmpty)
     in
     List.foldr
         (\part accRes ->
@@ -2382,63 +2403,36 @@ splitOnce sep str =
             Nothing
 
 
-{-| Splits on the first top-level `=` (NOT `==`, NOT inside `(...)`, `{...}`, or `"..."`). -}
+{-| Split on the first top-level assignment outside comments and literals.
+Using the source pieces directly avoids mixing character and UTF-16 offsets.
+-}
 splitTopLevelEquals : String -> Maybe ( String, String )
 splitTopLevelEquals str =
     let
-        chars =
-            String.toList str
-
-        go cs parenDepth braceDepth inString idx =
-            case cs of
+        go remaining depth rev =
+            case remaining of
                 [] ->
                     Nothing
 
-                '\\' :: _ :: rest ->
-                    if inString then
-                        go rest parenDepth braceDepth True (idx + 2)
+                c :: rest ->
+                    if List.member c [ '=', '/', '<', '>' ] && List.head rest == Just '=' then
+                        go (List.drop 1 rest) depth ('=' :: c :: rev)
+
+                    else if c == '=' && depth == 0 then
+                        Just ( String.fromList (List.reverse rev), String.fromList rest )
+
+                    else if List.member c [ '(', '[', '{' ] then
+                        go rest (depth + 1) (c :: rev)
+
+                    else if List.member c [ ')', ']', '}' ] then
+                        go rest (max 0 (depth - 1)) (c :: rev)
 
                     else
-                        go (List.drop 1 cs) parenDepth braceDepth False (idx + 1)
+                        case Literal.take remaining of
+                            Just token ->
+                                go token.after depth (List.reverse (String.toList token.raw) ++ rev)
 
-                '"' :: rest ->
-                    go rest parenDepth braceDepth (not inString) (idx + 1)
-
-                _ :: rest ->
-                    if inString then
-                        go rest parenDepth braceDepth True (idx + 1)
-
-                    else
-                        case cs of
-                            '(' :: r ->
-                                go r (parenDepth + 1) braceDepth False (idx + 1)
-
-                            ')' :: r ->
-                                go r (max 0 (parenDepth - 1)) braceDepth False (idx + 1)
-
-                            '{' :: r ->
-                                go r parenDepth (braceDepth + 1) False (idx + 1)
-
-                            '}' :: r ->
-                                go r parenDepth (max 0 (braceDepth - 1)) False (idx + 1)
-
-                            '=' :: '=' :: r ->
-                                go r parenDepth braceDepth False (idx + 2)
-
-                            '/' :: '=' :: r ->
-                                go r parenDepth braceDepth False (idx + 2)
-
-                            '<' :: '=' :: r ->
-                                go r parenDepth braceDepth False (idx + 2)
-
-                            '=' :: _ ->
-                                if parenDepth == 0 && braceDepth == 0 then
-                                    Just ( String.left idx str, String.dropLeft (idx + 1) str )
-
-                                else
-                                    go rest parenDepth braceDepth False (idx + 1)
-
-                            _ ->
-                                go rest parenDepth braceDepth False (idx + 1)
+                            Nothing ->
+                                go rest depth (c :: rev)
     in
-    go chars 0 0 False 0
+    go (String.toList str) 0 []

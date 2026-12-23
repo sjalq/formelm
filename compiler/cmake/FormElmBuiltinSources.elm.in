@@ -10,4 +10,5 @@ all : List String
 all =
     [ """@FORMELM_Integer@"""
     , """@FORMELM_Sequence@"""
+    , """@FORMELM_Text@"""
     ]

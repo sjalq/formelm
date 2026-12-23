@@ -7,6 +7,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source.Binop as Binop
 import Dict exposing (Dict)
+import FormElm.Characters as Characters
 
 
 {-| Minimal built-in `elm/core` interfaces (`Basics`, `List`, `Maybe`, `Tuple`)
@@ -356,15 +357,26 @@ sequenceName name =
     "formelm/standard:FormElm.Sequence:value:" ++ name
 
 
+textOperations : List ( ModuleName.Canonical, List ( String, String ) )
+textOperations =
+    [ ( ModuleName.char, [ ( "toCode", "code" ) ] )
+    , ( ModuleName.string
+      , ( "split", "splitOn" )
+            :: List.map (\name -> ( name, name ))
+                [ "all", "any", "append", "concat", "cons", "endsWith", "foldl", "foldr", "fromChar", "fromInt", "fromList", "isEmpty", "join", "length", "map", "reverse", "startsWith", "toList", "uncons" ]
+      )
+    ]
+
+
 modelValue : ModuleName.Canonical -> String -> Maybe String
 modelValue home name =
     let
-        find ( pkg, functions ) =
+        find key ( pkg, functions ) =
             if home == pkg then
                 List.filterMap
                     (\( elm, checked ) ->
-                        if name == elm then
-                            Just (sequenceName checked)
+                        if name == elm && checked /= "splitOn" then
+                            Just (key checked)
 
                         else
                             Nothing
@@ -374,32 +386,79 @@ modelValue home name =
             else
                 []
     in
-    List.concatMap find sequence |> List.head
+    if home == ModuleName.char || home == ModuleName.string then
+        List.concatMap (find Characters.value) textOperations |> List.head
+
+    else
+        List.concatMap (find sequenceName) sequence |> List.head
 
 
 standalone : Dict ModuleName.Raw I.Interface -> Dict ModuleName.Raw I.Interface
 standalone library =
-    case Dict.get "FormElm.Sequence" library of
-        Nothing ->
-            coreIfaces
+    let
+        install source names current =
+            case Dict.get source library of
+                Nothing ->
+                    current
 
-        Just (I.Interface model) ->
-            let
-                include ( elm, checked ) values =
-                    case Dict.get checked model.values of
-                        Just annotation ->
-                            Dict.insert elm annotation values
+                Just (I.Interface model) ->
+                    let
+                        include ( elm, checked ) values =
+                            case Dict.get checked model.values of
+                                Just (Can.Forall vars ty) ->
+                                    Dict.insert elm (Can.Forall vars (publicSignature checked ty)) values
 
-                        Nothing ->
-                            values
+                                Nothing ->
+                                    values
 
-                install ( ModuleName.Canonical _ name, functions ) ifaces =
-                    Dict.update name
-                        (Maybe.map
-                            (\(I.Interface iface) ->
-                                I.Interface { iface | values = List.foldl include iface.values functions }
-                            )
-                        )
-                        ifaces
-            in
-            List.foldl install coreIfaces sequence
+                        extend ( ModuleName.Canonical _ name, functions ) ifaces =
+                            Dict.update name
+                                (Maybe.map
+                                    (\(I.Interface iface) ->
+                                        I.Interface { iface | values = List.foldl include iface.values functions }
+                                    )
+                                )
+                                ifaces
+                    in
+                    List.foldl extend current names
+    in
+    coreIfaces
+        |> install "FormElm.Sequence" sequence
+        |> install "FormElm.Text" textOperations
+
+
+publicSignature : String -> Can.Type String -> Can.Type String
+publicSignature checked ty =
+    let
+        string =
+            Can.TType ModuleName.string "String" []
+
+        public t =
+            case t of
+                Can.TType (ModuleName.Canonical ( "formelm", "standard" ) "FormElm.Text") "Text" [] ->
+                    string
+
+                Can.TType (ModuleName.Canonical ( "formelm", "standard" ) "FormElm.Text") "Letter" [] ->
+                    Can.TType ModuleName.char "Char" []
+
+                Can.TType (ModuleName.Canonical ( "formelm", "standard" ) "FormElm.Integer") "Whole" [] ->
+                    Can.TType ModuleName.basics "Int" []
+
+                Can.TType home name args ->
+                    Can.TType home name (List.map public args)
+
+                Can.TLambda slot arg result ->
+                    Can.TLambda slot (public arg) (public result)
+
+                Can.TTuple a b c ->
+                    Can.TTuple (public a) (public b) (Maybe.map public c)
+
+                _ ->
+                    t
+    in
+    case ( checked, public ty ) of
+        ( "splitOn", Can.TLambda slot _ rest ) ->
+            Can.TLambda slot string rest
+
+        ( _, done ) ->
+            done

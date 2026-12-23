@@ -782,7 +782,7 @@ runDestruct env ctx goalTy hypName binders rest =
 destructUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> List String -> List Tactic -> Int -> Term -> Result String Term
 destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
     let
-        ( head, paramTerms ) =
+        ( head, _ ) =
             unrollCoreApp normHypTy
     in
     case head of
@@ -791,54 +791,12 @@ destructUsing env ctx goalTy hypName binders rest hypIdx normHypTy =
                 Just indDecl ->
                     case indDecl.ctors of
                         [ ctor ] ->
-                            let
-                                numFields =
-                                    List.length ctor.args
-
-                                fieldNames =
-                                    List.indexedMap
-                                        (\i _ -> listGet i binders |> Maybe.withDefault ("_d" ++ String.fromInt i))
-                                        ctor.args
-
-                                fieldTys =
-                                    List.indexedMap
-                                        (\fIdx ( q, _, rawArgTy ) ->
-                                            ( q, K.substitute fIdx paramTerms rawArgTy )
-                                        )
-                                        ctor.args
-
-                                nextCtx =
-                                    List.foldl
-                                        (\( fName, ( q, fTy ) ) c -> Elab.extendElabCtx fName q fTy c)
-                                        ctx
-                                        (List.map2 Tuple.pair fieldNames fieldTys)
-
-                                shiftedGoal =
-                                    Elab.shiftCore 0 numFields goalTy
-                            in
-                            runInCtx env nextCtx shiftedGoal rest
-                                |> Result.map
-                                    (\body ->
-                                        let
-                                            minor =
-                                                List.foldr
-                                                    (\( n, ( q, t ) ) acc -> Lam q n t acc)
-                                                    body
-                                                    (List.map2 Tuple.pair fieldNames fieldTys)
-
-                                            motive =
-                                                Lam QMany ("_" ++ hypName) normHypTy (Elab.shiftCore 0 1 goalTy)
-                                        in
-                                        Rec
-                                            { indName = indName
-                                            , motiveLevel = LProp
-                                            , params = paramTerms
-                                            , motive = motive
-                                            , minors = [ minor ]
-                                            , indices = []
-                                            , major = Var hypIdx
-                                            }
-                                    )
+                            -- Specialize the goal just as a single named case does.
+                            -- This also handles dependent fields and erased indices.
+                            casesUsing env ctx goalTy hypName False
+                                [ { ctorName = Levels.base ctor.name, binders = binders, tactics = rest } ]
+                                hypIdx
+                                normHypTy
 
                         _ ->
                             Err ("destruct: '" ++ indName ++ "' has multiple constructors; use 'cases " ++ hypName ++ "' instead")

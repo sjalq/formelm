@@ -1,0 +1,240 @@
+module TextProofs exposing (..)
+
+import FormElm.Integer as Int exposing (Digits(..), Whole(..))
+import FormElm.Sequence as Seq
+import FormElm.Text exposing (..)
+import IntegerProofs exposing (subtractSelf)
+import SequenceProofs exposing (appendAssociative, appendEmpty, mapIdentity, reverseTwice)
+
+
+theorem characterReflexive :
+    (c : Letter)
+    -> equalLetters c c == True
+characterReflexive c =
+    by
+        simp [equalLetters, Int.equal]
+        rewrite (subtractSelf (code c))
+        refl
+
+
+theorem listReflexive :
+    (letters : List Letter)
+    -> same letters letters == True
+listReflexive letters =
+    by
+        induction letters
+        case Nil -> refl
+        case Cons c rest ih ->
+            rewrite (characterReflexive c)
+            exact ih
+
+
+theorem textReflexive : (x : Text) -> equal x x == True
+textReflexive x =
+    by
+        cases x
+        case Text xs -> exact (listReflexive xs)
+
+
+theorem lettersRoundTrip :
+    (xs : List Letter)
+    -> toList (fromList xs) == xs
+lettersRoundTrip xs =
+    by refl
+
+
+theorem textRoundTrip :
+    (x : Text)
+    -> fromList (toList x) == x
+textRoundTrip x =
+    by
+        cases x
+        case Text xs -> refl
+
+
+theorem firstLetter :
+    (c : Letter)
+    -> (x : Text)
+    -> uncons (cons c x) == Just ( c, x )
+firstLetter c x =
+    by
+        cases x
+        case Text xs -> refl
+
+
+theorem textReverseTwice :
+    (value : Text)
+    -> reverse (reverse value) == value
+textReverseTwice value =
+    by
+        cases value
+        case Text letters ->
+            cong Text
+            exact (reverseTwice letters)
+
+
+theorem textMapIdentity :
+    (value : Text)
+    -> map identity value == value
+textMapIdentity value =
+    by
+        cases value
+        case Text letters ->
+            cong Text
+            exact (mapIdentity letters)
+
+
+theorem appendNothing :
+    (x : Text)
+    -> append x (Text []) == x
+appendNothing x =
+    by
+        cases x
+        case Text letters ->
+            cong Text
+            exact (appendEmpty letters)
+
+
+theorem textAppendAssociative :
+    (x : Text)
+    -> (y : Text)
+    -> (z : Text)
+    -> append (append x y) z == append x (append y z)
+textAppendAssociative x y z =
+    by
+        cases x
+        case Text xs ->
+            cases y
+            case Text ys ->
+                cases z
+                case Text zs ->
+                    cong Text
+                    exact (appendAssociative xs ys zs)
+
+
+theorem prefixOfAppend :
+    (xs : List Letter)
+    -> (ys : List Letter)
+    -> prefix xs (Seq.append xs ys) == True
+prefixOfAppend xs ys =
+    by
+        induction xs
+        case Nil -> refl
+        case Cons c rest ih ->
+            rewrite (characterReflexive c)
+            exact ih
+
+
+theorem startsWithFirst :
+    (x : Text)
+    -> (y : Text)
+    -> startsWith x (append x y) == True
+startsWithFirst x y =
+    by
+        cases x
+        case Text xs ->
+            cases y
+            case Text ys ->
+                exact (prefixOfAppend xs ys)
+
+
+theorem emptyLength : length (Text []) == ZeroInt
+emptyLength =
+    by refl
+
+
+theorem singleUnit :
+    (c : Letter)
+    -> Int.below (code c) supplementary == True
+    -> length (fromChar c) == one
+singleUnit c lower =
+    by
+        rewrite lower
+        refl
+
+
+theorem surrogatePair :
+    (c : Letter)
+    -> Int.below (code c) supplementary == False
+    -> length (fromChar c) == Int.next one
+surrogatePair c upper =
+    by
+        rewrite upper
+        refl
+
+
+theorem separatorAtStart :
+    (c : Letter)
+    -> (text : Text)
+    -> splitOn c (cons c text) == Text [] :: splitOn c text
+separatorAtStart c text =
+    by
+        cases text
+        case Text letters ->
+            rewrite (characterReflexive c)
+            refl
+
+
+
+theorem elmLetter :
+    (c : Char)
+    -> String.toList (String.fromChar c) == [ c ]
+elmLetter c =
+    by refl
+
+
+theorem elmRoundTrip :
+    (s : String)
+    -> (s |> String.toList |> String.fromList) == s
+elmRoundTrip s =
+    by
+        destruct s as letters
+        refl
+
+
+theorem elmReverseTwice :
+    (s : String)
+    -> (s |> String.reverse |> String.reverse) == s
+elmReverseTwice s =
+    by
+        destruct s as letters
+        simp [String.reverse]
+        rewrite (reverseTwice letters)
+        refl
+
+
+theorem elmAppend :
+    (s : String)
+    -> (t : String)
+    -> String.append s t == s ++ t
+elmAppend s t =
+    by refl
+
+
+theorem elmEmpty :
+    (s : String)
+    -> s ++ "" == s
+elmEmpty s =
+    by
+        destruct s as letters
+        simp [String.append]
+        rewrite (appendEmpty letters)
+        refl
+
+
+theorem emoji :
+    String.length "\u{1F600}" == 2
+emoji =
+    by refl
+
+
+theorem renderNegative :
+    String.fromInt (-12) == "-12"
+renderNegative =
+    by refl
+
+
+theorem splitLevel :
+    String.split ":" "a::b" == [ "a", "", "b" ]
+splitLevel =
+    by refl

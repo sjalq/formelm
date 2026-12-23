@@ -636,6 +636,30 @@ and project interfaces. A generated equation and an ordinary Elm worker
 ran through optimization. Three isolated changes to append, reverse and
 filterMap broke their general laws.
 
+### Text in imported programs
+
+Version 7 checks 37 declarations from FormElm.Text. Character and string
+literals go through the Elm parser, including escapes in proofs and case
+patterns. The model represents strings as lists of Unicode scalars and
+counts UTF-16 units for length. The executable comparison assumes valid
+Unicode input. Isolated surrogates are rejected. Split requires a literal
+separator that denotes one character. The general separator and slicing
+at arbitrary UTF-16 offsets remain outside the model.
+
+TextProofs reuses IntegerProofs and SequenceProofs. The gate checks the
+dependencies again in the combined environment, with the same statement
+and body checks. The single-constructor `destruct` tactic now uses the
+same motive as `cases`. Proofs can name the letters without accessing a
+private constructor. Version 6 certificates still replay.
+
+All 110 Elm and 244 CLI tests passed. The 24 new statements bring the
+seven suites to 221 theorems with zero assumptions. Optimized workers
+ran both ordinary Elm and erased equations, including the U+FFFF boundary.
+Tests build that expected value from its code point because the stock
+test compiler misread its escape. Changing the separator broke the imported
+claim. The evidence report now certifies 33 of 135 Kernel declarations
+directly. Termination, mutual inductives and maps still limit that count.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

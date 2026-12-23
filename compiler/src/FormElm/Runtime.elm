@@ -12,6 +12,7 @@ The caller parses, solves and exhaustiveness-checks the resulting module.
 import Compiler.Lexer.Identifier as Identifier
 import Dict exposing (Dict)
 import FormElm.Bounds as Bounds
+import FormElm.Characters as Characters
 import FormElm.Elab as Elab
 import FormElm.Machine as Machine
 import FormElm.Fibre as Fibre
@@ -410,7 +411,12 @@ expression ctx term =
             Ok (literal (parenthesize (n < 0) (String.fromInt n)))
 
         Nothing ->
-            expressionHelp ctx term
+            case Characters.render term of
+                Just raw ->
+                    Ok (literal raw)
+
+                Nothing ->
+                    expressionHelp ctx term
 
 
 expressionHelp : Context -> Term -> Result String Expr
@@ -522,7 +528,14 @@ global ctx key =
                     Ok (literal op)
 
                 Nothing ->
-                    spelling ctx.values key |> Result.map literal
+                    if key == Characters.value "splitOn" then
+                        Result.map2
+                            (\split fromChar -> literal ("(\\c -> " ++ split ++ " (" ++ fromChar ++ " c))"))
+                            (spelling ctx.values Characters.split)
+                            (spelling ctx.values (Characters.value "fromChar"))
+
+                    else
+                        spelling ctx.values key |> Result.map literal
 
 
 share : String -> Expr -> Expr -> Expr

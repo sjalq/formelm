@@ -531,6 +531,7 @@ const legacySize = 48;
 const standard = [
   { module: "FormElm.Integer", version: 5, size: 21, hash: "6b8a4bf55929f311f95eedc9e218292dd3f477bef203621d776d24a72beaa688" },
   { module: "FormElm.Sequence", version: 6, size: 27, hash: "579a760a40efb05e02b5f8a70b358927e00ab29931ee78ddc0a845c84d3dead3" },
+  { module: "FormElm.Text", version: 7, size: 37, hash: "5b80c5860ff87fe16886e4553f4c48ec6a48d8230ee328801bba5e6b7a1971e4" },
 ];
 const preludeSize = standard.reduce((start, model) => start + model.size, legacySize);
 
@@ -892,7 +893,7 @@ function checkIntegerRanges(checker, modules, range) {
 
 function audit(certificate) {
   const version = ["", "formelm-core-v1", "formelm-core-v2", "formelm-core-v3", "formelm-core-v4",
-    "formelm-core-v5", "formelm-core-v6"].indexOf(certificate.format);
+    "formelm-core-v5", "formelm-core-v6", "formelm-core-v7"].indexOf(certificate.format);
   requireThat(version >= 1, "Unsupported certificate version");
   const legacy = version === 1;
   const executable = version >= 3;

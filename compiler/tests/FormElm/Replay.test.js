@@ -72,6 +72,19 @@ test("plain Elm builds embed the same library as bootstrap builds", () => {
   assert.equal(plain, expanded);
 });
 
+reject("a replaced text operation", (_, named) => {
+  named("startsWith")[3] = named("endsWith")[3];
+}, /FormElm\.Text prelude/);
+
+test("a version 6 archive still replays without text", () => {
+  const cert = getProof("QttSoundnessProofs");
+  const end = legacySize + 21 + 27;
+  cert.format = "formelm-core-v6";
+  cert.declarations.splice(end, preludeSize - end);
+  for (const mod of cert.modules) mod.through -= preludeSize - end;
+  assert.equal(replay(cert), cert.declarations.length);
+});
+
 test("a version 5 archive still replays with only the integer model", () => {
   const cert = getProof("QttSoundnessProofs");
   const end = legacySize + 21;

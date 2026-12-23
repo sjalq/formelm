@@ -28,6 +28,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Source as Src
 import Dict exposing (Dict)
+import FormElm.Characters as Characters
 import FormElm.Interfaces as Interfaces
 import FormElm.Kernel as K
 import FormElm.Levels as Levels
@@ -61,6 +62,12 @@ display name =
     case String.split ":" name of
         [ "formelm/standard", "FormElm.Integer", "type", "Whole" ] ->
             "Int"
+
+        [ "formelm/standard", "FormElm.Text", "type", "Letter" ] ->
+            "Char"
+
+        [ "formelm/standard", "FormElm.Text", "type", "Text" ] ->
+            "String"
 
         [ _, modName, _, short ] ->
             modName ++ "." ++ short
@@ -107,6 +114,12 @@ primitiveType : Bool -> Canonical -> String -> String
 primitiveType peano home name =
     if home == Module.basics && name == "Int" then
         Machine.tipe
+
+    else if home == Module.char && name == "Char" then
+        Characters.character
+
+    else if home == Module.string && name == "String" then
+        Characters.string
 
     else if home == Module.basics && name == "Never" then
         "Empty"

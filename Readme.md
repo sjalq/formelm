@@ -134,6 +134,27 @@ The checked library includes `List.map`, `List.filterMap`, both folds,
 [Sequence](compiler/src/FormElm/Sequence.elm). See
 [the mapping to elm/core](compiler/src/FormElm/Interfaces.elm) for their Elm names.
 
+### Strings and characters
+
+Use Elm literals, patterns and `String` functions in both modules. To
+reason about the letters of a string, open it once with `destruct`.
+
+```elm
+theorem elmRoundTrip :
+    (s : String)
+    -> (s |> String.toList |> String.fromList) == s
+elmRoundTrip s =
+    by
+        destruct s as letters
+        refl
+```
+
+`String.toList "😀"` gives one character. `String.length "😀"` counts
+two UTF-16 units. The checked subset models Unicode scalar values and
+supports `String.split` with a one-character literal separator.
+[TextProofs](compiler/proofs/TextProofs.felm) also covers concatenation,
+reversal and decimal rendering.
+
 ### Integer arithmetic
 
 Use Elm integers in ordinary implementations and companion proofs. For
