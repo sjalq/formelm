@@ -48,7 +48,7 @@ run paths (Flags flags) =
                                     |> Task.andThen (\_ -> Exit.exitFailure)
 
                             Ok sources ->
-                                case Verify.verifySources Pkg.core coreIfaces sources of
+                                case Verify.verifySources Pkg.dummyName coreIfaces sources of
                                     Ok reports ->
                                         List.foldl
                                             (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
@@ -109,7 +109,7 @@ verifyPathsForMake paths =
                             loadSiblingElmImports felmSources
                                 |> Task.andThen
                                     (\allSources ->
-                                        case Verify.verifySources Pkg.core coreIfaces allSources of
+                                        case Verify.verifySources Pkg.dummyName coreIfaces allSources of
                                             Ok reports ->
                                                 List.foldl
                                                     (\rep acc -> acc |> Task.andThen (\_ -> IO.writeLn IO.stdout (Verify.formatReport rep)))
@@ -234,13 +234,31 @@ coreIfaces =
                 , opts = Can.Enum
                 }
 
+        boolType =
+            Can.TType ModuleName.basics "Bool" []
+
+        notAnnotation =
+            Can.Forall Dict.empty (Can.tLambda boolType boolType)
+
+        boolBinopAnnotation =
+            Can.Forall Dict.empty (Can.tLambda boolType (Can.tLambda boolType boolType))
+
         basicsIface =
             I.Interface
                 { home = Pkg.core
-                , values = Dict.empty
+                , values =
+                    Dict.fromList
+                        [ ( "not", notAnnotation )
+                        , ( "and", boolBinopAnnotation )
+                        , ( "or", boolBinopAnnotation )
+                        ]
                 , unions = Dict.singleton "Bool" (I.OpenUnion boolUnion)
                 , aliases = Dict.empty
-                , binops = Dict.empty
+                , binops =
+                    Dict.fromList
+                        [ ( "&&", I.Binop { name = "and", annotation = boolBinopAnnotation, associativity = Binop.Right, precedence = 3 } )
+                        , ( "||", I.Binop { name = "or", annotation = boolBinopAnnotation, associativity = Binop.Right, precedence = 2 } )
+                        ]
                 }
 
         listType a =
@@ -250,11 +268,19 @@ coreIfaces =
             Can.Forall (Dict.singleton "a" ())
                 (Can.tLambda (Can.TVar "a") (Can.tLambda (listType (Can.TVar "a")) (listType (Can.TVar "a"))))
 
+        listUnion =
+            Can.Union
+                { vars = [ "a" ]
+                , alts = []
+                , numAlts = 0
+                , opts = Can.Normal
+                }
+
         listIface =
             I.Interface
                 { home = Pkg.core
                 , values = Dict.singleton "cons" consAnnotation
-                , unions = Dict.empty
+                , unions = Dict.singleton "List" (I.ClosedUnion listUnion)
                 , aliases = Dict.empty
                 , binops =
                     Dict.singleton "::"
@@ -373,11 +399,63 @@ coreIfaces =
                 , aliases = Dict.empty
                 , binops = Dict.empty
                 }
+        resultUnion =
+            Can.Union
+                { vars = [ "error", "value" ]
+                , alts =
+                    [ Can.Ctor { name = "Ok", index = Index.first, numArgs = 1, args = [ Can.TVar "value" ] }
+                    , Can.Ctor { name = "Err", index = Index.second, numArgs = 1, args = [ Can.TVar "error" ] }
+                    ]
+                , numAlts = 2
+                , opts = Can.Normal
+                }
+
+        resultIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.empty
+                , unions = Dict.singleton "Result" (I.OpenUnion resultUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
+        opaqueUnion =
+            Can.Union { vars = [], alts = [], numAlts = 0, opts = Can.Normal }
+
+        stringIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.empty
+                , unions = Dict.singleton "String" (I.ClosedUnion opaqueUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
+
+        charIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.empty
+                , unions = Dict.singleton "Char" (I.ClosedUnion opaqueUnion)
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
+
+        emptyIface =
+            I.Interface
+                { home = Pkg.core
+                , values = Dict.empty
+                , unions = Dict.empty
+                , aliases = Dict.empty
+                , binops = Dict.empty
+                }
     in
     Dict.fromList
         [ ( "Basics", basicsIface )
         , ( "List", listIface )
         , ( "Maybe", maybeIface )
+        , ( "Result", resultIface )
+        , ( "String", stringIface )
+        , ( "Char", charIface )
+        , ( "Debug", emptyIface )
         , ( "Tuple", tupleIface )
         , ( "Platform", platformIface )
         , ( "Platform.Cmd", cmdIface )
