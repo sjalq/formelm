@@ -116,6 +116,10 @@
 
 ; Operators
 ;----------
+; Include anonymous operator tokens ("-", ">", "==", "<=", "<", "/", "+") so
+; multi-character operators inside FormElm declarations (e.g. `->`, `==`, `/\`,
+; `\/`, `<=`) never split across highlighted and unhighlighted spans and break
+; font ligatures in Zed.
 [
   (operator_identifier)
   (eq)
@@ -123,7 +127,19 @@
   (arrow)
   (backslash)
   "::"
+  "-"
+  ">"
+  "=="
+  "<="
+  "<"
+  "/"
+  "+"
 ] @operator
+
+; Inside ERROR recovery, `\` in `/\` or `\/` is a leaf ERROR node; capture it as
+; @operator so `/\` and `\/` keep a single highlight run and render as ligatures.
+((ERROR) @operator
+  (#eq? @operator "\\"))
 
 ; Modules
 ;--------

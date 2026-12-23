@@ -1,20 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="FormElm Logo">
-  <!-- Elm-inspired geometric tangram frame with bold emerald verification checkmark -->
-  <!-- Top-left slate facet -->
-  <polygon points="8,8 64,8 36,36 8,36" fill="#5A6378"/>
-  <!-- Top-right sky facet -->
-  <polygon points="68,8 120,8 120,38 92,38" fill="#60B5CC"/>
-  <!-- Left Elm-blue triangle -->
-  <polygon points="8,40 34,40 8,84" fill="#1293D8"/>
-  <!-- Bottom-left slate triangle -->
-  <polygon points="8,88 38,120 8,120" fill="#5A6378"/>
-  <!-- Bottom-right Elm-blue facet -->
-  <polygon points="120,68 120,120 68,120" fill="#1293D8"/>
-  <!-- Emerald green checkmark (geometric 2-facet tangram check) -->
-  <!-- Short arm of check -->
-  <polygon points="22,64 38,48 58,68 58,98" fill="#059669"/>
-  <!-- Long ascending arm of check (bright emerald) -->
-  <polygon points="46,86 106,26 120,40 58,102" fill="#10B981"/>
-  <!-- Highlight bevel on check tip -->
-  <polygon points="94,38 106,26 120,40 108,52" fill="#34D399"/>
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 128 128" width="256" height="256"
+     role="img" aria-label="FormElm">
+  <polygon fill="#10B981" points="3,50 22,31 50,59 106,3 125,22 50,97"/>
+  <polygon fill="#60B5CC" points="0,0 47,0 0,47"/>
+  <polygon fill="#5A6378" points="50,3 75,28 50,53 25,28"/>
+  <polygon fill="#1293D8" points="53,0 103,0 78,25"/>
+  <polygon fill="#5A6378" points="0,53 47,100 19,128 0,128"/>
+  <polygon fill="#1293D8" points="25,128 75,78 125,128"/>
+  <polygon fill="#5A6378" points="78,75 128,25 128,125"/>
 </svg>
