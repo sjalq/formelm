@@ -326,3 +326,25 @@ Across the nine repetitive tuning proofs, handwritten bodies fell from
 124 lines to 9, a **92.7% reduction** against a 75% target. That measure
 excludes the one-time cost of the 41 new arithmetic helpers (240 lines)
 and the search implementation. It measures proof size alone.
+
+### After the benchmark
+
+`lookupMapped` now takes one line, `by auto`. Search can quantify data
+arguments of a blocked recursive call, expose the result of a case and
+split once on a shared computed discriminator. It uses the ordinary
+eliminator for both steps. A constructor can take an index from the
+conclusion of a local hypothesis even when a different argument has
+changed. The full premise is then proved again. A variable bound by the
+hypothesis cannot become a free index in the result.
+
+On this now familiar example the one-line version verified in 1,253 ms,
+replayed in 178 ms and used 156,021 bytes with zero assumptions. The
+changed lookup still fails. Those process times include concurrent test
+work. The earlier elapsed-time benchmark stands.
+
+The telescope proofs also exposed an expensive fallback in arithmetic
+search. Opening subtraction before loading the signed laws could duplicate
+the remaining computation at each binary digit. Both `omega` and `auto`
+now prove that `i <= 9007199254740991 - k` implies
+`k <= 9007199254740991 - i`. Changing the conclusion to strict inequality
+fails. The explicit `simp` and `decide` tactics keep full normalization.

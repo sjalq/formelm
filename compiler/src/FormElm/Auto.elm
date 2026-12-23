@@ -11,7 +11,7 @@ import FormElm.Eliminate as Eliminate
 import FormElm.Facts as Facts exposing (Fact)
 import FormElm.Kernel as K
 import FormElm.Kernel.Error exposing (KernelError(..))
-import FormElm.Kernel.Term as Term exposing (Level(..), Term(..))
+import FormElm.Kernel.Term as Term exposing (Level(..), Quantity(..), Term(..))
 import FormElm.Linear as Linear
 import FormElm.Names as Names
 import FormElm.Search as Search exposing (Search)
@@ -162,6 +162,7 @@ solve context path ctx goal =
         , \() -> Linear.solve env ctx goal |> Search.andThen validate
         , natural
         , \() -> try tools.contradict
+        , \() -> splitComputed context path ctx goal
         , \() -> Search.choose (induct context path ctx goal) (blocked context ctx goal)
         ]
 
@@ -203,7 +204,7 @@ exposeIndices env ctx goal =
                             else
                                 Search.succeed (project env ctx shape)
                     in
-                    if List.isEmpty family.indices || Sorts.base name == "Eq" then
+                    if List.isEmpty family.indices then
                         Search.miss
 
                     else
@@ -299,6 +300,59 @@ differentHeads context pattern actual =
             Set.empty
 
 
+{-| An induction hypothesis often transports a judgment into a new
+context. Its conclusion can still tell us the missing index of a
+constructor premise. Use that index as a candidate only, then prove the
+entire premise again. Never let an unapplied hypothesis binder escape.
+-}
+indexHints : Int -> Int -> Term -> List ( Int, Term ) -> List Fact -> List Term
+indexHints missing count premise known facts =
+    let
+        index =
+            count - 1 - missing
+
+        fromFact family patterns ( _, ty ) =
+            let
+                ( binders, result ) =
+                    Eliminate.telescope ty
+
+                depth =
+                    List.length binders
+
+                infer pattern actual =
+                    if K.occursVar index pattern && not (List.any (\i -> K.occursVar i actual) (List.range 0 (depth - 1))) then
+                        matchPatternVars count pattern (Term.shiftAbove depth -depth actual) known
+                            |> Maybe.andThen (lookupAssoc missing)
+
+                    else
+                        Nothing
+            in
+            case K.unrollApp result of
+                ( Global name, args ) ->
+                    if family == name && List.length patterns == List.length args then
+                        List.map2 infer patterns args |> List.filterMap identity
+
+                    else
+                        []
+
+                _ ->
+                    []
+
+        unique value others =
+            if List.any (Eliminate.sameTerm value) others then
+                others
+
+            else
+                value :: others
+    in
+    case K.unrollApp premise of
+        ( Global family, patterns ) ->
+            List.concatMap (fromFact family patterns) facts |> List.foldr unique []
+
+        _ ->
+            []
+
+
 {-| The result of a constructor or lemma fixes its parameters. If a
 parameter occurs only in a premise, try matching that premise against
 scoped facts. Never synthesize an arbitrary data argument.
@@ -361,7 +415,23 @@ use context path ctx goal shape ( head, ty ) =
                                                     Search.miss
                                     in
                                     if j > i && lookupAssoc j arguments == Nothing && K.occursVar (j - i - 1) pattern then
-                                        Search.choose match (Facts.locals ctx)
+                                        let
+                                            facts =
+                                                Facts.locals ctx
+
+                                            fromIndex () =
+                                                case head of
+                                                    Global name ->
+                                                        if K.lookupCtor name context.env /= Nothing then
+                                                            Search.choose (\term -> Search.step (\() -> supply term)) (indexHints i j pattern arguments facts)
+
+                                                        else
+                                                            Search.miss
+
+                                                    _ ->
+                                                        Search.miss
+                                        in
+                                        Search.first [ \() -> Search.choose match facts, fromIndex ]
 
                                     else
                                         Search.miss
@@ -407,7 +477,7 @@ use context path ctx goal shape ( head, ty ) =
 can instead be stuck at one of the guard positions recorded by the
 termination checker. Ignore binders inside motives and lambda bodies.
 -}
-blocked : Context -> ElabCtx -> Term -> List Int
+blocked : Context -> ElabCtx -> Term -> List ( Int, List Int )
 blocked context ctx goal =
     let
         local term =
@@ -417,6 +487,39 @@ blocked context ctx goal =
 
                 _ ->
                     Nothing
+
+        parameter subject index =
+            case Term.listGet index ctx.locals of
+                Just ( _, _, Pi _ _ _ _ ) ->
+                    False
+
+                Just ( _, _, Sort _ ) ->
+                    False
+
+                Just _ ->
+                    index /= subject && List.length ctx.locals - index - 1 >= ctx.jointBinders
+
+                Nothing ->
+                    False
+
+        -- Try the fixed context first. When a recursive call changes a
+        -- data argument, quantify the supplied variables oldest first so
+        -- their types can depend on one another.
+        options supplied subject =
+            let
+                parameters =
+                    List.filterMap local supplied
+                        |> List.filter (parameter subject)
+                        |> Set.fromList
+                        |> Set.toList
+                        |> List.reverse
+            in
+            case parameters of
+                [] ->
+                    [ ( subject, [] ) ]
+
+                changing ->
+                    [ ( subject, [] ), ( subject, changing ) ]
 
         inspect t =
             let
@@ -444,13 +547,14 @@ blocked context ctx goal =
 
                 subjects =
                     case exposed of
-                        ( Rec rec, _ ) ->
-                            List.filterMap local [ rec.major ]
+                        ( Rec rec, supplied ) ->
+                            List.filterMap local [ rec.major ] |> List.concatMap (options supplied)
 
                         ( Global name, supplied ) ->
                             Dict.get name context.guards
                                 |> Maybe.withDefault []
                                 |> List.filterMap (\i -> Term.listGet i supplied |> Maybe.andThen local)
+                                |> List.concatMap (options supplied)
 
                         _ ->
                             []
@@ -467,43 +571,149 @@ blocked context ctx goal =
     inspect goal |> List.foldr unique []
 
 
-induct : Context -> Path -> ElabCtx -> Term -> Int -> Search Term
-induct context path ctx goal index =
+{-| A computed discriminator can block both sides after induction.
+Eliminate the shared value once in the normalized goal. Case analysis
+on an arbitrary variable is left to an explicit cases or decide.
+-}
+splitComputed : Context -> Path -> ElabCtx -> Term -> Search Term
+splitComputed context path ctx goal =
+    let
+        waiting ty =
+            case K.unrollApp (Tuple.second (Eliminate.telescope ty)) of
+                ( Global name, _ ) ->
+                    Sorts.base name == "Eq"
+
+                _ ->
+                    False
+
+        hasEvidence () =
+            not (List.isEmpty path.subjects) || List.any (waiting << Tuple.second) (Facts.locals ctx)
+
+        split normalized =
+            case K.unrollApp normalized of
+                ( Global eq, [ _, lhs, rhs ] ) ->
+                    case ( K.unrollApp lhs, K.unrollApp rhs ) of
+                        ( ( Rec r, _ ), ( Rec other, _ ) ) ->
+                            case ( r.major, K.lookupInd r.indName context.env ) of
+                                ( App _ _, Just family ) ->
+                                    if
+                                        Sorts.base eq
+                                            == "Eq"
+                                            && r.indName
+                                            == other.indName
+                                            && Eliminate.sameTerm r.major other.major
+                                            && not (List.any (recursiveField family) family.ctors)
+                                    then
+                                        eliminate context path ctx normalized family (r.params ++ r.indices) r.major
+                                            |> Search.andThen (check context.env ctx goal)
+
+                                    else
+                                        Search.miss
+
+                                _ ->
+                                    Search.miss
+
+                        _ ->
+                            Search.miss
+
+                _ ->
+                    Search.miss
+    in
+    case K.unrollApp goal of
+        ( Global eq, _ ) ->
+            if Sorts.base eq == "Eq" && not (Linear.signedGoal goal) && hasEvidence () then
+                case K.normalizeInCtx ctx.proofFuel context.env ctx.locals goal of
+                    Ok normalized ->
+                        split normalized
+
+                    Err OutOfFuel ->
+                        Search.reductionLimit
+
+                    Err _ ->
+                        Search.miss
+
+            else
+                Search.miss
+
+        _ ->
+            Search.miss
+
+
+recursiveField : K.IndDecl -> K.CtorDecl -> Bool
+recursiveField family ctor =
+    List.any (\( _, _, ty ) -> K.isDirectRecArgWithParams family ty /= Nothing) ctor.args
+
+
+eliminate : Context -> Path -> ElabCtx -> Term -> K.IndDecl -> List Term -> Term -> Search Term
+eliminate context path ctx goal family args major =
+    let
+        split =
+            Eliminate.plan context.env family args major LProp goal
+
+        minor ctor =
+            case context.tools.minor ctx split ctor of
+                Nothing ->
+                    Search.miss
+
+                Just branch ->
+                    proveBranch context { path | rules = [] } (context.tools.introduce branch.context branch.goal)
+                        |> Search.map branch.wrap
+    in
+    if List.all (visibleConstructor ctx) family.ctors then
+        Search.step
+            (\() ->
+                Search.traverse minor family.ctors
+                    |> Search.map (Eliminate.finish split)
+                    |> Search.andThen (check context.env ctx goal)
+            )
+
+    else
+        Search.miss
+
+
+induct : Context -> Path -> ElabCtx -> Term -> ( Int, List Int ) -> Search Term
+induct context path ctx goal ( index, changing ) =
     let
         level =
             List.length ctx.locals - index - 1
 
+        bind i body =
+            case Term.listGet i ctx.locals of
+                Just ( name, _, ty ) ->
+                    Pi QMany
+                        name
+                        (Term.shiftAbove 0 (i + 1) ty)
+                        (Eliminate.abstractTerm (Var (i + 1)) 0 (Term.shiftAbove 0 1 body))
+
+                Nothing ->
+                    body
+
+        restore proof =
+            List.foldl (\i fn -> App fn (Var i)) proof changing
+
         splitOn family args =
             let
-                recursive ctor =
-                    List.any (\( _, _, ty ) -> K.isDirectRecArgWithParams family ty /= Nothing) ctor.args
-
-                split =
-                    Eliminate.plan context.env family args (Var index) LProp goal
-
-                minor ctor =
-                    case context.tools.minor ctx split ctor of
-                        Nothing ->
-                            Search.miss
-
-                        Just branch ->
-                            let
-                                body =
-                                    context.tools.introduce branch.context branch.goal
-                            in
-                            proveBranch context { path | subjects = level :: path.subjects, rules = [] } body
-                                |> Search.map branch.wrap
+                go target =
+                    eliminate context { path | subjects = level :: path.subjects } ctx target family args (Var index)
             in
-            if List.any recursive family.ctors && List.all (visibleConstructor ctx) family.ctors then
-                Search.step
-                    (\() ->
-                        Search.traverse minor family.ctors
-                            |> Search.map (Eliminate.finish split)
-                            |> Search.andThen (check context.env ctx goal)
-                    )
+            if not (List.any (recursiveField family) family.ctors) then
+                Search.miss
+
+            else if List.isEmpty changing then
+                go goal
 
             else
-                Search.miss
+                case K.normalizeInCtx ctx.proofFuel context.env ctx.locals goal of
+                    Ok normalized ->
+                        go (List.foldr bind normalized changing)
+                            |> Search.map restore
+                            |> Search.andThen (check context.env ctx goal)
+
+                    Err OutOfFuel ->
+                        Search.reductionLimit
+
+                    Err _ ->
+                        Search.miss
     in
     if level < ctx.jointBinders || level >= context.variables || List.member level path.subjects then
         Search.miss

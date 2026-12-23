@@ -1154,6 +1154,22 @@ full declaration stream. Isolated replay rejects that unimported reference.
 The preceding bootstrap reached identical JavaScript and all 428 CLI tests
 passed before the gate change.
 
+### Changing arguments during induction
+
+The [mapped lookup proof](../compiler/proofs/LookupMapProofs.felm)
+is now `by auto`. Search can strengthen the induction hypothesis, then
+instantiate it at a different index. It can also recover an index from
+the result of a local implication while proving its premises separately.
+A bound variable of that implication cannot escape. See the
+[post-benchmark check](formelm-proof-automation.md#after-the-benchmark).
+
+Automatic arithmetic keeps open signed comparisons symbolic, and a
+callback named through an Elm type alias can be applied in a law.
+No syntax or trusted rule changed. The production lookup mutation and
+unsupported strict inequality still failed. All 136 Elm and 183 selected
+CLI tests passed. The arithmetic suite also passed with the additional
+conversion regression. Queue and Multiverse verified.
+
 ## Review decisions
 
 The first read-only review covered the frozen plan at `de9e5ab9` with

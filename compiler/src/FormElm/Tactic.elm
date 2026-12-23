@@ -138,7 +138,7 @@ runInCtx env ctx goalTy tactics =
                     runRefl env ctx goalTy
 
                 TSimp lemmas ->
-                    runSimp env ctx goalTy lemmas rest
+                    runSimp (normalizeTerm env ctx) env ctx goalTy lemmas rest
 
                 TExact sTerm ->
                     Elab.elabTermWithExpected env ctx (Just goalTy) sTerm
@@ -475,8 +475,8 @@ decreases step =
             smaller step.replacementTerm step.targetTerm
 
 
-runSimp : K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
-runSimp env ctx goalTy entries rest =
+runSimp : (Term -> Result String Term) -> K.VerifiedEnv -> ElabCtx -> Term -> List S.STerm -> List Tactic -> Result String Term
+runSimp normalize env ctx goalTy entries rest =
     let
         add term ty rules =
             case extractEq (Tuple.second (Eliminate.telescope ty)) of
@@ -516,7 +516,7 @@ runSimp env ctx goalTy entries rest =
             let
                 reduce goal =
                     if Set.isEmpty rules.open then
-                        normalizeTerm env ctx goal
+                        normalize goal
 
                     else
                         K.simplifyInCtx ctx.proofFuel rules.open env ctx.locals goal
@@ -1014,10 +1014,10 @@ contradictionWith env ctx goalTy indexedCtx =
         eqContradiction =
             indexedCtx
                 |> List.filterMap
-                    (\( _, hName, ty ) ->
+                    (\( idx, hName, ty ) ->
                         case extractEq ty of
                             Just _ ->
-                                case runDiscriminate env ctx goalTy hName of
+                                case discriminateUsing env ctx goalTy hName idx ty of
                                     Ok p ->
                                         Just p
 
@@ -1078,7 +1078,7 @@ natural env ctx goalTy =
                     Ok proof
 
                 Err _ ->
-                    normalizeTerm env ctx goalTy
+                    searchNormal env ctx goalTy
                         |> Result.andThen (omegaGoal env ctx (List.filterMap inequality locals))
 
         inequality ( i, _, ty ) =
@@ -1089,7 +1089,7 @@ natural env ctx goalTy =
                 _ ->
                     Nothing
     in
-    normalizedLocals env ctx |> Result.andThen attempt
+    localTypes (searchNormal env ctx) ctx |> Result.andThen attempt
 
 
 searchLimit : ElabCtx -> String
@@ -1122,7 +1122,7 @@ solveWith budget env ctx goal =
             , minor = \inner split ctor -> prepareMinor inner split ctor Nothing True |> Result.toMaybe
             , close = attempt close
             , natural = attempt natural
-            , contradict = attempt runContradiction
+            , contradict = attempt searchContradiction
             }
 
         problem reason =
@@ -1165,7 +1165,8 @@ omegaGoal env ctx leHyps normGoal =
                         Ok (App (App (Global (Elab.instanceName env ctx "Refl" [ eqTy ])) eqTy) lhs)
 
                     else
-                        Err "omega: could not prove Nat equality"
+                        runRefl env ctx normGoal
+                            |> Result.mapError (always "omega: could not prove this equality")
 
                 Nothing ->
                     Err "omega: goal is not a supported Nat inequality or equality"
@@ -2145,6 +2146,23 @@ introductions ctx goal =
     { context = inner, goal = body, wrap = Eliminate.wrap Lam named }
 
 
+{-| Leave symbolic integer comparisons to the checked arithmetic
+solver. Keep the usual normalization for explicit simp and decide.
+-}
+searchNormal : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+searchNormal env ctx goal =
+    if Linear.signedGoal goal then
+        expose env ctx goal
+
+    else
+        normalizeTerm env ctx goal
+
+
+searchContradiction : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
+searchContradiction env ctx goal =
+    localTypes (searchNormal env ctx) ctx |> Result.andThen (contradictionWith env ctx goal)
+
+
 close : K.VerifiedEnv -> ElabCtx -> Term -> Result String Term
 close env inner body =
     case localEvidence env inner body of
@@ -2162,7 +2180,7 @@ close env inner body =
                             Ok proof
 
                         Nothing ->
-                            runSimp env inner body [] []
+                            runSimp (searchNormal env inner) env inner body [] []
 
 
 {-| Only a completely armless induction asks for inference. Keep the
@@ -2362,6 +2380,19 @@ runDiscriminate env ctx goalTy hypName =
                 |> Result.andThen (discriminateUsing env ctx goalTy hypName hypIdx)
 
 
+distinctConstructors : String -> String -> K.IndDecl -> Maybe K.IndDecl
+distinctConstructors left right family =
+    let
+        member name =
+            List.any (\ctor -> ctor.name == name) family.ctors
+    in
+    if member left && member right then
+        Just family
+
+    else
+        Nothing
+
+
 discriminateUsing : K.VerifiedEnv -> ElabCtx -> Term -> String -> Int -> Term -> Result String Term
 discriminateUsing env ctx goalTy hypName hypIdx normHypTy =
     case extractEq normHypTy of
@@ -2385,9 +2416,9 @@ discriminateUsing env ctx goalTy hypName hypIdx normHypTy =
                         Err ("discriminate: both sides have the same constructor '" ++ c1 ++ "'")
 
                     else
-                        case K.lookupInd indName env of
+                        case K.lookupInd indName env |> Maybe.andThen (distinctConstructors c1 c2) of
                             Nothing ->
-                                Err ("discriminate: unknown inductive '" ++ indName ++ "'")
+                                Err "discriminate: both sides must start with constructors of the same type"
 
                             Just indDecl ->
                                 let
@@ -2695,11 +2726,16 @@ expose env ctx term =
 
 normalizedLocals : K.VerifiedEnv -> ElabCtx -> Result String (List ( Int, String, Term ))
 normalizedLocals env ctx =
+    localTypes (normalizeTerm env ctx) ctx
+
+
+localTypes : (Term -> Result String Term) -> ElabCtx -> Result String (List ( Int, String, Term ))
+localTypes normalize ctx =
     ctx.locals
         |> List.take (List.length ctx.locals - ctx.jointBinders)
         |> List.indexedMap
             (\i ( name, _, ty ) ->
-                normalizeTerm env ctx (Elab.shiftCore 0 (i + 1) ty)
+                normalize (Elab.shiftCore 0 (i + 1) ty)
                     |> Result.map (\norm -> ( i, name, norm ))
             )
         |> List.foldr (Result.map2 (::)) (Ok [])

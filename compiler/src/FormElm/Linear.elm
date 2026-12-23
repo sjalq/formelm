@@ -1,4 +1,4 @@
-module FormElm.Linear exposing (solve, standardAssociate)
+module FormElm.Linear exposing (signedGoal, solve, standardAssociate)
 
 {-| Generate ordinary proofs about the checked binary integers. Search
 only proposes a sum of premises. To use that sum we reconstruct every
@@ -733,6 +733,32 @@ library env ctx =
 standardAssociate : String
 standardAssociate =
     standard ++ "associate"
+
+
+{-| Avoid normalizing open comparisons as natural numbers while the
+checked signed library is being loaded. Expanding a binary subtraction
+against an unknown digit can duplicate every remaining comparison.
+-}
+signedGoal : Term -> Bool
+signedGoal goal =
+    let
+        test expression =
+            case expression of
+                App (App (Global op) _) _ ->
+                    op == Machine.value "below" || op == Machine.value "noGreater" || op == Machine.value "equal"
+
+                App (Global "notBool") inner ->
+                    test inner
+
+                _ ->
+                    False
+    in
+    case goal of
+        App (App (App (Global eq) carrier) left) right ->
+            Sort.base eq == "Eq" && (carrier == int || carrier == bool && (test left || test right))
+
+        _ ->
+            False
 
 
 solve : K.VerifiedEnv -> ElabCtx -> Term -> Search Term

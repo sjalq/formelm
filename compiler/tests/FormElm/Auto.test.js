@@ -157,3 +157,63 @@ for (const [description, body, reason] of [
     assert.doesNotMatch(problem.message, /exhausted/);
   });
 }
+
+test("constructor indices can come from the result of a local function", t => {
+  const claim = source(`type Ticket : Bool -> Nat -> Prop
+    = Unused : Ticket False Zero
+
+
+type Ready : Bool -> Prop
+    = WithTicket : (flag : Bool) -> (0 n : Nat) -> Ticket flag n -> Ready flag
+
+
+theorem ready :
+    (n : Nat) -> ((flag : Bool) -> flag == True -> Ticket flag n) -> Ready True
+ready n obtain =
+    by auto`);
+  const app = project(t, { [file]: claim });
+  app.certificate(file);
+  app.write(file, claim.replace("flag == True", "flag == False"));
+  assert.match(app.verify(file)[0].message, /auto could not prove/);
+
+  // A binder belonging to the local function cannot escape into the goal.
+  app.write(file, claim.replace("(flag : Bool) -> flag == True -> Ticket flag n",
+    "(k : Nat) -> Ticket False k"));
+  assert.match(app.verify(file)[0].message, /auto could not prove/);
+});
+
+test("an Elm function alias keeps its argument type in applications and proofs", t => {
+  const claim = source(`import Callback exposing (Apply, run)
+
+
+theorem runAlias :
+    (f : Apply Bool)
+    -> (x : Bool)
+    -> f x == run f x
+runAlias f x =
+    by auto
+
+
+theorem lambdaAlias :
+    (x : Bool)
+    -> run (\\y -> y) x == x
+lambdaAlias x =
+    by auto`);
+  const app = project(t, {
+    "src/Callback.elm": `module Callback exposing (Apply, run)
+
+
+type alias Apply a =
+    a -> a
+
+
+run : Apply a -> a -> a
+run f x =
+    f x`,
+    [file]: claim,
+  });
+  const { proof } = app.certificate(file);
+  assert.deepEqual(proof.modules.at(-1).theorems.map(t => t.name), ["runAlias", "lambdaAlias"]);
+  app.write(file, claim.replace("f x == run f x", "f [] == run f x"));
+  assert.match(app.verify(file)[0].message, /runAlias/);
+});

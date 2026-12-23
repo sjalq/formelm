@@ -826,7 +826,7 @@ elabFunction env ctx names ty body =
             elabTermWithExpected env ctx (Just ty) body
 
         name :: rest ->
-            case ty of
+            case functionType env ty of
                 Pi q _ domain codomain ->
                     elabFunction env (extendElabCtx name q domain ctx) rest codomain body
                         |> Result.map (Lam q name domain)
@@ -1596,7 +1596,7 @@ elabArguments env ctx fn ty args =
             Ok fn
 
         arg :: rest ->
-            case ty of
+            case functionType env ty of
                 Pi _ _ dom cod ->
                     (case dom of
                         Sort _ ->
@@ -1815,7 +1815,7 @@ inferCoreInElabCtx env ctx term =
             inferCoreInElabCtx env ctx fn
                 |> Result.andThen
                     (\fnTy ->
-                        case fnTy of
+                        case functionType env fnTy of
                             Pi _ _ _ cod ->
                                 Ok (substCore0 arg cod)
 
@@ -2372,6 +2372,23 @@ unrollCoreApp t =
                     ( curr, acc )
     in
     go t []
+
+
+{-| An imported callback can be named by an Elm type alias. Unfold
+only type declarations here. A value or an opaque name remains a head.
+-}
+functionType : K.VerifiedEnv -> Term -> Term
+functionType env ty =
+    case Tuple.first (unrollCoreApp ty) of
+        Global name ->
+            if String.contains ":type:" name then
+                unfoldTypeAlias env ty
+
+            else
+                ty
+
+        _ ->
+            ty
 
 
 unfoldTypeAlias : K.VerifiedEnv -> Term -> Term

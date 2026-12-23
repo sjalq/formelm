@@ -225,6 +225,13 @@ The [compiler proof](../compiler/proofs/SequenceProofs.felm) imports the
 implementation. A change that drops the first matching element breaks
 the proof.
 
+A recursive call can change another argument too. In
+[`lookupMapped`](../compiler/proofs/LookupMapProofs.felm), looking up
+an entry in the tail uses the previous index. FormElm can let the
+index vary in the induction hypothesis and split on a shared
+`Maybe` result. You can still write `generalize index as i` and
+choose the cases yourself.
+
 Each success produces a term that the kernel checks. A failed search
 leaves the claim open. Try naming the induction variable, writing a
 single step before `auto`, or choosing a tactic such as

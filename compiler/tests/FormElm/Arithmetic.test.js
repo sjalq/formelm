@@ -137,3 +137,36 @@ test("a mathematical cancellation proof cannot license an overflowing Elm operat
   assert.match(JSON.stringify(errors), /exact Elm range|integer addition/i);
   assert.equal(fs.existsSync(path.join(app.dir, "bad.json")), false);
 });
+
+for (const tactic of ["omega", "auto"]) {
+  test(tactic + " keeps an open comparison at the exact integer limit symbolic", t => {
+    const src = `module Arithmetic exposing (..)
+
+theorem capacity :
+    (i : Int) -> (k : Int)
+    -> (i <= 9007199254740991 - k) == True
+    -> (k <= 9007199254740991 - i) == True
+capacity i k fits =
+    by ${tactic}`;
+    const app = project(t, { [file]: src });
+    const { checked } = app.certificate(file);
+    assert.ok(checked.at(-1).dependencies.some(name => name.endsWith(":LinearProofs:value:atMost")));
+    app.write(file, src.replace("(k <=", "(k <"));
+    assert.match(app.verify(file)[0].message, /capacity proof error/);
+  });
+}
+
+test("omega keeps conversion through transparent integer definitions", t => {
+  const app = project(t, { [file]: `module Arithmetic exposing (..)
+
+keep : Int -> Int
+keep x =
+    x
+
+
+theorem keepInt : (x : Int) -> keep x == x
+keepInt x =
+    by omega` });
+  const { proof } = app.certificate(file);
+  assert.ok(!proof.declarations.some(d => d[1].startsWith("formelm/standard:LinearProofs:")));
+});
