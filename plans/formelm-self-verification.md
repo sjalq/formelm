@@ -1,0 +1,212 @@
+---
+status: not-started
+updated: 2026-12-23
+---
+
+# Verify the FormElm compiler in FormElm
+
+An Elm developer must be able to leave an ordinary module alone, import it
+from a companion `.felm` file, and prove properties of the implementation that
+ships. Use this same path to verify the compiler. Keep indexed families, linear
+and erased arguments, dependent definitions, tactics, and ordinary Elm tooling.
+The first end-to-end property is that introducing a binder preserves the
+identity of every previously bound variable.
+
+## Baseline and standard of evidence
+
+At `de9e5ab9` the compiler build runs four suites against `FormElm.CoreRules`.
+The gate prints fixed counts after four successful exits. The kernel uses some
+of those helpers. It also has a separate integer lookup, alternative paths for
+shifts and universes, set-based usage tracking, and its own positivity traversal.
+The verification driver can succeed with uncertified definitions. The terminal
+has a small hand-written interface table. Direct verification of `Kernel.elm`
+fails during import resolution. The erased program compiled by the builder and
+the module checked by the verifier must agree.
+
+Track each obligation by source module, declaration, intended statement,
+dependencies, accepted assumptions and verifier. Classify evidence as a
+kernel-checked theorem, independently checked derivation, executable regression
+or outstanding obligation. A theorem about a model needs a connection to the
+implementation. Testing a connection leaves its proof outstanding. No amount
+of successful compilation alone counts as a proof of semantic preservation.
+Keep a record of the trusted code and hypotheses at each milestone.
+
+## 1. Make verification a reliable build condition
+
+* Produce structured evidence from verification, including module identity,
+  certified and uncertified declarations, dependent definitions, inductives,
+  theorem names and axiom use. Keep editor diagnostics compatible.
+* Add strict verification for the full supplied source closure. Reject
+  uncertified code, unresolved imports, duplicate names with ambiguous
+  referents, and unapproved assumptions. Report partial coverage clearly in
+  ordinary mode. Distinguish a GADT's erased representation from a collision.
+* Replace hard-coded success counts with a reviewed obligation inventory and
+  measured results. Build with the actual candidate compiler, check each
+  suite against its intended sources, and publish only successful output.
+  Changes, additions and deletions of proof inputs must invalidate the build.
+  Verify that missing statements, stale artifacts, initialization failures,
+  rejected terms and deleted suites all prevent success.
+
+Keep the stock Elm entry point in ordinary Elm. Fold the wrapper's four
+claims into the reviewed suites. Check candidates at every bootstrap stage
+that produces a runnable compiler, including the JVM and native builds. Make
+the candidate and previous known good compiler distinct artifacts. A failed
+check must stop publication without deleting an arbitrary caller-supplied file.
+
+## 2. Replay proof certificates independently
+
+Capture checked terms before the kernel discards their bodies. Export a
+versioned, ordered certificate with the declarations, derivations, statement
+identities, universe and quantity information and assumptions needed to replay
+them. Tie the expected conclusions and inputs to the reviewed obligations.
+An independent small checker should consume these without invoking FormElm,
+its tactics, parser or evaluator. Check the primitive rules and all referenced
+dependencies. Reject unknown constructs, missing, reordered or altered
+premises, unsupported assumptions and changed conclusions. Run this on the
+build proofs. A previous compiler is useful as a regression oracle, but still
+shares the same logical implementation. Keep the independent checker and its
+foundational rules in the trust inventory.
+
+Start replay with the first proofs. Include the ordered bootstrap declarations
+from `initEnv`, even the bodies of standard library theorems. Pin the permitted
+primitive families and elimination flags. Require a well-formed context before
+checking a body. Preserve quantities through binders, constructor arguments,
+recursive hypotheses and conversion. Specify proof irrelevance, equality
+reduction and eta explicitly. Keep quotients out of the zero-axiom build.
+Version any extension of this language. A checker that only handles part of a
+certificate must reject the entire certificate.
+
+## 3. Share the binding and safety rules
+
+* Specify zero shift, a single new binder, shifting under a binder, the cutoff
+  boundary, lookup after extension and composition. Include both in-range and
+  missing lookups. Retain the small counterexample where ignoring a nonzero
+  delta passes the original zero-shift law.
+* Factor the production choices into pure ordinary Elm definitions. Share
+  these between kernel and proofs. Avoid converting unbounded machine integers
+  to unary naturals. Specify and check the relation at the representation
+  boundary, including negative input, overflow and the historical 64 cutoff.
+  Remove duplicate paths or prove equivalence.
+* Apply the same treatment to universe ordering, usage across sequencing and
+  alternatives, erasure, recursive parameters, positivity and elimination.
+  Test the real entry points with deliberately incorrect implementations in
+  isolated copies. Valid deep inputs must remain practical.
+
+Keep the verified rules parametric in the concrete representation where
+possible. Make the machine adapters visible in the trust inventory. Restrict
+portable integer claims to exact inputs, intermediates and results with
+absolute value at most 9007199254740991. Treat host JS numbers and native
+and JVM signed 64-bit operations separately outside this range.
+
+## 4. Verify projects and indexed programs
+
+* Resolve globals by package, module and declaration throughout lifting,
+  elaboration, refinement, reporting and replay. Handle imports, aliasing,
+  exposure and distinct modules defining the same short name. Reject ambiguous
+  or unsupported identities before an obligation can attach to the wrong body.
+* Resolve the transitive graph using Elm module headers, import identities,
+  project roots, source directories and actual package interfaces. Traverse
+  dependencies once in order. Diagnose missing, conflicting and cyclic inputs
+  before canonicalization. Keep the one-way boundary from companions to Elm.
+  Make verification and compilation use the same sources, including cached
+  builds and imported proof modules. Read the transitive implementation bodies
+  even when the Elm interfaces have not changed. A proof cache, if introduced,
+  must key on every such body and the checking configuration.
+* Support the constructs exercised by the compiler, including integers,
+  dictionaries, sets, nested data, mutual recursion and explicit termination
+  proofs. Validate their semantics. Keep unsupported computations visible and
+  outside the certified set. No unchecked assumptions about foreign functions.
+* Replace name-based refinement guesses with explicit predicates and checked
+  obligations for each call, with path evidence for pattern matches. Reject
+  unsupported higher-order escapes and test a function named `push` that
+  returns an empty queue. Verify a nontrivial imported program from its
+  companion alone. Verify the compiler's own modules by the same command.
+  Add `requires <predicate>` to the contract and migrate the examples, tests
+  and editor together. Retain a checked interpretation for existing nonempty
+  contracts. Collect contracts before checking callers throughout the supplied
+  graph, including calls inside the defining module. Report that exact scope.
+* Add indexed motives and hypotheses to cases and induction. Carry constructor
+  result indices into each branch. Exercise actual eliminations of `Vec` and
+  `Fin`. Add surface dependent elimination, higher universes, sort inference,
+  level-appropriate equality and containers, and checked nested and mutual
+  recursion before depending on them in the kernel specification.
+* Allow computational dependent definitions and indexed operations to reach
+  executable Elm through checked erasure. Demonstrate length-preserving vector
+  operations and impossible empty-head calls, alongside untouched Elm imports.
+  Require a representable ordinary Elm runtime type and exhaustive target
+  branches. Lower an impossible branch only with a checked contradiction or
+  choose a representation that cannot contain it. Reject unsupported runtime
+  definitions. Never insert a crash, a debugging expression or a loop to fill
+  an impossible case. Keep erased definitions distinct from the original
+  checked declarations. Protect the queue, Multiverse and editor workflows.
+
+## 5. Establish kernel correctness against a separate specification
+
+Represent the object language and its typing and reduction rules as data and
+inductive judgments. Define valid contexts, well-formed declarations and
+permitted hypotheses independently from the algorithm. Work upwards from
+binding to typed substitution, evaluation, conversion, positive inductives,
+recursors, quantity accounting and theorem acceptance. Prove that a successful
+check in a valid environment yields a derivation and preserves validity.
+Fuel exhaustion must never establish a judgment. Distinguish conformance to
+the rules from consistency of the rules themselves. State precisely the
+universes and effects covered by each result.
+
+After defining the judgments, prove weakening and typed substitution for
+whole terms including binders, lets, applications, recursors and quotients.
+Use indexed contexts and terms in companions to rule out bad scopes, with a
+correspondence proof to ordinary Elm for the bootstrap. Check that extending
+the opaque environment preserves its invariants.
+
+## 6. Relate the bridge, proofs and running program
+
+Define the input semantics separately for the supported Elm subset. Prove
+each lifting case agrees with it, including ordered pattern matching, records,
+structural recursion, implicit type arguments and substitution. Establish
+that erasing proofs and zero-quantity arguments preserves observable results
+and cannot expose erased data. Include the correspondence of source names
+and checked declarations, so a proof of a different definition cannot pass.
+Compare real compiled results on regression programs, including failures
+when the implementation or erasure changes. Treat external effects as
+explicit boundary assumptions.
+
+## 7. Extend preservation through Eco
+
+Give each transformation a precondition including its IR invariants and
+a definition of observable results. Discharge impossible `System.Crash`
+branches by those invariants. Start with a real pure pass on each path.
+
+* JavaScript takes the erased path through `LocalOpt.Erased`, `Opt` and
+  `GenerateJs`. Relate the emitted JS to the source semantics.
+* Native and JVM share the typed front end through `LocalOpt.Typed`, `TOpt`,
+  `PreMono`, `Monomorphize`, `MonoOpt` and `GenerateMlir`. Prove preservation
+  to emitted MLIR and account for the representation invariants. C++, LLVM
+  and JVM lowering require separate validation beyond the Elm proof boundary.
+  Check actual target programs and retain those dependencies as trusted until
+  independent translation validation covers them.
+
+Keep semantic claims separate for each path. Report exactly where each
+derivation ends, including runtime, foreign kernel and toolchain assumptions.
+
+## Completion and publication
+
+For each coherent milestone, review the diff, compile, run targeted positive
+and negative checks on the candidate, record results and unresolved obligations
+here, then commit and push. Maintain the standalone and build-time checks
+as regressions. The end condition is a traceable derivation from the imported
+source specification through each supported transformation and its emitted
+program, plus independent replay of the compiler's own proofs. Publish the
+exact remaining trust boundary with that result.
+
+## Review decisions
+
+The first read-only review covered the frozen plan at `de9e5ab9` with
+baseline ID `ac0e8fffac5353a1c35b1a1ab814601a63d5ec66`. It identified six
+high and four medium issues. Sections 1 and 2 now front-load replay and
+candidate publication (C005, C009). Sections 3 to 5 separate algebraic rules
+from their machine representation and order the language prerequisites
+before typed weakening (C001, C002, C007). Section 4 adds identity, executable
+erasure, transitive body invalidation and refinement migration (C003, C004,
+C008, C010). Section 7 separates the two real compilation paths (C006).
+The review inspected code and configuration. It did not run the build or
+audit foreign lowering internals. Each decision needs executable evidence.
