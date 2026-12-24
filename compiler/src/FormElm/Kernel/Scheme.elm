@@ -1,4 +1,4 @@
-module FormElm.Kernel.Scheme exposing (Bounds, closed, declare, resolve)
+module FormElm.Kernel.Scheme exposing (Bounds, closed, declare, readServices, resolve, services)
 
 {-| A declaration binds its own level variables, in order of first
 appearance in the signature. An instance substitutes a vector of caller
@@ -11,7 +11,8 @@ A call must leave enough room below the implementation's level limit.
 -}
 
 import Dict exposing (Dict)
-import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.SchemeRead as SchemeRead
+import FormElm.Kernel.SchemeWrite as SchemeWrite
 import FormElm.Kernel.Term as Term exposing (Level(..), Term(..))
 import FormElm.Levels as Levels
 import FormElm.Sort as Sorts
@@ -122,32 +123,21 @@ closed term =
     Dict.isEmpty (collect Dict.empty term Dict.empty)
 
 
+services : SchemeWrite.Services Bounds Uses
+services =
+    { empty = Dict.empty
+    , collect = collect
+    , size = Dict.size
+    , dense = \uses arity -> Dict.keys uses == List.range 0 (arity - 1)
+    , excessive = List.any ((<=) Levels.limit)
+    , values = Dict.values
+    , insert = Dict.insert
+    }
+
+
 declare : Bounds -> String -> Term -> Term -> Result String Bounds
-declare bounds name ty body =
-    let
-        signature =
-            collect bounds ty Dict.empty
-
-        all =
-            collect bounds body signature
-
-        arity =
-            Dict.size signature
-    in
-    if Dict.keys signature /= List.range 0 (arity - 1) then
-        Err ("Unused universe parameter in the signature of " ++ name ++ ".")
-
-    else if Dict.size all /= arity then
-        Err ("A universe variable escapes the signature of " ++ name ++ ".")
-
-    else if arity == 0 then
-        Ok bounds
-
-    else if List.any ((<=) Levels.limit) (Dict.values all) then
-        Err ("The universe parameters of " ++ name ++ " have no legal instance.")
-
-    else
-        Ok (Dict.insert name (Dict.values all) bounds)
+declare =
+    SchemeWrite.declare services
 
 
 instantiate : List Normal -> Term -> Term
@@ -193,35 +183,18 @@ instantiate arguments term =
             Term.mapChildren visit visit term
 
 
+readServices : SchemeRead.Services
+readServices =
+    { specialization = Sorts.specialization
+    , normal = Sorts.normal
+    , enough = \cost (Form base _) -> Sorts.number base + cost < Levels.limit
+    , instantiate = instantiate
+    }
+
+
 {-| An ordinary Elm reference specializes all universes to zero.
 Use the plain name for that instance only.
 -}
 resolve : Bounds -> String -> Maybe ( String, Term -> Term )
-resolve bounds name =
-    case Sorts.specialization name of
-        Nothing ->
-            case Dict.get name bounds of
-                Nothing ->
-                    Just ( name, identity )
-
-                Just costs ->
-                    Just ( name, instantiate (List.repeat (List.length costs) (Form One [])) )
-
-        Just ( member, arguments ) ->
-            let
-                enough cost (Form base _) =
-                    Sorts.number base + cost < Levels.limit
-
-                values =
-                    List.filterMap Sorts.normal arguments
-            in
-            case Dict.get member bounds of
-                Just costs ->
-                    if List.length costs == List.length values && List.all identity (List.map2 enough costs values) then
-                        Just ( member, instantiate values )
-
-                    else
-                        Nothing
-
-                Nothing ->
-                    Nothing
+resolve =
+    SchemeRead.resolve readServices Dict.get

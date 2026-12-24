@@ -1417,8 +1417,8 @@ checked 11 and 19 claims respectively.
 
 ### Production loops and registration
 
-The inventory now contains 2,216 statements in 163 suites over 65 Elm
-sources. The 369 additions preserve every earlier statement. In the
+At `b2ca5229e` the inventory reached 2,216 statements in 163 suites over
+65 Elm sources. The 369 additions preserve every earlier statement. In the
 preceding batch, specializing the extra answer type to `Value` recovers
 the two previous work laws and eleven progress laws. Five evaluation
 statements merely make that specialization explicit. All 798 additions
@@ -1474,6 +1474,46 @@ The checked base, initialization, concrete dictionary, set, universe and
 constructor metadata laws still require proofs. This result does not
 establish unconditional acceptance soundness, logical consistency, Elm
 source correspondence or backend preservation.
+
+### Scope, scheme bounds and reuse of a stored theorem
+
+The inventory contains 2,301 statements in 175 suites over 69 Elm sources.
+The 85 additions preserve the previous 2,216 statement types. The changes
+to the existing indexed rules are typed zeta and the zero and successor
+equations for a natural recursor with its specified branch binders.
+
+[TheoremCheck.check](../compiler/src/FormElm/Kernel/TheoremCheck.elm)
+is the implementation called by `Kernel.checkTheorem`. It preserves a
+failed registration's diagnostic. A success also checks the scope of both
+original terms. [BoundedCheckingProofs](../compiler/proofs/BoundedCheckingProofs.felm)
+obtains room for each lambda from that syntax. An aligned context at the
+depth limit need not support another binder. An open local fact still
+uses its supplied context.
+
+[TheoremSoundnessProofs.preserve](../compiler/proofs/TheoremSoundnessProofs.felm)
+uses the production sort, evaluation and checking calls in the original
+environment. It derives typing and validity of the actual returned state
+given a valid input, table laws, context alignment, the remaining semantic
+laws and inference at the queried terms. The namespace miss and validity
+give the missing old bound needed when a declaration leaves the bounds
+unchanged. At positive arity [the write](../compiler/proofs/SchemeWriteProofs.felm)
+collects offsets from both the claim and proof.
+
+[TheoremReuseProofs.preserve](../compiler/proofs/TheoremReuseProofs.felm)
+needs no inference or conversion hypothesis. It covers an earlier theorem
+read by its unspecialized name with no bound entry and used at its exact
+statement. Its original typing survives signature inclusion. A bare
+polymorphic reference instead [selects zero levels](../compiler/proofs/SchemeReadProofs.felm).
+The raw declaration still contains its symbolic type.
+
+[Typed zeta](../compiler/proofs/LetTypingExampleProofs.felm) checks the value,
+the original scope and the body after capture-free substitution. The
+[predecessor example](../compiler/proofs/PredNatExampleProofs.felm) checks
+the body of `predNat` and both branches of `leNatPredLe` in a small signature.
+Initialization, the concrete table laws and general inference remain open.
+In particular, proof irrelevance needs typing in the same local context.
+A derived name such as `$u:Refl:1` needs separate instance evidence.
+Treating it as a raw declaration would invalidate the freshness argument.
 
 ## Review decisions
 

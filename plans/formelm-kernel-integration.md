@@ -18,6 +18,17 @@ must admit a derivation of the claim and the extended environment must
 remain valid. For each batch, identify the premise it establishes and
 the hypotheses still needed to use it.
 
+## Current integration boundary
+
+The production [registration path](formelm-self-verification.md#scope-scheme-bounds-and-reuse-of-a-stored-theorem)
+now shares its namespace, checking services, scope traversal and scheme
+updates with the imported proofs. Check each remaining inference case
+against the original context and the successful call. A local definition
+needs its value when typing the body. An explicit universe instance needs
+its raw owner, checked argument vector and derived type. A proposition
+used as a type of proofs must be distinguished from the sort of propositions.
+Keep the independent typing rules separate from the executable checker.
+
 ## Why integrate now
 
 At `4b1cfd54f`, the reviewed inventory contains 882 theorems in 53 suites.

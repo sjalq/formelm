@@ -58,6 +58,10 @@ preserveDelta visible =
 -- Congruence respects quantities. De Bruijn indices carry binding
 -- identity, so the two printed binder names may differ. Typing must
 -- separately establish that both endpoints are types.
+--
+-- The Nat rules use ByNatRec's declarations and a step written as two
+-- lambdas. Its second domain is the motive under the predecessor. Succ
+-- supplies that field first, then the same recursor on that field.
 
 
 type Equivalent : List Binding -> Term -> Term -> Prop
@@ -98,6 +102,33 @@ type Equivalent : List Binding -> Term -> Term -> Prop
         -> Equivalent sig a b -> Equivalent sig x y
         -> Equivalent sig (Lam q first a x) (Lam q second b y)
 
+    | NatZeroIota :
+        (sig : List Binding) -> (level : Level) -> (name : String) -> (motive : Term)
+        -> (base : Term) -> (field : String) -> (ih : String) -> (body : Term)
+        -> Declares sig "Nat" (Sort (LType 0)) Nothing
+        -> Declares sig "Zero" (Global "Nat") Nothing
+        -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+        -> Equivalent sig
+            (Rec (RecApp "Nat" level [] (Lam QMany name (Global "Nat") motive)
+                [ base, Lam QMany field (Global "Nat") (Lam QMany ih motive body) ]
+                [] (Global "Zero")))
+            base
+
+    | NatSuccIota :
+        (sig : List Binding) -> (level : Level) -> (name : String) -> (motive : Term)
+        -> (base : Term) -> (field : String) -> (ih : String) -> (body : Term) -> (x : Term)
+        -> Declares sig "Nat" (Sort (LType 0)) Nothing
+        -> Declares sig "Zero" (Global "Nat") Nothing
+        -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+        -> Equivalent sig
+            (Rec (RecApp "Nat" level [] (Lam QMany name (Global "Nat") motive)
+                [ base, Lam QMany field (Global "Nat") (Lam QMany ih motive body) ]
+                [] (App (Global "Succ") x)))
+            (App (App (Lam QMany field (Global "Nat") (Lam QMany ih motive body)) x)
+                (Rec (RecApp "Nat" level [] (Lam QMany name (Global "Nat") motive)
+                    [ base, Lam QMany field (Global "Nat") (Lam QMany ih motive body) ]
+                    [] x)))
+
 
 theorem preserve :
     Equivalent small leftType rightType
@@ -133,3 +164,17 @@ preserve relation =
         case Abstraction _ q first second a b x y _ _ dom body ->
             intro large keep
             exact (Abstraction large q first second a b x y (dom keep) (body keep))
+
+        case NatZeroIota _ level name motive base field ih body nat zero succ ->
+            intro large keep
+            exact
+                NatZeroIota large level name motive base field ih body
+                    (preserveDeclaration keep nat) (preserveDeclaration keep zero)
+                    (preserveDeclaration keep succ)
+
+        case NatSuccIota _ level name motive base field ih body x nat zero succ ->
+            intro large keep
+            exact
+                NatSuccIota large level name motive base field ih body x
+                    (preserveDeclaration keep nat) (preserveDeclaration keep zero)
+                    (preserveDeclaration keep succ)

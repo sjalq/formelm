@@ -1,0 +1,86 @@
+module TheoremReuseProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..), preserveHasType)
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.SchemeRead as Scheme
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import FormElm.Kernel.TheoremCheck exposing (check)
+import SchemeReadProofs as Read
+import SchemeRegistrationProofs as Tables exposing (Tables, namespace, observe, writes)
+import ScopeProofs exposing (Scoped(..))
+import TypingProofs exposing (Binding(..))
+import ValidStateProofs as History exposing (Readback(..), Typed(..), Valid)
+
+
+-- Readback supplies the signature where this theorem was originally
+-- checked. Its statement remains a proposition in today's signature.
+
+
+theorem previous :
+    Readback sig key statement history
+    -> (claim : Term) -> statement == Just claim
+    -> Typed sig claim (Global key)
+previous seen =
+    by
+        cases seen
+        case Miss _ _ ->
+            intro _ impossible
+            discriminate impossible
+
+        case Hit s prior label a body _ typed kept found _ ->
+            intro claim hit
+            injection hit as same
+            rewrite <- same
+            let
+                closed : Scoped 9007199254740991 0 a
+                closed =
+                    by induction typed
+            in
+            destruct History.original typed as formed _
+            exact
+                Derived s a (Global label) closed (Named 9007199254740991 0 label)
+                    (preserveHasType formed kept)
+                    (ByConstant s [] label a Nothing 9007199254740991 found closed)
+
+
+-- A bare polymorphic name would specialize to zeros. Require a genuinely
+-- monomorphic name to recover the stored type without substitution.
+
+
+theorem monomorphic :
+    Valid i o c d g b t u h checkedBase view env sig
+    -> (reader : Scheme.Services) -> (key : String) -> (claim : Term)
+    -> reader.specialization key == Nothing
+    -> view.bound key env.bounds == Nothing
+    -> Scheme.lookup reader view.bound view.raw env.bounds env.theorems key == Just claim
+    -> Typed sig claim (Global key)
+monomorphic valid reader key claim bare unbounded =
+    by
+        rewrite Read.monomorphic reader view.bound view.raw env.bounds env.theorems key bare unbounded
+        exact (previous (History.readback valid key) claim)
+
+
+-- This path requires no assumptions about inference, evaluation or
+-- conversion. The proof is a prior theorem used at its exact statement.
+
+
+theorem preserve :
+    Tables i o c d b t u h uses view store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (key : String) -> (claim : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> Valid i o c d g b t u h checkedBase (observe view store) env sig
+    -> (reader : Scheme.Services)
+    -> reader.specialization key == Nothing
+    -> view.bound key env.bounds == Nothing
+    -> Scheme.lookup reader view.bound view.raw env.bounds env.theorems key == Just claim
+    -> check (namespace view) (writes view store) resolve env name claim (Global key) == Ok after
+    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] (Global key) claim)
+        /\ Valid i o c d g b t u h checkedBase (observe view store) after (Binding name claim Nothing :: sig)
+preserve tables resolve env name key claim after checkedBase sig valid reader bare unbounded hit ok =
+    Tables.preserve tables resolve env name claim (Global key) after checkedBase sig valid ok
+        (monomorphic valid reader key claim bare unbounded hit)

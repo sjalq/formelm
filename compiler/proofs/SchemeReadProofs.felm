@@ -1,0 +1,350 @@
+module SchemeReadProofs exposing (..)
+
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.SchemeRead exposing (Services, collect, lookup, resolve, zeros)
+import FormElm.Kernel.Term exposing (Level, Term)
+import FormElm.Sequence exposing (append, reverse)
+import FormElm.Universe exposing (Normal(..))
+import SequenceProofs exposing (appendAssociative, appendEmpty, elmMaybe, reverseCons)
+
+
+-- A bare name with no scheme denotes exactly the stored syntax.
+-- This includes a miss. No validity condition on the tables is needed.
+
+
+theorem monomorphic :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String)
+    -> svc.specialization name == Nothing
+    -> bound name bounds == Nothing
+    -> lookup svc bound raw bounds table name == raw name table
+monomorphic svc bound raw bounds table name bare unbounded =
+    by
+        rewrite bare
+        rewrite unbounded
+        exact (elmMaybe (raw name table))
+
+
+theorem zeroArity :
+    (costs : List Int) -> List.length (zeros costs) == List.length costs
+zeroArity costs =
+    by
+        induction costs
+        case Nil -> refl
+        case Cons cost more ih ->
+            simp [zeros, List.map, List.length]
+            cong Int.next
+            exact ih
+
+
+theorem defaultInstance :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String) -> (costs : List Int)
+    -> svc.specialization name == Nothing
+    -> bound name bounds == Just costs
+    -> lookup svc bound raw bounds table name
+        == Maybe.map (svc.instantiate (List.map (\_ -> Form One []) costs)) (raw name table)
+defaultInstance svc bound raw bounds table name costs bare bounded =
+    by
+        rewrite bare
+        rewrite bounded
+        refl
+
+
+theorem noScheme :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String) -> (member : String) -> (args : List Level)
+    -> svc.specialization name == Just ( member, args )
+    -> bound member bounds == Nothing
+    -> lookup svc bound raw bounds table name == Nothing
+noScheme svc bound raw bounds table name member args parsed unbounded =
+    by
+        rewrite parsed
+        rewrite unbounded
+        refl
+
+
+-- Legal describes the original vector in declaration order, without
+-- mentioning the accumulator, the resolver or the raw theorem table.
+
+
+type Legal : Services -> List Int -> List Level -> List Normal -> Prop
+    = Done : (svc : Services) -> Legal svc [] [] []
+    | Next :
+        (svc : Services) -> (cost : Int) -> (more : List Int)
+        -> (level : Level) -> (rest : List Level) -> (value : Normal) -> (values : List Normal)
+        -> (0 converted : svc.normal level == Just value)
+        -> (0 fits : svc.enough cost value == True)
+        -> Legal svc more rest values
+        -> Legal svc (cost :: more) (level :: rest) (value :: values)
+
+
+theorem arity :
+    Legal svc costs args values -> List.length costs == List.length args
+arity legal =
+    by
+        induction legal
+        case Done _ -> refl
+        case Next _ _ _ _ _ _ _ _ _ _ ih ->
+            simp [List.length]
+            cong Int.next
+            exact ih
+
+
+theorem collectLegal :
+    Legal svc costs args values
+    -> (prefix : List Normal)
+    -> collect svc costs args prefix == Just (append (reverse prefix) values)
+collectLegal legal =
+    by
+        induction legal
+        case Done _ ->
+            intro prefix
+            rewrite appendEmpty (reverse prefix)
+            refl
+
+        case Next service cost more level rest value tail converted fits _ ih ->
+            intro prefix
+            rewrite converted
+            rewrite fits
+            rewrite ih (value :: prefix)
+            rewrite reverseCons value prefix
+            rewrite appendAssociative (reverse prefix) [ value ] tail
+            refl
+
+
+theorem explicit :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String) -> (member : String) -> (args : List Level)
+    -> (costs : List Int) -> (values : List Normal)
+    -> svc.specialization name == Just ( member, args )
+    -> bound member bounds == Just costs
+    -> Legal svc costs args values
+    -> lookup svc bound raw bounds table name == Maybe.map (svc.instantiate values) (raw member table)
+explicit svc bound raw bounds table name member args costs values parsed bounded legal =
+    by
+        rewrite parsed
+        rewrite bounded
+        rewrite collectLegal legal []
+        refl
+
+
+-- A successful traversal must have consumed exactly the legal suffix
+-- following the reversed prefix. In particular, no malformed argument
+-- can be filtered out to make a different vector fit the same scheme.
+
+
+type Collected : Services -> List Int -> List Level -> List Normal -> List Normal -> Prop
+    = Gathered :
+        (svc : Services) -> (costs : List Int) -> (args : List Level)
+        -> (prefix : List Normal) -> (values : List Normal)
+        -> Legal svc costs args values
+        -> Collected svc costs args prefix (append (reverse prefix) values)
+
+
+theorem prepend :
+    Collected svc costs args previous result
+    -> (prefix : List Normal) -> (value : Normal) -> previous == value :: prefix
+    -> (cost : Int) -> (level : Level)
+    -> svc.normal level == Just value -> svc.enough cost value == True
+    -> Collected svc (cost :: costs) (level :: args) prefix result
+prepend tail =
+    by
+        cases tail
+        case Gathered service more rest earlier values legal ->
+            intro prefix value same cost level converted fits
+            rewrite same
+            rewrite reverseCons value prefix
+            rewrite appendAssociative (reverse prefix) [ value ] values
+            exact
+                Gathered service (cost :: more) (level :: rest) prefix (value :: values)
+                    (Next service cost more level rest value values converted fits legal)
+
+
+theorem collectSound :
+    (svc : Services) -> (costs : List Int) -> (args : List Level)
+    -> (prefix : List Normal) -> (result : List Normal)
+    -> collect svc costs args prefix == Just result
+    -> Collected svc costs args prefix result
+collectSound svc costs =
+    by
+        induction costs
+        case Nil ->
+            intro args
+            cases args
+            case Nil ->
+                intro prefix result success
+                injection success as same
+                rewrite <- same
+                rewrite <- appendEmpty (reverse prefix)
+                exact (Gathered svc [] [] prefix [] (Done svc))
+
+            case Cons _ _ -> auto
+
+        case Cons cost more ih ->
+            intro args
+            cases args
+            case Nil -> auto
+            case Cons level rest ->
+                intro prefix result
+                cases svc.normal level as converted
+                case Nothing ->
+                    rewrite converted
+                    auto
+
+                case Just value ->
+                    rewrite converted
+                    cases svc.enough cost value as fits
+                    case False ->
+                        rewrite fits
+                        auto
+
+                    case True ->
+                        rewrite fits
+                        intro success
+                        exact
+                            prepend (ih rest (value :: prefix) result success)
+                                prefix value (Refl (List Normal) (value :: prefix)) cost level converted fits
+
+
+theorem fromStart :
+    Collected svc costs args prefix result -> prefix == []
+    -> Legal svc costs args result
+fromStart collected =
+    by
+        cases collected
+        case Gathered service more rest earlier values legal ->
+            intro empty
+            rewrite empty
+            exact legal
+
+
+theorem invalid :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String) -> (member : String) -> (args : List Level)
+    -> (costs : List Int)
+    -> svc.specialization name == Just ( member, args )
+    -> bound member bounds == Just costs
+    -> ((values : List Normal) -> Legal svc costs args values -> Empty)
+    -> lookup svc bound raw bounds table name == Nothing
+invalid svc bound raw bounds table name member args costs parsed bounded impossible =
+    by
+        rewrite parsed
+        rewrite bounded
+        cases collect svc costs args [] as collected
+        case Nothing ->
+            rewrite collected
+            refl
+
+        case Just values ->
+            cases impossible values (fromStart (collectSound svc costs args [] values collected) (Refl (List Normal) []))
+
+
+theorem wrongArity :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String) -> (member : String) -> (args : List Level)
+    -> (costs : List Int)
+    -> svc.specialization name == Just ( member, args )
+    -> bound member bounds == Just costs
+    -> List.length costs /= List.length args
+    -> lookup svc bound raw bounds table name == Nothing
+wrongArity svc bound raw bounds table name member args costs parsed bounded mismatch =
+    by
+        apply invalid svc bound raw bounds table name member args costs parsed bounded
+        intro values legal
+        exact (mismatch (arity legal))
+
+
+-- Frame lookup by the declaration name, even for an explicit reference.
+-- This lets the history proofs reuse their two pointwise table laws.
+
+
+memberName : Services -> String -> String
+memberName svc name =
+    case svc.specialization name of
+        Nothing ->
+            name
+
+        Just ( member, _ ) ->
+            member
+
+
+theorem absent :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (name : String)
+    -> raw (memberName svc name) table == Nothing
+    -> lookup svc bound raw bounds table name == Nothing
+absent svc bound raw bounds table name =
+    by
+        cases svc.specialization name as parsed
+        case Nothing ->
+            simp [memberName, lookup, resolve, parsed]
+            intro missing
+            cases bound name bounds as selected
+            case _ ->
+                rewrite selected
+                rewrite missing
+                refl
+
+        case Just pair ->
+            destruct pair as member args
+            simp [memberName, lookup, resolve, parsed]
+            intro missing
+            cases bound member bounds as selected
+            case Nothing ->
+                rewrite selected
+                refl
+
+            case Just costs ->
+                rewrite selected
+                cases collect svc costs args [] as converted
+                case Nothing ->
+                    rewrite converted
+                    refl
+
+                case Just values ->
+                    rewrite converted
+                    rewrite missing
+                    refl
+
+
+theorem stable :
+    (svc : Services) -> (bound : String -> b -> Maybe (List Int)) -> (raw : String -> t -> Maybe Term)
+    -> (bounds : b) -> (table : t) -> (priorBounds : b) -> (priorTable : t) -> (name : String)
+    -> bound (memberName svc name) bounds == bound (memberName svc name) priorBounds
+    -> raw (memberName svc name) table == raw (memberName svc name) priorTable
+    -> lookup svc bound raw bounds table name == lookup svc bound raw priorBounds priorTable name
+stable svc bound raw bounds table priorBounds priorTable name =
+    by
+        cases svc.specialization name as parsed
+        case Nothing ->
+            simp [memberName, lookup, resolve, parsed]
+            intro sameBounds sameRaw
+            rewrite sameBounds
+            cases bound name priorBounds as selected
+            case _ ->
+                rewrite selected
+                rewrite sameRaw
+                refl
+
+        case Just pair ->
+            destruct pair as member args
+            simp [memberName, lookup, resolve, parsed]
+            intro sameBounds sameRaw
+            rewrite sameBounds
+            cases bound member priorBounds as selected
+            case Nothing ->
+                rewrite selected
+                refl
+
+            case Just costs ->
+                rewrite selected
+                cases collect svc costs args [] as converted
+                case Nothing ->
+                    rewrite converted
+                    refl
+
+                case Just values ->
+                    rewrite converted
+                    rewrite sameRaw
+                    refl

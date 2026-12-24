@@ -19,6 +19,7 @@ import Expect
 import FormElm.Kernel as K
 import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
 import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Scope as Scope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import Fuzz
 import Test exposing (Test, describe, fuzz2, test)
@@ -91,6 +92,171 @@ positiveTests =
 
                     ( _, _, Ok _ ) ->
                         Expect.fail "Triv incorrectly established the empty proposition"
+        , test "the last available binder is usable exactly once" <|
+            \_ ->
+                let
+                    limit =
+                        9007199254740991
+
+                    binder body =
+                        Lam QMany "x" (Global "Nat") body
+                in
+                [ Scope.outside (limit - 1) (binder (Var (limit - 1)))
+                , Scope.outside limit (binder (Var 0))
+                , Scope.outside (limit - 1) (binder (binder (Var 0)))
+                , Scope.outside 0 (Let "x" (Global "Nat") (Var 0) (Var 0))
+                , Scope.outside 0 (Let "x" (Global "Nat") (Global "Zero") (Var 0))
+                ]
+                    |> Expect.equal [ False, True, True, True, False ]
+        , test "an erased local hypothesis is available to a fact and cannot escape into a theorem" <|
+            \_ ->
+                let
+                    claim =
+                        Global "TrueProp"
+                in
+                Expect.all
+                    [ \_ ->
+                        K.checkFactInCtx K.emptyEnv [ ( "h", QZero, claim ) ] "local" claim (Var 0)
+                            |> Expect.equal (Ok ())
+                    , \_ ->
+                        K.checkTheorem K.emptyEnv "closed" claim (Var 0)
+                            |> Result.map (always ())
+                            |> Expect.equal (Err (UnboundVar 0))
+                    ]
+                    ()
+        , test "a local proposition retains its value under a lambda and its original syntax in history" <|
+            \_ ->
+                let
+                    name =
+                        "truth"
+
+                    equality rhs =
+                        App (App (App (Global "Eq") (Global "Bool")) (Global "True")) (Global rhs)
+
+                    claim =
+                        equality "True"
+
+                    body =
+                        App (Lam QMany "x" (Var 0) (Var 0))
+                            (App (App (Global "Refl") (Global "Bool")) (Global "True"))
+
+                    proof value =
+                        Let "P" (Sort LProp) value body
+
+                    check =
+                        K.checkTheorem K.emptyEnv name claim
+                in
+                case ( check (proof claim), check (proof (equality "False")), check body ) of
+                    ( Ok after, Err (TypeMismatch _), Err (UnboundVar 0) ) ->
+                        Expect.all
+                            [ \_ -> K.lookupTheorem name after |> Expect.equal (Just claim)
+                            , \_ ->
+                                K.declarations after
+                                    |> Expect.equal (K.declarations K.emptyEnv ++ [ K.Theorem name claim (proof claim) ])
+                            ]
+                            ()
+
+                    ( Err reason, _, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    _ ->
+                        Expect.fail "The changed definition must mismatch and the missing binder must leave index 0 free"
+        , test "only proof arguments make f x and f y definitionally equal" <|
+            \_ ->
+                let
+                    nat =
+                        Global "Nat"
+
+                    equality ty x y =
+                        App (App (App (Global "Eq") ty) x) y
+
+                    f index =
+                        App (Var 2) (Var index)
+
+                    check domain =
+                        let
+                            bind constructor body =
+                                constructor QMany "f" (Pi QMany "_" domain nat)
+                                    (constructor QMany "x" domain (constructor QMany "y" domain body))
+                        in
+                        K.checkTheorem K.emptyEnv "pointwise"
+                            (bind Pi (equality nat (f 1) (f 0)))
+                            (bind Lam (App (App (Global "Refl") nat) (f 1)))
+
+                    proposition =
+                        equality (Global "Bool") (Global "True") (Global "True")
+                in
+                case ( check proposition, check nat, check (Sort LProp) ) of
+                    ( Ok _, Err (TypeMismatch _), Err (TypeMismatch _) ) ->
+                        Expect.pass
+
+                    ( Err reason, _, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    _ ->
+                        Expect.fail "Refl (f x) cannot identify f x with f y at arbitrary data or proposition arguments"
+        , test "Refl resolves at the exact universe without inserting a raw instance" <|
+            \_ ->
+                let
+                    result =
+                        App (App (App (Global "$u:Eq:1") (Var 1)) (Var 0)) (Var 0)
+
+                    claim =
+                        Pi QZero "A" (Sort (LType 1)) (Pi QZero "x" (Var 0) result)
+
+                    check key =
+                        K.checkTheorem K.emptyEnv "reflexivity" claim (Global key)
+                in
+                case ( check "$u:Refl:1", check "$u:Refl:2", check "$u:Refl:0" ) of
+                    ( Ok after, Err (TypeMismatch _), Err (UnknownGlobal "$u:Refl:0") ) ->
+                        Expect.all
+                            [ \_ -> K.lookupCtor "$u:Refl:1" after |> Maybe.map .indName |> Expect.equal (Just "$u:Eq:1")
+                            , \_ -> K.lookupTheorem "$u:Refl:1" after |> Expect.equal Nothing
+                            , \_ ->
+                                K.declarations after
+                                    |> Expect.equal
+                                        (K.declarations K.emptyEnv
+                                            ++ [ K.Theorem "reflexivity" claim (Global "$u:Refl:1") ]
+                                        )
+                            ]
+                            ()
+
+                    ( Err reason, _, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    _ ->
+                        Expect.fail "Expected a level mismatch and rejection of the noncanonical zero instance"
+        , test "an earlier monomorphic theorem proves its stored statement in the original environment" <|
+            \_ ->
+                let
+                    claim =
+                        Global "TrueProp"
+
+                    extend env =
+                        K.checkTheorem env "reuse" claim (Global "prior")
+                in
+                case K.checkTheorem K.emptyEnv "prior" claim (Global "Triv") of
+                    Err reason ->
+                        Expect.fail (K.errorToString reason)
+
+                    Ok before ->
+                        case ( extend before, extend K.emptyEnv, K.checkTheorem before "reuse" (Global "Empty") (Global "prior") ) of
+                            ( Ok after, Err (UnknownGlobal "prior"), Err (TypeMismatch _) ) ->
+                                Expect.all
+                                    [ \_ -> K.lookupTheorem "prior" after |> Expect.equal (Just claim)
+                                    , \_ -> K.lookupTheorem "reuse" before |> Expect.equal Nothing
+                                    , \_ -> K.lookupTheorem "reuse" after |> Expect.equal (Just claim)
+                                    , \_ ->
+                                        K.declarations after
+                                            |> Expect.equal (K.declarations before ++ [ K.Theorem "reuse" claim (Global "prior") ])
+                                    ]
+                                    ()
+
+                            ( Err reason, _, _ ) ->
+                                Expect.fail (K.errorToString reason)
+
+                            _ ->
+                                Expect.fail "The original theorem must exist and its statement must match"
         , test "a theorem uses the original alias only when its definition is transparent" <|
             \_ ->
                 let

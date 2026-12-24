@@ -1,0 +1,240 @@
+module PredNatTypingProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import NatIotaProofs exposing (leNatPredBase, leNatPredStep, predNatBody, predNatType)
+import NatTypingProofs exposing
+    ( baseTyped, leType, natFormed, quantifyNat, reflexivityType, successorResult
+    , successorType, zeroLe, zeroLeFormed, zeroTyped
+    )
+import ScopeProofs exposing (Scoped)
+import SortProofs exposing (Reads(..), functionLevel)
+import TypingProofs exposing (Declares)
+
+
+predLe : (n : Term) -> Term
+predLe n =
+    App (App (Global "LeNat") (App (Global "predNat") n)) n
+
+
+def predStepBody : Term =
+    App (App (App (Global "LeSucc") (Var 1)) (Var 1)) (App (Global "LeRefl") (Var 1))
+
+
+def predStepMinor : Term =
+    Lam QMany "k" (Global "Nat") (Lam QMany "_" (predLe (Var 0)) predStepBody)
+
+
+def predRecursor : Term =
+    Rec
+        (RecApp "Nat" LProp [] (Lam QMany "k" (Global "Nat") (predLe (Var 0)))
+            [ App (Global "LeRefl") (Global "Zero"), predStepMinor ] [] (Var 0)
+        )
+
+
+theorem leFormed :
+    Declares sig "LeNat" leType Nothing
+    -> HasType sig ctx m (Global "Nat")
+    -> HasType sig ctx n (Global "Nat")
+    -> HasType sig ctx (App (App (Global "LeNat") m) n) (Sort LProp)
+leFormed le left right =
+    by
+        let
+            closed : Scoped 9007199254740991 0 leType
+            closed =
+                by
+                    simp [leType]
+                    auto
+
+            family =
+                ByConstant sig ctx "LeNat" leType Nothing 9007199254740991 le closed
+
+            applied =
+                ByApplication sig ctx QMany "m" (Global "Nat") (Pi QMany "n" (Global "Nat") (Sort LProp))
+                    (Global "LeNat") m family left
+        in
+        exact
+            ByApplication sig ctx QMany "n" (Global "Nat") (Sort LProp)
+                (App (Global "LeNat") m) n applied right
+
+
+theorem predLeFormed :
+    Declares sig "LeNat" leType Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> HasType sig ctx n (Global "Nat")
+    -> HasType sig ctx (predLe n) (Sort LProp)
+predLeFormed le pred typed =
+    by
+        let
+            closed : Scoped 9007199254740991 0 predNatType
+            closed =
+                by auto
+
+            function =
+                ByConstant sig ctx "predNat" predNatType (Just predNatBody) 9007199254740991 pred closed
+
+            previous =
+                ByApplication sig ctx QMany "n" (Global "Nat") (Global "Nat")
+                    (Global "predNat") n function typed
+        in
+        exact (leFormed le previous typed)
+
+
+-- LeSucc receives k twice. Its first argument crosses both remaining
+-- constructor binders, reaching index 3 under h. Supplying the second
+-- argument puts the two occurrences at index 2 until LeRefl k removes h.
+
+
+theorem predStepBodyTyped :
+    Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> HasType sig ctx (Var 1) (Global "Nat")
+    -> HasType sig ctx predStepBody
+        (App (App (Global "LeNat") (Var 1)) (App (Global "Succ") (Var 1)))
+predStepBodyTyped reflexive successor k =
+    by
+        let
+            reflClosed : Scoped 9007199254740991 0 reflexivityType
+            reflClosed =
+                by auto
+
+            succClosed : Scoped 9007199254740991 0 successorType
+            succClosed =
+                by
+                    simp [successorType, successorResult]
+                    auto
+
+            same =
+                ByApplication sig ctx QMany "m" (Global "Nat") (App (App (Global "LeNat") (Var 0)) (Var 0))
+                    (Global "LeRefl") (Var 1)
+                    (ByConstant sig ctx "LeRefl" reflexivityType Nothing 9007199254740991 reflexive reflClosed)
+                    k
+
+            first =
+                ByApplication sig ctx QMany "m" (Global "Nat") successorResult
+                    (Global "LeSucc") (Var 1)
+                    (ByConstant sig ctx "LeSucc" successorType Nothing 9007199254740991 successor succClosed)
+                    k
+
+            second =
+                ByApplication sig ctx QMany "k" (Global "Nat")
+                    (Pi QMany "h" (App (App (Global "LeNat") (Var 2)) (Var 0))
+                        (App (App (Global "LeNat") (Var 3)) (App (Global "Succ") (Var 1))))
+                    (App (Global "LeSucc") (Var 1)) (Var 1) first k
+        in
+        exact
+            ByApplication sig ctx QMany "h" (App (App (Global "LeNat") (Var 1)) (Var 1))
+                (App (App (Global "LeNat") (Var 2)) (App (Global "Succ") (Var 2)))
+                (App (App (Global "LeSucc") (Var 1)) (Var 1)) (App (Global "LeRefl") (Var 1)) second same
+
+
+-- The branch ignores its induction hypothesis, but k still crosses it.
+-- Convert under both binders using the open predNat (Succ k) computation.
+
+
+theorem predStepTyped :
+    (ctx : List Term)
+    -> Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> HasType sig ctx predStepMinor
+        (Pi QMany "k" (Global "Nat")
+            (Pi QMany "_" (predLe (Var 0)) (predLe (App (Global "Succ") (Var 1)))))
+predStepTyped ctx nat zero succ le reflexive successor pred =
+    by
+        let
+            index =
+                Newest ctx (Global "Nat")
+
+            premise =
+                predLeFormed le pred (ByVariable sig (Global "Nat" :: ctx) 0 (Global "Nat") index)
+
+            k =
+                ByVariable sig (predLe (Var 0) :: Global "Nat" :: ctx) 1 (Global "Nat")
+                    (Earlier (Global "Nat" :: ctx) 0 (Global "Nat") (predLe (Var 0)) index)
+
+            closed : Scoped 9007199254740991 0 (Pi QMany "n" (Global "Nat") (Global "Nat"))
+            closed =
+                by auto
+
+            ctor =
+                ByConstant sig (predLe (Var 0) :: Global "Nat" :: ctx) "Succ"
+                    (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing 9007199254740991 succ closed
+
+            next =
+                ByApplication sig (predLe (Var 0) :: Global "Nat" :: ctx) QMany "n"
+                    (Global "Nat") (Global "Nat") (Global "Succ") (Var 1) ctor k
+
+            result =
+                predLeFormed le pred next
+
+            converted =
+                ByEquality sig (predLe (Var 0) :: Global "Nat" :: ctx) predStepBody
+                    (App (App (Global "LeNat") (Var 1)) (App (Global "Succ") (Var 1)))
+                    (predLe (App (Global "Succ") (Var 1))) LProp
+                    (predStepBodyTyped reflexive successor k) (leFormed le k next) result
+                    (leNatPredStep nat zero succ pred)
+
+            implies =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+
+            inner =
+                ByAbstraction sig (Global "Nat" :: ctx) QMany "_" (predLe (Var 0))
+                    (predLe (App (Global "Succ") (Var 1))) predStepBody LProp LProp LProp
+                    premise result implies converted
+
+            product =
+                ByProduct sig (Global "Nat" :: ctx) QMany "_" (predLe (Var 0))
+                    (predLe (App (Global "Succ") (Var 1))) LProp LProp LProp premise result implies
+        in
+        exact
+            ByAbstraction sig ctx QMany "k" (Global "Nat")
+                (Pi QMany "_" (predLe (Var 0)) (predLe (App (Global "Succ") (Var 1))))
+                (Lam QMany "_" (predLe (Var 0)) predStepBody) (LType 0) LProp LProp
+                (natFormed ctx nat) product quantifyNat inner
+
+
+theorem leNatPredLeTyped :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> HasType sig [] (Lam QMany "m" (Global "Nat") predRecursor)
+        (Pi QMany "m" (Global "Nat") (predLe (Var 0)))
+leNatPredLeTyped nat zero succ le reflexive successor pred =
+    by
+        let
+            major =
+                ByVariable sig [ Global "Nat" ] 0 (Global "Nat") (Newest [] (Global "Nat"))
+
+            motive =
+                predLeFormed le pred
+                    (ByVariable sig [ Global "Nat", Global "Nat" ] 0 (Global "Nat")
+                        (Newest [ Global "Nat" ] (Global "Nat")))
+
+            base =
+                ByEquality sig [ Global "Nat" ] (App (Global "LeRefl") (Global "Zero"))
+                    (zeroLe (Global "Zero")) (predLe (Global "Zero")) LProp
+                    (baseTyped [ Global "Nat" ] zero reflexive)
+                    (zeroLeFormed zero le (zeroTyped [ Global "Nat" ] zero))
+                    (predLeFormed le pred (zeroTyped [ Global "Nat" ] zero))
+                    (leNatPredBase nat zero succ pred)
+
+            body =
+                ByNatRec sig [ Global "Nat" ] LProp "k" (predLe (Var 0)) "k" "_"
+                    (App (Global "LeRefl") (Global "Zero")) predStepMinor (Var 0)
+                    nat zero succ motive base (predStepTyped [ Global "Nat" ] nat zero succ le reflexive successor pred)
+                    major
+        in
+        exact
+            ByAbstraction sig [] QMany "m" (Global "Nat") (predLe (Var 0)) predRecursor
+                (LType 0) LProp LProp (natFormed [] nat) (predLeFormed le pred major) quantifyNat body

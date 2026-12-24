@@ -103,10 +103,12 @@ import FormElm.Kernel.Readback exposing (QuoteMode(..))
 import FormElm.Kernel.ReadLoop as ReadLoop
 import FormElm.Kernel.Registration as Registration
 import FormElm.Kernel.Scheme as Scheme
+import FormElm.Kernel.SchemeRead as SchemeRead
 import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
+import FormElm.Kernel.TheoremCheck as TheoremCheck
 import FormElm.Kernel.Variable as Variable
 import FormElm.Sort as Sorts
 import Set exposing (Set)
@@ -467,12 +469,7 @@ lookupDef name (VerifiedEnv env) =
 
 lookupTheorem : String -> VerifiedEnv -> Maybe Term
 lookupTheorem name (VerifiedEnv env) =
-    case Scheme.resolve env.bounds name of
-        Just ( key, specialize ) ->
-            Dict.get key env.theorems |> Maybe.map specialize
-
-        Nothing ->
-            Nothing
+    SchemeRead.lookup Scheme.readServices Dict.get Dict.get env.bounds env.theorems name
 
 
 {-| The elaborator needs the abstract signature to infer an instance.
@@ -507,13 +504,26 @@ listDefs (VerifiedEnv env) =
     Dict.values env.defs
 
 
+namespace :
+    TheoremCheck.Namespace
+        (Dict String CheckedInd)
+        (Dict String OpaqueDecl)
+        (Dict String CtorInfo)
+        (Dict String DefDecl)
+        (Dict String Term)
+namespace =
+    { inductive = Dict.member
+    , opaque = Dict.member
+    , constructor = Dict.member
+    , definition = Dict.member
+    , raw = Dict.get
+    , protected = Sorts.reserved
+    }
+
+
 hasGlobal : String -> VerifiedEnv -> Bool
 hasGlobal name (VerifiedEnv env) =
-    Dict.member name env.inductives
-        || Dict.member name env.opaques
-        || Dict.member name env.ctors
-        || Dict.member name env.defs
-        || Dict.member name env.theorems
+    TheoremCheck.has namespace name env
 
 
 
@@ -3303,31 +3313,23 @@ checkFactInCtx env entries name ty proof =
         |> Result.andThen (\( ctx, _ ) -> checkProposition env ctx name ty proof)
 
 
-propositionChecks : (env -> VerifiedEnv) -> Registration.Checks env LinearUsage
-propositionChecks wrap =
-    { inferSort = \env -> inferSort (wrap env)
-    , eval = \env -> eval (wrap env)
-    , checkIn = \env -> checkIn (wrap env)
-    }
-
-
 checkProposition : VerifiedEnv -> Ctx -> String -> Term -> Term -> Result KernelError ()
 checkProposition env ctx name ty proof =
-    Registration.proposition (propositionChecks identity) env ctx name ty proof
+    Registration.proposition (TheoremCheck.checks checkingServices) env ctx name ty proof
 
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem (VerifiedEnv env) name thmTy proof =
-    Registration.register
-        { reserved = Sorts.reserved
-        , hasGlobal = \key data -> hasGlobal key (VerifiedEnv data)
-        , checks = propositionChecks VerifiedEnv
-        , declare = Scheme.declare
-        , insert = Dict.insert
-        , uses = termUsesQuotient
-        , mark = Set.insert
-        , theorem = Theorem
-        }
+    TheoremCheck.check namespace
+        (TheoremCheck.assemble
+            { scheme = Scheme.services
+            , insert = Dict.insert
+            , mark = Set.insert
+            , theorem = Theorem
+            }
+            termUsesQuotient
+        )
+        (VerifiedEnv >> checkingServices)
         env
         name
         thmTy

@@ -19,13 +19,14 @@ unblocks the next proof about the actual [kernel](../compiler/src/FormElm/Kernel
 
 ## Current dependency
 
-The [production loop results](formelm-self-verification.md#production-loops-and-registration)
-justify successful traversals under explicit semantic rules. The next
-step connects the successful proposition checks to validity of the exact
-registration result. Keep scope, old-state inference, typed conversion,
-concrete collection laws and initialization visible as separate obligations.
-The beta, transparent alias and natural recursion examples exercise the
-independent judgment. They do not quantify over all accepted proofs.
+The [registration proof](formelm-self-verification.md#scope-scheme-bounds-and-reuse-of-a-stored-theorem)
+connects the production checks to the exact update under explicit semantic
+and collection laws. Use the proof of monomorphic theorem reuse as the
+first case for global inference. Carry checked instances separately from
+raw bindings and index proof irrelevance by the local typing context.
+Preserve the scope and freshness results when extending inference under
+binders. Concrete table operations, initial declarations and general
+typed conversion still need proofs.
 
 ## Initial milestones
 

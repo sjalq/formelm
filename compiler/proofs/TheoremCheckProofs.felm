@@ -1,0 +1,147 @@
+module TheoremCheckProofs exposing (..)
+
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Registration exposing (State, register)
+import FormElm.Kernel.Scope exposing (outside)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.TheoremCheck exposing (Namespace, Writes, check, has, occupied, services)
+import OccurrenceProofs exposing (neither)
+
+
+theorem occupiedName :
+    (names : Namespace i o c d t) -> (env : State i o c d g b t u h) -> (key : String)
+    -> occupied names env key == True -> has names key env == True
+occupiedName names env key taken =
+    by
+        rewrite taken
+        refl
+
+
+theorem stored :
+    (names : Namespace i o c d t) -> (env : State i o c d g b t u h) -> (key : String)
+    -> (a : Term) -> names.raw key env.theorems == Just a
+    -> has names key env == True
+stored names env key a found =
+    by
+        cases occupied names env key as taken
+        case True ->
+            rewrite taken
+            refl
+
+        case False ->
+            rewrite taken
+            rewrite found
+            refl
+
+
+theorem vacant :
+    (names : Namespace i o c d t) -> (env : State i o c d g b t u h) -> (key : String)
+    -> has names key env == False
+    -> occupied names env key == False /\ names.raw key env.theorems == Nothing
+vacant names env key =
+    by
+        cases occupied names env key as taken
+        case True ->
+            rewrite occupiedName names env key taken
+            intro impossible
+            discriminate impossible
+
+        case False ->
+            cases names.raw key env.theorems as found
+            case Just ty ->
+                rewrite stored names env key ty found
+                intro impossible
+                discriminate impossible
+
+            case Nothing ->
+                intro _
+                split
+                case Left -> exact taken
+                case Right -> exact found
+
+
+theorem failed :
+    (names : Namespace i o c d t) -> (writes : Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (reason : KernelError)
+    -> register (services names writes resolve) env name claim proof == Err reason
+    -> check names writes resolve env name claim proof == Err reason
+failed names writes resolve env name claim proof reason error =
+    by
+        rewrite error
+        refl
+
+
+theorem closed :
+    (names : Namespace i o c d t) -> (writes : Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register (services names writes resolve) env name claim proof == Ok after
+    -> outside 0 claim == False -> outside 0 proof == False
+    -> check names writes resolve env name claim proof == Ok after
+closed names writes resolve env name claim proof after registered local term =
+    by
+        rewrite registered
+        rewrite local
+        rewrite term
+        refl
+
+
+theorem escaped :
+    (names : Namespace i o c d t) -> (writes : Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register (services names writes resolve) env name claim proof == Ok after
+    -> (outside 0 claim || outside 0 proof) == True
+    -> check names writes resolve env name claim proof
+        == Err (TypeMismatch "The theorem statement and proof must be closed.")
+escaped names writes resolve env name claim proof after registered bad =
+    by
+        rewrite registered
+        rewrite bad
+        refl
+
+
+theorem success :
+    (names : Namespace i o c d t) -> (writes : Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> check names writes resolve env name claim proof == Ok after
+    -> register (services names writes resolve) env name claim proof == Ok after
+        /\ (outside 0 claim == False /\ outside 0 proof == False)
+success names writes resolve env name claim proof after =
+    by
+        cases register (services names writes resolve) env name claim proof as registered
+        case Err reason ->
+            rewrite failed names writes resolve env name claim proof reason registered
+            intro impossible
+            discriminate impossible
+
+        case Ok result ->
+            cases (outside 0 claim || outside 0 proof) as bad
+            case True ->
+                rewrite escaped names writes resolve env name claim proof result registered bad
+                intro impossible
+                discriminate impossible
+
+            case False ->
+                destruct neither (outside 0 claim) (outside 0 proof) bad as statement term
+                rewrite closed names writes resolve env name claim proof result registered statement term
+                intro ok
+                injection ok as same
+                rewrite <- same
+                split
+                case Left -> exact registered
+                case Right ->
+                    split
+                    case Left -> exact statement
+                    case Right -> exact term

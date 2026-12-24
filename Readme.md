@@ -170,17 +170,17 @@ semantic rules.
 
 The independent [typing rules](compiler/proofs/ConversionTypingProofs.felm)
 can derive an [unreduced claim](compiler/proofs/ConversionTypingExampleProofs.felm).
-[Registration](compiler/proofs/ValidStateProofs.felm) keeps that original
-claim and earlier declarations. The preservation proof still needs the
-checker to justify the claim and proof in the old environment, plus laws
-for the kernel's tables and metadata.
+[Registration](compiler/proofs/TheoremSoundnessProofs.felm) keeps the original
+claim and earlier declarations under explicit inference, conversion and
+storage laws. When a proof names an [earlier monomorphic theorem](compiler/proofs/TheoremReuseProofs.felm)
+at its exact statement, the history supplies the typing evidence directly.
 
 The [universe proof](compiler/proofs/NormalizationProofs.felm) shows
 that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **2216 theorems in 163 suites** and independently replays
+The build checks **2301 theorems in 175 suites** and independently replays
 the batch and each suite with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 Explore the [reviewed statements](compiler/proofs/obligations.json),

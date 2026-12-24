@@ -1,0 +1,175 @@
+module SchemeWriteProofs exposing (..)
+
+import FormElm.Kernel.SchemeWrite exposing (Services, declare, offsets)
+import FormElm.Kernel.Term exposing (Term)
+
+
+-- Read the required costs from the original declaration. A signature
+-- supplies both the arity and the starting uses for the body.
+
+
+signature : Services b uses -> b -> Term -> uses
+signature svc old ty =
+    svc.collect old ty svc.empty
+
+
+combined : Services b uses -> b -> Term -> Term -> uses
+combined svc old ty body =
+    svc.collect old body (signature svc old ty)
+
+
+write : Services b uses -> b -> String -> Maybe (List Int) -> b
+write svc old name required =
+    case required of
+        Nothing ->
+            old
+
+        Just costs ->
+            svc.insert name costs old
+
+
+theorem success :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (new : b)
+    -> declare svc old name ty body == Ok new
+    -> new == write svc old name (offsets svc old ty body)
+success svc old name ty body new =
+    by
+        cases svc.dense (signature svc old ty) (svc.size (signature svc old ty)) as dense
+        case False ->
+            rewrite dense
+            intro impossible
+            discriminate impossible
+
+        case True ->
+            rewrite dense
+            cases Int.equal (svc.size (combined svc old ty body)) (svc.size (signature svc old ty)) as same
+            case False ->
+                rewrite same
+                intro impossible
+                discriminate impossible
+
+            case True ->
+                rewrite same
+                cases Int.equal (svc.size (signature svc old ty)) 0 as empty
+                case True ->
+                    rewrite empty
+                    intro ok
+                    injection ok as unchanged
+                    rewrite <- unchanged
+                    refl
+
+                case False ->
+                    rewrite empty
+                    cases svc.excessive (svc.values (combined svc old ty body)) as excessive
+                    case True ->
+                        rewrite excessive
+                        intro impossible
+                        discriminate impossible
+
+                    case False ->
+                        rewrite excessive
+                        intro ok
+                        injection ok as inserted
+                        rewrite <- inserted
+                        refl
+
+
+theorem zero :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (new : b)
+    -> svc.size (signature svc old ty) == 0
+    -> declare svc old name ty body == Ok new
+    -> new == old
+zero svc old name ty body new empty ok =
+    by
+        rewrite success svc old name ty body new ok
+        rewrite empty
+        refl
+
+
+-- The absence premise in stored is necessary. A successful monomorphic
+-- declaration leaves a stale value in place even though it has no offsets.
+
+
+theorem stale :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (new : b)
+    -> (get : String -> b -> Maybe (List Int)) -> (costs : List Int)
+    -> get name old == Just costs
+    -> svc.size (signature svc old ty) == 0
+    -> declare svc old name ty body == Ok new
+    -> get name new == Just costs /\ offsets svc old ty body == Nothing
+stale svc old name ty body new get costs present empty ok =
+    by
+        split
+        case Left ->
+            rewrite zero svc old name ty body new empty ok
+            exact present
+
+        case Right ->
+            rewrite empty
+            refl
+
+
+-- For a positive arity, the body can increase even one parameter's
+-- cost. The insertion must include those increases in signature order.
+
+
+theorem positive :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (new : b)
+    -> (0 < svc.size (signature svc old ty)) == True
+    -> declare svc old name ty body == Ok new
+    -> new == svc.insert name (svc.values (combined svc old ty body)) old
+positive svc old name ty body new nonempty ok =
+    by
+        let
+            nonzero : (n : Int) -> (0 < n) == True -> Int.equal n 0 == False
+            nonzero n =
+                by induction n
+        in
+        rewrite success svc old name ty body new ok
+        rewrite nonzero (svc.size (signature svc old ty)) nonempty
+        refl
+
+
+theorem stored :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (get : String -> b -> Maybe (List Int))
+    -> get name old == Nothing
+    -> (0 insert : (costs : List Int) -> get name (svc.insert name costs old) == Just costs)
+    -> (new : b) -> declare svc old name ty body == Ok new
+    -> get name new == offsets svc old ty body
+stored svc old name ty body get missing insert new ok =
+    by
+        rewrite success svc old name ty body new ok
+        cases offsets svc old ty body as required
+        case Nothing ->
+            rewrite required
+            exact missing
+
+        case Just costs ->
+            rewrite required
+            exact (insert costs)
+
+
+theorem earlier :
+    (svc : Services b uses) -> (old : b) -> (name : String)
+    -> (ty : Term) -> (body : Term) -> (get : String -> b -> Maybe (List Int))
+    -> (0 keep : (costs : List Int) -> (key : String) -> key /= name
+            -> get key (svc.insert name costs old) == get key old
+       )
+    -> (new : b) -> declare svc old name ty body == Ok new
+    -> (key : String) -> key /= name -> get key new == get key old
+earlier svc old name ty body get keep new ok key other =
+    by
+        rewrite success svc old name ty body new ok
+        cases offsets svc old ty body as required
+        case Nothing ->
+            rewrite required
+            refl
+
+        case Just costs ->
+            rewrite required
+            exact (keep costs key other)

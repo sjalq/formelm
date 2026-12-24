@@ -17,6 +17,11 @@ import TypingProofs exposing (Binding, Declares, Derives(..))
 -- As in Derives, the validity of the input signature and context is
 -- a separate obligation.
 --
+-- ByLet checks the body at an arbitrary variable. ByZeta checks it
+-- with the local definition in place, so the body can use the value
+-- in its types. Scope still applies to the original syntax, including
+-- every occurrence under another binder.
+--
 -- ByNatRec treats the three opaque declarations as the built-in Nat
 -- family. The motive body is written under a single Nat binder. Insert
 -- the predecessor below it, instantiate at Succ predecessor, then cross
@@ -79,6 +84,16 @@ type HasType : List Binding -> List Term -> Term -> Term -> Prop
         -> HasType sig ctx x a
         -> HasType sig (a :: ctx) body b
         -> HasType sig ctx (Let name a x body) (parallel (single x) b)
+
+    | ByZeta :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (name : String) -> (a : Term) -> (b : Term)
+        -> (x : Term) -> (body : Term) -> (u : Level)
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig ctx x a
+        -> (0 scope : Scoped 9007199254740991 (List.length ctx) (Let name a x body))
+        -> HasType sig ctx (parallel (single x) body) b
+        -> HasType sig ctx (Let name a x body) b
 
     | ByCumulativity :
         (sig : List Binding) -> (ctx : List Term)
@@ -164,6 +179,10 @@ preserveHasType typing =
         case ByLet s local name a b x body u _ _ _ domain value inner ->
             intro dest keep
             exact (ByLet dest local name a b x body u (domain keep) (value keep) (inner keep))
+
+        case ByZeta s local name a b x body u _ _ scoped _ domain value inner ->
+            intro dest keep
+            exact (ByZeta dest local name a b x body u (domain keep) (value keep) scoped (inner keep))
 
         case ByCumulativity s local a u v _ below prev ->
             intro dest keep

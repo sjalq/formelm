@@ -1,0 +1,226 @@
+module PredNatExampleProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import NatIotaProofs exposing (predNatBody, predNatRec, predNatStep, predNatType)
+import NatTypingExampleProofs exposing (minimalSignature)
+import NatTypingProofs exposing
+    ( leType, natFormed, quantifyNat, reflexivityType, successorType, zeroTyped )
+import PredNatTypingProofs exposing
+    ( leNatPredLeTyped, predLe, predLeFormed, predRecursor, predStepBody, predStepMinor )
+import ScopeProofs exposing (Scoped)
+import SortProofs exposing (smallProduct)
+import TypingProofs exposing (Binding(..), Declares(..))
+import ValidStateProofs exposing (Body(..), Typed(..))
+
+
+-- Check the computation against its earlier signature. The recursor
+-- returns Nat in Type 0. Its second branch variable is the recursive
+-- result, while the body projects the predecessor at index 1.
+
+
+theorem predNatDefinition :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Body sig predNatType predNatBody
+predNatDefinition nat zero succ =
+    by
+        let
+            closed : Scoped 9007199254740991 0 predNatType
+            closed =
+                by auto
+
+            scoped : Scoped 9007199254740991 0 predNatBody
+            scoped =
+                by
+                    simp [predNatBody, predNatRec, predNatStep]
+                    auto
+
+            domain =
+                natFormed [] nat
+
+            outer =
+                natFormed [ Global "Nat" ] nat
+
+            field =
+                natFormed [ Global "Nat", Global "Nat" ] nat
+
+            result =
+                natFormed [ Global "Nat", Global "Nat", Global "Nat" ] nat
+
+            formed =
+                ByProduct sig [] QMany "n" (Global "Nat") (Global "Nat")
+                    (LType 0) (LType 0) (LType 0) domain outer smallProduct
+
+            k =
+                ByVariable sig [ Global "Nat", Global "Nat", Global "Nat" ] 1 (Global "Nat")
+                    (Earlier [ Global "Nat", Global "Nat" ] 0 (Global "Nat") (Global "Nat")
+                        (Newest [ Global "Nat" ] (Global "Nat")))
+
+            inner =
+                ByAbstraction sig [ Global "Nat", Global "Nat" ] QMany "_" (Global "Nat") (Global "Nat")
+                    (Var 1) (LType 0) (LType 0) (LType 0) field result smallProduct k
+
+            product =
+                ByProduct sig [ Global "Nat", Global "Nat" ] QMany "_" (Global "Nat") (Global "Nat")
+                    (LType 0) (LType 0) (LType 0) field result smallProduct
+
+            step =
+                ByAbstraction sig [ Global "Nat" ] QMany "k" (Global "Nat")
+                    (Pi QMany "_" (Global "Nat") (Global "Nat")) (Lam QMany "_" (Global "Nat") (Var 1))
+                    (LType 0) (LType 0) (LType 0) outer product smallProduct inner
+
+            major =
+                ByVariable sig [ Global "Nat" ] 0 (Global "Nat") (Newest [] (Global "Nat"))
+
+            body =
+                ByNatRec sig [ Global "Nat" ] (LType 0) "_" (Global "Nat") "k" "_"
+                    (Global "Zero") predNatStep (Var 0)
+                    nat zero succ field (zeroTyped [ Global "Nat" ] zero) step major
+
+            typed =
+                ByAbstraction sig [] QMany "n" (Global "Nat") (Global "Nat") (predNatRec (Var 0))
+                    (LType 0) (LType 0) (LType 0) domain outer smallProduct body
+        in
+        exact (Computation sig predNatType predNatBody (LType 0) closed scoped formed typed)
+
+
+-- Kernel.initEnv's exact leNatPredLe declaration. The six opaque
+-- entries and the visible predNat body are the only lookup premises.
+
+
+theorem leNatPredLe :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Typed sig
+        (Pi QMany "m" (Global "Nat")
+            (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0)))
+        (Lam QMany "m" (Global "Nat")
+            (Rec
+                (RecApp "Nat" LProp []
+                    (Lam QMany "k" (Global "Nat")
+                        (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0)))
+                    [ App (Global "LeRefl") (Global "Zero")
+                    , Lam QMany "k" (Global "Nat")
+                        (Lam QMany "_" (App (App (Global "LeNat") (App (Global "predNat") (Var 0))) (Var 0))
+                            (App (App (App (Global "LeSucc") (Var 1)) (Var 1)) (App (Global "LeRefl") (Var 1)))
+                        )
+                    ]
+                    [] (Var 0)
+                )
+            )
+        )
+leNatPredLe nat zero succ le reflexive successor pred =
+    by
+        let
+            closed : Scoped 9007199254740991 0 (Pi QMany "m" (Global "Nat") (predLe (Var 0)))
+            closed =
+                by
+                    simp [predLe]
+                    auto
+
+            scoped : Scoped 9007199254740991 0 (Lam QMany "m" (Global "Nat") predRecursor)
+            scoped =
+                by
+                    simp [predRecursor, predStepMinor, predStepBody, predLe]
+                    auto
+
+            major =
+                ByVariable sig [ Global "Nat" ] 0 (Global "Nat") (Newest [] (Global "Nat"))
+
+            formed =
+                ByProduct sig [] QMany "m" (Global "Nat") (predLe (Var 0)) (LType 0) LProp LProp
+                    (natFormed [] nat) (predLeFormed le pred major) quantifyNat
+        in
+        exact
+            Derived sig (Pi QMany "m" (Global "Nat") (predLe (Var 0))) (Lam QMany "m" (Global "Nat") predRecursor)
+                closed scoped formed (leNatPredLeTyped nat zero succ le reflexive successor pred)
+
+
+-- Witness the lookups separately from production environment validity.
+-- predNat checks before its own entry is visible to the theorem.
+
+
+theorem predNatInMinimalSignature :
+    Body minimalSignature predNatType predNatBody
+predNatInMinimalSignature =
+    by
+        let
+            nat : Declares minimalSignature "Nat" (Sort (LType 0)) Nothing
+            nat =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            zero : Declares minimalSignature "Zero" (Global "Nat") Nothing
+            zero =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            succ : Declares minimalSignature "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+            succ =
+                by
+                    simp [minimalSignature]
+                    auto
+        in
+        exact (predNatDefinition nat zero succ)
+
+
+def predSignature : List Binding =
+    Binding "predNat" predNatType (Just predNatBody) :: minimalSignature
+
+
+theorem leNatPredLeInMinimalSignature :
+    Typed predSignature
+        (Pi QMany "m" (Global "Nat") (predLe (Var 0)))
+        (Lam QMany "m" (Global "Nat") predRecursor)
+leNatPredLeInMinimalSignature =
+    by
+        let
+            nat : Declares predSignature "Nat" (Sort (LType 0)) Nothing
+            nat =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+
+            zero : Declares predSignature "Zero" (Global "Nat") Nothing
+            zero =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+
+            succ : Declares predSignature "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+            succ =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+
+            le : Declares predSignature "LeNat" leType Nothing
+            le =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+
+            reflexive : Declares predSignature "LeRefl" reflexivityType Nothing
+            reflexive =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+
+            successor : Declares predSignature "LeSucc" successorType Nothing
+            successor =
+                by
+                    simp [predSignature, minimalSignature]
+                    auto
+        in
+        exact
+            leNatPredLe nat zero succ le reflexive successor
+                (Head minimalSignature "predNat" predNatType (Just predNatBody))

@@ -1,0 +1,115 @@
+module TheoremSoundnessProofs exposing (..)
+
+import BoundedCheckingProofs as Bounded
+import CheckingTypingProofs exposing (inference, queries)
+import ConversionTypingProofs exposing (HasType)
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Context exposing (Closure, Ctx, Value, emptyCtx)
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import FormElm.Kernel.TheoremCheck exposing (Namespace, Writes, check, checks, services)
+import RegistrationProofs as Registration
+import SchemeRegistrationProofs as Tables exposing (Tables, namespace, observe, writes)
+import ScopeCheckProofs as Scope
+import TheoremCheckProofs as Driver
+import TypingProofs exposing (Binding(..))
+import ValidStateProofs exposing (Typed(..), Valid)
+
+
+-- All three actions use the same resolver at the original environment.
+
+
+theorem sorting :
+    (resolve : env -> Checking.Services usage) -> (before : env)
+    -> (checks resolve).inferSort before == Checking.sort (resolve before)
+sorting resolve before =
+    by refl
+
+
+theorem evaluating :
+    (resolve : env -> Checking.Services usage) -> (before : env)
+    -> (checks resolve).eval before == (resolve before).evaluate
+evaluating resolve before =
+    by refl
+
+
+theorem checking :
+    (resolve : env -> Checking.Services usage) -> (before : env)
+    -> (checks resolve).checkIn before == Checking.check (resolve before) 0
+checking resolve before =
+    by refl
+
+
+theorem typed :
+    (names : Namespace i o c d t) -> (writes : Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> check names writes resolve env name claim proof == Ok after
+    -> (sig : List Binding)
+    -> (0 aligned : Ctx -> List Term -> Prop)
+    -> (0 represents : Ctx -> Value -> Term -> Prop)
+    -> (0 codomain : Ctx -> Closure -> Term -> Prop)
+    -> Bounded.Laws usage (resolve env) sig aligned represents codomain
+    -> aligned emptyCtx []
+    -> inference (resolve env) sig aligned represents emptyCtx claim
+    -> queries (resolve env) sig aligned represents emptyCtx proof
+    -> Typed sig claim proof
+typed names writes resolve env name claim proof after ok sig aligned represents codomain laws linked infer inputs =
+    by
+        destruct Driver.success names writes resolve env name claim proof after ok as registered closed
+        destruct closed as statement subject
+        destruct
+            Registration.success (services names writes resolve) env name claim proof after registered
+            as decisions _
+        destruct decisions as _ calls
+        destruct calls as _ accepted
+        let
+            evidence =
+                Registration.accepted (checks resolve) env emptyCtx name claim proof accepted
+
+            local =
+                Scope.scoped 0 claim statement
+
+            scoped =
+                Scope.scoped 0 proof subject
+        in
+        destruct
+            Bounded.registrationTyping evidence (resolve env)
+                (sorting resolve env) (evaluating resolve env) (checking resolve env)
+                laws [] linked local scoped infer inputs
+            as formed derived
+        exact (Derived sig claim proof local scoped formed derived)
+
+
+-- The statement and proof were checked in env. The new theorem's type
+-- and proof are kept unmodified. Its bound uses both traversals.
+
+
+theorem preserve :
+    Tables i o c d b t u h uses view store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> Valid i o c d g b t u h checkedBase (observe view store) env sig
+    -> check (namespace view) (writes view store) resolve env name claim proof == Ok after
+    -> (0 aligned : Ctx -> List Term -> Prop)
+    -> (0 represents : Ctx -> Value -> Term -> Prop)
+    -> (0 codomain : Ctx -> Closure -> Term -> Prop)
+    -> Bounded.Laws usage (resolve env) sig aligned represents codomain
+    -> aligned emptyCtx []
+    -> inference (resolve env) sig aligned represents emptyCtx claim
+    -> queries (resolve env) sig aligned represents emptyCtx proof
+    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
+        /\ Valid i o c d g b t u h checkedBase (observe view store) after (Binding name claim Nothing :: sig)
+preserve tables resolve env name claim proof after checkedBase sig valid ok =
+    by
+        intro aligned represents codomain laws linked infer inputs
+        exact
+            Tables.preserve tables resolve env name claim proof after checkedBase sig valid ok
+                (typed (namespace view) (writes view store) resolve env name claim proof after ok sig
+                    aligned represents codomain laws linked infer inputs)

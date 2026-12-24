@@ -1,0 +1,216 @@
+module ScopeCheckProofs exposing (..)
+
+import FormElm.Kernel.Scope exposing (outside)
+import FormElm.Kernel.Term exposing (..)
+import OccurrenceProofs exposing (neither)
+import ScopeProofs exposing (Scoped(..), ScopedList(..))
+
+
+theorem accepted : (test : Bool) -> not test == False -> test == True
+accepted test =
+    by induction test
+
+
+-- The checker uses a saturating successor. It only follows a body when
+-- that successor is the exact increment required by Scoped.
+
+
+theorem beneath :
+    (d : Int) -> (term : Term)
+    -> not (d < 9007199254740991) == False
+    -> Scoped 9007199254740991 (depthUnder d) term
+    -> ((d < 9007199254740991) == True) /\ Scoped 9007199254740991 (d + 1) term
+beneath d term check body =
+    by
+        let
+            room =
+                accepted (d < 9007199254740991) check
+
+            advanced : depthUnder d == d + 1
+            advanced =
+                by
+                    rewrite room
+                    refl
+        in
+        split
+        case Left -> exact room
+        case Right ->
+            rewrite <- advanced
+            exact body
+
+
+-- Generalize the depth in all three induction hypotheses. A recursor
+-- and its lists keep it unchanged. Only Pi, Lam and Let descend.
+
+
+theorem scopedTerm :
+    (term : Term) -> (d : Int)
+    -> outside d term == False -> Scoped 9007199254740991 d term
+scopedTerm term =
+    by
+        induction term
+        case Var i ->
+            intro d ok
+            destruct neither (not (0 <= i)) (not (i < d) || not (d <= 9007199254740991)) ok as lo rest
+            destruct neither (not (i < d)) (not (d <= 9007199254740991)) rest as hi fits
+            exact
+                Index 9007199254740991 d i (accepted (0 <= i) lo)
+                    (accepted (i < d) hi) (accepted (d <= 9007199254740991) fits)
+
+        case Global _ -> auto
+        case Sort _ -> auto
+
+        case Pi q name a b domain body ->
+            intro d ok
+            destruct neither (not (d < 9007199254740991) || outside d a) (outside (depthUnder d) b) ok as first second
+            destruct neither (not (d < 9007199254740991)) (outside d a) first as check valid
+            destruct beneath d b check (body (depthUnder d) second) as room deeper
+            exact (Product q name room (domain d valid) deeper)
+
+        case Lam q name a b domain body ->
+            intro d ok
+            destruct neither (not (d < 9007199254740991) || outside d a) (outside (depthUnder d) b) ok as first second
+            destruct neither (not (d < 9007199254740991)) (outside d a) first as check valid
+            destruct beneath d b check (body (depthUnder d) second) as room deeper
+            exact (Lambda q name room (domain d valid) deeper)
+
+        case App f a fn arg ->
+            intro d ok
+            destruct neither (outside d a) (outside d f) ok as first second
+            exact (Apply (fn d second) (arg d first))
+
+        case Let name a v b ty value body ->
+            intro d ok
+            destruct neither (not (d < 9007199254740991) || outside d a || outside d v) (outside (depthUnder d) b) ok as first second
+            destruct neither (not (d < 9007199254740991)) (outside d a || outside d v) first as check before
+            destruct neither (outside d a) (outside d v) before as valid bound
+            destruct beneath d b check (body (depthUnder d) second) as room deeper
+            exact (Bind name room (ty d valid) (value d bound) deeper)
+
+        case Rec r fields -> exact fields
+
+        case QuotType a r ty rel ->
+            intro d ok
+            destruct neither (outside d a) (outside d r) ok as first second
+            exact (Quotient (ty d first) (rel d second))
+
+        case QuotMk a r v ty rel value ->
+            intro d ok
+            destruct neither (outside d a || outside d r) (outside d v) ok as pair third
+            destruct neither (outside d a) (outside d r) pair as first second
+            exact (Project (ty d first) (rel d second) (value d third))
+
+        case QuotLift a r b f h v ty rel out fn respects value ->
+            intro d ok
+            destruct neither (outside d a || outside d r || outside d b || outside d f || outside d h) (outside d v) ok as front sixth
+            destruct neither (outside d a) (outside d r || outside d b || outside d f || outside d h) front as first tail0
+            destruct neither (outside d r) (outside d b || outside d f || outside d h) tail0 as second tail1
+            destruct neither (outside d b) (outside d f || outside d h) tail1 as third tail2
+            destruct neither (outside d f) (outside d h) tail2 as fourth fifth
+            exact (Lift (ty d first) (rel d second) (out d third) (fn d fourth) (respects d fifth) (value d sixth))
+
+        case QuotSound a r x y p ty rel left right proof ->
+            intro d ok
+            destruct neither (outside d a || outside d r || outside d x || outside d y) (outside d p) ok as front fifth
+            destruct neither (outside d a) (outside d r || outside d x || outside d y) front as first tail0
+            destruct neither (outside d r) (outside d x || outside d y) tail0 as second tail1
+            destruct neither (outside d x) (outside d y) tail1 as third fourth
+            exact (Sound (ty d first) (rel d second) (left d third) (right d fourth) (proof d fifth))
+
+
+theorem scopedRecord :
+    (r : RecApp) -> (d : Int)
+    -> outside d (Rec r) == False -> Scoped 9007199254740991 d (Rec r)
+scopedRecord r =
+    by
+        induction r
+        case RecApp name level ps m ms ix t params motive minors indices major ->
+            intro d ok
+            destruct neither (List.any (outside d) ps || outside d m || List.any (outside d) ms || List.any (outside d) ix) (outside d t) ok as front fifth
+            destruct neither (List.any (outside d) ps) (outside d m || List.any (outside d) ms || List.any (outside d) ix) front as first tail0
+            destruct neither (outside d m) (List.any (outside d) ms || List.any (outside d) ix) tail0 as second tail1
+            destruct neither (List.any (outside d) ms) (List.any (outside d) ix) tail1 as third fourth
+            exact
+                Recurse name level (params d first) (motive d second)
+                    (minors d third) (indices d fourth) (major d fifth)
+
+
+theorem scopedList :
+    (terms : List Term) -> (d : Int)
+    -> List.any (outside d) terms == False -> ScopedList 9007199254740991 d terms
+scopedList terms =
+    by
+        induction terms
+        case Nil -> auto
+        case Cons t ts item rest ->
+            intro d ok
+            destruct neither (outside d t) (List.any (outside d) ts) ok as first later
+            exact (Prepend (item d first) (rest d later))
+
+
+theorem scoped :
+    (d : Int) -> (term : Term)
+    -> outside d term == False -> Scoped 9007199254740991 d term
+scoped d term =
+    scopedTerm term d
+
+
+-- Check the last exact depth on both sides of a binder.
+
+
+theorem fullDepth :
+    outside 9007199254740991 (Lam QMany "x" (Sort LProp) (Var 0)) == True
+fullDepth =
+    by refl
+
+
+theorem lastBinder :
+    outside 9007199254740990 (Lam QMany "x" (Sort LProp) (Var 0)) == False
+lastBinder =
+    by refl
+
+
+theorem freeIndex : outside 0 (Var 0) == True
+freeIndex =
+    by refl
+
+
+theorem negativeIndex : outside 1 (Var (-1)) == True
+negativeIndex =
+    by refl
+
+
+theorem negativeDepth : outside (-1) (Sort LProp) == True
+negativeDepth =
+    by refl
+
+
+theorem openDomain : outside 0 (Pi QMany "x" (Var 0) (Var 0)) == True
+openDomain =
+    by refl
+
+
+-- The let value is out of scope even though reducing the let erases it.
+
+
+theorem openValue : outside 0 (Let "x" (Sort LProp) (Var 0) (Sort LProp)) == True
+openValue =
+    by refl
+
+
+theorem nestedBinders :
+    outside 0 (Pi QMany "a" (Sort LProp) (Lam QMany "x" (Var 0) (Let "y" (Var 1) (Var 0) (Var 2)))) == False
+nestedBinders =
+    by refl
+
+
+theorem openIndexList :
+    outside 0 (Rec (RecApp "T" LProp [] (Sort LProp) [] [ Sort LProp, Var 0 ] (Sort LProp))) == True
+openIndexList =
+    by refl
+
+
+theorem openRespectProof :
+    outside 0 (QuotLift (Sort LProp) (Sort LProp) (Sort LProp) (Sort LProp) (Var 0) (Sort LProp)) == True
+openRespectProof =
+    by refl

@@ -1,0 +1,82 @@
+module LetTypingExampleProofs exposing (..)
+
+import ConversionTypingExampleProofs exposing (truthFormed)
+import ConversionTypingProofs exposing (HasType(..), fromDerives)
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (Reads(..), functionLevel, propHasType)
+import TypingProofs exposing (Binding(..), Declares(..), weaken)
+
+
+-- The two occurrences of Var 0 refer to different binders. Substituting
+-- P changes the domain to TrueProp and leaves the lambda body bound to x.
+-- Only then can Triv serve as the argument.
+
+
+theorem letFromDeclarations :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Declares sig "Triv" (Global "TrueProp") Nothing
+    -> HasType sig []
+        (Let "P" (Sort LProp) (Global "TrueProp")
+            (App (Lam QMany "x" (Var 0) (Var 0)) (Global "Triv"))
+        )
+        (Global "TrueProp")
+letFromDeclarations truth triv =
+    by
+        let
+            scoped : Scoped 9007199254740991 0
+                (Let "P" (Sort LProp) (Global "TrueProp")
+                    (App (Lam QMany "x" (Var 0) (Var 0)) (Global "Triv"))
+                )
+            scoped =
+                by auto
+
+            domain =
+                ByUniverse sig [] LProp (LType 0) propHasType
+
+            formed =
+                truthFormed truth
+
+            value =
+                fromDerives formed
+
+            variable =
+                ByVariable sig [ Global "TrueProp" ] 0 (Global "TrueProp")
+                    (Newest [] (Global "TrueProp"))
+
+            product =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+
+            fn =
+                ByAbstraction sig [] QMany "x" (Global "TrueProp") (Global "TrueProp") (Var 0)
+                    LProp LProp LProp value (fromDerives (weaken (Global "TrueProp") formed)) product variable
+
+            arg =
+                ByConstant sig [] "Triv" (Global "TrueProp") Nothing 9007199254740991 triv (Scope.Named "TrueProp")
+
+            inner =
+                ByApplication sig [] QMany "x" (Global "TrueProp") (Global "TrueProp")
+                    (Lam QMany "x" (Global "TrueProp") (Var 0)) (Global "Triv") fn arg
+        in
+        exact
+            ByZeta sig [] "P" (Sort LProp) (Global "TrueProp") (Global "TrueProp")
+                (App (Lam QMany "x" (Var 0) (Var 0)) (Global "Triv")) (LType 0)
+                domain value scoped inner
+
+
+theorem letInMinimalSignature :
+    HasType [ Binding "Triv" (Global "TrueProp") Nothing, Binding "TrueProp" (Sort LProp) Nothing ]
+        []
+        (Let "P" (Sort LProp) (Global "TrueProp")
+            (App (Lam QMany "x" (Var 0) (Var 0)) (Global "Triv"))
+        )
+        (Global "TrueProp")
+letInMinimalSignature =
+    letFromDeclarations
+        (Later [ Binding "TrueProp" (Sort LProp) Nothing ] "TrueProp" (Sort LProp) Nothing
+            (Binding "Triv" (Global "TrueProp") Nothing)
+            (Head [] "TrueProp" (Sort LProp) Nothing)
+        )
+        (Head [ Binding "TrueProp" (Sort LProp) Nothing ] "Triv" (Global "TrueProp") Nothing)

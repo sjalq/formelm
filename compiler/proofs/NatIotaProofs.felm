@@ -1,0 +1,157 @@
+module NatIotaProofs exposing (..)
+
+import DefinitionEqualityProofs exposing (Delta(..), Equivalent(..))
+import FormElm.Kernel.Term exposing (..)
+import ReductionProofs exposing (Step(..), Steps(..))
+import ScopeProofs exposing (Scoped)
+import TypingProofs exposing (Binding, Declares)
+
+
+-- The transparent definition in Kernel.initEnv. predNat eliminates
+-- into Type 0 even when the surrounding LeNat motive is in Prop.
+
+
+def predNatType : Term =
+    Pi QMany "n" (Global "Nat") (Global "Nat")
+
+
+def predNatStep : Term =
+    Lam QMany "k" (Global "Nat") (Lam QMany "_" (Global "Nat") (Var 1))
+
+
+predNatRec : (major : Term) -> Term
+predNatRec major =
+    Rec (RecApp "Nat" (LType 0) [] (Lam QMany "_" (Global "Nat") (Global "Nat"))
+        [ Global "Zero", predNatStep ] [] major)
+
+
+def predNatBody : Term =
+    Lam QMany "n" (Global "Nat") (predNatRec (Var 0))
+
+
+theorem oneStep :
+    (sig : List Binding) -> Step a b -> Equivalent sig a b
+oneStep sig step =
+    Reduction sig a b (Then a b b step (Done b))
+
+
+theorem applySame :
+    (x : Term) -> Equivalent sig f g -> Equivalent sig (App f x) (App g x)
+applySame x equal =
+    Application sig f g x x equal (Reduction sig x x (Done x))
+
+
+theorem predNatUnfold :
+    (x : Term)
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Equivalent sig (App (Global "predNat") x) (predNatRec x)
+predNatUnfold x pred =
+    by
+        let
+            closed : Scoped 9007199254740991 0 predNatBody
+            closed =
+                by
+                    simp [predNatBody, predNatRec, predNatStep]
+                    auto
+
+            visible =
+                Unfold sig "predNat" predNatType predNatBody pred closed
+        in
+        exact
+            Across sig (App (Global "predNat") x) (App predNatBody x) (predNatRec x)
+                (applySame x (Definition sig "predNat" predNatBody visible))
+                (oneStep sig (Beta QMany "n" (Global "Nat") (predNatRec (Var 0)) x))
+
+
+theorem predNatZero :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Equivalent sig (App (Global "predNat") (Global "Zero")) (Global "Zero")
+predNatZero nat zero succ pred =
+    Across sig (App (Global "predNat") (Global "Zero")) (predNatRec (Global "Zero")) (Global "Zero")
+        (predNatUnfold (Global "Zero") pred)
+        (NatZeroIota sig (LType 0) "_" (Global "Nat") (Global "Zero") "k" "_" (Var 1) nat zero succ)
+
+
+-- Under the two branch binders of leNatPredLe, k is Var 1. Substituting
+-- k under predNatStep's own hypothesis lifts it to Var 2. The second
+-- beta step removes that binder and returns the original open variable.
+
+
+theorem predNatStepBeta :
+    (sig : List Binding)
+    -> Equivalent sig (App (App predNatStep (Var 1)) (predNatRec (Var 1))) (Var 1)
+predNatStepBeta sig =
+    Across sig (App (App predNatStep (Var 1)) (predNatRec (Var 1)))
+        (App (Lam QMany "_" (Global "Nat") (Var 2)) (predNatRec (Var 1))) (Var 1)
+        (applySame (predNatRec (Var 1))
+            (oneStep sig (Beta QMany "k" (Global "Nat") (Lam QMany "_" (Global "Nat") (Var 1)) (Var 1))))
+        (oneStep sig (Beta QMany "_" (Global "Nat") (Var 2) (predNatRec (Var 1))))
+
+
+theorem predNatSucc :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Equivalent sig (App (Global "predNat") (App (Global "Succ") (Var 1))) (Var 1)
+predNatSucc nat zero succ pred =
+    by
+        let
+            iota =
+                NatSuccIota sig (LType 0) "_" (Global "Nat") (Global "Zero") "k" "_" (Var 1) (Var 1)
+                    nat zero succ
+
+            minor =
+                Across sig (predNatRec (App (Global "Succ") (Var 1)))
+                    (App (App predNatStep (Var 1)) (predNatRec (Var 1))) (Var 1)
+                    iota (predNatStepBeta sig)
+        in
+        exact
+            Across sig (App (Global "predNat") (App (Global "Succ") (Var 1)))
+                (predNatRec (App (Global "Succ") (Var 1))) (Var 1)
+                (predNatUnfold (App (Global "Succ") (Var 1)) pred) minor
+
+
+-- ByEquality starts at the type of LeRefl or LeSucc and ends at the
+-- instantiated motive. Only LeNat's first argument needs conversion.
+
+
+theorem leNatLeft :
+    (n : Term) -> Equivalent sig a b
+    -> Equivalent sig (App (App (Global "LeNat") a) n) (App (App (Global "LeNat") b) n)
+leNatLeft n equal =
+    applySame n
+        (Application sig (Global "LeNat") (Global "LeNat") a b
+            (Reduction sig (Global "LeNat") (Global "LeNat") (Done (Global "LeNat"))) equal)
+
+
+theorem leNatPredBase :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Equivalent sig
+        (App (App (Global "LeNat") (Global "Zero")) (Global "Zero"))
+        (App (App (Global "LeNat") (App (Global "predNat") (Global "Zero"))) (Global "Zero"))
+leNatPredBase nat zero succ pred =
+    leNatLeft (Global "Zero")
+        (Reverse sig (App (Global "predNat") (Global "Zero")) (Global "Zero")
+            (predNatZero nat zero succ pred))
+
+
+theorem leNatPredStep :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "predNat" predNatType (Just predNatBody)
+    -> Equivalent sig
+        (App (App (Global "LeNat") (Var 1)) (App (Global "Succ") (Var 1)))
+        (App (App (Global "LeNat") (App (Global "predNat") (App (Global "Succ") (Var 1))))
+            (App (Global "Succ") (Var 1)))
+leNatPredStep nat zero succ pred =
+    leNatLeft (App (Global "Succ") (Var 1))
+        (Reverse sig (App (Global "predNat") (App (Global "Succ") (Var 1))) (Var 1)
+            (predNatSucc nat zero succ pred))

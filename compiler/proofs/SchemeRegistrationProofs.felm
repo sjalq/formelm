@@ -1,0 +1,104 @@
+module SchemeRegistrationProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType)
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.SchemeWrite as Scheme
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import FormElm.Kernel.TheoremCheck exposing (Namespace, Store, Writes, assemble, check, services)
+import SchemeWriteProofs as Bounds
+import TheoremCheckProofs as Driver
+import TypingProofs exposing (Binding(..))
+import ValidHistoryProofs exposing (View)
+import ValidStateProofs as History exposing (Typed, Valid)
+
+
+-- Keep the same observer for every declaration. Only signature variables
+-- set the arity. Both the signature and the value contribute to offsets.
+
+
+observe : View i o c d b t u h -> Store b t u h uses -> View i o c d b t u h
+observe v store =
+    View v.inductive v.opaque v.constructor v.definition v.definitions v.families
+        v.raw v.bound v.marked v.decode v.protected (Scheme.offsets store.scheme) v.depends
+
+
+namespace : View i o c d b t u h -> Namespace i o c d t
+namespace v =
+    Namespace v.inductive v.opaque v.constructor v.definition v.raw v.protected
+
+
+writes : View i o c d b t u h -> Store b t u h uses -> Writes b t u h
+writes v store =
+    assemble store v.depends
+
+
+-- These laws are about single map and set operations and the declaration
+-- constructor. They make no reference to registration, validity or success.
+
+
+type Tables i o c d b t u h uses :
+    View i o c d b t u h -> Store b t u h uses -> Prop
+    = TableOperations :
+        (0 v : View i o c d b t u h) -> (0 store : Store b t u h uses)
+        -> (0 event :
+                (key : String) -> (a : Term) -> (x : Term)
+                -> v.decode (store.theorem key a x) == Just ( key, a, x )
+           )
+        -> (0 put :
+                (key : String) -> (a : Term) -> (old : t)
+                -> v.raw key (store.insert key a old) == Just a
+           )
+        -> (0 keep :
+                (key : String) -> (a : Term) -> (old : t)
+                -> (other : String) -> other /= key
+                -> v.raw other (store.insert key a old) == v.raw other old
+           )
+        -> (0 setBound :
+                (key : String) -> (old : b) -> (costs : List Int)
+                -> v.bound key (store.scheme.insert key costs old) == Just costs
+           )
+        -> (0 keepBound :
+                (key : String) -> (old : b) -> (costs : List Int)
+                -> (other : String) -> other /= key
+                -> v.bound other (store.scheme.insert key costs old) == v.bound other old
+           )
+        -> (0 mark :
+                (key : String) -> (old : u) -> v.marked key (store.mark key old) == True
+           )
+        -> (0 keepMark :
+                (key : String) -> (old : u) -> (other : String) -> other /= key
+                -> v.marked other (store.mark key old) == v.marked other old
+           )
+        -> Tables i o c d b t u h uses v store
+
+
+theorem preserve :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> Valid i o c d g b t u h checkedBase (observe v store) env sig
+    -> check (namespace v) (writes v store) resolve env name claim proof == Ok after
+    -> Typed sig claim proof
+    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
+        /\ Valid i o c d g b t u h checkedBase (observe v store) after (Binding name claim Nothing :: sig)
+preserve tables =
+    by
+        cases tables
+        case TableOperations v store event put keep setBound keepBound mark keepMark ->
+            intro resolve env name claim proof after checkedBase sig valid ok typed
+            destruct Driver.success (namespace v) (writes v store) resolve env name claim proof after ok as registered _
+            exact
+                History.preserveTyped (services (namespace v) (writes v store) resolve)
+                    env name claim proof after checkedBase (observe v store) sig valid registered typed
+                    (Refl Bool (v.protected name)) (Driver.vacant (namespace v) env name)
+                    (event name claim proof) (put name claim env.theorems) (keep name claim env.theorems)
+                    (\missing -> Bounds.stored store.scheme env.bounds name claim proof v.bound missing
+                        (setBound name env.bounds))
+                    (Bounds.earlier store.scheme env.bounds name claim proof v.bound (keepBound name env.bounds))
+                    (Refl Bool (v.depends env.quotientUsers claim)) (Refl Bool (v.depends env.quotientUsers proof))
+                    (mark name env.quotientUsers) (keepMark name env.quotientUsers)

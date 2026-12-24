@@ -63,6 +63,67 @@ reject("a replaced integer operation", (_, named) => {
   named("add")[3] = named("subtract")[3];
 }, /FormElm\.Integer prelude/);
 
+function truthProof() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-probe-"));
+  try {
+    const file = path.join(dir, "proof.json");
+    const source = path.join(dir, "Probe.felm");
+    fs.writeFileSync(source, "module Probe exposing (..)\n\ntheorem truth : True == True\ntruth = by refl\n");
+    execFileSync(process.execPath, [path.join(compiler, "bin/index.js"), "verify", source,
+      "--standalone", "--strict", "--certificate=" + file], { stdio: "pipe" });
+    const cert = JSON.parse(fs.readFileSync(file, "utf8"));
+    const entry = cert.declarations.at(-1);
+    const claim = ["app", ["app", ["app", "Eq", "Bool"], "True"], "True"];
+    const proof = ["app", ["app", "Refl", "Bool"], "True"];
+    assert.deepEqual(entry, ["theorem", "author/project:Probe:value:truth", claim, proof]);
+    return { cert, entry, claim, proof };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a let-bound proposition reduces in a lambda domain while its argument stays in scope", () => {
+  const { cert, entry, claim, proof } = truthProof();
+  const body = ["app", ["lam", "many", 0, 0], proof];
+  entry[3] = ["let", ["sort", "Prop"], claim, body];
+  assert.equal(replay(cert), cert.declarations.length);
+  entry[3][2] = ["app", claim[1], "False"];
+  assert.throws(() => replay(cert), /Probe:value:truth: Type mismatch/);
+  entry[3] = body;
+  assert.throws(() => replay(cert), /Probe:value:truth: Unbound variable 0/);
+});
+
+test("only proof arguments are interchangeable in the same function application", () => {
+  const { cert, entry, claim } = truthProof();
+  const fx = ["app", 2, 1];
+  const fy = ["app", 2, 0];
+  function check(domain) {
+    const bind = (tag, body) => [tag, "many", ["pi", "many", domain, "Nat"],
+      [tag, "many", domain, [tag, "many", domain, body]]];
+    entry[2] = bind("pi", ["app", ["app", ["app", "Eq", "Nat"], fx], fy]);
+    cert.modules.at(-1).theorems[0].type = entry[2];
+    entry[3] = bind("lam", ["app", ["app", "Refl", "Nat"], fx]);
+    return replay(cert);
+  }
+  assert.equal(check(claim), cert.declarations.length);
+  assert.throws(() => check("Nat"), /Probe:value:truth: Type mismatch/);
+  assert.throws(() => check(["sort", "Prop"]), /Probe:value:truth: Type mismatch/);
+});
+
+test("the bare Refl instance is typed at its own level without a raw declaration", () => {
+  const { cert, entry } = truthProof();
+  function check(instance) {
+    entry[3] = instance;
+    return replay(cert);
+  }
+  entry[2] = ["pi", 0, ["sort", 1], ["pi", 0, 0, ["app", ["app", ["app", "$u:Eq:1", 1], 0], 0]]];
+  cert.modules.at(-1).theorems[0].type = entry[2];
+  assert.ok(cert.declarations.every(d => !d[1].startsWith("$u:")));
+  assert.equal(check("$u:Refl:1"), cert.declarations.length);
+  assert.throws(() => check("$u:Refl:2"), /Probe:value:truth: Type mismatch/);
+  assert.throws(() => check("$u:Refl:0"), /Invalid universe instance \$u:Refl:0/);
+});
+
 test("plain Elm builds embed the same library as bootstrap builds", () => {
   const plain = fs.readFileSync(path.join(compiler, "src-version/FormElm/BuiltinSources.elm"), "utf8");
   const template = fs.readFileSync(path.join(compiler, "cmake/FormElmBuiltinSources.elm.in"), "utf8");
