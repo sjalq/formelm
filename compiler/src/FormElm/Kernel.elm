@@ -30,6 +30,7 @@ module FormElm.Kernel exposing
     , lookupCtor
     , lookupDef
     , listTheorems
+    , lookupRawTheorem
     , lookupTheorem
     , levelTemplate
     , listDefs
@@ -95,9 +96,12 @@ import FormElm.Kernel.Evaluation as Evaluation
 import FormElm.Kernel.ExecutionLoop as ExecutionLoop
 import FormElm.Kernel.Executor as Executor
 import FormElm.Kernel.GlobalType as GlobalType
+import FormElm.Kernel.NameIndex as NameIndex exposing (route)
+import FormElm.Kernel.NameTable as Table exposing (Table)
 import FormElm.Kernel.Irrelevance as Irrelevance
 import FormElm.Kernel.Minor as Minor
 import FormElm.Kernel.Occurrence as Occurrence
+import FormElm.Kernel.Primitive as Primitive exposing (ctorTypeTerm, inductiveTypeTerm, wrapPis)
 import FormElm.Kernel.ProductionServices as Production
 import FormElm.Kernel.Readback exposing (QuoteMode(..))
 import FormElm.Kernel.ReadLoop as ReadLoop
@@ -106,9 +110,10 @@ import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.SchemeRead as SchemeRead
 import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
-import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
 import FormElm.Kernel.TheoremCheck as TheoremCheck
+import FormElm.Kernel.TheoremStore as Store
 import FormElm.Kernel.Variable as Variable
 import FormElm.Sort as Sorts
 import Set exposing (Set)
@@ -192,20 +197,50 @@ type VerifiedEnv
         , defs : Dict String DefDecl
         , bounds : Scheme.Bounds
         , guards : Dict String (List Int)
-        , theorems : Dict String Term
-        , quotientUsers : Set String
-        , history : List Declaration
+        , theorems : Table Term
+        , quotientUsers : Table Bool
+        , history : List (Store.Event IndDecl OpaqueDecl DefDecl)
         }
 
 
 declarations : VerifiedEnv -> List Declaration
 declarations (VerifiedEnv data) =
-    List.reverse data.history
+    List.foldl (\event acc -> declaration event :: acc) [] data.history
+
+
+declaration : Store.Event IndDecl OpaqueDecl DefDecl -> Declaration
+declaration event =
+    case event of
+        Store.Inductive family ->
+            Inductive family
+
+        Store.Mutual group family ->
+            Mutual group family
+
+        Store.Opaque opaque ->
+            Opaque opaque
+
+        Store.Definition def ->
+            Definition def
+
+        Store.RecursiveDefinition group def ->
+            RecursiveDefinition group def
+
+        Store.Theorem name ty proof ->
+            Theorem name ty proof
+
+        Store.JointTheorem group name ty proof ->
+            JointTheorem group name ty proof
 
 
 usesQuotient : VerifiedEnv -> Bool
 usesQuotient (VerifiedEnv envData) =
-    not (Set.isEmpty envData.quotientUsers)
+    case envData.quotientUsers of
+        Table.Empty ->
+            False
+
+        Table.Fork _ _ _ ->
+            True
 
 
 
@@ -348,51 +383,10 @@ primitiveInstance inst ((VerifiedEnv data) as env) =
         at name =
             Sorts.key name inst.levels
 
-        parameter i ( q, name, ty ) =
-            case ( ty, listGet i inst.levels ) of
-                ( Sort (LType 0), Just level ) ->
-                    ( q, name, Sort level )
-
-                _ ->
-                    ( q, name, ty )
-
-        rename term =
-            case term of
-                Global name ->
-                    if name == inst.family then
-                        Global (at name)
-
-                    else
-                        term
-
-                _ ->
-                    mapChildren rename rename term
-
-        constructor ctor =
-            { name = at ctor.name
-            , args = List.map (\( q, n, ty ) -> ( q, n, rename ty )) ctor.args
-            , indexArgs = List.map rename ctor.indexArgs
-            }
-
         specialize checked =
             let
-                base =
-                    checked.decl
-
-                resultLevel =
-                    if base.resultLevel == LProp then
-                        LProp
-
-                    else
-                        List.foldl imax (LType 0) inst.levels
-
                 decl =
-                    { name = at inst.family
-                    , params = List.indexedMap parameter base.params
-                    , indices = base.indices
-                    , ctors = List.map constructor base.ctors
-                    , resultLevel = resultLevel
-                    }
+                    Primitive.specialize imax at inst.family inst.levels checked.decl
             in
             checkInductiveInternal checked.allowLargeElim checked.erasedMajor env decl |> Result.toMaybe
     in
@@ -469,7 +463,15 @@ lookupDef name (VerifiedEnv env) =
 
 lookupTheorem : String -> VerifiedEnv -> Maybe Term
 lookupTheorem name (VerifiedEnv env) =
-    SchemeRead.lookup Scheme.readServices Dict.get Dict.get env.bounds env.theorems name
+    SchemeRead.lookup Scheme.readServices (Table.get route) (Table.get route) env.bounds env.theorems name
+
+
+{-| Read the declaration as written for the certificate. Looking up a
+reference with lookupTheorem can instead instantiate its level parameters.
+-}
+lookupRawTheorem : String -> VerifiedEnv -> Maybe Term
+lookupRawTheorem name (VerifiedEnv env) =
+    Table.get route name env.theorems
 
 
 {-| The elaborator needs the abstract signature to infer an instance.
@@ -477,7 +479,7 @@ The checker and evaluator always look up a particular instance.
 -}
 levelTemplate : String -> VerifiedEnv -> Maybe ( Int, Term )
 levelTemplate name (VerifiedEnv env) =
-    case Dict.get name env.bounds of
+    case Table.get route name env.bounds of
         Nothing ->
             Nothing
 
@@ -491,12 +493,12 @@ levelTemplate name (VerifiedEnv env) =
                     Just (details def.ty)
 
                 Nothing ->
-                    Dict.get name env.theorems |> Maybe.map details
+                    Table.get route name env.theorems |> Maybe.map details
 
 
 listTheorems : VerifiedEnv -> List ( String, Term )
 listTheorems (VerifiedEnv env) =
-    Dict.toList env.theorems
+    NameIndex.toList env.theorems
 
 
 listDefs : VerifiedEnv -> List DefDecl
@@ -504,26 +506,23 @@ listDefs (VerifiedEnv env) =
     Dict.values env.defs
 
 
-namespace :
-    TheoremCheck.Namespace
+nameChecks :
+    Store.Names
         (Dict String CheckedInd)
         (Dict String OpaqueDecl)
         (Dict String CtorInfo)
         (Dict String DefDecl)
-        (Dict String Term)
-namespace =
+nameChecks =
     { inductive = Dict.member
     , opaque = Dict.member
     , constructor = Dict.member
     , definition = Dict.member
-    , raw = Dict.get
-    , protected = Sorts.reserved
     }
 
 
 hasGlobal : String -> VerifiedEnv -> Bool
 hasGlobal name (VerifiedEnv env) =
-    TheoremCheck.has namespace name env
+    TheoremCheck.has (Store.namespace route nameChecks) name env
 
 
 
@@ -549,10 +548,10 @@ emptyEnv =
                 , opaques = Dict.empty
                 , ctors = Dict.empty
                 , defs = Dict.empty
-                , bounds = Dict.empty
+                , bounds = Table.Empty
                 , guards = Dict.empty
-                , theorems = Dict.empty
-                , quotientUsers = Set.empty
+                , theorems = Table.Empty
+                , quotientUsers = Table.Empty
                 , history = []
                 }
 
@@ -572,10 +571,10 @@ initEnv =
                     , opaques = Dict.empty
                     , ctors = Dict.empty
                     , defs = Dict.empty
-                    , bounds = Dict.empty
+                    , bounds = Table.Empty
                     , guards = Dict.empty
-                    , theorems = Dict.empty
-                    , quotientUsers = Set.empty
+                    , theorems = Table.Empty
+                    , quotientUsers = Table.Empty
                     , history = []
                     }
                 )
@@ -693,22 +692,7 @@ initEnv =
                   }
                 ]
             }
-        |> addBuiltin True True
-            { name = "Eq"
-            , params =
-                [ ( QZero, "a", Sort (LType 0) )
-                , ( QZero, "x", Var 0 )
-                ]
-            , indices =
-                [ ( QZero, "y", Var 1 ) ]
-            , resultLevel = LProp
-            , ctors =
-                [ { name = "Refl"
-                  , args = []
-                  , indexArgs = [ Var 0 ]
-                  }
-                ]
-            }
+        |> addBuiltin True True Primitive.equality
         |> addBuiltin False False
             { name = "And"
             , params =
@@ -1931,7 +1915,7 @@ inferIn env ctx mode term =
             Variable.infer Set.empty Set.singleton ctx mode idx
 
         Global name ->
-            inferGlobal (reductionFuel env) env name |> Result.map (\( ty, _ ) -> ( ty, emptyUsage ))
+            GlobalType.asTerm emptyUsage (typeLookup env) (\next -> evalWithFuel next env) (reductionFuel env) name
 
         Sort l ->
             sortOfLevel l |> Result.map (\v -> ( VSort v, emptyUsage ))
@@ -2320,11 +2304,6 @@ inferSort env =
     Checking.sort (checkingServices env)
 
 
-inferGlobal : Int -> VerifiedEnv -> String -> Result KernelError ( Value, Int )
-inferGlobal fuel env =
-    GlobalType.infer (typeLookup env) (\next -> evalWithFuel next env) fuel
-
-
 typeLookup : VerifiedEnv -> GlobalType.Lookup
 typeLookup ((VerifiedEnv data) as env) =
     let
@@ -2690,7 +2669,7 @@ checkOpaqueType ((VerifiedEnv envData) as env) decl =
                                 VerifiedEnv
                                     { envData
                                         | opaques = Dict.insert decl.name decl envData.opaques
-                                        , history = Opaque decl :: envData.history
+                                        , history = Store.Opaque decl :: envData.history
                                     }
                             )
                 )
@@ -2846,10 +2825,10 @@ publishInductives group allNames (VerifiedEnv data) =
         record decl =
             case group of
                 _ :: _ :: _ ->
-                    Mutual names decl
+                    Store.Mutual names decl
 
                 _ ->
-                    Inductive decl
+                    Store.Inductive decl
 
         uses =
             termUsesQuotient data.quotientUsers
@@ -2874,7 +2853,7 @@ publishInductives group allNames (VerifiedEnv data) =
             , ctors = List.foldl add data.ctors group
             , quotientUsers =
                 if List.any depends group then
-                    List.foldl Set.insert data.quotientUsers allNames
+                    List.foldl (Store.mark route) data.quotientUsers allNames
 
                 else
                     data.quotientUsers
@@ -3172,7 +3151,13 @@ checkRecursiveBlock kind ((VerifiedEnv data) as env) defs =
                             VerifiedEnv { data | defs = Dict.union signatures data.defs }
 
                         Propositions ->
-                            VerifiedEnv { data | theorems = Dict.union (Dict.map (\_ -> .ty) signatures) data.theorems }
+                            VerifiedEnv
+                                { data
+                                    | theorems =
+                                        Dict.foldl (\key def -> Table.insert route key def.ty)
+                                            data.theorems
+                                            signatures
+                                }
 
                 check def result =
                     result
@@ -3206,17 +3191,17 @@ checkRecursiveBlock kind ((VerifiedEnv data) as env) defs =
                 entry def =
                     case kind of
                         Computations ->
-                            RecursiveDefinition block def
+                            Store.RecursiveDefinition block def
 
                         Propositions ->
-                            JointTheorem block def.name def.ty def.body
+                            Store.JointTheorem block def.name def.ty def.body
 
                 next =
                     { data
                         | history = List.foldl (\def earlier -> entry def :: earlier) data.history defs
                         , quotientUsers =
                             if List.any depends defs then
-                                List.foldl (\def -> Set.insert def.name) data.quotientUsers defs
+                                List.foldl (\def -> Store.mark route def.name) data.quotientUsers defs
 
                             else
                                 data.quotientUsers
@@ -3231,7 +3216,7 @@ checkRecursiveBlock kind ((VerifiedEnv data) as env) defs =
                         }
 
                 Propositions ->
-                    VerifiedEnv { next | theorems = List.foldl (\def -> Dict.insert def.name def.ty) data.theorems defs }
+                    VerifiedEnv { next | theorems = List.foldl (\def -> Table.insert route def.name def.ty) data.theorems defs }
     in
     List.foldl header (Ok Dict.empty) defs
         |> Result.andThen bodies
@@ -3281,7 +3266,7 @@ checkDef ((VerifiedEnv envData) as env) def =
                     let
                         nextQUsers =
                             if termUsesQuotient envData.quotientUsers def.ty || termUsesQuotient envData.quotientUsers def.body then
-                                Set.insert def.name envData.quotientUsers
+                                Store.mark route def.name envData.quotientUsers
 
                             else
                                 envData.quotientUsers
@@ -3290,7 +3275,7 @@ checkDef ((VerifiedEnv envData) as env) def =
                         { envData
                             | bounds = bounds
                             , defs = Dict.insert def.name def envData.defs
-                            , history = Definition def :: envData.history
+                            , history = Store.Definition def :: envData.history
                             , quotientUsers = nextQUsers
                         }
                 )
@@ -3320,15 +3305,7 @@ checkProposition env ctx name ty proof =
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
 checkTheorem (VerifiedEnv env) name thmTy proof =
-    TheoremCheck.check namespace
-        (TheoremCheck.assemble
-            { scheme = Scheme.services
-            , insert = Dict.insert
-            , mark = Set.insert
-            , theorem = Theorem
-            }
-            termUsesQuotient
-        )
+    Store.check route nameChecks Scheme.collection termUsesQuotient
         (VerifiedEnv >> checkingServices)
         env
         name
@@ -3337,14 +3314,14 @@ checkTheorem (VerifiedEnv env) name thmTy proof =
         |> Result.map VerifiedEnv
 
 
-termUsesQuotient : Set String -> Term -> Bool
+termUsesQuotient : Table Bool -> Term -> Bool
 termUsesQuotient qUsers term =
     case term of
         Var _ ->
             False
 
         Global g ->
-            Set.member (Sorts.base g) qUsers
+            Store.marked route (Sorts.base g) qUsers
 
         Sort _ ->
             False
@@ -3362,7 +3339,7 @@ termUsesQuotient qUsers term =
             termUsesQuotient qUsers ty || termUsesQuotient qUsers val || termUsesQuotient qUsers body
 
         Rec r ->
-            Set.member r.indName qUsers
+            Store.marked route r.indName qUsers
                 || List.any (termUsesQuotient qUsers) r.params
                 || termUsesQuotient qUsers r.motive
                 || List.any (termUsesQuotient qUsers) r.minors
@@ -3403,35 +3380,6 @@ quote mode fuel env ctx value =
         ctx
         fuel
         value
-
-
-inductiveTypeTerm : IndDecl -> Term
-inductiveTypeTerm ind =
-    wrapPis ind.params (wrapPis ind.indices (Sort ind.resultLevel))
-
-
-ctorTypeTerm : IndDecl -> CtorDecl -> Term
-ctorTypeTerm ind ctor =
-    let
-        numParams =
-            List.length ind.params
-
-        numArgs =
-            List.length ctor.args
-
-        paramVars =
-            List.range 0 (numParams - 1)
-                |> List.map (\k -> Var (numArgs + numParams - 1 - k))
-
-        ret =
-            List.foldl (\a f -> App f a) (Global ind.name) (paramVars ++ ctor.indexArgs)
-    in
-    wrapPis ind.params (wrapPis ctor.args ret)
-
-
-wrapPis : List ( Quantity, String, Term ) -> Term -> Term
-wrapPis binders body =
-    List.foldr (\( q, name, ty ) acc -> Pi q name ty acc) body binders
 
 
 occursFreeGlobal : String -> Term -> Bool

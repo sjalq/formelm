@@ -1,0 +1,310 @@
+module ProofTransportExampleProofs exposing (..)
+
+import ConversionTypingProofs exposing (FamilyScope(..), HasType(..), fromDerives)
+import DepthProofs exposing (Depth(..))
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Universe exposing (Normal(..))
+import MembershipProofs exposing (Member(..))
+import NatTypingProofs exposing (quantifyNat)
+import ProofTransportProofs exposing (Conversion, endpoints, fromFamily, transport)
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (Forms, Natural(..), Reads(..), functionLevel, propHasType)
+import TypingProofs exposing (Binding(..), Declares(..), Derives(..), weaken)
+
+
+-- The Type 0 instance of Eq and Refl from Kernel.initEnv. Refl
+-- repeats its second parameter as the result index. The signature
+-- contains no proof of the desired equality and no global function.
+
+
+def eqType : Term =
+    Pi QZero "a" (Sort (LType 0))
+        (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+
+
+def reflType : Term =
+    Pi QZero "a" (Sort (LType 0))
+        (Pi QZero "x" (Var 0) (App (App (App (Global "Eq") (Var 1)) (Var 0)) (Var 0)))
+
+
+def declarations : List Binding =
+    [ Binding "Refl" reflType Nothing
+    , Binding "Eq" eqType Nothing
+    , Binding "Nat" (Sort (LType 0)) Nothing
+    ]
+
+
+eqNat : Term -> Term -> Term
+eqNat x y =
+    App (App (App (Global "Eq") (Global "Nat")) x) y
+
+
+theorem nat :
+    (ctx : List Term)
+    -> Derives declarations ctx (Global "Nat") (Sort (LType 0))
+nat ctx =
+    by
+        let
+            found : Declares declarations "Nat" (Sort (LType 0)) Nothing
+            found =
+                by
+                    simp [declarations]
+                    auto
+        in
+        exact
+            Constant declarations ctx "Nat" (Sort (LType 0)) Nothing 9007199254740991
+                found (Scope.Universe (LType 0))
+
+
+theorem equality :
+    Derives declarations ctx x (Global "Nat")
+    -> Derives declarations ctx y (Global "Nat")
+    -> Derives declarations ctx (eqNat x y) (Sort LProp)
+equality left right =
+    by
+        let
+            found : Declares declarations "Eq" eqType Nothing
+            found =
+                by
+                    simp [declarations]
+                    auto
+
+            closed : Scoped 9007199254740991 0 eqType
+            closed =
+                by
+                    simp [eqType]
+                    auto
+
+            head =
+                Constant declarations ctx "Eq" eqType Nothing 9007199254740991 found closed
+
+            family =
+                Apply declarations ctx QZero "a" (Sort (LType 0))
+                    (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+                    (Global "Eq") (Global "Nat") head (nat ctx)
+
+            partial =
+                Apply declarations ctx QZero "x" (Global "Nat")
+                    (Pi QZero "y" (Global "Nat") (Sort LProp))
+                    (App (Global "Eq") (Global "Nat")) x family left
+        in
+        exact
+            Apply declarations ctx QZero "y" (Global "Nat") (Sort LProp)
+                (App (App (Global "Eq") (Global "Nat")) x) y partial right
+
+
+theorem reflexivity :
+    Derives declarations ctx x (Global "Nat")
+    -> Derives declarations ctx (App (App (Global "Refl") (Global "Nat")) x) (eqNat x x)
+reflexivity typed =
+    by
+        let
+            found : Declares declarations "Refl" reflType Nothing
+            found =
+                by
+                    simp [declarations]
+                    auto
+
+            closed : Scoped 9007199254740991 0 reflType
+            closed =
+                by
+                    simp [reflType]
+                    auto
+
+            head =
+                Constant declarations ctx "Refl" reflType Nothing 9007199254740991 found closed
+
+            constructor =
+                Apply declarations ctx QZero "a" (Sort (LType 0))
+                    (Pi QZero "x" (Var 0) (App (App (App (Global "Eq") (Var 1)) (Var 0)) (Var 0)))
+                    (Global "Refl") (Global "Nat") head (nat ctx)
+        in
+        exact
+            Apply declarations ctx QZero "x" (Global "Nat") (eqNat (Var 0) (Var 0))
+                (App (Global "Refl") (Global "Nat")) x constructor typed
+
+
+-- The locals, oldest first, are P : Prop, f : P -> Nat, x : P,
+-- y : P. Each domain is written before entering its own binder.
+-- The family uses the extra variable only as the last argument of f.
+
+
+def functionType : Term =
+    Pi QZero "p" (Var 0) (Global "Nat")
+
+
+def locals : List Term =
+    [ Var 2, Var 1, functionType, Sort LProp ]
+
+
+def fx : Term =
+    App (Var 2) (Var 1)
+
+
+def fy : Term =
+    App (Var 2) (Var 0)
+
+
+def familyBody : Term =
+    eqNat (App (Var 3) (Var 2)) (App (Var 3) (Var 0))
+
+
+theorem familyScope :
+    FamilyScope locals (Var 3) (Var 1) (Var 0) familyBody
+familyScope =
+    by
+        let
+            domain : Scoped 9007199254740991 4 (Var 3)
+            domain =
+                by auto
+
+            left : Scoped 9007199254740991 4 (Var 1)
+            left =
+                by auto
+
+            right : Scoped 9007199254740991 4 (Var 0)
+            right =
+                by auto
+
+            body : Scoped 5 5 familyBody
+            body =
+                by
+                    simp [familyBody, eqNat]
+                    auto
+        in
+        exact
+            ScopedFamily locals (Var 3) (Var 1) (Var 0) familyBody 0
+                (Deeper 3 (Deeper 2 (Deeper 1 (Deeper 0 Initial)))) Initial
+                (Refl Bool True) domain left right body
+
+
+theorem function :
+    Derives declarations locals (Var 2) (Pi QZero "p" (Var 3) (Global "Nat"))
+function =
+    weaken (Var 2) (weaken (Var 1)
+        (Variable declarations [ functionType, Sort LProp ] 0
+            (Pi QZero "p" (Var 1) (Global "Nat")) (Newest [ Sort LProp ] functionType)))
+
+
+theorem firstProof :
+    Derives declarations locals (Var 1) (Var 3)
+firstProof =
+    weaken (Var 2)
+        (Variable declarations [ Var 1, functionType, Sort LProp ] 0 (Var 2)
+            (Newest [ functionType, Sort LProp ] (Var 1)))
+
+
+theorem firstImage :
+    Derives declarations locals fx (Global "Nat")
+firstImage =
+    Apply declarations locals QZero "p" (Var 3) (Global "Nat") (Var 2) (Var 1) function firstProof
+
+
+theorem proposition :
+    Derives declarations [ Sort LProp ] (Var 0) (Sort LProp)
+proposition =
+    Variable declarations [ Sort LProp ] 0 (Sort LProp) (Newest [] (Sort LProp))
+
+
+theorem changeProof :
+    Conversion declarations locals (eqNat fx fx) (eqNat fx fy) LProp
+changeProof =
+    by
+        let
+            prop =
+                weaken (Var 2) (weaken (Var 1) (weaken functionType proposition))
+
+            y =
+                Variable declarations locals 0 (Var 3) (Newest [ Var 1, functionType, Sort LProp ] (Var 2))
+
+            image =
+                Apply declarations (Var 3 :: locals) QZero "p" (Var 4) (Global "Nat") (Var 3) (Var 0)
+                    (weaken (Var 3) function)
+                    (Variable declarations (Var 3 :: locals) 0 (Var 4) (Newest locals (Var 3)))
+
+            family =
+                equality (weaken (Var 3) firstImage) image
+        in
+        exact (fromFamily familyScope (fromDerives prop) firstProof y family)
+
+
+theorem openWitness :
+    HasType declarations locals (App (App (Global "Refl") (Global "Nat")) fx) (eqNat fx fy)
+openWitness =
+    transport changeProof (fromDerives (reflexivity firstImage))
+
+
+-- Closing y, x, f and P checks all four local domains. The body
+-- still contains only Refl Nat (f x), even beneath the binder for y.
+
+
+def claim : Term =
+    Pi QZero "P" (Sort LProp)
+        (Pi QMany "f" functionType
+            (Pi QZero "x" (Var 1) (Pi QZero "y" (Var 2) (eqNat fx fy))))
+
+
+def witness : Term =
+    Lam QZero "P" (Sort LProp)
+        (Lam QMany "f" functionType
+            (Lam QZero "x" (Var 1)
+                (Lam QZero "y" (Var 2) (App (App (Global "Refl") (Global "Nat")) fx))))
+
+
+theorem bind :
+    (0 b : Term) -> (0 body : Term)
+    -> (q : Quantity) -> (name : String)
+    -> HasType sig ctx a (Sort u)
+    -> Forms u v w
+    -> (HasType sig (a :: ctx) b (Sort v) /\ HasType sig (a :: ctx) body b)
+    -> HasType sig ctx (Pi q name a b) (Sort w)
+        /\ HasType sig ctx (Lam q name a body) (Pi q name a b)
+bind q name domain forms inner =
+    by
+        destruct inner as result typed
+        exact
+            MkAnd (ByProduct sig ctx q name a b u v w domain result forms)
+                (ByAbstraction sig ctx q name a b body u v w domain result forms typed)
+
+
+theorem closedWitness :
+    HasType declarations [] claim (Sort LProp) /\ HasType declarations [] witness claim
+closedWitness =
+    by
+        destruct endpoints changeProof as _ goal
+        let
+            proofs =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+
+            returnsNat =
+                functionLevel LProp (LType 0) (LType 0) UProp (UType (Form One []))
+                    Proposition (Number 0 One Origin) (Number 0 One Origin)
+
+            domain =
+                ByProduct declarations [ Sort LProp ] QZero "p" (Var 0) (Global "Nat")
+                    LProp (LType 0) (LType 0)
+                    (fromDerives proposition) (fromDerives (nat [ Var 0, Sort LProp ])) returnsNat
+
+            p =
+                weaken functionType proposition
+
+            bindY =
+                bind QZero "y" (fromDerives (weaken (Var 1) p)) proofs (MkAnd goal openWitness)
+
+            bindX =
+                bind QZero "x" (fromDerives p) proofs bindY
+
+            bindF =
+                bind QMany "f" domain quantifyNat bindX
+        in
+        exact (bind QZero "P" (ByUniverse declarations [] LProp (LType 0) propHasType) quantifyNat bindF)
+
+
+theorem closedScope :
+    Scoped 9007199254740991 0 claim /\ Scoped 9007199254740991 0 witness
+closedScope =
+    by
+        simp [claim, witness, functionType, eqNat, fx, fy]
+        auto

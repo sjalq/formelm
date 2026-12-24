@@ -1,0 +1,101 @@
+module StoreSoundnessProofs exposing (..)
+
+import BoundedCheckingProofs as Bounded
+import CheckingTypingProofs exposing (inference, queries)
+import ConversionTypingProofs exposing (HasType)
+import EqualityRegistrationProofs exposing (Resolved, judges)
+import FormElm.Kernel.Checking exposing (Services)
+import FormElm.Kernel.Context exposing (Closure, Ctx, Value, emptyCtx)
+import FormElm.Kernel.NameTable as Table exposing (Table)
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.SchemeRead as Scheme
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import FormElm.Kernel.TheoremStore as Store exposing (Collection, Event, Names)
+import FormElm.Levels as Levels
+import InstanceHistoryProofs exposing (ValidFor)
+import InstanceReadbackProofs as Read
+import TheoremSoundnessProofs as Sound
+import TheoremStoreProofs exposing (tables, view)
+import TypingProofs exposing (Binding(..))
+import ValidHistoryProofs exposing (Definitions, Families)
+import ValidStateProofs exposing (Valid)
+
+
+-- The same route, event constructors, and bound collector are used on
+-- both sides. Only checking and the meaning of the input history remain
+-- parameters here. No laws of map update or history decoding are assumed.
+
+
+theorem preserve :
+    (route : String -> List Bool) -> (names : Names i o c d)
+    -> (definitions : Definitions d (Event f p x)) -> (families : Families i o c (Event f p x))
+    -> (collection : Collection uses) -> (depends : Table Bool -> Term -> Bool)
+    -> (resolve : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x) -> Services usage)
+    -> (env : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x))
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x))
+    -> (0 checkedBase : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x) -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> Valid i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x)
+        checkedBase (view route names definitions families collection depends) env sig
+    -> Store.check route names collection depends resolve env name claim proof == Ok after
+    -> (0 aligned : Ctx -> List Term -> Prop)
+    -> (0 represents : Ctx -> Value -> Term -> Prop)
+    -> (0 codomain : Ctx -> Closure -> Term -> Prop)
+    -> Bounded.Laws usage (resolve env) sig aligned represents codomain
+    -> aligned emptyCtx []
+    -> inference (resolve env) sig aligned represents emptyCtx claim
+    -> queries (resolve env) sig aligned represents emptyCtx proof
+    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
+        /\ Valid i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x)
+            checkedBase (view route names definitions families collection depends)
+            after (Binding name claim Nothing :: sig)
+preserve route names definitions families collection depends resolve env name claim proof after checkedBase sig valid ok =
+    by
+        intro aligned represents codomain laws linked infer inputs
+        exact
+            Sound.preserve (tables route names definitions families collection depends)
+                resolve env name claim proof after checkedBase sig valid ok
+                aligned represents codomain laws linked infer inputs
+
+
+theorem reserved :
+    (key : String) -> Store.protected key == (Levels.reserved key || String.startsWith "$p:" key)
+reserved key =
+    by
+        refl
+
+
+-- Here the previous write supplies the typing derivation. The key is
+-- monomorphic, although the statement and the old proof may themselves
+-- use local checked instances of equality.
+
+
+theorem reuse :
+    (route : String -> List Bool) -> (names : Names i o c d)
+    -> (definitions : Definitions d (Event f p x)) -> (families : Families i o c (Event f p x))
+    -> (collection : Collection uses) -> (depends : Table Bool -> Term -> Bool)
+    -> (resolve : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x) -> Services usage)
+    -> (env : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x))
+    -> (name : String) -> (key : String) -> (claim : Term)
+    -> (after : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x))
+    -> (0 checkedBase : State i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x) -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> ValidFor i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x)
+        judges checkedBase (view route names definitions families collection depends) env sig
+    -> (reader : Scheme.Services)
+    -> reader.specialization key == Nothing
+    -> Table.get route key env.bounds == Nothing
+    -> Scheme.lookup reader (Table.get (List Int) route) (Table.get Term route) env.bounds env.theorems key == Just claim
+    -> Store.check route names collection depends resolve env name claim (Global key) == Ok after
+    -> Resolved sig claim (Global key)
+        /\ ValidFor i o c d g (Table (List Int)) (Table Term) (Table Bool) (Event f p x)
+            judges checkedBase (view route names definitions families collection depends)
+            after (Binding name claim Nothing :: sig)
+reuse route names definitions families collection depends resolve env name key claim after checkedBase sig valid reader bare unbounded hit ok =
+    by
+        exact
+            Read.preserve (tables route names definitions families collection depends)
+                resolve env name key claim after checkedBase sig valid
+                reserved
+                reader bare unbounded hit ok

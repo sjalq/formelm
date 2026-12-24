@@ -1,0 +1,110 @@
+module PrimitiveEqualityProofs exposing (..)
+
+import FormElm.Kernel.Primitive as Primitive exposing (CtorDecl, IndDecl, ctorTypeTerm, equality, inductiveTypeTerm)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import EqualityInstanceProofs as Instance exposing (EqualityInstance, eqType, expanded, reflType)
+import SignatureProofs exposing (Fresh)
+import TypingProofs exposing (Binding(..), Declares)
+
+
+-- Kernel.initEnv checks this actual declaration. The index argument of
+-- Refl is x. At the end of the parameter telescope a has index one.
+
+
+theorem baseFamily :
+    inductiveTypeTerm equality == eqType 0
+baseFamily =
+    by refl
+
+
+theorem baseConstructor :
+    equality.ctors == [ CtorDecl "Refl" [] [ Var 0 ] ]
+        /\ ctorTypeTerm equality (CtorDecl "Refl" [] [ Var 0 ]) == reflType 0 "Eq"
+baseConstructor =
+    by
+        split
+        case Left -> refl
+        case Right -> refl
+
+
+-- Only the first parameter is a universe. Specialization preserves
+-- the second parameter, the index, and the constructor's result index.
+
+
+instanceOf : (Level -> Level -> Level) -> (String -> String) -> Int -> IndDecl
+instanceOf product key n =
+    Primitive.specialize product key "Eq" [ LType n ] equality
+
+
+theorem declaration :
+    (product : Level -> Level -> Level) -> (key : String -> String) -> (n : Int)
+    -> instanceOf product key n ==
+        IndDecl (key "Eq")
+            [ ( QZero, "a", Sort (LType n) ), ( QZero, "x", Var 0 ) ]
+            [ ( QZero, "y", Var 1 ) ] LProp
+            [ CtorDecl (key "Refl") [] [ Var 0 ] ]
+declaration product key n =
+    by refl
+
+
+theorem family :
+    (product : Level -> Level -> Level) -> (key : String -> String) -> (n : Int)
+    -> inductiveTypeTerm (instanceOf product key n) == eqType n
+family product key n =
+    by
+        rewrite declaration product key n
+        refl
+
+
+theorem constructor :
+    (product : Level -> Level -> Level) -> (key : String -> String) -> (n : Int)
+    -> (instanceOf product key n).ctors == [ CtorDecl (key "Refl") [] [ Var 0 ] ]
+        /\ ctorTypeTerm (instanceOf product key n) (CtorDecl (key "Refl") [] [ Var 0 ])
+            == reflType n (key "Eq")
+constructor product key n =
+    by
+        rewrite declaration product key n
+        split
+        case Left -> refl
+        case Right -> refl
+
+
+-- The local signature used for typing has these declaration types.
+-- The two key equations concern the spelling of the specialized names.
+-- Neither an insertion into the raw table nor a recheck is assumed.
+
+
+localBindings : (Level -> Level -> Level) -> (String -> String) -> Int -> List Binding -> List Binding
+localBindings product key n sig =
+    Binding (key "Refl")
+        (ctorTypeTerm (instanceOf product key n) (CtorDecl (key "Refl") [] [ Var 0 ])) Nothing
+        :: Binding (key "Eq") (inductiveTypeTerm (instanceOf product key n)) Nothing
+        :: sig
+
+
+theorem localSignature :
+    (product : Level -> Level -> Level) -> (key : String -> String) -> (n : Int)
+    -> (sig : List Binding)
+    -> localBindings product key n sig == expanded n (key "Eq") (key "Refl") sig
+localSignature product key n sig =
+    by
+        destruct constructor product key n as _ ty
+        simp [localBindings, ty, family product key n, expanded]
+
+
+theorem levelOne :
+    (product : Level -> Level -> Level) -> (key : String -> String)
+    -> key "Eq" == "$u:Eq:1" -> key "Refl" == "$u:Refl:1"
+    -> Declares sig "Eq" (inductiveTypeTerm equality) Nothing
+    -> Declares sig "Refl" (ctorTypeTerm equality (CtorDecl "Refl" [] [ Var 0 ])) Nothing
+    -> Fresh sig "$u:Eq:1" -> Fresh sig "$u:Refl:1"
+    -> EqualityInstance sig (localBindings product key 1 sig)
+levelOne product key first second =
+    by
+        destruct baseConstructor as _ ty
+        rewrite baseFamily
+        rewrite ty
+        rewrite localSignature product key 1 sig
+        rewrite first
+        rewrite second
+        exact Instance.levelOne

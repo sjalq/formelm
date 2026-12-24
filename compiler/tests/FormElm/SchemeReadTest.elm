@@ -45,6 +45,9 @@ suite =
                     Ok env ->
                         Expect.all
                             [ \_ -> Kernel.lookupTheorem name Kernel.emptyEnv |> Expect.equal Nothing
+                            , \_ -> Kernel.lookupRawTheorem name Kernel.emptyEnv |> Expect.equal Nothing
+                            , \_ -> Kernel.lookupRawTheorem name env |> Expect.equal (Just (claim u v))
+                            , \_ -> Kernel.lookupRawTheorem (Sorts.specialize name [ LType 1, LType 2 ]) env |> Expect.equal Nothing
                             , \_ -> Kernel.lookupTheorem name env |> Expect.equal (Just (claim (LType 0) (LType 0)))
                             , \_ -> Kernel.levelTemplate name env |> Expect.equal (Just ( 2, claim u v ))
                             , \_ -> Kernel.listTheorems env |> List.member ( name, claim u v ) |> Expect.equal True

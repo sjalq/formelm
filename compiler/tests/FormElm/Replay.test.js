@@ -124,6 +124,39 @@ test("the bare Refl instance is typed at its own level without a raw declaration
   assert.throws(() => check("$u:Refl:0"), /Invalid universe instance \$u:Refl:0/);
 });
 
+test("a theorem using a Refl instance is reusable only after the first write at that level", () => {
+  const { cert, entry } = truthProof();
+  const report = cert.modules.at(-1);
+  const claim = n => ["pi", 0, ["sort", n],
+    ["pi", 0, 0, ["app", ["app", ["app", "$u:Eq:" + n, 1], 0], 0]]];
+  entry[1] = "author/project:Probe:value:reflexivity";
+  entry[2] = claim(1);
+  entry[3] = "$u:Refl:1";
+  report.theorems[0] = { name: "reflexivity", type: entry[2] };
+  const reuse = ["theorem", "author/project:Probe:value:again", claim(1), entry[1]];
+  report.through = cert.declarations.push(reuse);
+  report.theorems.push({ name: "again", type: reuse[2] });
+  assert.ok(cert.declarations.every(d => !d[1].startsWith("$u:")));
+  assert.equal(replay(cert), cert.declarations.length);
+  const wrapped = n => ["app", ["lam", "many", ["sort", "Prop"], 0], claim(n)];
+  const converted = ["theorem", "author/project:Probe:value:converted", wrapped(1), reuse[1]];
+  report.through = cert.declarations.push(converted);
+  report.theorems.push({ name: "converted", type: converted[2] });
+  assert.equal(replay(cert), cert.declarations.length);
+  converted[2] = report.theorems[2].type = wrapped(2);
+  assert.throws(() => replay(cert), /Probe:value:converted: Type mismatch/);
+  cert.declarations.pop();
+  report.through--;
+  report.theorems.pop();
+  reuse[2] = report.theorems[1].type = claim(2);
+  assert.throws(() => replay(cert), /Probe:value:again: Type mismatch/);
+  reuse[2] = report.theorems[1].type = claim(1);
+  cert.declarations.splice(-2, 1);
+  report.through--;
+  report.theorems.shift();
+  assert.throws(() => replay(cert), /Unknown or forward reference author\/project:Probe:value:reflexivity/);
+});
+
 test("plain Elm builds embed the same library as bootstrap builds", () => {
   const plain = fs.readFileSync(path.join(compiler, "src-version/FormElm/BuiltinSources.elm"), "utf8");
   const template = fs.readFileSync(path.join(compiler, "cmake/FormElmBuiltinSources.elm.in"), "utf8");

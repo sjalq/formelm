@@ -7,9 +7,10 @@ import FormElm.Kernel.SchemeWrite as Scheme
 import FormElm.Kernel.Term exposing (Level(..), Term(..))
 import FormElm.Kernel.TheoremCheck exposing (Namespace, Store, Writes, assemble, check, services)
 import SchemeWriteProofs as Bounds
+import SignatureProofs exposing (Fresh)
 import TheoremCheckProofs as Driver
 import TypingProofs exposing (Binding(..))
-import ValidHistoryProofs exposing (View)
+import ValidHistoryProofs exposing (View, occupied)
 import ValidStateProofs as History exposing (Typed, Valid)
 
 
@@ -73,6 +74,37 @@ type Tables i o c d b t u h uses :
         -> Tables i o c d b t u h uses v store
 
 
+theorem publish :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> (sig : List Binding)
+    -> (0 vacancy :
+            occupied (observe v store) env name == False -> v.raw name env.theorems == Nothing
+            -> Fresh sig name /\ (v.bound name env.bounds == Nothing /\ v.marked name env.quotientUsers == False)
+       )
+    -> check (namespace v) (writes v store) resolve env name claim proof == Ok after
+    -> History.TheoremWrite i o c d g b t u h (observe v store) env sig name claim proof after
+publish tables =
+    by
+        cases tables
+        case TableOperations v store event put keep setBound keepBound mark keepMark ->
+            intro resolve env name claim proof after sig vacancy ok
+            destruct Driver.success (namespace v) (writes v store) resolve env name claim proof after ok as registered _
+            exact
+                History.write (services (namespace v) (writes v store) resolve)
+                    env name claim proof after (observe v store) sig vacancy registered
+                    (Refl Bool (v.protected name)) (Driver.vacant (namespace v) env name)
+                    (event name claim proof) (put name claim env.theorems) (keep name claim env.theorems)
+                    (\missing -> Bounds.stored store.scheme env.bounds name claim proof v.bound missing
+                        (setBound name env.bounds))
+                    (Bounds.earlier store.scheme env.bounds name claim proof v.bound (keepBound name env.bounds))
+                    (Refl Bool (v.depends env.quotientUsers claim)) (Refl Bool (v.depends env.quotientUsers proof))
+                    (mark name env.quotientUsers) (keepMark name env.quotientUsers)
+
+
 theorem preserve :
     Tables i o c d b t u h uses v store
     -> (resolve : State i o c d g b t u h -> Checking.Services usage)
@@ -86,19 +118,12 @@ theorem preserve :
     -> Typed sig claim proof
     -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
         /\ Valid i o c d g b t u h checkedBase (observe v store) after (Binding name claim Nothing :: sig)
-preserve tables =
+preserve tables resolve env name claim proof after checkedBase sig valid ok typed =
     by
-        cases tables
-        case TableOperations v store event put keep setBound keepBound mark keepMark ->
-            intro resolve env name claim proof after checkedBase sig valid ok typed
-            destruct Driver.success (namespace v) (writes v store) resolve env name claim proof after ok as registered _
+        split
+        case Left -> exact (History.original typed)
+        case Right ->
             exact
-                History.preserveTyped (services (namespace v) (writes v store) resolve)
-                    env name claim proof after checkedBase (observe v store) sig valid registered typed
-                    (Refl Bool (v.protected name)) (Driver.vacant (namespace v) env name)
-                    (event name claim proof) (put name claim env.theorems) (keep name claim env.theorems)
-                    (\missing -> Bounds.stored store.scheme env.bounds name claim proof v.bound missing
-                        (setBound name env.bounds))
-                    (Bounds.earlier store.scheme env.bounds name claim proof v.bound (keepBound name env.bounds))
-                    (Refl Bool (v.depends env.quotientUsers claim)) (Refl Bool (v.depends env.quotientUsers proof))
-                    (mark name env.quotientUsers) (keepMark name env.quotientUsers)
+                History.append
+                    (publish tables resolve env name claim proof after sig (History.available valid name) ok)
+                    checkedBase valid typed

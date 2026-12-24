@@ -180,9 +180,11 @@ that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **2301 theorems in 175 suites** and independently replays
-the batch and each suite with no declared assumptions. Full kernel correctness and
-preservation through compilation remain open.
+The build checks **2423 theorems in 190 suites** and independently replays
+the batch and each suite with no declared assumptions. The kernel now uses
+the [proved table operations](compiler/proofs/TheoremStoreProofs.felm)
+to register a theorem. General acceptance soundness and preservation
+through compilation remain open.
 Explore the [reviewed statements](compiler/proofs/obligations.json),
 [trust boundary](plans/formelm-self-verification.md) and
 [cost of checking proofs](plans/formelm-performance.md).

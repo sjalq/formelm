@@ -1,0 +1,265 @@
+module GlobalUseProofs exposing (..)
+
+import CheckingFormationProofs exposing (proposition)
+import CheckingProofs exposing (Compared(..))
+import ConversionTypingProofs exposing (HasType)
+import EqualityInstanceProofs exposing (EqualityAt)
+import EqualityRegistrationProofs exposing (Resolved(..), judges)
+import FormElm.CoreRules exposing (CheckMode(..))
+import FormElm.Kernel.Checking as Checking exposing (Services)
+import FormElm.Kernel.Context exposing (Value, emptyCtx)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.GlobalType as Global exposing (Lookup)
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.SchemeRead as Scheme
+import FormElm.Kernel.Term exposing (Level(..), Quantity, Term(..))
+import FormElm.Kernel.TheoremCheck as Driver exposing (check, checks, services)
+import GlobalInferenceProofs as Inference exposing (computed)
+import GlobalTypeProofs exposing (Source)
+import InstanceHistoryProofs as History exposing (ValidFor)
+import InstanceReadbackProofs as Read exposing (protects)
+import LeafCheckingProofs as Leaf exposing (EqualAt)
+import RegistrationProofs as Registration exposing (Checked(..))
+import SchemeRegistrationProofs exposing (Tables, namespace, observe, writes)
+import ScopeCheckProofs as Scope
+import ScopeProofs exposing (Scoped)
+import TheoremCheckProofs as DriverProofs
+import TypingProofs exposing (Binding(..))
+import ValidStateProofs as Raw exposing (Typed(..))
+
+
+-- Extract the actual values compared at the leaf. The statement is
+-- selected by GlobalType. The claim is the applicant's original syntax.
+
+
+type ComparedAtRoot usage : Services usage -> Evaluator -> Term -> Term -> Prop
+    = Ran :
+        (0 svc : Services usage) -> (0 evaluate : Evaluator)
+        -> (statement : Term) -> (claim : Term)
+        -> (actual : Value) -> (expected : Value)
+        -> Scoped 9007199254740991 0 claim
+        -> (0 formed : Checking.sort svc emptyCtx claim == Ok LProp)
+        -> (0 left : computed evaluate svc.fuel actual statement)
+        -> (0 right : svc.evaluate [] claim == Ok expected)
+        -> (0 ok : svc.compare svc.fuel emptyCtx actual expected == Ok ())
+        -> ComparedAtRoot usage svc evaluate statement claim
+
+
+theorem withComparison :
+    Compared usage svc ctx mode term expected used
+    -> (0 goal : Prop)
+    -> ((actual : Value) -> svc.infer ctx mode term == Ok ( actual, used )
+        -> svc.compare svc.fuel ctx actual expected == Ok () -> goal)
+    -> goal
+withComparison compared =
+    by
+        cases compared
+        case ComparedAt _ _ _ _ _ _ actual inferred same ->
+            intro goal finish
+            exact (finish actual inferred same)
+
+
+theorem withCheck :
+    Checked env usage spec before ctx claim proof
+    -> (0 goal : Prop)
+    -> ((expected : Value) -> (used : usage)
+        -> spec.inferSort before ctx claim == Ok LProp
+        -> spec.eval before ctx.envVals claim == Ok expected
+        -> spec.checkIn before ctx ErasedMode proof expected == Ok used
+        -> goal)
+    -> goal
+withCheck accepted =
+    by
+        cases accepted
+        case Witness _ _ _ _ _ expected used sorted computed checked ->
+            intro goal finish
+            exact (finish expected used sorted computed checked)
+
+
+theorem leaf :
+    Source lookup key statement
+    -> (svc : Services usage) -> (blank : usage) -> (evaluate : Evaluator)
+    -> svc.infer emptyCtx ErasedMode (Global key) == Global.asTerm blank lookup evaluate svc.fuel key
+    -> (claim : Term) -> Scoped 9007199254740991 0 claim
+    -> (expected : Value) -> (used : usage)
+    -> Checking.sort svc emptyCtx claim == Ok LProp
+    -> svc.evaluate [] claim == Ok expected
+    -> Checking.check svc 0 emptyCtx ErasedMode (Global key) expected == Ok used
+    -> ComparedAtRoot usage svc evaluate statement claim
+leaf source svc blank evaluate dispatch claim closed expected used sorted right accepted =
+    by
+        let
+            other :
+                (q : Quantity) -> (name : String) -> (dom : Term) -> (body : Term)
+                -> Global key == Lam q name dom body -> Empty
+            other =
+                by
+                    intro _ _ _ _ impossible
+                    discriminate impossible
+        in
+        apply
+            withComparison (Leaf.leaf svc 0 emptyCtx (Global key) expected used other accepted)
+                (ComparedAtRoot usage svc evaluate statement claim)
+        intro actual inferred same
+        let
+            selected : Global.asTerm blank lookup evaluate svc.fuel key == Ok ( actual, used )
+            selected =
+                by
+                    rewrite <- dispatch
+                    exact inferred
+        in
+        destruct Inference.projected source blank evaluate svc.fuel actual used selected as left _
+        exact (Ran statement claim actual expected closed sorted left right same)
+
+
+theorem trace :
+    (names : Driver.Namespace i o c d t) -> (write : Driver.Writes b t u h)
+    -> (resolve : State i o c d g b t u h -> Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (key : String)
+    -> (after : State i o c d g b t u h)
+    -> check names write resolve env name claim (Global key) == Ok after
+    -> (lookup : Lookup) -> (statement : Term) -> Source lookup key statement
+    -> (blank : usage) -> (evaluate : Evaluator)
+    -> (resolve env).infer emptyCtx ErasedMode (Global key)
+        == Global.asTerm blank lookup evaluate (resolve env).fuel key
+    -> ComparedAtRoot usage (resolve env) evaluate statement claim
+trace names write resolve env name claim key after ok lookup statement source blank evaluate dispatch =
+    by
+        destruct DriverProofs.success names write resolve env name claim (Global key) after ok as registered closed
+        destruct closed as scoped _
+        destruct
+            Registration.success (services names write resolve) env name claim (Global key) after registered
+            as decisions _
+        destruct decisions as _ calls
+        destruct calls as _ accepted
+        apply
+            withCheck (Registration.accepted (checks resolve) env emptyCtx name claim (Global key) accepted)
+                (ComparedAtRoot usage (resolve env) evaluate statement claim)
+        intro expected used sorted right checked
+        exact
+            leaf source (resolve env) blank evaluate dispatch claim (Scope.scoped 0 claim scoped)
+                expected used sorted right checked
+
+
+-- Give both semantic obligations only at the statement being reused,
+-- the actual local signature and the same two evaluations. In particular
+-- no soundness postulate for inference of the proof term is required.
+
+
+type Local : List Binding -> List Binding -> Prop
+    = Same : (sig : List Binding) -> Local sig sig
+    | Extended :
+        (sig : List Binding) -> (local : List Binding)
+        -> (n : Int) -> (family : String) -> (ctor : String)
+        -> EqualityAt n family ctor sig local
+        -> Local sig local
+
+
+laws :
+    (svc : Services usage) -> (evaluate : Evaluator) -> (sig : List Binding)
+    -> (statement : Term) -> (claim : Term) -> Prop
+laws svc evaluate sig statement claim =
+    (local : List Binding) -> Local sig local -> HasType local [] statement (Sort LProp)
+    -> (Checking.sort svc emptyCtx claim == Ok LProp -> HasType local [] claim (Sort LProp))
+        /\ ((actual : Value) -> (expected : Value)
+            -> HasType local [] claim (Sort LProp)
+            -> computed evaluate svc.fuel actual statement
+            -> svc.evaluate [] claim == Ok expected
+            -> svc.compare svc.fuel emptyCtx actual expected == Ok ()
+            -> EqualAt local [] statement claim)
+
+
+theorem transport :
+    ComparedAtRoot usage svc evaluate statement claim
+    -> Local sig local
+    -> Typed local statement proof
+    -> (0 sound : laws svc evaluate sig statement claim)
+    -> Typed local claim proof
+transport evidence =
+    by
+        cases evidence
+        case Ran run eval prior target actual expected closed sorted left right same ->
+            intro site typed sound
+            destruct Raw.original typed as source checked
+            destruct sound local site source as form compare
+            let
+                formed =
+                    form sorted
+
+                relation =
+                    compare actual expected formed left right same
+
+                scoped : Scoped 9007199254740991 0 proof
+                scoped =
+                    by induction typed
+            in
+            exact
+                Derived local target proof closed scoped formed
+                    (Leaf.transport relation (proposition source) (proposition formed) checked)
+
+
+theorem resolveAt :
+    Resolved sig statement proof
+    -> ComparedAtRoot usage svc evaluate statement claim
+    -> laws svc evaluate sig statement claim
+    -> Resolved sig claim proof
+resolveAt earlier =
+    by
+        cases earlier
+        case Ordinary s _ x typed ->
+            intro evidence sound
+            exact (Ordinary s claim x (transport evidence (Same s) typed sound))
+
+        case AtEquality s _ x n f c local checked typed ->
+            intro evidence sound
+            exact
+                AtEquality s claim x n f c local checked
+                    (transport evidence (Extended s local n f c checked) typed sound)
+
+
+theorem preserve :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (key : String)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h judges checkedBase (observe v store) env sig
+    -> protects (observe v store)
+    -> (reader : Scheme.Services) -> (lookup : Lookup) -> (statement : Term)
+    -> lookup.definition key == Nothing
+    -> lookup.theoremType key == Scheme.lookup reader v.bound v.raw env.bounds env.theorems key
+    -> reader.specialization key == Nothing
+    -> v.bound key env.bounds == Nothing
+    -> v.raw key env.theorems == Just statement
+    -> (blank : usage) -> (evaluate : Evaluator)
+    -> (resolve env).infer emptyCtx ErasedMode (Global key)
+        == Global.asTerm blank lookup evaluate (resolve env).fuel key
+    -> laws (resolve env) evaluate sig statement claim
+    -> check (namespace v) (writes v store) resolve env name claim (Global key) == Ok after
+    -> Resolved sig claim (Global key)
+        /\ ValidFor i o c d g b t u h judges checkedBase (observe v store) after (Binding name claim Nothing :: sig)
+preserve tables resolve env name claim key after checkedBase sig valid protected reader lookup statement
+    miss theoremDispatch bare unbounded hit blank evaluate dispatch sound ok =
+    by
+        let
+            source =
+                Inference.selection reader v.bound v.raw env.bounds env.theorems lookup key statement
+                    miss theoremDispatch bare unbounded hit
+
+            seen =
+                Read.recorded valid (\old s a x typed -> typed) protected key
+
+            compared =
+                trace (namespace v) (writes v store) resolve env name claim key after ok
+                    lookup statement source blank evaluate dispatch
+
+            typed =
+                resolveAt (Read.previous seen statement hit) compared sound
+        in
+        exact
+            MkAnd typed
+                (History.preserve tables resolve env name claim (Global key) after
+                    judges checkedBase sig valid ok typed)

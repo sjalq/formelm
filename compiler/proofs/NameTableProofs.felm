@@ -1,0 +1,148 @@
+module NameTableProofs exposing (..)
+
+import DirectProofs exposing (nameReflexive, namesDiffer)
+import FormElm.Kernel.NameTable as Table exposing (Table(..), get, getAt, insert, insertAt)
+
+
+theorem empty :
+    (0 a : Type) -> (route : String -> List Bool) -> (key : String)
+    -> get route key (Table.Empty a) == Nothing
+empty a route key =
+    by refl
+
+
+-- Skipping the route calculation on an empty tree preserves the result.
+
+
+theorem routed :
+    (route : String -> List Bool) -> (key : String) -> (table : Table a)
+    -> get route key table == getAt (route key) key table
+routed route key table =
+    by
+        cases table
+        case _ -> refl
+
+
+theorem putAt :
+    (key : String) -> (x : a) -> (path : List Bool) -> (old : Table a)
+    -> getAt path key (insertAt path key x old) == Just x
+putAt key x path =
+    by
+        induction path
+        case Nil ->
+            intro old
+            cases old
+            case _ ->
+                rewrite nameReflexive key
+                refl
+
+        case Cons bit rest ih ->
+            intro old
+            cases bit
+            case False ->
+                cases old
+                case Table.Empty -> exact (ih Table.Empty)
+                case Fork entries left right -> exact (ih left)
+
+            case True ->
+                cases old
+                case Table.Empty -> exact (ih Table.Empty)
+                case Fork entries left right -> exact (ih right)
+
+
+theorem put :
+    (route : String -> List Bool) -> (key : String) -> (x : a) -> (old : Table a)
+    -> get route key (insert route key x old) == Just x
+put route key x old =
+    by
+        rewrite routed route key (insert route key x old)
+        exact (putAt key x (route key) old)
+
+
+-- The two paths may coincide, diverge, or end at different depths.
+-- Only a shared terminal bucket needs the inequality of the names.
+
+
+theorem keepAt :
+    (key : String) -> (x : a) -> (other : String) -> other /= key
+    -> (path : List Bool) -> (query : List Bool) -> (old : Table a)
+    -> getAt query other (insertAt path key x old) == getAt query other old
+keepAt key x other different path =
+    by
+        induction path
+        case Nil ->
+            intro query old
+            cases query
+            case Nil ->
+                cases old
+                case _ ->
+                    rewrite namesDiffer other key different
+                    refl
+
+            case Cons bit rest ->
+                cases old
+                case Table.Empty ->
+                    cases bit
+                    case _ -> refl
+
+                case Fork entries left right -> refl
+
+        case Cons bit rest ih ->
+            intro query old
+            cases query
+            case Nil ->
+                cases bit
+                case _ ->
+                    cases old
+                    case _ -> refl
+
+            case Cons side more ->
+                cases bit
+                case False ->
+                    cases side
+                    case False ->
+                        cases old
+                        case Table.Empty -> exact (ih more Table.Empty)
+                        case Fork entries left right -> exact (ih more left)
+
+                    case True ->
+                        cases old
+                        case _ -> refl
+
+                case True ->
+                    cases side
+                    case False ->
+                        cases old
+                        case _ -> refl
+
+                    case True ->
+                        cases old
+                        case Table.Empty -> exact (ih more Table.Empty)
+                        case Fork entries left right -> exact (ih more right)
+
+
+theorem keep :
+    (route : String -> List Bool) -> (key : String) -> (x : a) -> (old : Table a)
+    -> (other : String) -> other /= key
+    -> get route other (insert route key x old) == get route other old
+keep route key x old other different =
+    by
+        rewrite routed route other (insert route key x old)
+        rewrite routed route other old
+        exact (keepAt key x other different (route key) (route other) old)
+
+
+collisionTable : a -> a -> a -> Table a
+collisionTable x y z =
+    insert (\_ -> []) "a" z (insert (\_ -> []) "b" y (insert (\_ -> []) "a" x Table.Empty))
+
+
+theorem collision :
+    (x : a) -> (y : a) -> (z : a)
+    -> (get (\_ -> []) "a" (collisionTable x y z) == Just z)
+        /\ (get (\_ -> []) "b" (collisionTable x y z) == Just y)
+collision x y z =
+    by
+        split
+        case Left -> refl
+        case Right -> refl

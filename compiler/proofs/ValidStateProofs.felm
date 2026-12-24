@@ -514,16 +514,66 @@ original typed =
 -- an assumed property of the registered environment.
 
 
-theorem preserveTyped :
+-- The table transition and history event do not depend on which
+-- independent judgment checks the statement and proof. In particular,
+-- derived universe instances are never inserted into these raw tables.
+
+
+type TheoremWrite i o c d g b t u h :
+    View i o c d b t u h -> State i o c d g b t u h -> List Binding
+    -> String -> Term -> Term -> State i o c d g b t u h -> Prop
+    = Committed :
+        (0 view : View i o c d b t u h)
+        -> (env : State i o c d g b t u h) -> (sig : List Binding)
+        -> (name : String) -> (claim : Term) -> (proof : Term)
+        -> (bounds : b) -> (table : t) -> (users : u) -> (entry : h)
+        -> Fresh sig name
+        -> (0 allowed : view.protected name == False)
+        -> (0 free : occupied view env name == False)
+        -> (0 absent : view.raw name env.theorems == Nothing)
+        -> (0 event : view.decode entry == Just ( name, claim, proof ))
+        -> (0 stored : view.raw name table == Just claim)
+        -> (0 scheme : view.bound name bounds == view.offsets env.bounds claim proof)
+        -> (0 uses : view.marked name users ==
+                (view.depends env.quotientUsers claim || view.depends env.quotientUsers proof))
+        -> (0 earlier :
+                (key : String) -> key /= name
+                -> view.raw key table == view.raw key env.theorems
+                    /\ (view.bound key bounds == view.bound key env.bounds
+                        /\ view.marked key users == view.marked key env.quotientUsers)
+           )
+        -> TheoremWrite i o c d g b t u h view env sig name claim proof
+            (State env.proofFuel env.inductives env.opaques env.ctors env.defs
+                bounds env.guards table users (entry :: env.history))
+
+
+theorem append :
+    TheoremWrite i o c d g b t u h view env sig name claim proof after
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> Typed sig claim proof
+    -> Valid i o c d g b t u h checkedBase view after (Binding name claim Nothing :: sig)
+append written =
+    by
+        cases written
+        case Committed _ old s key a x bounds table users entry unused allowed free absent event stored scheme uses earlier ->
+            intro checkedBase valid typed
+            exact
+                Extend old s key a x bounds table users entry valid unused typed allowed free absent event
+                    stored scheme uses earlier
+
+
+theorem write :
     (svc : Services (State i o c d g b t u h) b t u h usage)
     -> (env : State i o c d g b t u h)
     -> (name : String) -> (claim : Term) -> (proof : Term)
     -> (after : State i o c d g b t u h)
-    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
     -> (view : View i o c d b t u h) -> (sig : List Binding)
-    -> Valid i o c d g b t u h checkedBase view env sig
+    -> (0 vacancy :
+            occupied view env name == False -> view.raw name env.theorems == Nothing
+            -> Fresh sig name /\ (view.bound name env.bounds == Nothing /\ view.marked name env.quotientUsers == False)
+       )
     -> register svc env name claim proof == Ok after
-    -> Typed sig claim proof
     -> view.protected name == svc.reserved name
     -> (0 namespace :
             svc.hasGlobal name env == False
@@ -551,18 +601,17 @@ theorem preserveTyped :
             (key : String) -> key /= name
             -> view.marked key (svc.mark name env.quotientUsers) == view.marked key env.quotientUsers
        )
-    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
-        /\ Valid i o c d g b t u h checkedBase view after (Binding name claim Nothing :: sig)
-preserveTyped svc env name claim proof after checkedBase view sig valid ok =
+    -> TheoremWrite i o c d g b t u h view env sig name claim proof after
+write svc env name claim proof after view sig vacancy ok =
     by
-        intro typed reserved namespace event insert keepRaw
+        intro reserved namespace event insert keepRaw
         intro scheme keepBounds claimUses proofUses marked keepMarks
         destruct Registration.success svc env name claim proof after ok as checks publication
         destruct checks as allowed calls
         destruct calls as missed _
         destruct publication as declared result
         destruct namespace missed as free absent
-        destruct available valid name free absent as unused metadata
+        destruct vacancy free absent as unused metadata
         destruct metadata as missingBound unmarked
         let
             permitted : view.protected name == False
@@ -615,14 +664,64 @@ preserveTyped svc env name claim proof after checkedBase view sig valid ok =
                     rewrite result
                     exact insert
         in
+        rewrite shape
+        exact
+            Committed env sig name claim proof after.bounds after.theorems after.quotientUsers
+                (svc.theorem name claim proof) unused permitted free absent event
+                stored (scheme missingBound after.bounds declared) markedExactly earlier
+
+
+theorem preserveTyped :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (view : View i o c d b t u h) -> (sig : List Binding)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> register svc env name claim proof == Ok after
+    -> Typed sig claim proof
+    -> view.protected name == svc.reserved name
+    -> (0 namespace :
+            svc.hasGlobal name env == False
+            -> occupied view env name == False /\ view.raw name env.theorems == Nothing
+       )
+    -> view.decode (svc.theorem name claim proof) == Just ( name, claim, proof )
+    -> view.raw name (svc.insert name claim env.theorems) == Just claim
+    -> (0 keepRaw :
+            (key : String) -> key /= name
+            -> view.raw key (svc.insert name claim env.theorems) == view.raw key env.theorems
+       )
+    -> (0 scheme :
+            view.bound name env.bounds == Nothing
+            -> (bounds : b) -> svc.declare env.bounds name claim proof == Ok bounds
+            -> view.bound name bounds == view.offsets env.bounds claim proof
+       )
+    -> (0 keepBounds :
+            (bounds : b) -> svc.declare env.bounds name claim proof == Ok bounds
+            -> (key : String) -> key /= name -> view.bound key bounds == view.bound key env.bounds
+       )
+    -> svc.uses env.quotientUsers claim == view.depends env.quotientUsers claim
+    -> svc.uses env.quotientUsers proof == view.depends env.quotientUsers proof
+    -> view.marked name (svc.mark name env.quotientUsers) == True
+    -> (0 keepMarks :
+            (key : String) -> key /= name
+            -> view.marked key (svc.mark name env.quotientUsers) == view.marked key env.quotientUsers
+       )
+    -> (HasType sig [] claim (Sort LProp) /\ HasType sig [] proof claim)
+        /\ Valid i o c d g b t u h checkedBase view after (Binding name claim Nothing :: sig)
+preserveTyped svc env name claim proof after checkedBase view sig valid ok =
+    by
+        intro typed reserved namespace event insert keepRaw
+        intro scheme keepBounds claimUses proofUses marked keepMarks
         split
         case Left -> exact (original typed)
         case Right ->
-            rewrite shape
             exact
-                Extend env sig name claim proof after.bounds after.theorems after.quotientUsers
-                    (svc.theorem name claim proof) valid unused typed permitted free absent event
-                    stored (scheme missingBound after.bounds declared) markedExactly earlier
+                append
+                    (write svc env name claim proof after view sig (available valid name) ok
+                        reserved namespace event insert keepRaw scheme keepBounds claimUses proofUses marked keepMarks)
+                    checkedBase valid typed
 
 
 -- Retain the local three-call contract for users that already have it.
@@ -1053,6 +1152,7 @@ noSelfReference typed =
         case ByCumulativity _ _ _ _ _ _ _ ih -> exact ih
         case Convert _ _ _ _ _ _ _ _ _ _ _ _ _ ih _ _ _ -> exact ih
         case ByEquality _ _ _ _ _ _ _ _ _ _ ih _ _ -> exact ih
+        case ByProofArgument _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih _ _ _ _ _ _ -> exact ih
         case _ ->
             intro _ impossible
             discriminate impossible

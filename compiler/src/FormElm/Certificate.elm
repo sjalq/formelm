@@ -8,7 +8,6 @@ consumer can reconstruct all types without the parser or tactic engine.
 
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Json.Encode as E
-import Dict
 import FormElm.Contract as Contract
 import FormElm.Fibre as Fibre
 import FormElm.Kernel as K
@@ -46,16 +45,8 @@ export reports =
 
                 [] ->
                     []
-
-        -- List.map keeps a block of foldr frames live while encoding
-        -- each proof. Give a deep term the full stack and restore the
-        -- original declaration order before writing the array.
-        encoded =
-            List.foldl (\entry acc -> declaration entry :: acc) [] history
-                |> List.reverse
     in
-    E.object (header reports ++ [ ( "declarations", E.array encoded ) ])
-        |> E.encodeUgly
+    E.encodeObjectWithList (header reports) "declarations" declaration history
 
 
 header : List VerifyReport -> List ( String, E.Value )
@@ -69,13 +60,10 @@ header reports =
 moduleReport : VerifyReport -> E.Value
 moduleReport report =
     let
-        statements =
-            Dict.fromList (K.listTheorems report.env)
-
         theorem name =
             E.object
                 [ ( "name", E.string name )
-                , ( "type", Dict.get (Names.valueKey report.home name) statements |> Maybe.map term |> Maybe.withDefault E.null )
+                , ( "type", K.lookupRawTheorem (Names.valueKey report.home name) report.env |> Maybe.map term |> Maybe.withDefault E.null )
                 ]
     in
     E.object

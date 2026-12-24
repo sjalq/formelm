@@ -8,7 +8,7 @@ const test = require("node:test");
 const { spawnSync } = require("node:child_process");
 const { measuredNode, options, record } = require("../../scripts/formelm-measure");
 const { checkProofs, planInputs } = require("../../scripts/verify-formelm-self");
-const { audit } = require("../../scripts/formelm-replay");
+const { audit, digest } = require("../../scripts/formelm-replay");
 const project = require("./Project");
 
 const compiler = path.resolve(__dirname, "../..");
@@ -90,12 +90,16 @@ test("opt-in standalone replay keeps identical JSON and rejects damaged evidence
   assert.equal(read(path.join(app.dir, "bad.json")).ok, false);
 });
 
-test("each measured suite has an independent replay, a closure and a reviewed cost", t => {
+function smallGate(t, ...additional) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-sample-"));
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
   const inventory = read(path.join(compiler, "proofs/obligations.json"));
   const count = inventory.suites["CountProofs.felm"];
   const keep = new Set([...count.sources, count.name]);
+  for (const name of additional) {
+    keep.add(name);
+    for (const dependency of inventory.suites[name + ".felm"].sources) keep.add(dependency);
+  }
   for (const [file, suite] of Object.entries(inventory.suites)) {
     if (!keep.has(suite.name)) delete inventory.suites[file];
   }
@@ -107,6 +111,11 @@ test("each measured suite has an independent replay, a closure and a reviewed co
     fs.copyFileSync(path.join(compiler, file), path.join(dir, file));
   }
   fs.writeFileSync(path.join(dir, "proofs/obligations.json"), JSON.stringify(inventory));
+  return { dir, inventory };
+}
+
+test("each measured suite has an independent replay, a closure and a reviewed cost", t => {
+  const { dir, inventory } = smallGate(t);
   const args = ["--measure-dir=" + dir, candidate];
   const settings = options(args);
   const counts = record("gate", settings, sample => checkProofs(dir, settings.args, sample));
@@ -117,6 +126,7 @@ test("each measured suite has an independent replay, a closure and a reviewed co
   assert.equal(stats.replays.length, counts.suites + 1);
   assert.ok(stats.replays.every(r => r.ok && r.wallMs > 0));
   assert.equal(stats.verification.length, 1);
+  assert.equal(stats.preview, undefined);
   const [batch] = stats.verification;
   assert.ok(batch.process.peakBytes > 0 && batch.process.pid !== stats.process.pid);
   assert.ok(batch.certificateBytes > stats.preludeBytes && stats.preludeBytes > 0);
@@ -126,5 +136,68 @@ test("each measured suite has an independent replay, a closure and a reviewed co
     const suite = inventory.suites[r.label + ".felm"];
     assert.deepEqual(r.closure, [...suite.sources, suite.name]);
     assert.ok(r.closureBytes > stats.preludeBytes);
+  }
+});
+
+test("every review hint runs its exact closure and preserves an unchanged statement", t => {
+  const source = read(path.join(compiler, "proofs/obligations.json"));
+  const inputs = planInputs(source);
+  const imported = new Set(inputs.flatMap(module => module.imports || []));
+  for (const [name, hash] of Object.entries(source.reviewHints)) {
+    const { dir, inventory } = smallGate(t, name);
+    const suite = inventory.suites[name + ".felm"];
+    const file = path.join(dir, "proofs", name + ".felm");
+    assert.equal(imported.has(name), false);
+    assert.equal(suite.sources.length, 1);
+    fs.appendFileSync(file, "\n-- Harmless change to a reviewed leaf.\n");
+    assert.notEqual(digest(fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n")), hash);
+    const metrics = { mode: "timing", verification: [], replays: [] };
+    const counts = checkProofs(dir, [candidate], metrics);
+    assert.deepEqual(metrics.preview.verification.map(v => v.modules), [[...suite.sources, name]]);
+    assert.deepEqual(metrics.verification.map(v => v.modules), [planInputs(inventory).map(m => m.name)]);
+    assert.equal(metrics.replays.length, counts.suites + 1);
+    assert.ok(metrics.replays.every(r => r.ok));
+  }
+});
+
+test("a changed proof can reject early but still needs the whole batch and every replay to pass", t => {
+  const { dir, inventory } = smallGate(t, "PositivityProofs");
+  const suite = path.join(dir, "proofs/PositivityProofs.felm");
+  const original = fs.readFileSync(suite, "utf8");
+  const modules = planInputs(inventory).map(module => module.name);
+  const sample = () => ({ mode: "timing", verification: [], replays: [] });
+  function check(metrics) {
+    fs.writeFileSync(path.join(dir, "proofs/obligations.json"), JSON.stringify(inventory));
+    return checkProofs(dir, [candidate], metrics);
+  }
+
+  fs.appendFileSync(suite, "\n-- Same statements.\n");
+  const edited = sample();
+  const counts = check(edited);
+  assert.deepEqual(edited.preview.verification.map(v => v.modules), [["FormElm.CoreRules", "PositivityProofs"]]);
+  assert.deepEqual(edited.verification.map(v => v.modules), [modules]);
+  assert.equal(edited.replays.length, counts.suites + 1);
+  assert.ok(edited.replays.every(r => r.ok));
+
+  const count = inventory.suites["CountProofs.felm"];
+  const old = count.coreSha256;
+  count.coreSha256 = "wrong";
+  assert.throws(() => check(sample()), /CountProofs lifted code changed/);
+  count.coreSha256 = old;
+
+  const changed = original.replace("flipPolarity StrictPos == Neg", "Neg == Neg");
+  fs.writeFileSync(suite, changed);
+  const reason = /arrowDomainFlipsStrictPosToNeg statement changed/;
+  const rejected = sample();
+  assert.throws(() => check(rejected), reason);
+  assert.deepEqual(rejected.preview.verification.map(v => v.modules), [["FormElm.CoreRules", "PositivityProofs"]]);
+  assert.deepEqual([rejected.verification, rejected.replays], [[], []]);
+
+  for (const hints of [{ PositivityProofs: digest(changed) }, undefined]) {
+    inventory.reviewHints = hints;
+    const full = sample();
+    assert.throws(() => check(full), reason);
+    assert.equal(full.preview, undefined);
+    assert.deepEqual(full.verification.map(v => v.modules), [modules]);
   }
 });

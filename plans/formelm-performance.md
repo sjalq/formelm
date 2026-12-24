@@ -1,7 +1,7 @@
 ---
 status: partial
 remaining: "Paired regression checks, a measured optimization and new authoring trials."
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Keep FormElm verification fast as the proof library grows
@@ -93,6 +93,30 @@ The whole build took 543.22 seconds. The last two JavaScript files
 matched byte for byte. The last compiler process peaked at 1,073 MiB
 and the gate at 1,204 MiB. Other tests ran concurrently during the first
 stages. Use the paired comparison for performance decisions.
+
+### Compact export, name lookup and early rejection
+
+On the 244 modules from `2c1a8b3f1`, finishing each declaration as a
+compact string inside the left fold reduced the observed end-of-output
+heap from 3,283 to 2,040 MiB. The initial heap differed between runs.
+The rebuilt exporter matched the original 289,340,837 bytes and module
+report, and independent replay checked 3,663 declarations. Preserve the
+layout, escaping and input order. Require all four fresh certificate
+files to agree before accepting a new bootstrap.
+
+On a 74-module registration closure the first name table took 111.1 s
+to verify. Computing the route from the length and a bounded suffix and
+sharing the bit paths took 85.4 s. The report and certificate matched
+and both replayed 1,393 declarations. The earlier compiler using `Dict`
+took 85.6 s on that input. These are individual observations. The proof
+of retrieval after insertion does not depend on how routes are chosen.
+
+Optional source hashes select a changed leaf with a single Elm dependency
+for an early comparison. A preview cannot approve a candidate. On the
+same published JavaScript compiler the two build rejection tests took
+about one second together, down from 499.6 s. Retain the original
+negative tests and require the full batch and every isolated replay for
+success, including a harmless edit or a missing hint.
 
 ## 1. Measure six things
 

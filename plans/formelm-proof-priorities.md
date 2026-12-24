@@ -19,14 +19,14 @@ unblocks the next proof about the actual [kernel](../compiler/src/FormElm/Kernel
 
 ## Current dependency
 
-The [registration proof](formelm-self-verification.md#scope-scheme-bounds-and-reuse-of-a-stored-theorem)
-connects the production checks to the exact update under explicit semantic
-and collection laws. Use the proof of monomorphic theorem reuse as the
-first case for global inference. Carry checked instances separately from
-raw bindings and index proof irrelevance by the local typing context.
-Preserve the scope and freshness results when extending inference under
-binders. Concrete table operations, initial declarations and general
-typed conversion still need proofs.
+The [registration proof](formelm-self-verification.md#theorem-storage-and-locally-checked-instances)
+connects the production checks to the exact update and discharges the
+theorem table, bounds storage, quotient mark and event laws. Generalize
+the local equality pair to several checked levels without changing raw
+freshness. Preserve the local context when transporting proof arguments.
+Use the variable and global inference results to address further syntax
+cases. Initial declarations, general typed comparison and the service
+laws for an actual evaluation still need proofs.
 
 ## Initial milestones
 

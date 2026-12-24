@@ -1,0 +1,119 @@
+module GlobalInferenceProofs exposing (..)
+
+import CheckingFormationProofs exposing (proposition)
+import CheckingTypingProofs exposing (Inferred(..))
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.GlobalType as Global exposing (Lookup)
+import FormElm.Kernel.SchemeRead as Scheme
+import FormElm.Kernel.Term exposing (Term(..))
+import GlobalTypeProofs as Selection exposing (Source(..))
+import SchemeReadProofs as Read
+import TheoremReuseProofs as Reuse
+import TypingProofs exposing (Binding)
+import ValidStateProofs as Raw exposing (Typed, Valid)
+
+
+-- For a global name the relevant computation always starts in the
+-- empty environment, even under a binder. This is the projection made
+-- by Kernel.eval for the same fuel and evaluator.
+
+
+computed : (evaluate : Evaluator) -> (fuel : Int) -> (value : Value) -> (ty : Term) -> Prop
+computed evaluate fuel value ty =
+    Result.map Tuple.first (evaluate fuel [] ty) == Ok value
+
+
+theorem projected :
+    Source lookup name ty
+    -> (blank : usage) -> (evaluate : Evaluator) -> (fuel : Int)
+    -> (actual : Value) -> (used : usage)
+    -> Global.asTerm blank lookup evaluate fuel name == Ok ( actual, used )
+    -> computed evaluate fuel actual ty /\ used == blank
+projected source blank evaluate fuel actual used =
+    by
+        rewrite Selection.resolved source evaluate fuel
+        cases evaluate fuel [] ty as ran
+        case Err _ ->
+            rewrite ran
+            intro impossible
+            discriminate impossible
+
+        case Ok answer ->
+            destruct answer as result left
+            rewrite ran
+            intro ok
+            injection ok as pair
+            injection pair as value sameUse
+            split
+            case Left ->
+                rewrite <- value
+                refl
+            case Right ->
+                rewrite <- sameUse
+                refl
+
+
+-- A successful scheme lookup with no offsets names the actual raw
+-- declaration. The definition miss is significant because the global
+-- selector checks definitions before theorems.
+
+
+theorem selection :
+    (reader : Scheme.Services) -> (bound : String -> b -> Maybe (List Int))
+    -> (raw : String -> t -> Maybe Term) -> (bounds : b) -> (table : t)
+    -> (lookup : Lookup) -> (key : String) -> (statement : Term)
+    -> lookup.definition key == Nothing
+    -> lookup.theoremType key == Scheme.lookup reader bound raw bounds table key
+    -> reader.specialization key == Nothing
+    -> bound key bounds == Nothing
+    -> raw key table == Just statement
+    -> Source lookup key statement
+selection reader bound raw bounds table lookup key statement miss dispatch bare unbounded hit =
+    by
+        let
+            known : lookup.theoremType key == Just statement
+            known =
+                by
+                    rewrite dispatch
+                    rewrite Read.monomorphic reader bound raw bounds table key bare unbounded
+                    exact hit
+        in
+        exact (Theorem key statement miss known)
+
+
+theorem inferred :
+    Typed sig statement (Global key)
+    -> Source lookup key statement
+    -> (blank : usage) -> (evaluate : Evaluator) -> (fuel : Int)
+    -> (actual : Value) -> (used : usage)
+    -> Global.asTerm blank lookup evaluate fuel key == Ok ( actual, used )
+    -> Inferred sig [] (computed evaluate fuel) (Global key) actual /\ used == blank
+inferred typed source blank evaluate fuel actual used ok =
+    by
+        destruct Raw.original typed as formed known
+        destruct projected source blank evaluate fuel actual used ok as meaning empty
+        exact
+            MkAnd
+                (Found sig [] (computed evaluate fuel) (Global key) actual statement
+                    known (proposition formed) meaning
+                )
+                empty
+
+
+theorem previous :
+    Valid i o c d g b t u h checkedBase view env sig
+    -> (reader : Scheme.Services) -> (lookup : Lookup) -> (key : String) -> (statement : Term)
+    -> lookup.definition key == Nothing
+    -> lookup.theoremType key == Scheme.lookup reader view.bound view.raw env.bounds env.theorems key
+    -> reader.specialization key == Nothing
+    -> view.bound key env.bounds == Nothing
+    -> view.raw key env.theorems == Just statement
+    -> (blank : usage) -> (evaluate : Evaluator) -> (fuel : Int)
+    -> (actual : Value) -> (used : usage)
+    -> Global.asTerm blank lookup evaluate fuel key == Ok ( actual, used )
+    -> Inferred sig [] (computed evaluate fuel) (Global key) actual /\ used == blank
+previous valid reader lookup key statement miss dispatch bare unbounded hit =
+    inferred (Reuse.previous (Raw.readback valid key) statement hit)
+        (selection reader view.bound view.raw env.bounds env.theorems lookup key statement
+            miss dispatch bare unbounded hit)

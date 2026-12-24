@@ -1,6 +1,7 @@
 module ConversionTypingProofs exposing (..)
 
 import DefinitionEqualityProofs as Equality exposing (Equivalent)
+import DepthProofs exposing (Depth)
 import FormElm.Kernel.Term exposing (..)
 import MembershipProofs exposing (Member)
 import ParallelProofs exposing (lift, parallel, rename, single, skip)
@@ -9,6 +10,23 @@ import ScopeProofs exposing (Scoped)
 import SignatureProofs exposing (Includes, preserveDeclaration)
 import SortProofs exposing (Below, Forms, Higher)
 import TypingProofs exposing (Binding, Declares, Derives(..))
+
+
+-- Reserve space for the family binder and every binder below it.
+-- Both arguments must fit under those binders in this exact context.
+-- These are the bounds of betaMeaning and betaScope for each instance.
+
+
+type FamilyScope : List Term -> Term -> Term -> Term -> Term -> Prop
+    = ScopedFamily :
+        (ctx : List Term) -> (p : Term) -> (x : Term) -> (y : Term) -> (family : Term)
+        -> (budget : Int) -> (0 depth : Depth (List.length ctx)) -> Depth budget
+        -> (0 room : (List.length ctx + budget + 1 <= 9007199254740991) == True)
+        -> (0 domain : Scoped 9007199254740991 (List.length ctx) p)
+        -> (0 left : Scoped (9007199254740991 - budget) (List.length ctx) x)
+        -> (0 right : Scoped (9007199254740991 - budget) (List.length ctx) y)
+        -> (0 inner : Scoped (List.length ctx + budget + 1) (List.length ctx + 1) family)
+        -> FamilyScope ctx p x y family
 
 
 -- Erased typing in a signature and a nearest-first local context.
@@ -21,6 +39,10 @@ import TypingProofs exposing (Binding, Declares, Derives(..))
 -- with the local definition in place, so the body can use the value
 -- in its types. Scope still applies to the original syntax, including
 -- every occurrence under another binder.
+--
+-- ByProofArgument substitutes two proofs of one proposition into
+-- one type family. The subject is unchanged. Every typing premise
+-- uses the original context except the family under its own binder.
 --
 -- ByNatRec treats the three opaque declarations as the built-in Nat
 -- family. The motive body is written under a single Nat binder. Insert
@@ -122,6 +144,19 @@ type HasType : List Binding -> List Term -> Term -> Term -> Prop
         -> Equivalent sig a b
         -> HasType sig ctx term b
 
+    | ByProofArgument :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (term : Term) -> (p : Term) -> (x : Term) -> (y : Term) -> (family : Term) -> (u : Level)
+        -> FamilyScope ctx p x y family
+        -> HasType sig ctx term (parallel (single x) family)
+        -> HasType sig ctx p (Sort LProp)
+        -> HasType sig ctx x p
+        -> HasType sig ctx y p
+        -> HasType sig (p :: ctx) family (Sort u)
+        -> HasType sig ctx (parallel (single x) family) (Sort u)
+        -> HasType sig ctx (parallel (single y) family) (Sort u)
+        -> HasType sig ctx term (parallel (single y) family)
+
     | ByNatRec :
         (sig : List Binding) -> (ctx : List Term)
         -> (level : Level) -> (name : String) -> (motive : Term)
@@ -199,6 +234,13 @@ preserveHasType typing =
             exact
                 ByEquality dest local t a b u (typed keep) (source keep) (target keep)
                     (Equality.preserve relation keep)
+
+        case ByProofArgument s local t p x y family u scope _ _ _ _ _ _ _ typed prop first second formed source target ->
+            intro dest keep
+            exact
+                ByProofArgument dest local t p x y family u scope
+                    (typed keep) (prop keep) (first keep) (second keep) (formed keep)
+                    (source keep) (target keep)
 
         case ByNatRec s local level name motive field ih base step major nat zero succ _ _ _ _ formed first next arg ->
             intro dest keep

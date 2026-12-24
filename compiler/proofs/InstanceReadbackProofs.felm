@@ -1,0 +1,324 @@
+module InstanceReadbackProofs exposing (..)
+
+import ConversionTypingProofs exposing (preserveHasType)
+import DirectProofs exposing (sameName, nameEqual)
+import EqualityInstanceProofs exposing (expanded)
+import EqualityRegistrationProofs as Equality exposing (Resolved(..), judges)
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.SchemeRead as Scheme
+import FormElm.Kernel.Term exposing (Term(..))
+import FormElm.Kernel.TheoremCheck exposing (check)
+import FormElm.Levels as Levels
+import InstanceHistoryProofs as History exposing (ValidFor(..))
+import SchemeReadProofs as Read
+import SchemeRegistrationProofs exposing (Tables, namespace, observe, writes)
+import SignatureProofs exposing (Includes, Fresh, includesBoth, includesEarlier)
+import TheoremReuseProofs as Reuse
+import TypingProofs exposing (Binding(..), Declares(..))
+import ValidHistoryProofs exposing (View, absentLeft, newest, older, source, visible)
+import ValidStateProofs as Raw exposing (DefinitionWrite(..), Readback(..), TheoremWrite(..), Typed(..))
+
+
+-- Read the exact raw statement and proof, including their old signature.
+-- The current typing of Global key can use the local specialization
+-- identified by that earlier proof. The actual declaration stays opaque.
+
+
+type Recorded : List Binding -> String -> Maybe Term -> Maybe ( Term, Term ) -> Prop
+    = Absent :
+        (sig : List Binding) -> (key : String) -> Recorded sig key Nothing Nothing
+
+    | Stored :
+        (sig : List Binding) -> (prior : List Binding)
+        -> (key : String) -> (claim : Term) -> (proof : Term)
+        -> Fresh prior key
+        -> Resolved prior claim proof
+        -> Includes prior sig
+        -> Declares sig key claim Nothing
+        -> (0 unique :
+                (a : Term) -> (value : Maybe Term) -> Declares sig key a value
+                -> Binding key a value == Binding key claim Nothing
+           )
+        -> Resolved sig claim (Global key)
+        -> Recorded sig key (Just claim) (Just ( claim, proof ))
+
+
+theorem extendTyped :
+    Typed sig claim proof -> (large : List Binding) -> Includes sig large
+    -> Typed large claim proof
+extendTyped typed =
+    by
+        cases typed
+        case Derived _ statement term first second formed checked ->
+            intro large keep
+            exact
+                Derived large statement term first second
+                    (preserveHasType formed keep) (preserveHasType checked keep)
+
+
+theorem extend :
+    Resolved sig claim proof
+    -> (name : String) -> (ty : Term) -> (value : Maybe Term)
+    -> Levels.reserved name == False
+    -> Resolved (Binding name ty value :: sig) claim proof
+extend typed =
+    by
+        cases typed
+        case Ordinary s a x direct ->
+            intro name ty value _
+            exact
+                Ordinary (Binding name ty value :: s) a x
+                    (extendTyped direct (Binding name ty value :: s) (includesEarlier s (Binding name ty value)))
+
+        case AtEquality s a x n f c local checked direct ->
+            intro name ty value ordinary
+            exact
+                AtEquality (Binding name ty value :: s) a x n f c
+                    (expanded n f c (Binding name ty value :: s))
+                    (Equality.carryBinding checked name ty value ordinary)
+                    (extendTyped direct (expanded n f c (Binding name ty value :: s))
+                        (Equality.keepLocal checked (Binding name ty value))
+                    )
+
+
+theorem retain :
+    Recorded sig key statement events
+    -> (name : String) -> (ty : Term) -> (value : Maybe Term) -> Levels.reserved name == False
+    -> Fresh sig name
+    -> Recorded (Binding name ty value :: sig) key statement events
+retain seen =
+    by
+        cases seen
+        case Absent s key ->
+            intro name ty value _ _
+            exact (Absent (Binding name ty value :: s) key)
+
+        case Stored s prior key a x fresh typed kept found unique usable ->
+            intro name ty value ordinary unused
+            let
+                earlier :
+                    (b : Term) -> (w : Maybe Term)
+                    -> Declares (Binding name ty value :: s) key b w
+                    -> Binding key b w == Binding key a Nothing
+                earlier =
+                    by
+                        intro b w declared
+                        exact
+                            SignatureProofs.inspect declared (Binding name ty value) s
+                                (Refl (List Binding) (Binding name ty value :: s))
+                                (Binding key b w == Binding key a Nothing)
+                                (\same ->
+                                    SignatureProofs.impossible (Binding key b w == Binding key a Nothing)
+                                        (SignatureProofs.differentNames unused found b w ty value same)
+                                )
+                                (unique b w)
+            in
+            exact
+                Stored (Binding name ty value :: s) prior key a x fresh typed
+                    (includesBoth kept (includesEarlier s (Binding name ty value)))
+                    (Later s key a Nothing (Binding name ty value) found) earlier
+                    (extend usable name ty value ordinary)
+
+
+theorem prefix :
+    Readback sig key statement events -> Recorded sig key statement events
+prefix seen =
+    by
+        cases seen
+        case Miss s key -> exact (Absent s key)
+        case Hit s prior key a x fresh typed kept found unique ->
+            exact
+                Stored s prior key a x fresh (Ordinary prior a x typed) kept found unique
+                    (Ordinary s a (Global key)
+                        (Reuse.previous (Hit s prior key a x fresh typed kept found unique)
+                            a (Refl (Maybe Term) (Just a))
+                        )
+                    )
+
+
+theorem present :
+    Resolved sig claim proof
+    -> (key : String) -> Fresh sig key -> Levels.reserved key == False
+    -> Recorded (Binding key claim Nothing :: sig) key (Just claim) (Just ( claim, proof ))
+present checked =
+    by
+        cases checked
+        case Ordinary s a x typed ->
+            intro key fresh _
+            exact
+                prefix
+                    (Hit (Binding key a Nothing :: s) s key a x fresh typed
+                        (includesEarlier s (Binding key a Nothing))
+                        (Head s key a Nothing)
+                        (\t v declared -> SignatureProofs.latest key a Nothing fresh declared)
+                    )
+
+        case AtEquality s a x n f c local instanceCheck typed ->
+            intro key fresh ordinary
+            exact
+                Stored (Binding key a Nothing :: s) s key a x fresh
+                    (AtEquality s a x n f c local instanceCheck typed)
+                    (includesEarlier s (Binding key a Nothing)) (Head s key a Nothing)
+                    (\t v declared -> SignatureProofs.latest key a Nothing fresh declared)
+                    (Equality.reuse instanceCheck typed key ordinary)
+
+
+protects : (view : View i o c d b t u h) -> Prop
+protects view =
+    (name : String) -> view.protected name == (Levels.reserved name || String.startsWith "$p:" name)
+
+
+theorem allowed :
+    (view : View i o c d b t u h)
+    -> (0 protected : protects view) -> (name : String) -> view.protected name == False
+    -> Levels.reserved name == False
+allowed view protected name free =
+    by
+        let
+            neither : (Levels.reserved name || String.startsWith "$p:" name) == False
+            neither =
+                by
+                    rewrite <- protected name
+                    exact free
+        in
+        exact (absentLeft (Levels.reserved name) (String.startsWith "$p:" name) neither)
+
+
+theorem afterWrite :
+    TheoremWrite i o c d g b t u h view env sig name claim proof after
+    -> protects view -> Resolved sig claim proof
+    -> (0 previous :
+            (key : String) -> Recorded sig key (view.raw key env.theorems) (source view.decode key env.history)
+       )
+    -> (key : String)
+    -> Recorded (Binding name claim Nothing :: sig) key
+        (view.raw key after.theorems) (source view.decode key after.history)
+afterWrite written =
+    by
+        cases written
+        case Committed v old s name claim proof bounds table users entry fresh free _ _ event stored _ _ earlier ->
+            intro protected typed prior key
+            cases sameName key name as matched
+            case True ->
+                rewrite nameEqual key name matched
+                rewrite stored
+                rewrite newest v.decode entry old.history name claim proof event
+                exact (present typed name fresh (allowed v protected name free))
+            case False ->
+                let
+                    other =
+                        Raw.unequal key name matched
+                in
+                destruct earlier key other as same _
+                rewrite same
+                rewrite older v.decode entry old.history name claim proof event key other
+                exact (retain (prior key) name claim Nothing (allowed v protected name free) fresh)
+
+
+theorem nameAllowed :
+    DefinitionWrite i o c d g b t u h view env name transparent ty body after
+    -> view.protected name == False
+nameAllowed change =
+    by
+        cases change
+        case Written _ _ _ _ _ _ _ _ _ _ known _ _ _ _ _ _ _ _ _ _ ->
+            exact known
+
+
+theorem recorded :
+    ValidFor i o c d g b t u h rule checkedBase view env sig
+    -> (0 interpret :
+            (before : State i o c d g b t u h) -> (prior : List Binding) -> (a : Term) -> (x : Term)
+            -> rule before prior a x -> Resolved prior a x
+       )
+    -> protects view
+    -> (key : String)
+    -> Recorded sig key (view.raw key env.theorems) (source view.decode key env.history)
+recorded valid =
+    by
+        induction valid
+        case Prefix _ _ _ _ _ earlier ->
+            intro _ _ key
+            exact (prefix (Raw.readback earlier key))
+
+        case Register _ _ _ old s name claim proof after _ typed written ih ->
+            intro interpret protected
+            exact (afterWrite written protected (interpret old s claim proof typed) (ih interpret protected))
+
+        case Define _ _ v old s name transparent ty body after _ fresh _ change ih ->
+            intro interpret protected key
+            destruct Raw.definitionHistory change key as same history
+            rewrite same
+            rewrite history
+            exact
+                retain (ih interpret protected key) name ty (visible transparent body)
+                    (allowed v protected name (nameAllowed change)) fresh
+
+
+theorem previous :
+    Recorded sig key statement events
+    -> (claim : Term) -> statement == Just claim
+    -> Resolved sig claim (Global key)
+previous seen =
+    by
+        cases seen
+        case Absent _ _ ->
+            intro _ impossible
+            discriminate impossible
+
+        case Stored _ _ _ _ _ _ _ _ _ _ usable ->
+            intro claim hit
+            injection hit as same
+            rewrite <- same
+            exact usable
+
+
+-- The key has no scheme, but its stored type can mention any checked
+-- equality instance. Earlier definitions and intervening writes are kept.
+
+
+theorem monomorphic :
+    (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (0 view : View i o c d b t u h)
+    -> (env : State i o c d g b t u h) -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h judges checkedBase view env sig
+    -> protects view
+    -> (reader : Scheme.Services) -> (key : String) -> (claim : Term)
+    -> reader.specialization key == Nothing
+    -> view.bound key env.bounds == Nothing
+    -> Scheme.lookup reader view.bound view.raw env.bounds env.theorems key == Just claim
+    -> Resolved sig claim (Global key)
+monomorphic checkedBase view env sig valid protected reader key claim bare unbounded =
+    by
+        rewrite Read.monomorphic reader view.bound view.raw env.bounds env.theorems key bare unbounded
+        exact (previous (recorded valid (\old s a x typed -> typed) protected key) claim)
+
+
+theorem preserve :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (key : String) -> (claim : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h judges checkedBase (observe v store) env sig
+    -> protects (observe v store)
+    -> (reader : Scheme.Services)
+    -> reader.specialization key == Nothing
+    -> v.bound key env.bounds == Nothing
+    -> Scheme.lookup reader v.bound v.raw env.bounds env.theorems key == Just claim
+    -> check (namespace v) (writes v store) resolve env name claim (Global key) == Ok after
+    -> Resolved sig claim (Global key)
+        /\ ValidFor i o c d g b t u h judges checkedBase (observe v store) after (Binding name claim Nothing :: sig)
+preserve tables resolve env name key claim after checkedBase sig valid protected reader bare unbounded hit ok =
+    by
+        let
+            typed =
+                monomorphic checkedBase (observe v store) env sig valid protected reader key claim bare unbounded hit
+        in
+        exact
+            MkAnd typed
+                (History.preserve tables resolve env name claim (Global key) after
+                    judges checkedBase sig valid ok typed)

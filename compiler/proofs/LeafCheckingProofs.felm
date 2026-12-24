@@ -1,0 +1,135 @@
+module LeafCheckingProofs exposing (..)
+
+import CheckingFormationProofs exposing (Formed, convert)
+import CheckingProofs as Trace exposing (Compared(..))
+import CheckingTypingProofs exposing (Inferred, withInferred)
+import ConversionTypingProofs exposing (HasType)
+import DefinitionEqualityProofs exposing (Equivalent)
+import FormElm.CoreRules exposing (CheckMode(..), Usage)
+import FormElm.Kernel.Checking exposing (Services, check)
+import FormElm.Kernel.Context exposing (Ctx, Value)
+import FormElm.Kernel.Term exposing (Level, Quantity, Term(..))
+import FormElm.Kernel.Variable as Variable
+import ProofTransportProofs as Typed exposing (Conversion)
+import TypingProofs exposing (Binding)
+import VariableTypingProofs as Local exposing (Linked, weakening)
+
+
+-- Neither context nor subject can change when using proof arguments.
+-- The existing context-free computation rules remain available.
+
+
+type EqualAt : List Binding -> List Term -> Term -> Term -> Prop
+    = Compute :
+        (sig : List Binding) -> (gamma : List Term) -> (a : Term) -> (b : Term)
+        -> Equivalent sig a b -> EqualAt sig gamma a b
+    | InContext :
+        (sig : List Binding) -> (gamma : List Term) -> (a : Term) -> (b : Term)
+        -> (u : Level) -> Conversion sig gamma a b u -> EqualAt sig gamma a b
+
+
+theorem transport :
+    EqualAt sig gamma a b
+    -> Formed sig gamma a -> Formed sig gamma b
+    -> HasType sig gamma subject a -> HasType sig gamma subject b
+transport same =
+    by
+        cases same
+        case Compute _ _ _ _ pure ->
+            intro first second typed
+            exact (convert typed first second pure)
+        case InContext _ _ _ _ _ relation ->
+            intro _ _
+            exact (Typed.transport relation)
+
+
+-- Compare just the inferred and expected values reached at this site.
+-- The production service uses its original budget for a leaf.
+
+
+comparison :
+    (svc : Services usage) -> (ctx : Ctx) -> (sig : List Binding) -> (gamma : List Term)
+    -> (represents : Value -> Term -> Prop) -> (expected : Value) -> (ty : Term) -> Prop
+comparison svc ctx sig gamma represents expected ty =
+    (actual : Value) -> (a : Term) -> Formed sig gamma a -> Formed sig gamma ty
+    -> represents actual a -> represents expected ty
+    -> svc.compare svc.fuel ctx actual expected == Ok () -> EqualAt sig gamma a ty
+
+
+theorem compared :
+    Compared usage svc ctx mode term expected used
+    -> mode == ErasedMode
+    -> (sig : List Binding) -> (gamma : List Term) -> (0 represents : Value -> Term -> Prop)
+    -> (ty : Term) -> Formed sig gamma ty -> represents expected ty
+    -> comparison svc ctx sig gamma represents expected ty
+    -> (0 infer :
+            (actual : Value) -> svc.infer ctx ErasedMode term == Ok ( actual, used )
+            -> Inferred sig gamma represents term actual
+       )
+    -> HasType sig gamma term ty
+compared evidence =
+    by
+        cases evidence
+        case ComparedAt run site how subject target usage actual inferred matched ->
+            intro erased sig gamma represents ty valid meaning compare infer
+            let
+                known : run.infer site ErasedMode subject == Ok ( actual, usage )
+                known =
+                    by
+                        rewrite <- erased
+                        exact inferred
+            in
+            apply withInferred (infer actual known) (HasType sig gamma subject ty)
+            intro a typed formed represented
+            exact (transport (compare actual a formed valid represented meaning matched) formed valid typed)
+
+
+theorem leaf :
+    (svc : Services usage) -> (applied : Int) -> (ctx : Ctx)
+    -> (term : Term) -> (expected : Value) -> (used : usage)
+    -> ((q : Quantity) -> (name : String) -> (domain : Term) -> (body : Term)
+        -> term == Lam q name domain body -> Empty)
+    -> check svc applied ctx ErasedMode term expected == Ok used
+    -> Compared usage svc ctx ErasedMode term expected used
+leaf svc applied ctx term expected used other =
+    by
+        cases svc.classify ctx expected as classified
+        case Err reason ->
+            rewrite Trace.classificationFailed svc applied ctx ErasedMode term expected reason classified
+            intro impossible
+            discriminate impossible
+
+        case Ok prop ->
+            rewrite Trace.inferenceStep svc applied ctx ErasedMode term expected prop classified other
+            rewrite Trace.erasedEffective prop
+            exact (Trace.compareSound svc ctx ErasedMode term expected used)
+
+
+theorem variable :
+    (svc : Services (Usage set)) -> (applied : Int) -> (ctx : Ctx) -> (i : Int)
+    -> (none : set) -> (single : Int -> set)
+    -> svc.infer ctx ErasedMode (Var i) == Variable.infer none single ctx ErasedMode i
+    -> (expected : Value) -> (used : Usage set)
+    -> check svc applied ctx ErasedMode (Var i) expected == Ok used
+    -> (sig : List Binding) -> (gamma : List Term) -> (0 represents : Ctx -> Value -> Term -> Prop)
+    -> Linked sig represents ctx gamma -> weakening sig represents
+    -> (ty : Term) -> Formed sig gamma ty -> represents ctx expected ty
+    -> comparison svc ctx sig gamma (represents ctx) expected ty
+    -> HasType sig gamma (Var i) ty
+variable svc applied ctx i none single dispatch expected used ok sig gamma represents linked weak ty formed meaning compare =
+    by
+        let
+            other :
+                (q : Quantity) -> (name : String) -> (domain : Term) -> (body : Term)
+                -> Var i == Lam q name domain body -> Empty
+            other =
+                by
+                    intro q name domain body impossible
+                    discriminate impossible
+        in
+        apply
+            compared (leaf svc applied ctx (Var i) expected used other ok) (Refl CheckMode ErasedMode)
+                sig gamma (represents ctx) ty formed meaning compare
+        intro actual
+        rewrite dispatch
+        exact (Local.infer weak linked none single i actual used)

@@ -1,0 +1,202 @@
+module InstanceHistoryProofs exposing (..)
+
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.Term exposing (Term(..))
+import FormElm.Kernel.TheoremCheck exposing (check)
+import SchemeRegistrationProofs as Registration exposing (Tables, namespace, observe, writes)
+import SignatureProofs exposing (Fresh, stillFresh)
+import TypingProofs exposing (Binding(..))
+import ValidHistoryProofs exposing (View, occupied, visible)
+import ValidStateProofs as History exposing (Body, DefinitionWrite, TheoremWrite(..), Typed, Valid)
+
+
+-- A checked prefix can be extended under a judgment which consults the
+-- old state's metadata. Each step fixes the observer and the judgment.
+-- Instance keys used only for typing never enter the recorded signature.
+
+
+type ValidFor i o c d g b t u h :
+    (State i o c d g b t u h -> List Binding -> Term -> Term -> Prop)
+    -> (State i o c d g b t u h -> List Binding -> Prop)
+    -> View i o c d b t u h -> State i o c d g b t u h -> List Binding -> Prop
+    = Prefix :
+        (0 judges : State i o c d g b t u h -> List Binding -> Term -> Term -> Prop)
+        -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+        -> (0 view : View i o c d b t u h)
+        -> (env : State i o c d g b t u h) -> (sig : List Binding)
+        -> Valid i o c d g b t u h checkedBase view env sig
+        -> ValidFor i o c d g b t u h judges checkedBase view env sig
+
+    | Register :
+        (0 judges : State i o c d g b t u h -> List Binding -> Term -> Term -> Prop)
+        -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+        -> (0 view : View i o c d b t u h)
+        -> (env : State i o c d g b t u h) -> (sig : List Binding)
+        -> (name : String) -> (claim : Term) -> (proof : Term)
+        -> (after : State i o c d g b t u h)
+        -> ValidFor i o c d g b t u h judges checkedBase view env sig
+        -> (0 typed : judges env sig claim proof)
+        -> TheoremWrite i o c d g b t u h view env sig name claim proof after
+        -> ValidFor i o c d g b t u h judges checkedBase view after
+            (Binding name claim Nothing :: sig)
+
+    | Define :
+        (0 judges : State i o c d g b t u h -> List Binding -> Term -> Term -> Prop)
+        -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+        -> (0 view : View i o c d b t u h)
+        -> (env : State i o c d g b t u h) -> (sig : List Binding)
+        -> (name : String) -> (transparent : Bool) -> (ty : Term) -> (body : Term)
+        -> (after : State i o c d g b t u h)
+        -> ValidFor i o c d g b t u h judges checkedBase view env sig
+        -> Fresh sig name
+        -> Body sig ty body
+        -> DefinitionWrite i o c d g b t u h view env name transparent ty body after
+        -> ValidFor i o c d g b t u h judges checkedBase view after
+            (Binding name ty (visible transparent body) :: sig)
+
+
+theorem afterWrite :
+    TheoremWrite i o c d g b t u h view env sig name claim proof after
+    -> (0 available :
+            (key : String) -> occupied view env key == False -> view.raw key env.theorems == Nothing
+            -> Fresh sig key /\ (view.bound key env.bounds == Nothing /\ view.marked key env.quotientUsers == False)
+       )
+    -> (key : String) -> occupied view after key == False -> view.raw key after.theorems == Nothing
+    -> Fresh (Binding name claim Nothing :: sig) key
+        /\ (view.bound key after.bounds == Nothing /\ view.marked key after.quotientUsers == False)
+afterWrite written =
+    by
+        cases written
+        case Committed v old s name claim proof bounds table users entry _ _ _ _ _ stored _ _ earlier ->
+            intro prior key free missing
+            let
+                other =
+                    History.distinct v.raw table key name claim missing stored
+            in
+            destruct earlier key other as same metadata
+            destruct metadata as cost mark
+            let
+                before : v.raw key old.theorems == Nothing
+                before =
+                    by
+                        rewrite <- same
+                        exact missing
+            in
+            destruct prior key free before as unused clear
+            split
+            case Left -> exact (stillFresh unused name claim Nothing other)
+            case Right ->
+                rewrite cost
+                rewrite mark
+                exact clear
+
+
+theorem available :
+    ValidFor i o c d g b t u h judges checkedBase view env sig
+    -> (key : String) -> occupied view env key == False -> view.raw key env.theorems == Nothing
+    -> Fresh sig key /\ (view.bound key env.bounds == Nothing /\ view.marked key env.quotientUsers == False)
+available valid =
+    by
+        induction valid
+        case Prefix _ _ _ _ _ earlier ->
+            exact (History.available earlier)
+
+        case Register _ _ _ _ _ _ _ _ _ _ _ written ih ->
+            exact (afterWrite written ih)
+
+        case Define _ _ v old s name transparent ty body after _ _ _ change ih ->
+            intro key free missing
+            destruct History.definitionAbsent change key free as other prior
+            destruct prior as vacant metadata
+            destruct metadata as cost mark
+            destruct History.definitionHistory change key as same _
+            let
+                before : v.raw key old.theorems == Nothing
+                before =
+                    by
+                        rewrite <- same
+                        exact missing
+            in
+            destruct ih key vacant before as unused clear
+            split
+            case Left -> exact (stillFresh unused name ty (visible transparent body) other)
+            case Right ->
+                rewrite cost
+                rewrite mark
+                exact clear
+
+
+theorem preserve :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> (0 judges : State i o c d g b t u h -> List Binding -> Term -> Term -> Prop)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h judges checkedBase (observe v store) env sig
+    -> check (namespace v) (writes v store) resolve env name claim proof == Ok after
+    -> judges env sig claim proof
+    -> ValidFor i o c d g b t u h judges checkedBase (observe v store) after (Binding name claim Nothing :: sig)
+preserve tables resolve env name claim proof after judges checkedBase sig valid ok typed =
+    Register env sig name claim proof after valid typed
+        (Registration.publish tables resolve env name claim proof after sig (available valid name) ok)
+
+
+
+theorem define :
+    ValidFor i o c d g b t u h judges checkedBase view env sig
+    -> Body sig ty body
+    -> DefinitionWrite i o c d g b t u h view env name transparent ty body after
+    -> ValidFor i o c d g b t u h judges checkedBase view after
+        (Binding name ty (visible transparent body) :: sig)
+define valid typed change =
+    by
+        destruct History.definitionMiss change as free absent
+        destruct available valid name free absent as fresh _
+        exact (Define env sig name transparent ty body after valid fresh typed change)
+
+
+-- With ordinary typing the new history can be read back as the existing
+-- judgment. No new assumption on an initialized state is introduced.
+
+
+raw : (env : State i o c d g b t u h) -> (sig : List Binding) -> (claim : Term) -> (proof : Term) -> Prop
+raw env sig claim proof =
+    Typed sig claim proof
+
+
+theorem forget :
+    ValidFor i o c d g b t u h judges checkedBase view env sig
+    -> (0 ordinary :
+            (old : State i o c d g b t u h) -> (s : List Binding)
+            -> (claim : Term) -> (proof : Term)
+            -> judges old s claim proof -> Typed s claim proof
+       )
+    -> Valid i o c d g b t u h checkedBase view env sig
+forget valid =
+    by
+        induction valid
+        case Prefix _ _ _ _ _ earlier ->
+            intro _
+            exact earlier
+
+        case Register _ base _ old s name claim proof after _ typed written ih ->
+            intro ordinary
+            exact (History.append written base (ih ordinary) (ordinary old s claim proof typed))
+
+        case Define _ _ _ _ _ _ _ _ _ _ _ _ typed change ih ->
+            intro ordinary
+            exact (History.define (ih ordinary) typed change)
+
+
+theorem ordinaryHistory :
+    (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (0 view : View i o c d b t u h)
+    -> (env : State i o c d g b t u h) -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h raw checkedBase view env sig
+    -> Valid i o c d g b t u h checkedBase view env sig
+ordinaryHistory checkedBase view env sig valid =
+    forget valid (\old s claim proof typed -> typed)

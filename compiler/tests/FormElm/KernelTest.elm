@@ -19,6 +19,7 @@ import Expect
 import FormElm.Kernel as K
 import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
 import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Primitive as Primitive
 import FormElm.Kernel.Scope as Scope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
 import Fuzz
@@ -45,6 +46,35 @@ positiveTests =
                 ]
                     |> List.all ((/=) Nothing)
                     |> Expect.equal True
+        , fuzz2 (Fuzz.intRange 0 48) (Fuzz.intRange 0 48) "constructor results supply parameters outside the fields in declaration order" <|
+            \parameters fields ->
+                let
+                    params =
+                        List.repeat parameters ( QZero, "a", Sort (LType 0) )
+
+                    args =
+                        List.repeat fields ( QMany, "x", Global "Nat" )
+
+                    ctor =
+                        { name = "Make", args = args, indexArgs = [ Global "Zero" ] }
+
+                    ind =
+                        { name = "Indexed"
+                        , params = params
+                        , indices = [ ( QZero, "n", Global "Nat" ) ]
+                        , resultLevel = LType 0
+                        , ctors = [ ctor ]
+                        }
+
+                    variables =
+                        List.range 0 (parameters - 1)
+                            |> List.map (\i -> Var (fields + parameters - 1 - i))
+
+                    result =
+                        List.foldl (\arg fn -> App fn arg) (Global "Indexed") (variables ++ ctor.indexArgs)
+                in
+                Primitive.ctorTypeTerm ind ctor
+                    |> Expect.equal (List.foldr (\( q, name, ty ) -> Pi q name ty) result (params ++ args))
         , test "a theorem checked by beta conversion keeps its original statement and old environment" <|
             \_ ->
                 let
@@ -226,6 +256,73 @@ positiveTests =
 
                     _ ->
                         Expect.fail "Expected a level mismatch and rejection of the noncanonical zero instance"
+        , test "a theorem about a universe instance can be reused only after registration at that level" <|
+            \_ ->
+                let
+                    claim n =
+                        Pi QZero "A" (Sort (LType n))
+                            (Pi QZero "x" (Var 0)
+                                (App (App (App (Global ("$u:Eq:" ++ String.fromInt n)) (Var 1)) (Var 0)) (Var 0))
+                            )
+
+                    reuse env n =
+                        K.checkTheorem env "again" (claim n) (Global "reflexivity")
+
+                    wrapped n =
+                        App (Lam QMany "P" (Sort LProp) (Var 0)) (claim n)
+
+                    converted env n =
+                        K.checkTheorem env "converted" (wrapped n) (Global "again")
+                in
+                case K.checkTheorem K.emptyEnv "reflexivity" (claim 1) (Global "$u:Refl:1") of
+                    Err reason ->
+                        Expect.fail (K.errorToString reason)
+
+                    Ok before ->
+                        case ( reuse before 1, reuse K.emptyEnv 1, reuse before 2 ) of
+                            ( Ok after, Err (UnknownGlobal "reflexivity"), Err (TypeMismatch _) ) ->
+                                Expect.all
+                                    [ \_ -> K.lookupTheorem "reflexivity" after |> Expect.equal (Just (claim 1))
+                                    , \_ -> K.lookupTheorem "again" after |> Expect.equal (Just (claim 1))
+                                    , \_ -> K.lookupTheorem "again" before |> Expect.equal Nothing
+                                    , \_ -> K.lookupTheorem "$u:Eq:1" after |> Expect.equal Nothing
+                                    , \_ -> K.lookupTheorem "$u:Refl:1" after |> Expect.equal Nothing
+                                    , \_ ->
+                                        case ( converted after 1, converted after 2 ) of
+                                            ( Ok last, Err (TypeMismatch _) ) ->
+                                                Expect.all
+                                                    [ \_ -> K.lookupTheorem "converted" last |> Expect.equal (Just (wrapped 1))
+                                                    , \_ -> K.lookupTheorem "again" last |> Expect.equal (Just (claim 1))
+                                                    , \_ ->
+                                                        K.declarations last
+                                                            |> Expect.equal
+                                                                (K.declarations after
+                                                                    ++ [ K.Theorem "converted" (wrapped 1) (Global "again") ]
+                                                                )
+                                                    ]
+                                                    ()
+
+                                            ( Err reason, _ ) ->
+                                                Expect.fail (K.errorToString reason)
+
+                                            _ ->
+                                                Expect.fail "Beta reduction cannot change the instance level"
+                                    , \_ ->
+                                        K.declarations after
+                                            |> Expect.equal
+                                                (K.declarations K.emptyEnv
+                                                    ++ [ K.Theorem "reflexivity" (claim 1) (Global "$u:Refl:1")
+                                                       , K.Theorem "again" (claim 1) (Global "reflexivity")
+                                                       ]
+                                                )
+                                    ]
+                                    ()
+
+                            ( Err reason, _, _ ) ->
+                                Expect.fail (K.errorToString reason)
+
+                            _ ->
+                                Expect.fail "The second declaration must use an earlier theorem at its checked level"
         , test "an earlier monomorphic theorem proves its stored statement in the original environment" <|
             \_ ->
                 let

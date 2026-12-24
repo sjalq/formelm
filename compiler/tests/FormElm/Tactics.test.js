@@ -88,6 +88,92 @@ test("simp leaves unrelated definitions visible even inside a neutral applicatio
   assert.doesNotMatch(errors[0].message, /outer|\.rec\(/);
 });
 
+test("a transparent predicate supplies the function type of an erased local proof", t => {
+  const body = [
+    "module Pred exposing (..)", "",
+    "every : (x : Bool) -> Prop",
+    "every x =",
+    "    (y : Bool) -> y == x", "",
+    "theorem use : (x : Bool) -> (0 h : every x) -> (y : Bool) -> y == x",
+    "use x same y =",
+    "    by",
+    "        rewrite same y",
+    "        refl",
+  ].join("\n");
+  const { errors, proof } = check(t, "Pred", body);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.equal(cert.modules.at(-1).theorems[0].type[3][1], 0);
+  assert.equal(audit(cert).at(-1).kind, "theorem");
+  const ordinary = body.replace("(y : Bool) -> y == x", "x == x");
+  assert.match(check(t, "Pred", ordinary).errors[0].message, /Application of non-function/);
+});
+
+test("a lambda checks against the quantity and domain of a computed premise", t => {
+  const body = [
+    "module Probe exposing (..)", "",
+    "identityAt : (p : Prop) -> Prop",
+    "identityAt p =",
+    "    (0 x : p) -> p", "",
+    "theorem use : (p : Prop) -> (0 f : identityAt p -> p) -> p",
+    "use p f =",
+    "    by",
+    "        exact (f (\\x -> x))",
+  ].join("\n");
+  const { errors, proof } = check(t, "Probe", body);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.equal(audit(cert).at(-1).kind, "theorem");
+  const wrong = body.replace("\\x -> x", "\\x -> True");
+  assert.match(check(t, "Probe", wrong).errors[0].message, /type mismatch/);
+  const ordinary = body.replace("(0 x : p) -> p", "p");
+  assert.match(check(t, "Probe", ordinary).errors[0].message, /Unexpected argument 'x'/);
+});
+
+test("a computed proof domain supplies a list type only after ordinary arguments fail", t => {
+  const body = [
+    "module Probe exposing (..)", "",
+    "every : (x : Bool) -> Prop",
+    "every x =",
+    "    (ys : List Bool) -> x == x", "",
+    "theorem use : (x : Bool) -> (0 h : every x) -> x == x",
+    "use x same =",
+    "    by",
+    "        exact (same [])",
+  ].join("\n");
+  const { errors, proof } = check(t, "Probe", body);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.equal(audit(cert).at(-1).kind, "theorem");
+  const written = check(t, "Probe", body.replace("same []", "same (Nil Bool)"));
+  assert.deepEqual(written.errors, []);
+  assert.deepEqual(fs.readFileSync(proof), fs.readFileSync(written.proof));
+  const wrong = body.replace("same []", "same (Nil Nat)");
+  assert.match(check(t, "Probe", wrong).errors[0].message, /type mismatch.*Nat.*Bool/);
+  const neither = body.replace("(ys : List Bool) -> ", "");
+  assert.match(check(t, "Probe", neither).errors[0].message, /Cannot infer element type of empty list/);
+});
+
+test("a record field supplies the element type for an empty list argument", t => {
+  const body = [
+    "module Service exposing (..)", "",
+    "type alias Services =",
+    "    { evaluate : List Bool -> Bool -> Bool }", "",
+    "theorem checked : (svc : Services) -> svc.evaluate [] True == svc.evaluate (Nil Bool) True",
+    "checked svc =",
+    "    by refl",
+  ].join("\n");
+  const { errors, proof } = check(t, "Service", body);
+  assert.deepEqual(errors, []);
+  const cert = JSON.parse(fs.readFileSync(proof, "utf8"));
+  assert.equal(audit(cert).at(-1).kind, "theorem");
+  const written = check(t, "Service", body.replace("evaluate []", "evaluate (Nil Bool)"));
+  assert.deepEqual(written.errors, []);
+  assert.deepEqual(fs.readFileSync(proof), fs.readFileSync(written.proof));
+  const wrong = body.replace("evaluate []", "evaluate (Nil Nat)");
+  assert.match(check(t, "Service", wrong).errors[0].message, /type mismatch.*Nat.*Bool/);
+});
+
 test("reduction budgets fail explicitly and cannot override the kernel", t => {
   const proof = selective.replace("?here", "refl");
   const small = check(t, "Only", proof, "--proof-fuel=1");

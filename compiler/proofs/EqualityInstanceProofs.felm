@@ -1,0 +1,325 @@
+module EqualityInstanceProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import FormElm.CoreRules exposing (Nat(..), ULevel(..))
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Levels as Levels exposing (Instance)
+import FormElm.Universe exposing (Normal(..), raise)
+import LevelNameProofs
+import MembershipProofs exposing (Member(..))
+import ScopeProofs as Scope exposing (Scoped)
+import SignatureProofs exposing (Fresh, Includes, firstName, includesBoth, includesEarlier, stillFresh)
+import SortProofs exposing (Natural(..), Reads(..), functionLevel, nextHigher)
+import TypingProofs exposing (Binding(..), Declares(..))
+import ValidStateProofs exposing (Typed(..), original, unequal)
+
+
+-- Kernel.initEnv binds a and x as parameters and y as an index.
+-- Kernel.ctorTypeTerm supplies the parameters before the index argument
+-- of Refl. At level zero these are the two raw declaration types.
+
+
+eqType : Int -> Term
+eqType n =
+    Pi QZero "a" (Sort (LType n))
+        (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+
+
+reflType : Int -> String -> Term
+reflType n family =
+    Pi QZero "a" (Sort (LType n))
+        (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+
+
+-- The specialization is local to typing. Both opaque bindings depend
+-- on the same positive level and the constructor names that very family.
+-- Levels.instance checks the owner, arity, range and canonical spelling
+-- on the concrete branch used by FormElm.Sort.instance.
+
+
+expanded : Int -> String -> String -> List Binding -> List Binding
+expanded n family ctor sig =
+    Binding ctor (reflType n family) Nothing :: Binding family (eqType n) Nothing :: sig
+
+
+type EqualityAt : Int -> String -> String -> List Binding -> List Binding -> Prop
+    = Specialize :
+        (n : Int) -> (family : String) -> (ctor : String) -> (sig : List Binding)
+        -> (0 rawEq :
+                Declares sig "Eq"
+                    (Pi QZero "a" (Sort (LType 0))
+                        (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+                    ) Nothing
+           )
+        -> (0 rawRefl :
+                Declares sig "Refl"
+                    (Pi QZero "a" (Sort (LType 0))
+                        (Pi QZero "x" (Var 0) (App (App (App (Global "Eq") (Var 1)) (Var 0)) (Var 0)))
+                    ) Nothing
+           )
+        -> Fresh sig family
+        -> Fresh sig ctor
+        -> (0 distinct : ctor /= family)
+        -> (0 positive : (0 < n) == True)
+        -> (0 valid : Levels.valid "Eq" n == True)
+        -> (0 eqKey : Levels.instance family == Just (Instance "Eq" "Eq" [ n ]))
+        -> (0 reflKey : Levels.instance ctor == Just (Instance "Eq" "Refl" [ n ]))
+        -> (meaning : Normal) -> Reads (LType n) (UType meaning)
+        -> EqualityAt n family ctor sig
+            (Binding ctor
+                (Pi QZero "a" (Sort (LType n))
+                    (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+                ) Nothing
+                :: Binding family
+                    (Pi QZero "a" (Sort (LType n))
+                        (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+                    ) Nothing
+                :: sig
+            )
+
+
+type EqualityInstance : List Binding -> List Binding -> Prop
+    = LevelOne :
+        (sig : List Binding) -> (local : List Binding)
+        -> (0 checked : EqualityAt 1 "$u:Eq:1" "$u:Refl:1" sig local)
+        -> EqualityInstance sig local
+
+
+theorem reflAtOne :
+    Levels.instance "$u:Refl:1" == Just (Instance "Eq" "Refl" [ 1 ])
+reflAtOne =
+    by refl
+
+
+theorem levelOne :
+    Declares sig "Eq" (eqType 0) Nothing
+    -> Declares sig "Refl" (reflType 0 "Eq") Nothing
+    -> Fresh sig "$u:Eq:1"
+    -> Fresh sig "$u:Refl:1"
+    -> EqualityInstance sig (expanded 1 "$u:Eq:1" "$u:Refl:1" sig)
+levelOne eq constructor familyFree ctorFree =
+    LevelOne sig (expanded 1 "$u:Eq:1" "$u:Refl:1" sig)
+        (Specialize 1 "$u:Eq:1" "$u:Refl:1" sig eq constructor familyFree ctorFree
+            (unequal "$u:Refl:1" "$u:Eq:1" (Refl Bool False))
+            (Refl Bool True) (Refl Bool True) LevelNameProofs.atOne reflAtOne
+            (Form (Even One) []) (Number 1 (Even One) (Step 0 Zero Origin))
+        )
+
+
+theorem keepsRaw :
+    EqualityAt n family ctor sig local -> Includes sig local
+keepsRaw evidence =
+    by
+        cases evidence
+        case Specialize k name label raw _ _ _ _ _ _ _ _ _ _ _ ->
+            exact
+                includesBoth (includesEarlier raw (Binding name (eqType k) Nothing))
+                    (includesEarlier (Binding name (eqType k) Nothing :: raw)
+                        (Binding label (reflType k name) Nothing)
+                    )
+
+
+-- Under x and a the type of x is Var 1. Instantiating Eq with a
+-- leaves the second occurrence of the type under one additional
+-- binder. Applying to x removes that binder before the last argument.
+
+
+theorem equalityBody :
+    (n : Int) -> (family : String)
+    -> Declares local family (eqType n) Nothing
+    -> HasType local [ Var 0, Sort (LType n) ]
+        (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)) (Sort LProp)
+equalityBody n family found =
+    by
+        let
+            closed : Scoped 9007199254740991 0 (eqType n)
+            closed =
+                by
+                    simp [eqType]
+                    auto
+
+            eq =
+                ByConstant local [ Var 0, Sort (LType n) ] family (eqType n) Nothing
+                    9007199254740991 found closed
+
+            a =
+                ByVariable local [ Var 0, Sort (LType n) ] 1 (Sort (LType n))
+                    (Earlier [ Sort (LType n) ] 0 (Sort (LType n)) (Var 0)
+                        (Newest [] (Sort (LType n)))
+                    )
+
+            x =
+                ByVariable local [ Var 0, Sort (LType n) ] 0 (Var 1)
+                    (Newest [ Sort (LType n) ] (Var 0))
+
+            atType =
+                ByApplication local [ Var 0, Sort (LType n) ] QZero "a" (Sort (LType n))
+                    (Pi QZero "x" (Var 0) (Pi QZero "y" (Var 1) (Sort LProp)))
+                    (Global family) (Var 1) eq a
+
+            atLeft =
+                ByApplication local [ Var 0, Sort (LType n) ] QZero "x" (Var 1)
+                    (Pi QZero "y" (Var 2) (Sort LProp)) (App (Global family) (Var 1))
+                    (Var 0) atType x
+        in
+        exact
+            ByApplication local [ Var 0, Sort (LType n) ] QZero "y" (Var 1) (Sort LProp)
+                (App (App (Global family) (Var 1)) (Var 0)) (Var 0) atLeft x
+
+
+claimAs : Int -> String -> String -> Term
+claimAs n family binder =
+    Pi QZero binder (Sort (LType n))
+        (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+
+
+theorem formNamed :
+    (n : Int) -> (family : String) -> (binder : String) -> (meaning : Normal)
+    -> Reads (LType n) (UType meaning)
+    -> Declares local family (eqType n) Nothing
+    -> HasType local [] (claimAs n family binder) (Sort LProp)
+formNamed n family binder meaning reading found =
+    by
+        let
+            higher =
+                nextHigher (LType n) (LSymbolic (raise meaning)) (UType meaning)
+                    reading (Symbolic (raise meaning))
+
+            domain =
+                ByUniverse local [] (LType n) (LSymbolic (raise meaning)) higher
+
+            a =
+                ByVariable local [ Sort (LType n) ] 0 (Sort (LType n)) (Newest [] (Sort (LType n)))
+
+            result =
+                ByProduct local [ Sort (LType n) ] QZero "x" (Var 0)
+                    (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0))
+                    (LType n) LProp LProp a (equalityBody n family found)
+                    (functionLevel (LType n) LProp LProp (UType meaning) UProp
+                        reading Proposition Proposition
+                    )
+        in
+        exact
+            ByProduct local [] QZero binder (Sort (LType n))
+                (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+                (LSymbolic (raise meaning)) LProp LProp domain result
+                (functionLevel (LSymbolic (raise meaning)) LProp LProp (UType (raise meaning)) UProp
+                    (Symbolic (raise meaning)) Proposition Proposition
+                )
+
+
+theorem formReflexivity :
+    (n : Int) -> (family : String) -> (meaning : Normal)
+    -> Reads (LType n) (UType meaning)
+    -> Declares local family (eqType n) Nothing
+    -> HasType local [] (reflType n family) (Sort LProp)
+formReflexivity n family meaning reading found =
+    formNamed n family "a" meaning reading found
+
+
+theorem scopedClaim :
+    (n : Int) -> (family : String)
+    -> Scoped 9007199254740991 0 (reflType n family)
+scopedClaim n family =
+    by
+        simp [reflType]
+        auto
+
+
+theorem typedAt :
+    EqualityAt n family ctor sig local
+    -> Typed local (reflType n family) (Global ctor)
+typedAt evidence =
+    by
+        cases evidence
+        case Specialize k name label raw _ _ _ _ _ _ _ _ _ meaning reading ->
+            let
+                eq =
+                    Later (Binding name (eqType k) Nothing :: raw) name (eqType k) Nothing
+                        (Binding label (reflType k name) Nothing) (Head raw name (eqType k) Nothing)
+
+                ctorEntry =
+                    Head (Binding name (eqType k) Nothing :: raw) label (reflType k name) Nothing
+
+                typed =
+                    ByConstant (expanded k name label raw) [] label (reflType k name) Nothing
+                        9007199254740991 ctorEntry (scopedClaim k name)
+            in
+            exact
+                Derived (expanded k name label raw) (reflType k name) (Global label)
+                    (scopedClaim k name) (Scope.Named label)
+                    (formReflexivity k name meaning reading eq) typed
+
+
+theorem witness :
+    EqualityInstance sig local
+    -> Typed local
+        (Pi QZero "a" (Sort (LType 1))
+            (Pi QZero "x" (Var 0) (App (App (App (Global "$u:Eq:1") (Var 1)) (Var 0)) (Var 0)))
+        )
+        (Global "$u:Refl:1")
+witness evidence =
+    by
+        cases evidence
+        case LevelOne raw scope checked ->
+            exact (typedAt checked)
+
+
+theorem claimFormed :
+    EqualityInstance sig local
+    -> HasType local [] (reflType 1 "$u:Eq:1") (Sort LProp)
+claimFormed evidence =
+    by
+        destruct original (witness evidence) as formed _
+        exact formed
+
+
+theorem proofTyped :
+    EqualityInstance sig local
+    -> HasType local [] (Global "$u:Refl:1") (reflType 1 "$u:Eq:1")
+proofTyped evidence =
+    by
+        destruct original (witness evidence) as _ typed
+        exact typed
+
+
+def minimalRaw : List Binding =
+    [ Binding "Refl" (reflType 0 "Eq") Nothing
+    , Binding "Eq" (eqType 0) Nothing
+    ]
+
+
+theorem minimalInstance :
+    EqualityInstance minimalRaw (expanded 1 "$u:Eq:1" "$u:Refl:1" minimalRaw)
+minimalInstance =
+    by
+        let
+            familyFree =
+                stillFresh
+                    (stillFresh (firstName "$u:Eq:1") "Eq" (eqType 0) Nothing
+                        (unequal "$u:Eq:1" "Eq" (Refl Bool False))
+                    )
+                    "Refl" (reflType 0 "Eq") Nothing (unequal "$u:Eq:1" "Refl" (Refl Bool False))
+
+            ctorFree =
+                stillFresh
+                    (stillFresh (firstName "$u:Refl:1") "Eq" (eqType 0) Nothing
+                        (unequal "$u:Refl:1" "Eq" (Refl Bool False))
+                    )
+                    "Refl" (reflType 0 "Eq") Nothing (unequal "$u:Refl:1" "Refl" (Refl Bool False))
+        in
+        exact
+            levelOne
+                (Later [ Binding "Eq" (eqType 0) Nothing ] "Eq" (eqType 0) Nothing
+                    (Binding "Refl" (reflType 0 "Eq") Nothing) (Head [] "Eq" (eqType 0) Nothing)
+                )
+                (Head [ Binding "Eq" (eqType 0) Nothing ] "Refl" (reflType 0 "Eq") Nothing)
+                familyFree ctorFree
+
+
+theorem minimalWitness :
+    Typed (expanded 1 "$u:Eq:1" "$u:Refl:1" minimalRaw)
+        (reflType 1 "$u:Eq:1") (Global "$u:Refl:1")
+minimalWitness =
+    witness minimalInstance

@@ -1,0 +1,201 @@
+module ProofTransportProofs exposing (..)
+
+import ConversionTypingProofs exposing (FamilyScope(..), HasType(..), fromDerives, preserveHasType)
+import DefinitionEqualityProofs as Equality exposing (Equivalent)
+import FormElm.Kernel.Term exposing (Level(..), Term(..), substitute)
+import InstantiationProofs exposing (betaMeaning)
+import ParallelProofs exposing (parallel, single)
+import ScopeProofs exposing (Scoped)
+import SignatureProofs exposing (Includes)
+import SubstitutionProofs exposing (betaScope)
+import TypingProofs exposing (Binding, Derives, substituteNewest)
+
+
+-- Only pure equality is independent of the local context. A proof
+-- argument may be changed inside a type family formed under that
+-- proposition, with both instances checked at the same universe.
+
+
+type Conversion : List Binding -> List Term -> Term -> Term -> Level -> Prop
+    = Pure :
+        (sig : List Binding) -> (ctx : List Term) -> (a : Term) -> (b : Term) -> (u : Level)
+        -> (0 source : HasType sig ctx a (Sort u))
+        -> (0 target : HasType sig ctx b (Sort u))
+        -> (0 pure : Equivalent sig a b)
+        -> Conversion sig ctx a b u
+
+    | ProofArgument :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (p : Term) -> (x : Term) -> (y : Term) -> (family : Term) -> (u : Level)
+        -> (0 scope : FamilyScope ctx p x y family)
+        -> (0 prop : HasType sig ctx p (Sort LProp))
+        -> (0 first : HasType sig ctx x p)
+        -> (0 second : HasType sig ctx y p)
+        -> (0 formed : HasType sig (p :: ctx) family (Sort u))
+        -> (0 source : HasType sig ctx (parallel (single x) family) (Sort u))
+        -> (0 target : HasType sig ctx (parallel (single y) family) (Sort u))
+        -> Conversion sig ctx (parallel (single x) family) (parallel (single y) family) u
+
+    | Through :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (a : Term) -> (b : Term) -> (c : Term) -> (u : Level)
+        -> Conversion sig ctx a b u
+        -> Conversion sig ctx b c u
+        -> Conversion sig ctx a c u
+
+
+theorem endpoints :
+    Conversion sig ctx a b u
+    -> HasType sig ctx a (Sort u) /\ HasType sig ctx b (Sort u)
+endpoints relation =
+    by
+        induction relation
+        case Pure _ _ _ _ _ source target _ -> exact (MkAnd source target)
+        case ProofArgument _ _ _ _ _ _ _ _ _ _ _ _ source target -> exact (MkAnd source target)
+        case Through _ _ _ _ _ _ _ _ left right ->
+            destruct left as source _
+            destruct right as _ target
+            exact (MkAnd source target)
+
+
+theorem swapScope :
+    FamilyScope ctx p x y family
+    -> FamilyScope ctx p y x family
+swapScope scope =
+    by
+        cases scope
+        case ScopedFamily local a first second body budget depth reserve room domain left right inner ->
+            exact
+                ScopedFamily local a second first body budget depth reserve room domain right left inner
+
+
+theorem reverse :
+    Conversion sig ctx a b u
+    -> Conversion sig ctx b a u
+reverse relation =
+    by
+        induction relation
+        case Pure s local left right level source target same ->
+            exact (Pure s local right left level target source (Equality.Reverse s left right same))
+
+        case ProofArgument s local p x y family level scope prop first second formed source target ->
+            exact
+                ProofArgument s local p y x family level (swapScope scope)
+                    prop second first formed target source
+
+        case Through s local left middle right level _ _ first second ->
+            exact (Through s local right middle left level second first)
+
+
+theorem preserve :
+    Conversion small ctx a b u
+    -> (0 large : List Binding) -> Includes small large
+    -> Conversion large ctx a b u
+preserve relation =
+    by
+        induction relation
+        case Pure s local left right level source target same ->
+            intro dest keep
+            exact
+                Pure dest local left right level (preserveHasType source keep)
+                    (preserveHasType target keep) (Equality.preserve same keep)
+
+        case ProofArgument s local p x y family level scope prop first second formed source target ->
+            intro dest keep
+            exact
+                ProofArgument dest local p x y family level scope (preserveHasType prop keep)
+                    (preserveHasType first keep) (preserveHasType second keep)
+                    (preserveHasType formed keep) (preserveHasType source keep) (preserveHasType target keep)
+
+        case Through s local left middle right level _ _ first second ->
+            intro dest keep
+            exact (Through dest local left middle right level (first keep) (second keep))
+
+
+theorem transport :
+    Conversion sig ctx a b u
+    -> HasType sig ctx term a
+    -> HasType sig ctx term b
+transport relation =
+    by
+        induction relation
+        case Pure s local left right level source target same ->
+            intro typed
+            exact (ByEquality s local term left right level typed source target same)
+
+        case ProofArgument s local p x y family level scope prop first second formed source target ->
+            intro typed
+            exact
+                ByProofArgument s local term p x y family level scope
+                    typed prop first second formed source target
+
+        case Through _ _ _ _ _ _ _ _ first second ->
+            intro typed
+            exact (second (first typed))
+
+
+theorem transportAfterExtension :
+    Conversion small ctx a b u
+    -> Includes small large
+    -> HasType large ctx term a
+    -> HasType large ctx term b
+transportAfterExtension relation keep =
+    transport (preserve relation keep)
+
+
+-- On the original typing fragment both endpoint formations follow
+-- from the substitution theorem, even for open proof arguments.
+
+
+theorem fromFamily :
+    FamilyScope ctx p x y family
+    -> HasType sig ctx p (Sort LProp)
+    -> Derives sig ctx x p
+    -> Derives sig ctx y p
+    -> Derives sig (p :: ctx) family (Sort u)
+    -> Conversion sig ctx (parallel (single x) family) (parallel (single y) family) u
+fromFamily scope prop first second formed =
+    ProofArgument sig ctx p x y family u scope prop
+        (fromDerives first) (fromDerives second) (fromDerives formed)
+        (fromDerives (substituteNewest first formed)) (fromDerives (substituteNewest second formed))
+
+
+-- The same bounded traversal justifies both production substitutions.
+-- In particular, the proof passed to the second substitution is still
+-- an argument in ctx, never a variable of the extended context.
+
+
+theorem instances :
+    FamilyScope ctx p x y family
+    -> substitute 0 [ x ] family == parallel (single x) family
+        /\ substitute 0 [ y ] family == parallel (single y) family
+instances scope =
+    by
+        cases scope
+        case ScopedFamily _ _ _ _ _ _ depth reserve room _ left right inner ->
+            exact
+                MkAnd (betaMeaning depth reserve room left inner) (betaMeaning depth reserve room right inner)
+
+
+theorem scopedInstances :
+    FamilyScope ctx p x y family
+    -> Scoped 9007199254740991 (List.length ctx) (substitute 0 [ x ] family)
+        /\ Scoped 9007199254740991 (List.length ctx) (substitute 0 [ y ] family)
+scopedInstances scope =
+    by
+        cases scope
+        case ScopedFamily _ _ _ _ _ _ depth reserve room _ left right inner ->
+            exact (MkAnd (betaScope depth reserve room left inner) (betaScope depth reserve room right inner))
+
+
+theorem transportSubstitution :
+    FamilyScope ctx p x y family
+    -> Conversion sig ctx (parallel (single x) family) (parallel (single y) family) u
+    -> HasType sig ctx term (substitute 0 [ x ] family)
+    -> HasType sig ctx term (substitute 0 [ y ] family)
+transportSubstitution scope relation =
+    by
+        destruct instances scope as left right
+        rewrite left
+        rewrite right
+        exact (transport relation)

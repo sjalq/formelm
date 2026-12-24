@@ -3,7 +3,7 @@ module Compiler.Json.Encode exposing
     , string, name, chars, bool, int, null
     , array, list, object
     , stdDict
-    , encodeUgly
+    , encodeUgly, encodeObjectWithList
     , write, writeUgly
     )
 
@@ -54,7 +54,7 @@ or `{}` in both layouts.
 
 # String Encoding
 
-@docs encodeUgly
+@docs encodeUgly, encodeObjectWithList
 
 
 # File Writing
@@ -291,6 +291,24 @@ encodeUgly value =
 
         Null ->
             "null"
+
+
+{-| Compact encoding of an object with a final list field. As for
+`object`, the field names must already be safe to print. Finish each
+element before building the next so large lists never need a second
+in-memory tree of JSON values. The left fold also keeps the list traversal
+off the stack while encoding a deeply nested element.
+-}
+encodeObjectWithList : List ( String, Value ) -> String -> (a -> Value) -> List a -> String
+encodeObjectWithList fields key toValue items =
+    let
+        reversed =
+            List.foldl (\item acc -> encodeUgly (toValue item) :: acc) [] items
+
+        last =
+            "\"" ++ key ++ "\":[" ++ String.join "," (List.reverse reversed) ++ "]"
+    in
+    "{" ++ String.join "," (List.map encodeEntryUgly fields ++ [ last ]) ++ "}"
 
 
 {-| Prints one object field in the compact layout: the quoted key, a colon and

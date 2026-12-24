@@ -1,0 +1,391 @@
+module EqualityRegistrationProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..), preserveHasType)
+import DefinitionEqualityProofs exposing (Equivalent(..))
+import EqualityInstanceProofs as Equality exposing (EqualityAt(..), EqualityInstance(..), claimAs, eqType, expanded, reflType)
+import FormElm.Kernel.Checking as Checking
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import FormElm.Kernel.TheoremCheck exposing (check)
+import FormElm.Levels as Levels exposing (Instance)
+import InstanceHistoryProofs as History exposing (ValidFor(..))
+import LevelNameProofs
+import ReductionProofs exposing (Steps(..))
+import SchemeRegistrationProofs as Registration exposing (Tables, namespace, observe, writes)
+import ScopeProofs as Scope exposing (Scoped)
+import SignatureProofs exposing (Fresh, Includes(..), includesEarlier, inspect, preserveDeclaration, stillFresh)
+import TypingProofs exposing (Binding(..), Declares(..))
+import ValidHistoryProofs exposing (absentLeft)
+import ValidStateProofs as Raw exposing (TheoremWrite(..), Typed(..))
+
+
+-- An instance extends the local typing signature only. Every raw name,
+-- including a new theorem, still has to be justified by the history.
+
+
+type Resolved : List Binding -> Term -> Term -> Prop
+    = Ordinary :
+        (sig : List Binding) -> (claim : Term) -> (proof : Term)
+        -> Typed sig claim proof
+        -> Resolved sig claim proof
+    | AtEquality :
+        (sig : List Binding) -> (claim : Term) -> (proof : Term)
+        -> (n : Int) -> (family : String) -> (ctor : String) -> (local : List Binding)
+        -> EqualityAt n family ctor sig local
+        -> Typed local claim proof
+        -> Resolved sig claim proof
+
+
+judges : (env : State i o c d g b t u h) -> (sig : List Binding) -> (claim : Term) -> (proof : Term) -> Prop
+judges env sig claim proof =
+    Resolved sig claim proof
+
+
+-- A user can choose "A" for the binder where the prelude uses "a".
+-- Both types are formed, and the dependent codomain is literally the
+-- same term under either binder.
+
+
+theorem rename :
+    (local : List Binding) -> (n : Int) -> (family : String) -> (binder : String)
+    -> Equivalent local (reflType n family) (claimAs n family binder)
+rename local n family binder =
+    Product local QZero "a" binder (Sort (LType n)) (Sort (LType n))
+        (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+        (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+        (Reduction local (Sort (LType n)) (Sort (LType n)) (Done (Sort (LType n))))
+        (Reduction local
+            (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+            (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0)))
+            (Done (Pi QZero "x" (Var 0) (App (App (App (Global family) (Var 1)) (Var 0)) (Var 0))))
+        )
+
+
+theorem namedFormation :
+    EqualityAt n family ctor sig local -> (binder : String)
+    -> HasType local [] (claimAs n family binder) (Sort LProp)
+namedFormation checked =
+    by
+        cases checked
+        case Specialize k name label raw _ _ _ _ _ _ _ _ _ meaning reading ->
+            intro binder
+            exact
+                Equality.formNamed k name binder meaning reading
+                    (Later (Binding name (eqType k) Nothing :: raw) name (eqType k) Nothing
+                        (Binding label (reflType k name) Nothing) (Head raw name (eqType k) Nothing)
+                    )
+
+
+theorem named :
+    EqualityAt n family ctor sig local -> (binder : String)
+    -> Typed local (claimAs n family binder) (Global ctor)
+named checked binder =
+    by
+        destruct Raw.original (Equality.typedAt checked) as formed typed
+        let
+            closed : Scoped 9007199254740991 0 (claimAs n family binder)
+            closed =
+                by
+                    simp [claimAs]
+                    auto
+
+            renamed =
+                namedFormation checked binder
+        in
+        exact
+            Derived local (claimAs n family binder) (Global ctor) closed
+                (Scope.Named ctor) renamed
+                (ByEquality local [] (Global ctor) (reflType n family) (claimAs n family binder)
+                    LProp typed formed renamed (rename local n family binder)
+                )
+
+
+theorem incompatible :
+    (entry : Maybe Instance) -> (target : Instance)
+    -> entry == Nothing -> entry == Just target -> Empty
+incompatible entry =
+    by induction entry
+
+
+theorem distinct :
+    (key : String) -> (target : Instance)
+    -> Levels.instance key == Just target
+    -> (name : String) -> Levels.reserved name == False -> key /= name
+distinct key target instanceKey name ordinary =
+    by
+        intro same
+        let
+            absent : Levels.instance key == Nothing
+            absent =
+                by
+                    rewrite same
+                    exact (LevelNameProofs.unreserved name ordinary)
+        in
+        exact (incompatible (Levels.instance key) target absent instanceKey)
+
+
+-- Transport the original specialization across a new raw declaration.
+-- The level, family, constructor, and old declaration types cannot change.
+
+
+theorem carryBinding :
+    EqualityAt n family ctor sig local
+    -> (name : String) -> (claim : Term) -> (value : Maybe Term) -> Levels.reserved name == False
+    -> EqualityAt n family ctor (Binding name claim value :: sig)
+        (expanded n family ctor (Binding name claim value :: sig))
+carryBinding checked =
+    by
+        cases checked
+        case Specialize k f c s eq ctor familyFree ctorFree separate positive valid familyKey ctorKey meaning reads ->
+            intro name claim value ordinary
+            let
+                keep =
+                    includesEarlier s (Binding name claim value)
+            in
+            exact
+                Specialize k f c (Binding name claim value :: s)
+                    (preserveDeclaration keep eq) (preserveDeclaration keep ctor)
+                    (stillFresh familyFree name claim value
+                        (distinct f (Instance "Eq" "Eq" [ k ]) familyKey name ordinary)
+                    )
+                    (stillFresh ctorFree name claim value
+                        (distinct c (Instance "Eq" "Refl" [ k ]) ctorKey name ordinary)
+                    )
+                    separate positive valid familyKey ctorKey meaning reads
+
+
+theorem keepHead :
+    (old : List Binding) -> (new : List Binding) -> Includes old new
+    -> (entry : Binding) -> (key : String) -> (ty : Term) -> (value : Maybe Term)
+    -> Declares (entry :: old) key ty value
+    -> Declares (entry :: new) key ty value
+keepHead old new keep entry key ty value found =
+    by
+        let
+            here : Binding key ty value == entry -> Declares (entry :: new) key ty value
+            here =
+                by
+                    intro same
+                    rewrite <- same
+                    exact (Head new key ty value)
+        in
+        exact
+            inspect found entry old (Refl (List Binding) (entry :: old))
+                (Declares (entry :: new) key ty value) here
+                (\earlier -> Later new key ty value entry (preserveDeclaration keep earlier))
+
+
+theorem under :
+    Includes old new -> (entry : Binding) -> Includes (entry :: old) (entry :: new)
+under keep entry =
+    Inclusion (entry :: old) (entry :: new) (keepHead old new keep entry)
+
+
+theorem keepLocal :
+    EqualityAt n family ctor sig local
+    -> (entry : Binding)
+    -> Includes local (expanded n family ctor (entry :: sig))
+keepLocal checked =
+    by
+        cases checked
+        case Specialize k f c s _ _ _ _ _ _ _ _ _ _ _ ->
+            intro entry
+            exact
+                under
+                    (under (includesEarlier s entry) (Binding f (eqType k) Nothing))
+                    (Binding c (reflType k f) Nothing)
+
+
+-- This derivation uses the first theorem's actual opaque declaration
+-- at its original statement. The instance pair is absent from raw sig.
+
+
+theorem reuse :
+    EqualityAt n family ctor sig local
+    -> Typed local claim proof
+    -> (name : String) -> Levels.reserved name == False
+    -> Resolved (Binding name claim Nothing :: sig) claim (Global name)
+reuse checked typed name ordinary =
+    by
+        let
+            closed : Scoped 9007199254740991 0 claim
+            closed =
+                by induction typed
+
+            next =
+                carryBinding checked name claim Nothing ordinary
+
+            found =
+                preserveDeclaration (Equality.keepsRaw next) (Head sig name claim Nothing)
+        in
+        destruct Raw.original typed as formed _
+        exact
+            AtEquality (Binding name claim Nothing :: sig) claim (Global name)
+                n family ctor (expanded n family ctor (Binding name claim Nothing :: sig)) next
+                (Derived (expanded n family ctor (Binding name claim Nothing :: sig)) claim (Global name)
+                    closed (Scope.Named name) (preserveHasType formed (keepLocal checked (Binding name claim Nothing)))
+                    (ByConstant (expanded n family ctor (Binding name claim Nothing :: sig))
+                        [] name claim Nothing 9007199254740991 found closed
+                    )
+                )
+
+
+
+theorem freshWrite :
+    TheoremWrite i o c d g b t u h view env sig name claim proof after
+    -> Fresh sig name /\ view.protected name == False
+freshWrite written =
+    by
+        cases written
+        case Committed _ _ _ _ _ _ _ _ _ _ fresh allowed _ _ _ _ _ _ _ ->
+            split
+            case Left -> exact fresh
+            case Right -> exact allowed
+
+
+theorem ordinaryName :
+    TheoremWrite i o c d g b t u h view env sig name claim proof after
+    -> view.protected name == (Levels.reserved name || String.startsWith "$p:" name)
+    -> Levels.reserved name == False
+ordinaryName written protected =
+    by
+        destruct freshWrite written as _ allowed
+        let
+            neither : (Levels.reserved name || String.startsWith "$p:" name) == False
+            neither =
+                by
+                    rewrite <- protected
+                    exact allowed
+        in
+        exact (absentLeft (Levels.reserved name) (String.startsWith "$p:" name) neither)
+
+
+theorem unusedLocal :
+    EqualityAt n family ctor sig local
+    -> (name : String) -> Fresh sig name -> Levels.reserved name == False
+    -> Fresh local name
+unusedLocal checked =
+    by
+        cases checked
+        case Specialize k f c s _ _ _ _ _ _ _ familyKey ctorKey _ _ ->
+            intro name unused ordinary
+            let
+                different : (key : String) -> (target : Instance)
+                    -> Levels.instance key == Just target -> name /= key
+                different =
+                    by
+                        intro key target instanceKey same
+                        let
+                            opposite : key == name
+                            opposite =
+                                by
+                                    rewrite same
+                                    refl
+                        in
+                        exact (distinct key target instanceKey name ordinary opposite)
+            in
+            exact
+                stillFresh
+                    (stillFresh unused f (eqType k) Nothing
+                        (different f (Instance "Eq" "Eq" [ k ]) familyKey)
+                    )
+                    c (reflType k f) Nothing
+                    (different c (Instance "Eq" "Refl" [ k ]) ctorKey)
+
+
+theorem priorOnly :
+    Resolved sig claim proof -> (name : String)
+    -> Fresh sig name -> Levels.reserved name == False
+    -> claim /= Global name /\ proof /= Global name
+priorOnly resolved =
+    by
+        cases resolved
+        case Ordinary _ _ _ typed ->
+            intro name unused _
+            exact (Raw.priorOnly unused typed)
+
+        case AtEquality _ _ _ _ _ _ _ checked typed ->
+            intro name unused ordinary
+            exact (Raw.priorOnly (unusedLocal checked name unused ordinary) typed)
+
+
+-- The two successful calls are to the same production check and stores.
+-- No table or checking law for an invented instance insertion appears.
+
+
+theorem twice :
+    Tables i o c d b t u h uses v store
+    -> (resolve : State i o c d g b t u h -> Checking.Services usage)
+    -> (env : State i o c d g b t u h)
+    -> (first : String) -> (second : String) -> (binder : String)
+    -> (middle : State i o c d g b t u h) -> (after : State i o c d g b t u h)
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (sig : List Binding)
+    -> ValidFor i o c d g b t u h judges checkedBase (observe v store) env sig
+    -> EqualityAt n family ctor sig local
+    -> v.protected first == (Levels.reserved first || String.startsWith "$p:" first)
+    -> check (namespace v) (writes v store) resolve env first (claimAs n family binder) (Global ctor) == Ok middle
+    -> check (namespace v) (writes v store) resolve middle second (claimAs n family binder) (Global first) == Ok after
+    -> Resolved sig (claimAs n family binder) (Global ctor)
+        /\ (Resolved (Binding first (claimAs n family binder) Nothing :: sig) (claimAs n family binder) (Global first)
+            /\ ValidFor i o c d g b t u h judges checkedBase (observe v store) after
+                (Binding second (claimAs n family binder) Nothing :: Binding first (claimAs n family binder) Nothing :: sig))
+twice tables resolve env first second binder middle after checkedBase sig valid checked protected once again =
+    by
+        let
+            typed =
+                named checked binder
+
+            original =
+                AtEquality sig (claimAs n family binder) (Global ctor) n family ctor local checked typed
+
+            written =
+                Registration.publish tables resolve env first (claimAs n family binder) (Global ctor)
+                    middle sig (History.available valid first) once
+
+            prior =
+                Register env sig first (claimAs n family binder) (Global ctor) middle valid original written
+
+            used =
+                reuse checked typed first (ordinaryName written protected)
+        in
+        split
+        case Left -> exact original
+        case Right ->
+            split
+            case Left -> exact used
+            case Right ->
+                exact
+                    History.preserve tables resolve middle second (claimAs n family binder) (Global first)
+                        after judges checkedBase (Binding first (claimAs n family binder) Nothing :: sig)
+                        prior again used
+
+
+-- In particular both independent judgments are inhabited, before
+-- assuming either call has succeeded or any table implementation.
+
+
+theorem twoNames :
+    EqualityInstance sig local
+    -> Resolved sig (claimAs 1 "$u:Eq:1" "A") (Global "$u:Refl:1")
+        /\ Resolved (Binding "reflexivity" (claimAs 1 "$u:Eq:1" "A") Nothing :: sig)
+            (claimAs 1 "$u:Eq:1" "A") (Global "reflexivity")
+twoNames evidence =
+    by
+        cases evidence
+        case LevelOne s scope checked ->
+            split
+            case Left ->
+                exact
+                    AtEquality s (claimAs 1 "$u:Eq:1" "A") (Global "$u:Refl:1")
+                        1 "$u:Eq:1" "$u:Refl:1" scope checked (named checked "A")
+            case Right ->
+                exact (reuse checked (named checked "A") "reflexivity" (Refl Bool False))
+
+
+theorem example :
+    Resolved Equality.minimalRaw (claimAs 1 "$u:Eq:1" "A") (Global "$u:Refl:1")
+        /\ Resolved (Binding "reflexivity" (claimAs 1 "$u:Eq:1" "A") Nothing :: Equality.minimalRaw)
+            (claimAs 1 "$u:Eq:1" "A") (Global "reflexivity")
+example =
+    twoNames Equality.minimalInstance

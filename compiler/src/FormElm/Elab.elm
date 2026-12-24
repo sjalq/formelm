@@ -719,8 +719,14 @@ elabAs asType env ctx maybeExpected sterm =
                     elabTerm env ctx head
                         |> Result.andThen
                             (\cHead ->
-                                traverseResult (elabTerm env ctx) args
-                                    |> Result.map (\cArgs -> List.foldl (\a f -> App f a) cHead cArgs)
+                                case ( plainArguments env ctx cHead args, head ) of
+                                    ( Err problem, SFieldAccess _ _ ) ->
+                                        inferCoreInElabCtx env ctx cHead
+                                            |> Result.andThen (\ty -> elabArguments env ctx cHead ty args)
+                                            |> Result.mapError (always problem)
+
+                                    ( result, _ ) ->
+                                        result
                             )
 
 
@@ -826,12 +832,12 @@ elabFunction env ctx names ty body =
             elabTermWithExpected env ctx (Just ty) body
 
         name :: rest ->
-            case functionType env ty of
-                Pi q _ domain codomain ->
+            case functionView env ctx ty of
+                Just ( q, domain, codomain ) ->
                     elabFunction env (extendElabCtx name q domain ctx) rest codomain body
                         |> Result.map (Lam q name domain)
 
-                _ ->
+                Nothing ->
                     Err ("Unexpected argument '" ++ name ++ "'. The signature has no more arrows.")
 
 
@@ -1603,6 +1609,35 @@ inferNested env ctx infer arg =
             Nothing
 
 
+plainArguments : K.VerifiedEnv -> ElabCtx -> Term -> List STerm -> Result String Term
+plainArguments env ctx fn args =
+    traverseResult (elabTerm env ctx) args
+        |> Result.map (\values -> List.foldl (\a f -> App f a) fn values)
+
+
+{-| A local proof may be typed by a transparent predicate that computes
+to a dependent function. Only reduce its head after ordinary lookup fails.
+-}
+exposeFunction : K.VerifiedEnv -> ElabCtx -> Term -> Maybe ( Quantity, Term, Term )
+exposeFunction env ctx ty =
+    case K.exposeInCtx ctx.proofFuel env ctx.locals ty of
+        Ok (Pi q _ dom cod) ->
+            Just ( q, dom, cod )
+
+        _ ->
+            Nothing
+
+
+functionView : K.VerifiedEnv -> ElabCtx -> Term -> Maybe ( Quantity, Term, Term )
+functionView env ctx ty =
+    case functionType env ty of
+        Pi q _ dom cod ->
+            Just ( q, dom, cod )
+
+        _ ->
+            exposeFunction env ctx ty
+
+
 {-| Use each checked argument to specialize the remaining signature. This
 also gives a lambda, [] or Nothing its expected type at the call site.
 -}
@@ -1613,8 +1648,8 @@ elabArguments env ctx fn ty args =
             Ok fn
 
         arg :: rest ->
-            case functionType env ty of
-                Pi _ _ dom cod ->
+            let
+                applyDomain dom cod =
                     (case dom of
                         Sort _ ->
                             -- A type argument determines the universe of a
@@ -1628,10 +1663,23 @@ elabArguments env ctx fn ty args =
                             (\value ->
                                 elabArguments env ctx (App fn value) (substCore0 value cod) rest
                             )
+            in
+            case functionType env ty of
+                Pi _ _ dom cod ->
+                    applyDomain dom cod
 
                 _ ->
-                    traverseResult (elabTerm env ctx) args
-                        |> Result.map (\values -> List.foldl (\a f -> App f a) fn values)
+                    case plainArguments env ctx fn args of
+                        Ok term ->
+                            Ok term
+
+                        Err problem ->
+                            case exposeFunction env ctx ty of
+                                Just ( _, dom, cod ) ->
+                                    applyDomain dom cod |> Result.mapError (always problem)
+
+                                Nothing ->
+                                    Err problem
 
 
 maybeInsertImplicitForNullary : K.VerifiedEnv -> ElabCtx -> String -> Term -> Result String Term
@@ -1832,11 +1880,11 @@ inferCoreInElabCtx env ctx term =
             inferCoreInElabCtx env ctx fn
                 |> Result.andThen
                     (\fnTy ->
-                        case functionType env fnTy of
-                            Pi _ _ _ cod ->
+                        case functionView env ctx fnTy of
+                            Just ( _, _, cod ) ->
                                 Ok (substCore0 arg cod)
 
-                            _ ->
+                            Nothing ->
                                 Err "Application of non-function during elaboration"
                     )
 

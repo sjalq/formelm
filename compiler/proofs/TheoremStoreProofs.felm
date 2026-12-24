@@ -1,0 +1,62 @@
+module TheoremStoreProofs exposing (..)
+
+import FormElm.Kernel.NameTable as Table exposing (Table)
+import FormElm.Kernel.SchemeWrite as Scheme
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.TheoremStore as Store exposing (Collection, Event(..), Names, mark, marked, operations)
+import NameTableProofs as Map
+import SchemeRegistrationProofs exposing (Tables(..))
+import ValidHistoryProofs exposing (Definitions, Families, View)
+
+
+-- A single observer for all histories. The host chooses which bucket to
+-- search, but no property of routing or of the existing buckets is needed.
+
+
+view :
+    (route : String -> List Bool) -> (names : Names i o c d)
+    -> (definitions : Definitions d (Event f p x)) -> (families : Families i o c (Event f p x))
+    -> (collection : Collection uses) -> (depends : Table Bool -> Term -> Bool)
+    -> View i o c d (Table (List Int)) (Table Term) (Table Bool) (Event f p x)
+view route names definitions families collection depends =
+    View names.inductive names.opaque names.constructor names.definition definitions families
+        (Table.get route) (Table.get route) (marked route) Store.decode Store.protected
+        (Scheme.offsets (Store.scheme route collection)) depends
+
+
+theorem inserted :
+    (route : String -> List Bool) -> (key : String) -> (old : Table Bool)
+    -> marked route key (mark route key old) == True
+inserted route key old =
+    by
+        rewrite Map.put route key True old
+        refl
+
+
+theorem retained :
+    (route : String -> List Bool) -> (key : String) -> (old : Table Bool)
+    -> (other : String) -> other /= key
+    -> marked route other (mark route key old) == marked route other old
+retained route key old other different =
+    by
+        rewrite Map.keep route key True old other different
+        refl
+
+
+theorem tables :
+    (route : String -> List Bool) -> (names : Names i o c d)
+    -> (definitions : Definitions d (Event f p x)) -> (families : Families i o c (Event f p x))
+    -> (collection : Collection uses) -> (depends : Table Bool -> Term -> Bool)
+    -> Tables i o c d (Table (List Int)) (Table Term) (Table Bool) (Event f p x) uses
+        (view route names definitions families collection depends) (operations route collection)
+tables route names definitions families collection depends =
+    TableOperations
+        (view route names definitions families collection depends)
+        (operations route collection)
+        (\key a t -> Refl (Maybe ( String, Term, Term )) (Just ( key, a, t )))
+        (\key a old -> Map.put route key a old)
+        (\key a old other different -> Map.keep route key a old other different)
+        (\key costsOld costs -> Map.put route key costs costsOld)
+        (\key costsOld costs other different -> Map.keep route key costs costsOld other different)
+        (inserted route)
+        (retained route)

@@ -1,0 +1,294 @@
+module VariableTypingProofs exposing (..)
+
+import CheckingFormationProofs exposing (Formed, sortFormed)
+import CheckingTypingProofs exposing (Inferred(..))
+import ContextProofs exposing (addAfterSubtract, extension, lookupFurther)
+import ConversionTypingProofs exposing (HasType(..))
+import DefinitionEqualityProofs exposing (Equivalent)
+import FormElm.CoreRules exposing (CheckMode(..), ULevel(..), Usage(..))
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Context exposing (Ctx, CtxEntry, Value(..), emptyCtx, extendCtx)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..), listGet)
+import FormElm.Kernel.Variable as Variable
+import FormElm.Universe exposing (Normal(..))
+import LookupProofs as Lookup
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (rename, skip, skipPositive)
+import SortProofs exposing (Natural(..), Reads(..))
+import TypingProofs exposing (Binding)
+import VariableProofs exposing (Location(..), locate)
+
+
+-- The entry's type is formed and represented before its own binder.
+-- A local definition changes the stored value. Typing the definition
+-- or substituting it into a body is a separate obligation.
+
+
+type Linked : List Binding -> (Ctx -> Value -> Term -> Prop) -> Ctx -> List Term -> Prop
+    = Start :
+        (sig : List Binding) -> (0 represents : Ctx -> Value -> Term -> Prop)
+        -> Linked sig represents emptyCtx []
+    | Bind :
+        (sig : List Binding) -> (0 represents : Ctx -> Value -> Term -> Prop)
+        -> (ctx : Ctx) -> (gamma : List Term) -> Linked sig represents ctx gamma
+        -> (0 room : (ctx.depth < 9007199254740991) == True)
+        -> (name : String) -> (q : Quantity) -> (dom : Value) -> (definition : Maybe Value)
+        -> (a : Term) -> Formed sig gamma a -> (0 meaning : represents ctx dom a)
+        -> Linked sig represents (extendCtx name q dom definition ctx) (a :: gamma)
+
+
+alignment :
+    (sig : List Binding) -> (represents : Ctx -> Value -> Term -> Prop)
+    -> (ctx : Ctx) -> (gamma : List Term) -> Prop
+alignment sig represents ctx gamma =
+    Linked sig represents ctx gamma
+
+
+theorem empty :
+    (sig : List Binding) -> (represents : Ctx -> Value -> Term -> Prop)
+    -> Linked sig represents emptyCtx []
+empty sig represents =
+    Start sig represents
+
+
+theorem extend :
+    Linked sig represents ctx gamma
+    -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (dom : Value) -> (definition : Maybe Value)
+    -> (a : Term) -> Formed sig gamma a -> represents ctx dom a
+    -> Linked sig represents (extendCtx name q dom definition ctx) (a :: gamma)
+extend linked room name q dom definition a formed meaning =
+    Bind sig represents ctx gamma linked room name q dom definition a formed meaning
+
+
+-- The checked annotation and the exposed domain can differ. Only
+-- changing the syntax represented by the same value needs conversion.
+
+
+transport : (sig : List Binding) -> (represents : Ctx -> Value -> Term -> Prop) -> Prop
+transport sig represents =
+    (ctx : Ctx) -> (gamma : List Term) -> Linked sig represents ctx gamma
+    -> (dom : Value) -> (d : Term) -> (a : Term)
+    -> Formed sig gamma d -> Formed sig gamma a -> represents ctx dom d
+    -> Equivalent sig a d -> represents ctx dom a
+
+
+theorem parameter :
+    transport sig represents
+    -> (ctx : Ctx) -> (gamma : List Term) -> Linked sig represents ctx gamma
+    -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (dom : Value) -> (d : Term) -> (a : Term)
+    -> Formed sig gamma d -> Formed sig gamma a -> represents ctx dom d
+    -> Equivalent sig a d
+    -> Linked sig represents (extendCtx name q dom Nothing ctx) (a :: gamma)
+parameter change ctx gamma linked room name q dom d a exposed formed meaning same =
+    extend linked room name q dom Nothing a formed
+        (change ctx gamma linked dom d a exposed formed meaning same)
+
+
+theorem aligned :
+    Linked sig represents ctx gamma -> Lookup.Aligned ctx
+aligned linked =
+    by
+        induction linked
+        case Start _ _ -> exact Lookup.emptyAligned
+        case Bind _ _ site _ _ room name q dom definition _ _ _ ih ->
+            exact (Lookup.extendedAligned name q dom definition site room ih)
+
+
+-- One extension preserves any represented, formed type. It leaves
+-- the semantic value alone and shifts free indices in the syntax.
+-- Only the old depth must have room.
+
+
+weakening : (sig : List Binding) -> (represents : Ctx -> Value -> Term -> Prop) -> Prop
+weakening sig represents =
+    (ctx : Ctx) -> (gamma : List Term) -> Linked sig represents ctx gamma
+    -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (dom : Value) -> (definition : Maybe Value)
+    -> (a : Term) -> Formed sig gamma a -> represents ctx dom a
+    -> (value : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx value ty
+    -> Formed sig (a :: gamma) (rename skip ty)
+        /\ represents (extendCtx name q dom definition ctx) value (rename skip ty)
+
+
+theorem cross :
+    weakening sig represents
+    -> (ctx : Ctx) -> (gamma : List Term) -> Linked sig represents ctx gamma
+    -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (dom : Value) -> (definition : Maybe Value)
+    -> (a : Term) -> Formed sig gamma a -> represents ctx dom a
+    -> (value : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx value ty
+    -> Formed sig (a :: gamma) (rename skip ty)
+        /\ represents (extendCtx name q dom definition ctx) value (rename skip ty)
+cross weak =
+    weak
+
+
+theorem entries :
+    (ctx : Ctx) -> (ctx.depth < 9007199254740991) == True
+    -> (name : String) -> (q : Quantity) -> (dom : Value) -> (definition : Maybe Value)
+    -> (extendCtx name q dom definition ctx).entries == CtxEntry name q dom definition :: ctx.entries
+entries ctx room name q dom definition =
+    by
+        rewrite extension name q dom definition ctx room
+        refl
+
+
+-- Follow the actual list lookup through the context derivation.
+-- Newest crosses the binder that stored the type. Earlier crosses
+-- exactly one more binder, even if it has the same name.
+
+
+theorem membership :
+    Linked sig represents ctx gamma
+    -> weakening sig represents
+    -> (i : Int) -> (entry : CtxEntry) -> listGet i ctx.entries == Just entry
+    -> (0 goal : Prop)
+    -> ((ty : Term) -> Member gamma i ty -> Formed sig gamma ty -> represents ctx entry.ty ty -> goal)
+    -> goal
+membership linked =
+    by
+        induction linked
+        case Start _ _ ->
+            intro weak i entry
+            cases i
+            case Int.ZeroInt -> intro impossible; discriminate impossible
+            case Int.Negative _ -> intro impossible; discriminate impossible
+            case Int.Positive _ -> intro impossible; discriminate impossible
+
+        case Bind s meaning site local prior room name q dom definition a formed represented ih ->
+            intro weak i entry
+            rewrite entries site room name q dom definition
+            cases i
+            case Int.ZeroInt ->
+                intro hit
+                injection hit as same
+                rewrite <- same
+                intro goal finish
+                destruct
+                    cross weak site local prior room name q dom definition a formed represented dom a formed represented
+                    as valid known
+                exact (finish (rename skip a) (Newest local a) valid known)
+
+            case Int.Negative _ -> intro impossible; discriminate impossible
+
+            case Int.Positive d ->
+                rewrite <- addAfterSubtract (Int.Positive d)
+                rewrite lookupFurther (Int.Positive d - 1) (CtxEntry name q dom definition) site.entries (Lookup.previousNonnegative d)
+                intro hit
+                rewrite <- skipPositive (Int.Positive d - 1) (Lookup.previousNonnegative d)
+                intro goal finish
+                apply ih weak (Int.Positive d - 1) entry hit goal
+                intro ty member valid known
+                destruct
+                    cross weak site local prior room name q dom definition a formed represented entry.ty ty valid known
+                    as shifted kept
+                exact (finish (rename skip ty) (Earlier local (Int.Positive d - 1) ty a member) shifted kept)
+
+
+theorem atLocation :
+    Location ctx i
+    -> weakening sig represents -> Linked sig represents ctx gamma
+    -> (none : set) -> (single : Int -> set)
+    -> (actual : Value) -> (used : Usage set)
+    -> Variable.infer none single ctx ErasedMode i == Ok ( actual, used )
+    -> Inferred sig gamma (represents ctx) (Var i) actual
+atLocation location =
+    by
+        cases location
+        case Outside site index valid missing ->
+            intro weak linked none single actual used
+            rewrite missing
+            intro impossible
+            discriminate impossible
+
+        case Located site index level entry found ->
+            intro weak linked none single actual used
+            rewrite Lookup.entryAt found
+            intro success
+            injection success as result
+            injection result as same usage
+            rewrite <- same
+            apply
+                membership linked weak index entry (Lookup.entryAt found)
+                    (Inferred sig gamma (represents site) (Var index) entry.ty)
+            intro ty member formed meaning
+            exact
+                Found sig gamma (represents site) (Var index) entry.ty ty
+                    (ByVariable sig gamma index ty member) formed meaning
+
+
+theorem infer :
+    weakening sig represents -> Linked sig represents ctx gamma
+    -> (none : set) -> (single : Int -> set) -> (i : Int)
+    -> (actual : Value) -> (used : Usage set)
+    -> Variable.infer none single ctx ErasedMode i == Ok ( actual, used )
+    -> Inferred sig gamma (represents ctx) (Var i) actual
+infer weak linked none single i =
+    atLocation (locate (aligned linked) i) weak linked none single
+
+
+-- Sorts give a concrete interpretation with a provable weakening law.
+-- The older x is an erased local definition of Prop at Type 0. The
+-- younger x has type Prop. Each occurrence recovers its own type.
+
+
+type Literal : Ctx -> Value -> Term -> Prop
+    = Universe :
+        (ctx : Ctx) -> (level : Level) -> (meaning : ULevel Normal)
+        -> Reads level meaning -> Literal ctx (VSort level) (Sort level)
+
+
+literal : (ctx : Ctx) -> (value : Value) -> (ty : Term) -> Prop
+literal ctx value ty =
+    Literal ctx value ty
+
+
+theorem literalWeakening :
+    (sig : List Binding) -> weakening sig literal
+literalWeakening sig =
+    by
+        intro ctx gamma linked room name q dom definition a formed represented value ty valid known
+        cases known
+        case Universe site level meaning read ->
+            exact
+                MkAnd (sortFormed sig (a :: gamma) level meaning read)
+                    (Universe (extendCtx name q dom definition site) level meaning read)
+
+
+def older : Ctx =
+    extendCtx "x" QZero (VSort (LType 0)) (Just (VSort LProp)) emptyCtx
+
+
+def shadow : Ctx =
+    extendCtx "x" QMany (VSort LProp) Nothing older
+
+
+theorem shadowed :
+    Inferred [] [ Sort LProp, Sort (LType 0) ] (literal shadow) (Var 1) (VSort (LType 0))
+        /\ Inferred [] [ Sort LProp, Sort (LType 0) ] (literal shadow) (Var 0) (VSort LProp)
+shadowed =
+    by
+        let
+            level =
+                Number 0 One Origin
+
+            first =
+                extend (empty [] literal) (Refl Bool True) "x" QZero (VSort (LType 0)) (Just (VSort LProp))
+                    (Sort (LType 0)) (sortFormed [] [] (LType 0) (UType (Form One [])) level)
+                    (Universe emptyCtx (LType 0) (UType (Form One [])) level)
+
+            both =
+                extend first (Refl Bool True) "x" QMany (VSort LProp) Nothing
+                    (Sort LProp) (sortFormed [] [ Sort (LType 0) ] LProp UProp Proposition)
+                    (Universe older LProp UProp Proposition)
+        in
+        split
+        case Left ->
+            apply infer (literalWeakening []) both 0 (\i -> i) 1 (VSort (LType 0)) (ExactUsage 0)
+            refl
+
+        case Right ->
+            apply infer (literalWeakening []) both 0 (\i -> i) 0 (VSort LProp) (ExactUsage 0)
+            refl

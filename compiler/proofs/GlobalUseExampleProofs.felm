@@ -1,0 +1,60 @@
+module GlobalUseExampleProofs exposing (..)
+
+import ConversionTypingExampleProofs exposing (appType, betaPath)
+import ConversionTypingProofs exposing (HasType(..))
+import DefinitionEqualityProofs exposing (Equivalent(..))
+import FormElm.Kernel.Checking exposing (Services)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Term exposing (Level(..), Quantity(..), Term(..))
+import GlobalUseProofs as Use exposing (laws)
+import LeafCheckingProofs exposing (EqualAt(..))
+import MembershipProofs exposing (Member(..))
+import SortProofs exposing (propHasType, smallProduct)
+import TypingProofs exposing (Binding)
+
+
+-- Any previous theorem can be used at the application of the
+-- proposition identity to its statement. This includes the case in
+-- which the original proof needed an instance in its local signature.
+
+
+theorem applied :
+    HasType sig ctx p (Sort LProp)
+    -> HasType sig ctx (appType p) (Sort LProp)
+applied formed =
+    by
+        let
+            domain =
+                ByUniverse sig ctx LProp (LType 0) propHasType
+
+            codomain =
+                ByUniverse sig (Sort LProp :: ctx) LProp (LType 0) propHasType
+
+            variable =
+                ByVariable sig (Sort LProp :: ctx) 0 (Sort LProp) (Newest ctx (Sort LProp))
+
+            fn =
+                ByAbstraction sig ctx QMany "P" (Sort LProp) (Sort LProp) (Var 0)
+                    (LType 0) (LType 0) (LType 0) domain codomain smallProduct variable
+        in
+        exact
+            ByApplication sig ctx QMany "P" (Sort LProp) (Sort LProp)
+                (Lam QMany "P" (Sort LProp) (Var 0)) p fn formed
+
+
+theorem wrapped :
+    (svc : Services usage) -> (evaluate : Evaluator) -> (sig : List Binding) -> (p : Term)
+    -> laws svc evaluate sig p (appType p)
+wrapped svc evaluate sig p =
+    by
+        intro local _ formed
+        split
+        case Left ->
+            intro _
+            exact (applied formed)
+
+        case Right ->
+            intro _ _ _ _ _ _
+            exact
+                Compute local [] p (appType p)
+                    (Reverse local (appType p) p (Reduction local (appType p) p (betaPath p)))

@@ -19,6 +19,29 @@ function suiteFiles(suite) {
   return files;
 }
 
+// A missing lifted definition can invalidate a statement before the verifier
+// even sees its proof. A later reference to a rejected proof is also a
+// different failure. Keep the first diagnostic and the named ones distinct.
+function proofFailures(t, errors, file, claims, fault) {
+  const affected = claims.map(name => errors.find(e =>
+    e.path === file && e.message.startsWith("theorem " + name + " ")));
+  if (process.env.FORMELM_RULES_AUDIT === "1") {
+    const diagnostic = e => e && { path: e.path, line: e.line, title: e.title, message: e.message };
+    t.diagnostic("FormElm mutation " + JSON.stringify({
+      ...fault, file, claims, first: diagnostic(errors[0]), affected: affected.map(diagnostic),
+    }));
+  }
+  for (const [i, error] of affected.entries()) {
+    const name = claims[i];
+    assert.ok(error, "No rejection of " + file + " " + name + "\n" + JSON.stringify(errors));
+    assert.equal(error.severity, "error");
+    assert.ok(error.message.startsWith("theorem " + name + " proof error: ") ||
+      error.message.startsWith("theorem " + name + " kernel rejected: "), error.message);
+    assert.doesNotMatch(error.message,
+      /unknown (global|variable|name|constructor)|unbound variable|not in scope|not imported|missing symbol/i);
+  }
+}
+
 // Change the actual implementation in a fresh application. Invoke the verifier
 // directly so these failures cannot be due to the build's source fingerprints.
 function mutation(suite, before, after, claim, target = source) {
@@ -32,9 +55,7 @@ function mutation(suite, before, after, claim, target = source) {
     files[target] = changed;
     const app = project(t, files);
     const errors = app.verify(proof);
-    for (const name of [claim].flat()) {
-      assert.ok(errors.some(e => e.message.startsWith("theorem " + name + " ")), JSON.stringify(errors));
-    }
+    proofFailures(t, errors, proof, [claim].flat(), { kind: "implementation", target, before, after });
   });
 }
 
@@ -162,7 +183,7 @@ test("rewriting under a binder handles all three cases of variable substitution"
     assert.notEqual(changed, files[term]);
     app.write(term, changed);
     const errors = app.verify(file, "--proof-fuel=2200");
-    assert.ok(errors.some(e => e.message.startsWith("theorem replaceIndex ")), JSON.stringify(errors));
+    proofFailures(t, errors, file, ["replaceIndex"], { kind: "binder", target: term, before, after });
   }
 });
 
@@ -220,6 +241,9 @@ test("the parallel law detects capture in the kernel's insertion case", t => {
   app.certificate(file);
   app.write(term, files[term].replace("shiftAbove 0 depth replacement", "replacement"));
   const errors = app.verify(file);
+  proofFailures(t, errors, file, ["instantiateIndex"], {
+    kind: "binder", target: term, before: "shiftAbove 0 depth replacement", after: "replacement",
+  });
   assert.ok(errors.some(e => e.message.startsWith("theorem instantiateIndex proof error: refl")), JSON.stringify(errors));
 });
 
@@ -232,7 +256,9 @@ test("an out of scope read breaks agreement on scoped variables", t => {
   app.certificate(file);
   app.write(term, files[term].replace("action.variable state i", "action.variable state -1"));
   const errors = app.verify(file);
-  assert.ok(errors.some(e => e.message.startsWith("theorem agree")), JSON.stringify(errors));
+  proofFailures(t, errors, file, ["agree, agreeList"], {
+    kind: "binder", target: term, before: "action.variable state i", after: "action.variable state -1",
+  });
 });
 
 test("a parallel substitution has to lift under a binder", t => {
@@ -241,7 +267,9 @@ test("a parallel substitution has to lift under a binder", t => {
   files[file] = files[file].replace("rename skip (replace (prior i))", "replace (prior i)");
   const app = project(t, files);
   const errors = app.verify(file);
-  assert.ok(errors.some(e => e.message.startsWith("theorem extendOlder ")), JSON.stringify(errors));
+  proofFailures(t, errors, file, ["extendOlder"], {
+    kind: "binder", target: file, before: "rename skip (replace (prior i))", after: "replace (prior i)",
+  });
 });
 
 test("a type supplied across a lambda keeps its original binder", t => {
@@ -261,7 +289,9 @@ test("a type supplied across a lambda keeps its original binder", t => {
   assert.notEqual(captured, files[file]);
   app.write(file, captured);
   const errors = app.verify(file);
-  assert.ok(errors.some(e => e.message.startsWith("theorem openIdentity ")), JSON.stringify(errors));
+  proofFailures(t, errors, file, ["openIdentity"], {
+    kind: "binder", target: file, before: original, after: '(Pi QMany "x" (Var 1) (Var 0))',
+  });
 });
 
 mutation("EnvironmentProofs", "listGet index envVals", "listGet 0 envVals", "evalLookup", variable);
@@ -276,9 +306,7 @@ function changedLaw(suite, before, after, ...claims) {
     assert.notEqual(changed, files[file]);
     const app = project(t, { ...files, [file]: changed });
     const errors = app.verify(file);
-    for (const name of claims) {
-      assert.ok(errors.some(e => e.message.startsWith("theorem " + name + " ")), JSON.stringify(errors));
-    }
+    proofFailures(t, errors, file, claims, { kind: "statement", target: file, before, after });
   });
 }
 

@@ -1,4 +1,4 @@
-module FormElm.Kernel.Scheme exposing (Bounds, closed, declare, readServices, resolve, services)
+module FormElm.Kernel.Scheme exposing (Bounds, closed, collection, declare, readServices, resolve, services)
 
 {-| A declaration binds its own level variables, in order of first
 appearance in the signature. An instance substitutes a vector of caller
@@ -11,16 +11,19 @@ A call must leave enough room below the implementation's level limit.
 -}
 
 import Dict exposing (Dict)
+import FormElm.Kernel.NameIndex exposing (route)
+import FormElm.Kernel.NameTable as Table exposing (Table)
 import FormElm.Kernel.SchemeRead as SchemeRead
 import FormElm.Kernel.SchemeWrite as SchemeWrite
 import FormElm.Kernel.Term as Term exposing (Level(..), Term(..))
+import FormElm.Kernel.TheoremStore as Store
 import FormElm.Levels as Levels
 import FormElm.Sort as Sorts
 import FormElm.Universe as Universe exposing (Normal(..))
 
 
 type alias Bounds =
-    Dict String (List Int)
+    Table (List Int)
 
 
 type alias Uses =
@@ -61,7 +64,7 @@ reference bounds name uses =
                 Just ( member, levels ) ->
                     let
                         costs =
-                            Dict.get member bounds |> Maybe.withDefault (List.map (always 1) levels)
+                            Table.get route member bounds |> Maybe.withDefault (List.map (always 1) levels)
                     in
                     List.foldl (<|) uses (List.map2 note costs levels)
 
@@ -120,19 +123,23 @@ collect bounds term uses =
 
 closed : Term -> Bool
 closed term =
-    Dict.isEmpty (collect Dict.empty term Dict.empty)
+    Dict.isEmpty (collect Table.Empty term Dict.empty)
 
 
-services : SchemeWrite.Services Bounds Uses
-services =
+collection : Store.Collection Uses
+collection =
     { empty = Dict.empty
     , collect = collect
     , size = Dict.size
     , dense = \uses arity -> Dict.keys uses == List.range 0 (arity - 1)
     , excessive = List.any ((<=) Levels.limit)
     , values = Dict.values
-    , insert = Dict.insert
     }
+
+
+services : SchemeWrite.Services Bounds Uses
+services =
+    Store.scheme route collection
 
 
 declare : Bounds -> String -> Term -> Term -> Result String Bounds
@@ -197,4 +204,4 @@ Use the plain name for that instance only.
 -}
 resolve : Bounds -> String -> Maybe ( String, Term -> Term )
 resolve =
-    SchemeRead.resolve readServices Dict.get
+    SchemeRead.resolve readServices (Table.get route)

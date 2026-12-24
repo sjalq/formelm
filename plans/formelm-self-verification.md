@@ -1477,7 +1477,7 @@ source correspondence or backend preservation.
 
 ### Scope, scheme bounds and reuse of a stored theorem
 
-The inventory contains 2,301 statements in 175 suites over 69 Elm sources.
+At `2c1a8b3f1` the inventory contains 2,301 statements in 175 suites over 69 Elm sources.
 The 85 additions preserve the previous 2,216 statement types. The changes
 to the existing indexed rules are typed zeta and the zero and successor
 equations for a natural recursor with its specified branch binders.
@@ -1510,10 +1510,59 @@ The raw declaration still contains its symbolic type.
 the original scope and the body after capture-free substitution. The
 [predecessor example](../compiler/proofs/PredNatExampleProofs.felm) checks
 the body of `predNat` and both branches of `leNatPredLe` in a small signature.
-Initialization, the concrete table laws and general inference remain open.
-In particular, proof irrelevance needs typing in the same local context.
-A derived name such as `$u:Refl:1` needs separate instance evidence.
-Treating it as a raw declaration would invalidate the freshness argument.
+
+### Theorem storage and locally checked instances
+
+The reviewed inventory adds 122 statements for a total of 2,423 in 190
+suites over 72 Elm sources. It retains every statement type from
+`2c1a8b3f1`. The new source entries are `Primitive`, `NameTable` and
+`TheoremStore`. Removing `asTerm` from the lifted `GlobalType` leaves the
+prior program. The indexed rules add `FamilyScope`, `ByProofArgument`
+and `TheoremWrite` while preserving the earlier constructors.
+
+`Kernel.checkTheorem` unwraps the environment, calls
+[TheoremStore.check](../compiler/src/FormElm/Kernel/TheoremStore.elm)
+and wraps the returned state. This connects the production namespace and
+bound collector to `TheoremCheck.check`. [TheoremStoreProofs.tables](../compiler/proofs/TheoremStoreProofs.felm)
+proves the seven update and decoding laws for the statement, level bounds,
+quotient mark and theorem event. The [table proof](../compiler/proofs/NameTableProofs.felm)
+allows arbitrary bucket routes. It covers collisions and prefix paths.
+The certificate reads the original declaration directly. Proof search still
+enumerates one latest entry per key in lexical order.
+
+[StoreSoundnessProofs.preserve](../compiler/proofs/StoreSoundnessProofs.felm)
+derives typing of both original terms and preserves validity of the exact
+post-state given validity, alignment, the bounded service laws and inference
+at the queries made by the checker. Its `reuse` result discharges the checking
+premises for a previous monomorphic theorem at its stored statement. It
+requires the same bare key, absence of a bound and the successful lookup.
+The [history](../compiler/proofs/InstanceHistoryProofs.felm) records a new raw
+binding after the independent judgment checks the proof against the old
+signature. The [readback proof](../compiler/proofs/InstanceReadbackProofs.felm)
+retains the earlier declaration and its original typing through later writes.
+
+[EqualityRegistrationProofs](../compiler/proofs/EqualityRegistrationProofs.felm)
+permits a local pair of checked `Eq` and `Refl` instances at one positive level.
+The level, raw owners, canonical spelling, distinct keys and freshness are
+checked together. Neither key enters the raw signature. A second declaration
+can reuse the first by name. [GlobalUseProofs](../compiler/proofs/GlobalUseProofs.felm)
+also traces a different goal through the original global lookup, evaluation
+and comparison. Its two semantic premises hold for the
+[beta wrapper](../compiler/proofs/GlobalUseExampleProofs.felm).
+
+The new [proof argument rule](../compiler/proofs/ProofTransportProofs.felm)
+checks both arguments against the same proposition in the same context,
+with a formed family, two formed instances and room for substitution.
+It leaves context-free equality unchanged. [Variable inference](../compiler/proofs/VariableTypingProofs.felm)
+uses the actual context lookup and a one-binder weakening law.
+
+The universal result remains open. A single checked pair cannot cover
+proofs at multiple levels or general polymorphic references. The remaining
+work includes general inference, typed comparison and readback, the host
+implementations of the service laws, and the checked initial history with
+its actual inductive, constructor and definition metadata. No result here
+establishes logical consistency, correspondence with Elm source or
+preservation by a backend.
 
 ## Review decisions
 

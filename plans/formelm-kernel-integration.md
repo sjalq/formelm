@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Instantiate typed comparison, inference, metadata and collection laws for the production environment and prove initialization."
+remaining: "Instantiate typed comparison, inference and metadata laws, cover multiple checked instances and prove initialization."
 updated: 2026-12-24
 ---
 
@@ -20,14 +20,22 @@ the hypotheses still needed to use it.
 
 ## Current integration boundary
 
-The production [registration path](formelm-self-verification.md#scope-scheme-bounds-and-reuse-of-a-stored-theorem)
-now shares its namespace, checking services, scope traversal and scheme
-updates with the imported proofs. Check each remaining inference case
+The production [registration path](formelm-self-verification.md#theorem-storage-and-locally-checked-instances)
+now shares its event decoder, table operations, checking services, scope
+traversal and scheme updates with the imported proofs. The table laws are
+proved for any bucket route. Check each remaining inference case
 against the original context and the successful call. A local definition
 needs its value when typing the body. An explicit universe instance needs
 its raw owner, checked argument vector and derived type. A proposition
 used as a type of proofs must be distinguished from the sort of propositions.
 Keep the independent typing rules separate from the executable checker.
+
+The current equality judgment allows one derived family and constructor
+pair. Test two different levels in either order, a repeated level and a
+wrong-level use. Carry the earlier checked pairs across a new raw binding.
+Preserve freshness of the raw signature and a single observer for the
+entire history. Keep these obligations separate from the service laws for
+conversion under binders and context extension.
 
 ## Why integrate now
 

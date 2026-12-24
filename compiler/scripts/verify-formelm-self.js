@@ -42,13 +42,13 @@ function checkModule(module, expected, prelude) {
   });
 }
 
-function runCompiler(args, files, metrics) {
+function runCompiler(args, files, metrics, preview = false) {
   const direct = args[0] === "--exec";
   const command = direct ? args[1] : process.execPath;
   const prefix = direct ? args.slice(2) : [path.resolve(__dirname, "../bin/index.js")];
   const env = { ...process.env };
   if (!direct && args[0]) env.GUIDA_JS_PATH = path.resolve(args[0]);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "formelm-replay-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), preview ? "formelm-review-" : "formelm-replay-"));
   try {
     const file = path.join(dir, "certificate.json");
     const argv = [...prefix, "verify", ...files, "--standalone", "--strict",
@@ -63,6 +63,7 @@ function runCompiler(args, files, metrics) {
       ? measure.measuredNode(argv, settings, sample, metrics.mode === "coverage")
       : spawnSync(command, argv, settings);
     if (result.error) throw result.error;
+    if (preview && result.status === 1) return null;
     if (result.status !== 0) throw new Error(result.stdout || "Compiler failed: " + result.signal);
     const report = JSON.parse(result.stdout);
     const certificate = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -162,6 +163,30 @@ function replayClosures(report, inputs, metrics) {
   }
 }
 
+// The optional hashes only select a small leaf to check first. A changed
+// source can still prove every reviewed statement. Only the full batch and
+// all of its independent replays can authorize a candidate.
+function checkChangedLeaf(inventory, inputs, files, args, metrics) {
+  const hints = inventory.reviewHints;
+  if (!hints) return;
+  const imported = new Set(inputs.flatMap(module => module.imports || []));
+  for (const [i, suite] of inputs.entries()) {
+    const hint = hints[suite.name];
+    if (!hint || imported.has(suite.name) || suite.sources?.length !== 1) continue;
+    const source = suite.sources[0];
+    if (!Object.hasOwn(inventory.sources, source)) continue;
+    if (digest(fs.readFileSync(files[i], "utf8").replace(/\r\n/g, "\n")) === hint) continue;
+    const dependency = inputs.findIndex(module => module.name === source);
+    const sample = metrics && { mode: metrics.mode, verification: [] };
+    if (metrics) metrics.preview = sample;
+    const report = runCompiler(args, [files[dependency], files[i]], sample, true);
+    if (!report || report.format !== inventory.format || report.modules.length !== 2) return;
+    checkModule(report.modules[0], inputs[dependency], inventory.prelude);
+    checkModule(report.modules[1], suite, inventory.prelude);
+    return;
+  }
+}
+
 function checkProofs(compilerDir, args, metrics) {
   const dir = path.join(compilerDir, "proofs");
   const inventory = JSON.parse(fs.readFileSync(path.join(dir, "obligations.json"), "utf8"));
@@ -182,6 +207,7 @@ function checkProofs(compilerDir, args, metrics) {
     assert.ok(Object.hasOwn(inventory.sources, model.module), "Missing library source " + model.module);
   }
 
+  checkChangedLeaf(inventory, inputs, files, args, metrics);
   const report = runCompiler(args, files, metrics);
   const reviewed = metrics && performance.now();
   assert.equal(report.format, inventory.format);
