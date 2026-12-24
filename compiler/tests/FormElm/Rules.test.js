@@ -390,7 +390,8 @@ mutation("EvaluationWorkProofs", "Enter remaining ( env, term )", "Enter remaini
 
 mutation("RecursorWorkProofs", "Continue (\\_ -> resume current)", "Return result",
   "finish", "src/FormElm/Kernel/RecursorWork.elm");
+// Use the checked successor so quote still lifts and the proof sees the wrong level.
 mutation("ValueQuotationProofs", "open available closure (VNeutral (NVar depth))",
-  "open available closure (VNeutral (NVar (depth + 1)))", "binders", "src/FormElm/Kernel/ValueQuotation.elm");
+  "open available closure (VNeutral (NVar (FormElm.Kernel.Term.depthUnder depth)))", "binders", "src/FormElm/Kernel/ValueQuotation.elm");
 mutation("ConversionWorkProofs", "Pending (resume :: rest) first", "Pending rest first",
   "instruction", "src/FormElm/Kernel/ConversionWork.elm");
