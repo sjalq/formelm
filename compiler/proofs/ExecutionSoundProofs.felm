@@ -1,0 +1,54 @@
+module ExecutionSoundProofs exposing (..)
+
+import EvaluationStackProofs as Evaluation
+import ExecutionProofs exposing (Checks(..), closed)
+import ExecutorProofs exposing (correct, stopped)
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.ExecutionLoop exposing (run, step)
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, stop, term)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.Term exposing (Term)
+import IterationProofs
+import RecursorStackProofs as Recursor
+
+
+-- Internal requests are justified by the stack derivations. Only
+-- external callbacks consult the previous layer. Their joint invariant
+-- includes the semantic rules and the fuel bound for successful replies.
+
+
+theorem advance :
+    (global : Global) -> (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (next : Run)
+    -> correct global resolve evaluates reduces next
+    -> correct global resolve evaluates reduces (step next)
+advance global resolve globals evaluates reduces rules known next prior =
+    by
+        intro fuel
+        exact
+            At (term (step next) global resolve) (call (step next) global resolve)
+                evaluates reduces fuel
+                (Evaluation.sound global resolve globals evaluates reduces rules known next prior fuel)
+                (Recursor.sound global resolve globals evaluates reduces rules known next prior fuel)
+
+
+theorem sound :
+    (global : Global) -> (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> correct global resolve evaluates reduces run
+sound global resolve globals evaluates reduces rules known =
+    IterationProofs.closed
+        (correct global resolve evaluates reduces)
+        step
+        (advance global resolve globals evaluates reduces rules known)
+        stop
+        (stopped global resolve evaluates reduces)

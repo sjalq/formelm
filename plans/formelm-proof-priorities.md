@@ -1,7 +1,7 @@
 ---
 status: partial
 remaining: "Prove kernel acceptance soundness and connect it to the supported Elm subset."
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Prove the prover first
@@ -17,7 +17,17 @@ and [proof foundations work](../docs/formelm-proof-foundations.md). Keep the
 existing commitments. When choosing between features, prefer the one that
 unblocks the next proof about the actual [kernel](../compiler/src/FormElm/Kernel.elm).
 
-## Start here
+## Current dependency
+
+The [production loop results](formelm-self-verification.md#production-loops-and-registration)
+justify successful traversals under explicit semantic rules. The next
+step connects the successful proposition checks to validity of the exact
+registration result. Keep scope, old-state inference, typed conversion,
+concrete collection laws and initialization visible as separate obligations.
+The beta, transparent alias and natural recursion examples exercise the
+independent judgment. They do not quantify over all accepted proofs.
+
+## Initial milestones
 
 At `77a83184`, the compiler checks mutually inductive declarations including
 `Value`, `Neutral` and `Closure`. Joint induction over nested children and

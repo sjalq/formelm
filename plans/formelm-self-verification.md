@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Relate kernel loops to finite runs, discharge typing and registration premises, then establish kernel acceptance, Elm translation and compilation semantics."
+remaining: "Discharge typed comparison, inference, metadata and registration premises, then establish kernel acceptance, Elm translation and compilation semantics."
 updated: 2026-12-24
 ---
 
@@ -1414,6 +1414,66 @@ byte (10,944,008 bytes). All 140 Elm and 495 CLI tests passed. Dropping
 either continuation or opening a binder at the wrong depth broke the
 corresponding proof without a fingerprint check. Queue and Multiverse
 checked 11 and 19 claims respectively.
+
+### Production loops and registration
+
+The inventory now contains 2,216 statements in 163 suites over 65 Elm
+sources. The 369 additions preserve every earlier statement. In the
+preceding batch, specializing the extra answer type to `Value` recovers
+the two previous work laws and eleven progress laws. Five evaluation
+statements merely make that specialization explicit. All 798 additions
+from that batch remain in the inventory.
+
+**Execution.** The kernel uses the same [driver](../compiler/src/FormElm/Kernel/Driver.elm)
+as the [finite-run proof](../compiler/proofs/WorkLoopProofs.felm).
+Each level admits one transition and two smaller walks. At the physical
+limit an unfinished computation fails. A successful result therefore
+gives a finite trace. [ExecutionLoopProofs](../compiler/proofs/ExecutionLoopProofs.felm)
+bounds the fuel returned by evaluation and recursor calls by induction
+on the available layers. The induction does not require a trace for
+the callbacks it is bounding.
+
+**Readback.** [ProductionReadbackProofs.underSaved](../compiler/proofs/ProductionReadbackProofs.felm)
+connects successful evaluation and quotation to computation after parallel
+substitution. It needs the saved environment to represent that substitution
+and the context to fit the reader budget. It uses the supplied constructor
+resolver and preserves globals. The generic stack result covers both modes.
+Tests against the previous optimized kernel matched 118,440 evaluations
+and 2,800 head reductions. Neutral spines, lambdas and products reconstructed
+at depth 8,192 in both modes. The checks also varied the budget around
+the first success with a sibling following a binder.
+
+**Conversion.** An unrestricted exposure service can refill a depleted
+budget and make comparison retry indefinitely. [ProductionConversionProofs](../compiler/proofs/ProductionConversionProofs.felm)
+establishes all five budget laws for the assembled services and finite
+plans for ordinary and typed comparison. Its success results still require
+safe service observations and closure of the chosen equality rules.
+The independent checker compares a transparent unguarded wrapper with
+its application by substituting each supplied parameter and checking
+every remaining argument. Opaque wrappers and changes to any argument
+are rejection cases. This avoids normalizing the driver on an open state.
+
+**Checking.** [CheckingTypingProofs.registrationTyping](../compiler/proofs/CheckingTypingProofs.felm)
+uses the three successful calls of the production proposition check.
+It derives the original claim and proof given service wiring, context
+alignment, inference at the queried terms and the stated formation,
+exposure, evaluation, comparison and opening laws. The independent
+judgment admits conversion under binders, unfolding of visible bodies
+and the specified natural recursor. Its beta, alias and `leNatZero`
+examples use small signatures. The general recursor and all inference
+cases remain open.
+
+**Registration.** [Registration.register](../compiler/src/FormElm/Kernel/Registration.elm)
+is the record update used by `Kernel.checkTheorem`.
+[ValidStateProofs.preserve](../compiler/proofs/ValidStateProofs.felm)
+requires local scope and typing, the expected value's meaning, namespace
+and storage laws. It preserves validity for that exact update, including
+prior entries and the original syntax. One history view fixes both the
+definition decoder and raw lookup across a [mixed trace](../compiler/proofs/MixedHistoryProofs.felm).
+The checked base, initialization, concrete dictionary, set, universe and
+constructor metadata laws still require proofs. This result does not
+establish unconditional acceptance soundness, logical consistency, Elm
+source correspondence or backend preservation.
 
 ## Review decisions
 

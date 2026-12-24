@@ -46,8 +46,15 @@ export reports =
 
                 [] ->
                     []
+
+        -- List.map keeps a block of foldr frames live while encoding
+        -- each proof. Give a deep term the full stack and restore the
+        -- original declaration order before writing the array.
+        encoded =
+            List.foldl (\entry acc -> declaration entry :: acc) [] history
+                |> List.reverse
     in
-    E.object (header reports ++ [ ( "declarations", E.list declaration history ) ])
+    E.object (header reports ++ [ ( "declarations", E.array encoded ) ])
         |> E.encodeUgly
 
 

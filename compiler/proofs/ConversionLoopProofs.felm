@@ -1,0 +1,95 @@
+module ConversionLoopProofs exposing (..)
+
+import ConversionWorkProofs exposing (Runs(..), unique)
+import DriverProofs exposing (fromEnd)
+import FormElm.Kernel.Context exposing (Ctx, Value)
+import FormElm.Kernel.ConversionDispatch exposing (Request(..), Services)
+import FormElm.Kernel.ConversionLoop exposing (advance, compare, execute, finish, run)
+import FormElm.Kernel.ConversionPlan exposing (issue)
+import FormElm.Kernel.ConversionWork exposing (Instruction, Issue, Resume, State(..), next)
+import FormElm.Kernel.Driver exposing (drive)
+import FormElm.Kernel.Error exposing (KernelError)
+
+
+theorem before :
+    (dispatch : Issue) -> (answer : Result KernelError Unit)
+    -> (current : State) -> (later : State)
+    -> advance dispatch current == Just later
+    -> Runs dispatch later answer
+    -> Runs dispatch current answer
+before dispatch answer current =
+    by
+        cases current
+        case Finished _ ->
+            intro later impossible
+            discriminate impossible
+
+        case Pending rest request ->
+            intro later edge
+            injection edge as same
+            rewrite <- same
+            intro path
+            exact (Advance dispatch rest request answer path)
+
+
+-- A pending state at the physical limit fails closed. No assumption
+-- about the number of transitions, dispatch or its callbacks is needed.
+
+
+theorem fromFinish :
+    (dispatch : Issue) -> (current : State)
+    -> finish current == Ok ()
+    -> Runs dispatch current (Ok ())
+fromFinish dispatch current =
+    by
+        cases current
+        case Finished result ->
+            intro done
+            rewrite <- done
+            exact (Stop dispatch result)
+
+        case Pending _ _ ->
+            intro impossible
+            discriminate impossible
+
+
+theorem completes :
+    (dispatch : Issue) -> (current : State)
+    -> finish (drive (advance dispatch) current) == Ok ()
+    -> Runs dispatch current (Ok ())
+completes dispatch current success =
+    fromEnd (\state -> Runs dispatch state (Ok ())) (advance dispatch)
+        (before dispatch (Ok ())) current
+        (fromFinish dispatch (drive (advance dispatch) current) success)
+
+
+theorem finite :
+    (rest : List Resume) -> (instruction : Instruction)
+    -> run rest instruction == Ok ()
+    -> Runs issue (Pending rest instruction) (Ok ())
+finite rest instruction =
+    completes issue (Pending rest instruction)
+
+
+theorem executed :
+    (request : Request) -> execute request == Ok ()
+    -> Runs issue (Pending [] (issue request)) (Ok ())
+executed request =
+    finite (Nil Resume) (issue request)
+
+
+theorem compared :
+    (services : Services) -> (ctx : Ctx) -> (fuel : Int)
+    -> (x : Value) -> (y : Value)
+    -> compare services ctx fuel x y == Ok ()
+    -> Runs issue (Pending [] (issue (Request services ctx fuel x y))) (Ok ())
+compared services ctx fuel x y =
+    executed (Request services ctx fuel x y)
+
+
+theorem agrees :
+    (request : Request) -> execute request == Ok ()
+    -> (answer : Result KernelError Unit) -> Runs issue (Pending [] (issue request)) answer
+    -> answer == Ok ()
+agrees request success answer path =
+    unique path (Ok ()) (executed request success)

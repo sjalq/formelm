@@ -1,0 +1,166 @@
+module ReadValueStackProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.ReadWork as ReadWork exposing (Input, done)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..))
+import FormElm.Kernel.Term exposing (Quantity, Term)
+import FormElm.Kernel.ValueQuotation exposing (Open)
+import ReadHeadStackProofs as Head
+import ReadStackProofs exposing (Fact(..), allows, debit, delivered, failed, spec)
+import ReadbackModeProofs as Mode exposing (Read(..))
+import WorkInductionProofs exposing (Returns)
+
+
+-- Each raw head uses a strictly smaller budget. Preserving a global
+-- restores the caller's entire budget after the head has been read.
+-- Unfolding passes the remainder through, including the exposure debit.
+
+
+theorem cost :
+    (fuel : Int) -> (available : Int) -> (available <= fuel) == True
+    -> (0 < available) == True -> (available - 1 < fuel) == True
+cost fuel available le positive =
+    by omega
+
+
+accepted :
+    (mode : QuoteMode) -> (valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (fuel : Int) -> (exposes : Value -> Value -> Prop)
+    -> (opens : Closure -> Value -> Value -> Prop)
+    -> (v : Value) -> (term : Term) -> (left : Int) -> Prop
+accepted mode valid ctx fuel exposes opens v term left =
+    Read mode exposes
+        (Mode.headReading (\scope x t -> valid scope (ValueAt x t)) (\_ -> opens)
+            (\scope n t -> valid scope (NeutralAt n t)) ctx)
+        v term /\ debit mode fuel left
+
+
+theorem sound :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (expose : Expose) -> (open : Open) -> (ctx : Ctx) -> (fuel : Int)
+    -> (0 exposes : Value -> Value -> Prop) -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> allows valid ctx fuel
+    -> ((0 < fuel) == True -> (name : String) -> (q : Quantity) -> (domain : Value)
+        -> (k : Int) -> (k < fuel) == True -> valid (extendCtx name q domain Nothing ctx) (Room k)
+       )
+    -> (mode == UnfoldDefinitions -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose fuel v == Ok ( result, remaining )
+        -> exposes v result /\ (remaining <= fuel) == True
+       )
+    -> ((0 < fuel) == True -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> (v : Value) -> (term : Term) -> (left : Int)
+    -> Returns Input Term (spec mode valid) (ReadWork.value mode expose open ctx fuel v) term left
+    -> Read mode exposes
+        (Mode.headReading (\scope x t -> valid scope (ValueAt x t)) (\_ -> opens)
+            (\scope n t -> valid scope (NeutralAt n t)) ctx)
+        v term /\ debit mode fuel left
+sound mode valid expose open ctx fuel exposes opens here under =
+    by
+        cases mode
+        case PreserveGlobals ->
+            intro _ opening v term left
+            cases (fuel <= 0) as empty
+            case True ->
+                simp [ReadWork.value, empty]
+                intro success
+                exact
+                    failed (spec PreserveGlobals valid) OutOfFuel term left success
+                        (accepted PreserveGlobals valid ctx fuel exposes opens v term left)
+
+            case False ->
+                let
+                    positive : (0 < fuel) == True
+                    positive =
+                        by omega
+
+                    less : (fuel - 1 < fuel) == True
+                    less =
+                        by omega
+                in
+                simp [ReadWork.value, empty]
+                intro success
+                apply
+                    Head.sound PreserveGlobals valid open ctx fuel opens here (under positive) (opening positive)
+                        (fuel - 1) v (\t _ -> done t fuel) term left less success
+                        (accepted PreserveGlobals valid ctx fuel exposes opens v term left)
+                intro part remaining viewed spent rest
+                destruct delivered (spec PreserveGlobals valid) part fuel term left rest as same kept
+                rewrite <- same
+                rewrite <- kept
+                exact
+                    MkAnd
+                        (AsIs exposes
+                            (Mode.headReading (\scope x t -> valid scope (ValueAt x t)) (\_ -> opens)
+                                (\scope n t -> valid scope (NeutralAt n t)) ctx)
+                            v part viewed
+                        )
+                        (Refl Int fuel)
+
+        case UnfoldDefinitions ->
+            intro exposure opening v term left
+            cases (fuel <= 0) as empty
+            case True ->
+                simp [ReadWork.value, empty]
+                intro success
+                exact
+                    failed (spec UnfoldDefinitions valid) OutOfFuel term left success
+                        (accepted UnfoldDefinitions valid ctx fuel exposes opens v term left)
+
+            case False ->
+                let
+                    positive : (0 < fuel) == True
+                    positive =
+                        by omega
+                in
+                cases expose fuel v as shown
+                case Err reason ->
+                    simp [ReadWork.value, empty, shown]
+                    intro success
+                    exact
+                        failed (spec UnfoldDefinitions valid) reason term left success
+                            (accepted UnfoldDefinitions valid ctx fuel exposes opens v term left)
+
+                case Ok pair ->
+                    destruct pair as result available
+                    cases (available <= 0) as drained
+                    case True ->
+                        simp [ReadWork.value, empty, shown, drained]
+                        intro success
+                        exact
+                            failed (spec UnfoldDefinitions valid) OutOfFuel term left success
+                                (accepted UnfoldDefinitions valid ctx fuel exposes opens v term left)
+
+                    case False ->
+                        destruct exposure (Refl QuoteMode UnfoldDefinitions) positive v result available shown as seen bound
+                        let
+                            enough : (0 < available) == True
+                            enough =
+                                by omega
+
+                            less : (available - 1 < fuel) == True
+                            less =
+                                cost fuel available bound enough
+                        in
+                        simp [ReadWork.value, empty, shown, drained]
+                        intro success
+                        apply
+                            Head.sound UnfoldDefinitions valid open ctx fuel opens here (under positive) (opening positive)
+                                (available - 1) result done term left less success
+                                (accepted UnfoldDefinitions valid ctx fuel exposes opens v term left)
+                        intro part remaining viewed spent rest
+                        destruct delivered (spec UnfoldDefinitions valid) part remaining term left rest as same kept
+                        rewrite <- same
+                        rewrite <- kept
+                        exact
+                            MkAnd
+                                (Expanded exposes
+                                    (Mode.headReading (\scope x t -> valid scope (ValueAt x t)) (\_ -> opens)
+                                        (\scope n t -> valid scope (NeutralAt n t)) ctx)
+                                    v result part seen viewed
+                                )
+                                (Mode.earlier spent less)

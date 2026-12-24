@@ -1,0 +1,313 @@
+module ExposureBudgetProofs exposing (..)
+
+import AliasLoopProofs
+import BudgetProofs exposing (good)
+import FormElm.Kernel.ApplicationHead as Application
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Exposure exposing (Engine, Run, Services, expose, layer, neutral, run, step, stop)
+import FormElm.Kernel.GlobalHead as Global
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.QuotientEvaluation exposing (LiftFields)
+import FormElm.Kernel.QuotientHead as Quotient
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorHead as Recursor
+import FormElm.Kernel.Term exposing (Term)
+import GlobalHeadProofs as Globals
+import HeadBudgetProofs as Lower
+import IterationProofs
+import QuotientHeadProofs as Lifts
+import RecursorHeadProofs as Rec
+import SpineBudgetProofs as Spine exposing (balance, opens, smaller, spent, within)
+
+
+-- A successful head is nonnegative even when an external callback
+-- only guarantees an upper bound. A computed constructor still has to
+-- resume on the caller's spine. Conversion returns no fuel.
+
+
+reductions : (svc : Services) -> Prop
+reductions svc =
+    (n : Int) -> (request : Call) -> (v : Value) -> (left : Int)
+    -> svc.reduce n request == Ok ( v, left ) -> (left <= n) == True
+
+
+applications : (svc : Services) -> Prop
+applications svc =
+    (n : Int) -> (fn : Value) -> (arg : Value) -> (v : Value) -> (left : Int)
+    -> svc.apply n fn arg == Ok ( v, left ) -> (left <= n) == True
+
+
+evaluations : (svc : Services) -> Prop
+evaluations svc =
+    (n : Int) -> (args : List Value) -> (t : Term) -> (v : Value) -> (left : Int)
+    -> svc.evaluate n args t == Ok ( v, left ) -> (left <= n) == True
+
+
+theorem suspended :
+    (svc : Services) -> (next : Run) -> within next -> (args : List Value)
+    -> (n : Int) -> (eq : Bool) -> (r : Stuck) -> (neu : Neutral) -> (f : Int)
+    -> (0 <= f) == True -> (f <= n - 1) == True
+    -> spent n (Recursor.resume svc.reduce (next args) svc.compare eq r (VNeutral neu) f)
+suspended svc next prior args n eq r neu f valid bound =
+    by
+        intro v left success
+        let
+            less : (n - 1 < n) == True
+            less =
+                by omega
+
+            checked : Rec.Child Neutral (\_ _ -> TrueProp) n (n - 1) r.major (VNeutral neu) f
+            checked =
+                Rec.Checked (\_ _ -> TrueProp) n (n - 1) r.major (VNeutral neu) f less Triv valid bound
+
+            final : Rec.Below Value (next args) (\_ _ -> TrueProp) n
+            final =
+                Rec.Smaller (next args) (\_ _ -> TrueProp) n
+                    (\b _ _ x y k ok -> MkAnd Triv (balance next prior args b x y k ok))
+
+            compared : Rec.ComparesBelow svc.compare (\_ _ -> TrueProp) n
+            compared =
+                Rec.Converts svc.compare (\_ _ -> TrueProp) n (\_ _ _ _ _ _ -> Triv)
+
+            path :
+                Rec.Step (\_ _ -> TrueProp) (\_ _ -> TrueProp) (\_ _ -> TrueProp)
+                    svc.compare (\_ _ -> TrueProp) eq n r v left
+            path =
+                Rec.neutralSound svc.reduce (next args) svc.compare (\_ _ -> TrueProp)
+                    final compared eq r neu f v left checked success
+        in
+        exact (Rec.decreases path)
+
+
+theorem resumed :
+    (svc : Services) -> reductions svc -> (next : Run) -> within next -> (args : List Value)
+    -> (n : Int) -> (eq : Bool) -> (r : Stuck) -> (major : Value) -> (f : Int)
+    -> (0 <= f) == True -> (f <= n - 1) == True
+    -> spent n (Recursor.resume svc.reduce (next args) svc.compare eq r major f)
+resumed svc reduced next prior args n eq r major f valid bound =
+    by
+        cases major
+        case VNeutral neu ->
+            exact (suspended svc next prior args n eq r neu f valid bound)
+
+        case VCtor name fields ->
+            intro v left
+            cases svc.reduce f (Rec.resumed r (VCtor name fields)) as result
+            case Err reason ->
+                rewrite Rec.constructorFails svc.reduce (next args) svc.compare eq r name fields f reason result
+                intro impossible
+                discriminate impossible
+            case Ok pair ->
+                destruct pair as value k
+                rewrite Rec.constructor svc.reduce (next args) svc.compare eq r name fields f value k result
+                intro success
+                let
+                    earlier : (k <= f) == True
+                    earlier =
+                        reduced f (Rec.resumed r (VCtor name fields)) value k result
+                in
+                destruct balance next prior args k value v left success as floor upper
+                split
+                case Left -> exact floor
+                case Right -> omega
+
+        case _ ->
+            intro _ _ impossible
+            discriminate impossible
+
+
+theorem recursor :
+    (svc : Services) -> reductions svc -> (next : Run) -> within next -> (args : List Value)
+    -> (n : Int) -> (0 < n) == True -> (eq : Bool) -> (r : Stuck)
+    -> spent n (Recursor.head (neutral next (Nil Value)) svc.reduce (next args) svc.compare eq n r)
+recursor svc reduced next prior args n payable eq r =
+    by
+        intro v left
+        cases neutral next (Nil Value) (n - 1) r.major as inspection
+        case Err reason ->
+            rewrite Rec.majorFails (neutral next (Nil Value)) svc.reduce (next args) svc.compare eq n r reason payable inspection
+            intro impossible
+            discriminate impossible
+        case Ok pair ->
+            destruct pair as major f
+            rewrite Rec.afterInspection (neutral next (Nil Value)) svc.reduce (next args) svc.compare eq n r major f payable inspection
+            destruct balance next prior (Nil Value) (n - 1) (VNeutral r.major) major f inspection as valid bound
+            exact (resumed svc reduced next prior args n eq r major f valid bound v left)
+
+
+theorem unfolded :
+    (svc : Services) -> evaluations svc -> (next : Run) -> within next
+    -> (args : List Value) -> (n : Int) -> (0 < n) == True -> (name : String)
+    -> (v : Value) -> (left : Int)
+    -> Global.head (next (Nil Value)) svc.evaluate (next args) args n name (svc.definition name) svc.guards
+        == Ok ( v, left )
+    -> (0 <= left) == True /\ (left <= n) == True
+unfolded svc evaluated next prior args n payable name v left ok =
+    by
+        let
+            nonnegative : (0 <= n) == True
+            nonnegative =
+                by omega
+            low : good Value (Global.head (next (Nil Value)) svc.evaluate (next args) args n name (svc.definition name) svc.guards)
+            low =
+                Lower.globalHead
+                    (Globals.observe (next (Nil Value)) svc.evaluate (next args) args n name (svc.definition name) svc.guards)
+                    (Spine.positive next prior (Nil Value)) (Spine.positive next prior args) nonnegative
+        in
+        split
+        case Left -> exact (low v left ok)
+        case Right ->
+            exact
+                Globals.noGrowth (next (Nil Value)) svc.evaluate (next args) args n name (svc.definition name) svc.guards
+                    (\k _ -> smaller next prior (Nil Value) k)
+                    (\k _ env t y f success -> evaluated k env t y f success)
+                    (\k _ -> smaller next prior args k)
+                    v left ok
+
+
+theorem lifted :
+    (svc : Services) -> applications svc -> (next : Run) -> within next
+    -> (args : List Value) -> (n : Int) -> (lift : LiftFields)
+    -> spent n (Quotient.head (neutral next (Nil Value)) svc.apply (next args) n lift)
+lifted svc applied next prior args n lift =
+    by
+        intro v left ok
+        let
+            low : good Value (Quotient.head (neutral next (Nil Value)) svc.apply (next args) n lift)
+            low =
+                Lower.liftHead (Lifts.observe (neutral next (Nil Value)) svc.apply (next args) n lift)
+                    (Spine.inspected next prior (Nil Value)) (Spine.positive next prior args)
+        in
+        split
+        case Left -> exact (low v left ok)
+        case Right ->
+            exact
+                Lifts.decreases (neutral next (Nil Value)) svc.apply (next args) n lift
+                    (\k _ neu -> smaller next prior (Nil Value) k (VNeutral neu))
+                    (\k _ fn arg y f success -> applied k fn arg y f success)
+                    (\k _ -> smaller next prior args k)
+                    v left ok
+
+
+theorem relax :
+    (n : Int) -> (result : Result KernelError ( Value, Int )) -> spent n result
+    -> (v : Value) -> (left : Int) -> result == Ok ( v, left )
+    -> (0 <= left) == True /\ (left <= n) == True
+relax n result paid v left success =
+    by
+        destruct Spine.after n result paid v left success as nonnegative lower
+        split
+        case Left -> exact nonnegative
+        case Right -> omega
+
+
+unchangedHead : Value -> Int -> Result KernelError ( Value, Int )
+unchangedHead v n =
+    Ok ( v, n )
+
+
+theorem stable :
+    (n : Int) -> (0 < n) == True -> (input : Value)
+    -> (v : Value) -> (left : Int)
+    -> unchangedHead input n == Ok ( v, left )
+    -> (0 <= left) == True /\ (left <= n) == True
+stable n payable input v left ok =
+    by
+        injection ok as pair
+        injection pair as same remaining
+        rewrite <- remaining
+        auto
+
+
+theorem advance :
+    (svc : Services) -> evaluations svc -> reductions svc -> applications svc -> opens svc
+    -> (next : Run) -> within next -> within (step svc next)
+advance svc evaluated reduced applied opened next prior =
+    by
+        intro args n input v left
+        cases (n <= 0) as empty
+        case True ->
+            simp [step, empty]
+            intro impossible
+            discriminate impossible
+        case False ->
+            let
+                payable : (0 < n) == True
+                payable =
+                    by omega
+
+                unchanged :
+                    (arg : Value) -> unchangedHead arg n == Ok ( v, left )
+                    -> (0 <= left) == True /\ (left <= n) == True
+                unchanged arg =
+                    stable n payable arg v left
+            in
+            simp [step, empty]
+            cases input
+            case VNeutral neu ->
+                cases neu
+                case NGlobal name ->
+                    exact (unfolded svc evaluated next prior args n payable name v left)
+                case NApp fn arg ->
+                    exact
+                        relax n
+                            (Application.spine (neutral next) (next (Nil Value)) svc.open next args n fn arg (Nil ( Value, List Value )))
+                            (Spine.bound svc opened next prior n args fn arg (Nil ( Value, List Value ))) v left
+                case NRec r ->
+                    exact
+                        relax n
+                            (Recursor.head (neutral next (Nil Value)) svc.reduce (next args) svc.compare (svc.equality r.indName) n r)
+                            (recursor svc reduced next prior args n payable (svc.equality r.indName) r) v left
+                case NQuotLift lift ->
+                    exact
+                        relax n (Quotient.head (neutral next (Nil Value)) svc.apply (next args) n lift)
+                            (lifted svc applied next prior args n lift) v left
+                case NQuotSound sound -> exact (unchanged (VNeutral (NQuotSound sound)))
+                case NVar index -> exact (unchanged (VNeutral (NVar index)))
+            case VSort l -> exact (unchanged (VSort l))
+            case VPi q x a b -> exact (unchanged (VPi q x a b))
+            case VLam q x a b -> exact (unchanged (VLam q x a b))
+            case VInd name fields -> exact (unchanged (VInd name fields))
+            case VCtor name fields -> exact (unchanged (VCtor name fields))
+            case VQuotType a r -> exact (unchanged (VQuotType a r))
+            case VQuotMk a r x -> exact (unchanged (VQuotMk a r x))
+
+
+safe : (svc : Services) -> (engine : Engine) -> Prop
+safe svc engine =
+    within (engine svc)
+
+
+theorem layerBound :
+    (svc : Services) -> evaluations svc -> reductions svc -> applications svc -> opens svc
+    -> (engine : Engine) -> safe svc engine -> safe svc (layer engine)
+layerBound svc evaluated reduced applied opened engine prior =
+    by
+        intro args
+        exact
+            AliasLoopProofs.bounds svc.definition svc.guards svc.evaluate (step svc (engine svc) args)
+                evaluated
+                (balance (step svc (engine svc)) (advance svc evaluated reduced applied opened (engine svc) prior) args)
+
+
+theorem stopped : (svc : Services) -> safe svc stop
+stopped svc =
+    by
+        intro _ _ _ _ _ impossible
+        discriminate impossible
+
+
+theorem bounds :
+    (svc : Services) -> evaluations svc -> reductions svc -> applications svc -> opens svc
+    -> safe svc run
+bounds svc evaluated reduced applied opened =
+    IterationProofs.closed (safe svc) layer (layerBound svc evaluated reduced applied opened) stop (stopped svc)
+
+
+theorem head :
+    (svc : Services) -> evaluations svc -> reductions svc -> applications svc -> opens svc
+    -> (n : Int) -> (x : Value) -> (v : Value) -> (left : Int)
+    -> expose svc n x == Ok ( v, left ) -> (left <= n) == True
+head svc evaluated reduced applied opened =
+    smaller (run svc) (bounds svc evaluated reduced applied opened) (Nil Value)

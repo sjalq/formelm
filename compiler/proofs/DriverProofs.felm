@@ -1,0 +1,74 @@
+module DriverProofs exposing (..)
+
+import FormElm.Kernel.Driver exposing (drive, walk)
+import FormElm.Kernel.Iteration exposing (width)
+
+
+-- A property of the final state can be transported back through
+-- every transition, including both subwalks of a nonempty level.
+
+
+theorem backwards :
+    (0 property : state -> Prop)
+    -> (advance : state -> Maybe state)
+    -> ((current : state) -> (later : state) -> advance current == Just later
+        -> property later -> property current
+       )
+    -> (levels : List Int) -> (current : state)
+    -> property (walk levels advance current)
+    -> property current
+backwards property advance before levels =
+    by
+        induction levels
+        case Nil -> auto
+        case Cons level smaller prior ->
+            intro current
+            cases advance current as edge
+            case Nothing ->
+                simp [walk, edge]
+                auto
+
+            case Just later ->
+                simp [walk, edge]
+                intro final
+                exact (before current later edge (prior later (prior (walk smaller advance later) final)))
+
+
+theorem fromEnd :
+    (0 property : state -> Prop)
+    -> (advance : state -> Maybe state)
+    -> ((current : state) -> (later : state) -> advance current == Just later
+        -> property later -> property current
+       )
+    -> (current : state) -> property (drive advance current)
+    -> property current
+fromEnd property advance before =
+    backwards property advance before width
+
+
+theorem empty :
+    (advance : state -> Maybe state) -> (current : state)
+    -> walk [] advance current == current
+empty advance current =
+    by refl
+
+
+theorem terminal :
+    (advance : state -> Maybe state) -> (levels : List Int) -> (current : state)
+    -> advance current == Nothing
+    -> walk levels advance current == current
+terminal advance levels current final =
+    by
+        cases levels
+        case Nil -> refl
+        case Cons _ _ -> simp [walk, final]
+
+
+theorem split :
+    (advance : state -> Maybe state) -> (level : Int) -> (smaller : List Int)
+    -> (current : state) -> (later : state)
+    -> advance current == Just later
+    -> walk (level :: smaller) advance current
+        == walk smaller advance (walk smaller advance later)
+split advance level smaller current later edge =
+    by simp [walk, edge]

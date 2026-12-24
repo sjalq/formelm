@@ -1,0 +1,500 @@
+module RegistrationProofs exposing (..)
+
+import FormElm.CoreRules exposing (CheckMode(..))
+import FormElm.Kernel.Context exposing (Ctx, Value, emptyCtx)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Registration exposing (Checks, Services, State, proposition, register)
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+
+
+theorem reserved :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> svc.reserved name == True
+    -> register svc env name claim proof == Err (DuplicateGlobal name)
+reserved svc env name claim proof taken =
+    by
+        rewrite taken
+        refl
+
+
+theorem duplicate :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> svc.hasGlobal name env == True
+    -> register svc env name claim proof == Err (DuplicateGlobal name)
+duplicate svc env name claim proof taken =
+    by
+        cases svc.reserved name as protected
+        case True -> exact (reserved svc env name claim proof protected)
+        case False ->
+            rewrite protected
+            rewrite taken
+            refl
+
+
+-- Compare against the original Result pipeline, including every
+-- early return and the name in TheoremMustBeProp.
+
+
+atLevel :
+    Checks env usage -> env -> Ctx -> String -> Term -> Term -> Level -> Result KernelError ()
+atLevel checks before ctx name claim proof level =
+    if level == LProp then
+        Result.map (\_ -> ())
+            (Result.andThen (checks.checkIn before ctx ErasedMode proof)
+                (checks.eval before ctx.envVals claim))
+
+    else
+        Err (TheoremMustBeProp name)
+
+
+theorem propositionAgrees :
+    (checks : Checks env usage) -> (before : env) -> (ctx : Ctx)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> proposition checks before ctx name claim proof
+        == Result.andThen (atLevel checks before ctx name claim proof)
+            (checks.inferSort before ctx claim)
+propositionAgrees checks before ctx name claim proof =
+    by
+        simp [proposition, atLevel, Result.andThen, Result.map]
+        cases checks.inferSort before ctx claim as inferred
+        case Err _ ->
+            rewrite inferred
+            refl
+
+        case Ok level ->
+            rewrite inferred
+            cases level
+            case LProp ->
+                cases checks.eval before ctx.envVals claim as computed
+                case Err _ ->
+                    rewrite computed
+                    refl
+
+                case Ok expected ->
+                    rewrite computed
+                    cases checks.checkIn before ctx ErasedMode proof expected as checked
+                    case _ ->
+                        rewrite checked
+                        refl
+
+            case _ -> refl
+
+
+-- A successful check uses the same environment and context for all
+-- three calls. The proof is checked against the evaluated claim.
+
+
+type Checked env usage : Checks env usage -> env -> Ctx -> Term -> Term -> Prop
+    = Witness :
+        (0 checks : Checks env usage) -> (before : env) -> (ctx : Ctx)
+        -> (claim : Term) -> (proof : Term)
+        -> (expected : Value) -> (used : usage)
+        -> (0 formed : checks.inferSort before ctx claim == Ok LProp)
+        -> (0 computed : checks.eval before ctx.envVals claim == Ok expected)
+        -> (0 checked : checks.checkIn before ctx ErasedMode proof expected == Ok used)
+        -> Checked env usage checks before ctx claim proof
+
+
+theorem accepted :
+    (checks : Checks env usage) -> (before : env) -> (ctx : Ctx)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> proposition checks before ctx name claim proof == Ok ()
+    -> Checked env usage checks before ctx claim proof
+accepted checks before ctx name claim proof =
+    by
+        cases checks.inferSort before ctx claim as inferred
+        case Err _ ->
+            rewrite inferred
+            intro impossible
+            discriminate impossible
+
+        case Ok level ->
+            rewrite inferred
+            cases level
+            case LProp ->
+                cases checks.eval before ctx.envVals claim as computed
+                case Err _ ->
+                    rewrite computed
+                    intro impossible
+                    discriminate impossible
+
+                case Ok expected ->
+                    rewrite computed
+                    cases checks.checkIn before ctx ErasedMode proof expected as checked
+                    case Err _ ->
+                        rewrite checked
+                        intro impossible
+                        discriminate impossible
+
+                    case Ok used ->
+                        intro _
+                        exact (Witness before ctx claim proof expected used inferred computed checked)
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+
+theorem rejected :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term) -> (reason : KernelError)
+    -> svc.reserved name == False -> svc.hasGlobal name env == False
+    -> proposition svc.checks env emptyCtx name claim proof == Err reason
+    -> register svc env name claim proof == Err reason
+rejected svc env name claim proof reason free fresh failed =
+    by
+        rewrite free
+        rewrite fresh
+        rewrite failed
+        refl
+
+
+theorem invalidScheme :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term) -> (message : String)
+    -> svc.reserved name == False -> svc.hasGlobal name env == False
+    -> proposition svc.checks env emptyCtx name claim proof == Ok ()
+    -> svc.declare env.bounds name claim proof == Err message
+    -> register svc env name claim proof == Err (ExpectedSort message)
+invalidScheme svc env name claim proof message free fresh checked failed =
+    by
+        rewrite free
+        rewrite fresh
+        rewrite checked
+        rewrite failed
+        refl
+
+
+-- Describe all ten fields independently of the record update. Only
+-- history gets the proof. The theorem table gets the unreduced claim.
+
+
+quotientUsers :
+    (svc : Services env b t u h usage)
+    -> u -> String -> Term -> Term -> u
+quotientUsers svc users name claim proof =
+    if svc.uses users claim || svc.uses users proof then
+        svc.mark name users
+
+    else
+        users
+
+
+post :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> String -> Term -> Term -> b -> State i o c d g b t u h
+post svc env name claim proof bounds =
+    State env.proofFuel env.inductives env.opaques env.ctors env.defs bounds env.guards
+        (svc.insert name claim env.theorems)
+        (quotientUsers svc env.quotientUsers name claim proof)
+        (svc.theorem name claim proof :: env.history)
+
+
+theorem publish :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term) -> (bounds : b)
+    -> svc.reserved name == False -> svc.hasGlobal name env == False
+    -> proposition svc.checks env emptyCtx name claim proof == Ok ()
+    -> svc.declare env.bounds name claim proof == Ok bounds
+    -> register svc env name claim proof == Ok (post svc env name claim proof bounds)
+publish svc env name claim proof bounds free fresh checked declared =
+    by
+        rewrite free
+        rewrite fresh
+        rewrite checked
+        rewrite declared
+        induction env
+
+
+theorem success :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register svc env name claim proof == Ok after
+    -> (svc.reserved name == False
+            /\ (svc.hasGlobal name env == False
+            /\ proposition svc.checks env emptyCtx name claim proof == Ok ()))
+        /\ (svc.declare env.bounds name claim proof == Ok after.bounds
+            /\ after == post svc env name claim proof after.bounds)
+success svc env name claim proof after =
+    by
+        cases svc.reserved name as free
+        case True ->
+            rewrite reserved svc env name claim proof free
+            intro impossible
+            discriminate impossible
+
+        case False ->
+            cases svc.hasGlobal name env as fresh
+            case True ->
+                rewrite duplicate svc env name claim proof fresh
+                intro impossible
+                discriminate impossible
+
+            case False ->
+                cases proposition svc.checks env emptyCtx name claim proof as checked
+                case Err reason ->
+                    rewrite rejected svc env name claim proof reason free fresh checked
+                    intro impossible
+                    discriminate impossible
+
+                case Ok unit ->
+                    let
+                        passed : proposition svc.checks env emptyCtx name claim proof == Ok ()
+                        passed =
+                            by
+                                rewrite checked
+                                induction unit
+                    in
+                    cases svc.declare env.bounds name claim proof as declared
+                    case Err message ->
+                        rewrite invalidScheme svc env name claim proof message free fresh passed declared
+                        intro impossible
+                        discriminate impossible
+
+                    case Ok bounds ->
+                        rewrite publish svc env name claim proof bounds free fresh passed declared
+                        intro result
+                        injection result as same
+                        rewrite <- same
+                        split
+                        case Left ->
+                            split
+                            case Left -> exact free
+                            case Right ->
+                                split
+                                case Left -> exact fresh
+                                case Right -> exact passed
+
+                        case Right ->
+                            split
+                            case Left -> exact declared
+                            case Right -> refl
+
+
+-- Interpret the services at the input environment. HasType must
+-- admit the kernel's conversions. Represents relates a computed value
+-- to its source term without equating the two syntaxes. Declared
+-- includes all namespaces tested by hasGlobal.
+
+
+type Fact
+    = Declared String
+    | HasType Term Term
+    | Represents Value Term
+
+
+theorem typing :
+    Checked env usage checks before ctx claim proof
+    -> (0 valid : env -> Fact -> Prop)
+    -> (0 infer :
+            checks.inferSort before ctx claim == Ok LProp
+            -> valid before (HasType claim (Sort LProp))
+       )
+    -> (0 evaluate :
+            (expected : Value)
+            -> valid before (HasType claim (Sort LProp))
+            -> checks.eval before ctx.envVals claim == Ok expected
+            -> valid before (Represents expected claim)
+       )
+    -> (0 check :
+            (expected : Value) -> (used : usage)
+            -> valid before (HasType claim (Sort LProp))
+            -> valid before (Represents expected claim)
+            -> checks.checkIn before ctx ErasedMode proof expected == Ok used
+            -> valid before (HasType proof claim)
+       )
+    -> valid before (HasType claim (Sort LProp)) /\ valid before (HasType proof claim)
+typing evidence =
+    by
+        cases evidence
+        case Witness _ _ _ _ _ expected used formed computed checked ->
+            intro valid infer evaluate check
+            let
+                prop =
+                    infer formed
+            in
+            split
+            case Left -> exact prop
+            case Right -> exact (check expected used prop (evaluate expected prop computed) checked)
+
+
+-- Read the stored type directly. Scheme.resolve can specialize that
+-- type during lookupTheorem. The two operations need different laws.
+
+
+type Extension i o c d g b t u h usage :
+    Services (State i o c d g b t u h) b t u h usage
+    -> (State i o c d g b t u h -> Fact -> Prop)
+    -> (String -> t -> Maybe Term)
+    -> State i o c d g b t u h -> String -> Term -> Term -> State i o c d g b t u h -> Prop
+    = Extended :
+        (0 svc : Services (State i o c d g b t u h) b t u h usage)
+        -> (0 valid : State i o c d g b t u h -> Fact -> Prop)
+        -> (0 read : String -> t -> Maybe Term)
+        -> (env : State i o c d g b t u h)
+        -> (name : String) -> (claim : Term) -> (proof : Term)
+        -> (after : State i o c d g b t u h)
+        -> (0 free : svc.reserved name == False)
+        -> (0 fresh : valid env (Declared name) -> Empty)
+        -> (0 formed : valid env (HasType claim (Sort LProp)))
+        -> (0 typed : valid env (HasType proof claim))
+        -> (0 declared : svc.declare env.bounds name claim proof == Ok after.bounds)
+        -> (0 stored : read name after.theorems == Just claim)
+        -> (0 earlier :
+                (key : String) -> key /= name
+                -> read key after.theorems == read key env.theorems
+           )
+        -> Extension i o c d g b t u h usage svc valid read env name claim proof after
+
+
+theorem absent : (found : Bool) -> found == False -> found == True -> Empty
+absent found =
+    by induction found
+
+
+theorem sound :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register svc env name claim proof == Ok after
+    -> (0 valid : State i o c d g b t u h -> Fact -> Prop)
+    -> (0 complete : valid env (Declared name) -> svc.hasGlobal name env == True)
+    -> (0 infer :
+            svc.checks.inferSort env emptyCtx claim == Ok LProp
+            -> valid env (HasType claim (Sort LProp))
+       )
+    -> (0 evaluate :
+            (expected : Value)
+            -> valid env (HasType claim (Sort LProp))
+            -> svc.checks.eval env (Nil Value) claim == Ok expected
+            -> valid env (Represents expected claim)
+       )
+    -> (0 check :
+            (expected : Value) -> (used : usage)
+            -> valid env (HasType claim (Sort LProp))
+            -> valid env (Represents expected claim)
+            -> svc.checks.checkIn env emptyCtx ErasedMode proof expected == Ok used
+            -> valid env (HasType proof claim)
+       )
+    -> (read : String -> t -> Maybe Term)
+    -> (0 insert :
+            (key : String) -> (term : Term)
+            -> read key (svc.insert key term env.theorems) == Just term
+       )
+    -> (0 keep :
+            (key : String) -> (term : Term) -> (other : String) -> other /= key
+            -> read other (svc.insert key term env.theorems) == read other env.theorems
+       )
+    -> Extension i o c d g b t u h usage svc valid read env name claim proof after
+        /\ after == post svc env name claim proof after.bounds
+sound svc env name claim proof after ok valid complete infer evaluate check read insert keep =
+    by
+        destruct success svc env name claim proof after ok as checks publication
+        destruct checks as free calls
+        destruct calls as fresh passed
+        destruct publication as declared result
+        let
+            evidence =
+                accepted svc.checks env emptyCtx name claim proof passed
+        in
+        destruct typing evidence valid infer evaluate check as formed typed
+        let
+            stored : read name after.theorems == Just claim
+            stored =
+                by
+                    rewrite result
+                    exact (insert name claim)
+
+            earlier : (key : String) -> key /= name -> read key after.theorems == read key env.theorems
+            earlier =
+                by
+                    rewrite result
+                    exact (keep name claim)
+        in
+        split
+        case Left ->
+            exact
+                Extended env name claim proof after free
+                    (\known -> absent (svc.hasGlobal name env) fresh (complete known))
+                    formed typed declared stored earlier
+
+        case Right -> exact result
+
+
+-- These observers only need laws for the affected insert and the
+-- successful scheme declaration. No assumption about the output
+-- environment is needed. Even a prior mark is retained.
+
+
+theorem marked :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register svc env name claim proof == Ok after
+    -> (member : String -> u -> Bool)
+    -> member name (svc.mark name env.quotientUsers) == True
+    -> member name after.quotientUsers
+        == ((svc.uses env.quotientUsers claim || svc.uses env.quotientUsers proof)
+            || member name env.quotientUsers)
+marked svc env name claim proof after ok member inserted =
+    by
+        destruct success svc env name claim proof after ok as _ publication
+        destruct publication as _ result
+        rewrite result
+        simp [post, quotientUsers]
+        cases (svc.uses env.quotientUsers claim || svc.uses env.quotientUsers proof) as used
+        case True ->
+            rewrite used
+            exact inserted
+
+        case False ->
+            rewrite used
+            refl
+
+
+theorem earlierMetadata :
+    (svc : Services (State i o c d g b t u h) b t u h usage)
+    -> (env : State i o c d g b t u h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> (after : State i o c d g b t u h)
+    -> register svc env name claim proof == Ok after
+    -> (lookup : String -> b -> Maybe (List Int)) -> (member : String -> u -> Bool)
+    -> (0 keepBounds :
+            (bounds : b) -> svc.declare env.bounds name claim proof == Ok bounds
+            -> (key : String) -> key /= name -> lookup key bounds == lookup key env.bounds
+       )
+    -> (0 keepMarks :
+            (key : String) -> key /= name
+            -> member key (svc.mark name env.quotientUsers) == member key env.quotientUsers
+       )
+    -> (key : String) -> key /= name
+    -> lookup key after.bounds == lookup key env.bounds
+        /\ member key after.quotientUsers == member key env.quotientUsers
+earlierMetadata svc env name claim proof after ok lookup member keepBounds keepMarks key other =
+    by
+        destruct success svc env name claim proof after ok as _ publication
+        destruct publication as declared result
+        split
+        case Left -> exact (keepBounds after.bounds declared key other)
+        case Right ->
+            rewrite result
+            cases (svc.uses env.quotientUsers claim || svc.uses env.quotientUsers proof) as used
+            case True ->
+                rewrite used
+                exact (keepMarks key other)
+
+            case False ->
+                rewrite used
+                refl

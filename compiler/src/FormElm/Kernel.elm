@@ -84,8 +84,7 @@ Soundness invariants enforced here:
 import Dict exposing (Dict)
 import FormElm.CoreRules as Rules exposing (CheckMode(..), Usage(..), usageSet)
 import FormElm.Kernel.Application as Application
-import FormElm.Kernel.ApplicationHead as ApplicationHead
-import FormElm.Kernel.BinderConversion as BinderConversion
+import FormElm.Kernel.Checking as Checking
 import FormElm.Kernel.Constructor as Constructor
 import FormElm.Kernel.Context exposing (Closure(..), Ctx, Neutral(..), Value(..), emptyCtx, extendCtx, reverseIndex)
 import FormElm.Kernel.ConversionDispatch as ConversionDispatch
@@ -93,25 +92,22 @@ import FormElm.Kernel.ConversionLoop as ConversionLoop
 import FormElm.Kernel.Direct as Direct
 import FormElm.Kernel.Error exposing (KernelError(..))
 import FormElm.Kernel.Evaluation as Evaluation
-import FormElm.Kernel.EvaluationWork as EvaluationWork
-import FormElm.Kernel.GlobalHead as GlobalHead
+import FormElm.Kernel.ExecutionLoop as ExecutionLoop
+import FormElm.Kernel.Executor as Executor
 import FormElm.Kernel.GlobalType as GlobalType
 import FormElm.Kernel.Irrelevance as Irrelevance
 import FormElm.Kernel.Minor as Minor
-import FormElm.Kernel.NeutralType as NeutralType
 import FormElm.Kernel.Occurrence as Occurrence
-import FormElm.Kernel.Quotation as Quotation
-import FormElm.Kernel.QuotientHead as QuotientHead
-import FormElm.Kernel.Recursor as Recursor
-import FormElm.Kernel.RecursorHead as RecursorHead
-import FormElm.Kernel.RecursorWork as RecursorWork
+import FormElm.Kernel.ProductionServices as Production
+import FormElm.Kernel.Readback exposing (QuoteMode(..))
+import FormElm.Kernel.ReadLoop as ReadLoop
+import FormElm.Kernel.Registration as Registration
 import FormElm.Kernel.Scheme as Scheme
 import FormElm.Kernel.Spine as Spine
 import FormElm.Kernel.Telescope as Telescope
 import FormElm.Kernel.Term exposing (Level(..), Quantity(..), RecApp, Term(..), listGet, mapChildren, shiftAbove, substitute)
 import FormElm.Kernel.Termination as Termination
 import FormElm.Kernel.Variable as Variable
-import FormElm.Kernel.Work as Work
 import FormElm.Sort as Sorts
 import Set exposing (Set)
 
@@ -1598,26 +1594,9 @@ eval env envVals term =
     evalWithFuel (reductionFuel env) env envVals term |> Result.map Tuple.first
 
 
-{-| Each trip through this loop is one WorkProgressProofs.Runs
-transition. The verified step owns every stack and error decision.
--}
-runWork : (Int -> input -> Work.Instruction input output) -> Work.State input output -> Result KernelError ( output, Int )
-runWork dispatch state =
-    case state of
-        Work.Finished result ->
-            result
-
-        Work.Pending rest request ->
-            runWork dispatch (Work.next dispatch rest request)
-
-
 evalWithFuel : Int -> VerifiedEnv -> List Value -> Term -> Result KernelError ( Value, Int )
 evalWithFuel fuel env values term =
-    let
-        dispatch =
-            EvaluationWork.issue (evalGlobal env) (\next -> evalWithFuel next env) (\next -> evalRec next env)
-    in
-    runWork dispatch (Work.Pending [] (dispatch fuel ( values, term )))
+    Executor.term ExecutionLoop.run (evalGlobal env) (resolveConstructor env) fuel values term
 
 
 evalGlobal : VerifiedEnv -> String -> Value
@@ -1650,96 +1629,20 @@ whnf fuel env val =
 
 
 whnfIn : Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError ( Value, Int )
-whnfIn =
-    whnfWith []
+whnfIn fuel env ctx =
+    Production.expose (evalGlobal env) (resolveConstructor env) (operations env) ctx fuel
 
 
-{-| Keep the pending arguments of the head across reductions. A wrapper
-can return a partially applied recursive definition. Its guard may be an
-argument supplied by the caller. Reducing the scrutinee or an argument
-starts a separate spine.
--}
-whnfWith : List Value -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError ( Value, Int )
-whnfWith pending fuel env ctx val =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case val of
-            VNeutral neu ->
-                whnfNeutralWith pending fuel env ctx neu
-
-            _ ->
-                Ok ( val, fuel )
-
-
-whnfNeutralIn : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
-whnfNeutralIn =
-    whnfNeutralWith []
-
-
-whnfNeutralWith : List Value -> Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
-whnfNeutralWith pending fuel ((VerifiedEnv envData) as env) ctx neu =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case neu of
-            NGlobal name ->
-                GlobalHead.head
-                    (\next -> whnfIn next env ctx)
-                    (\next -> evalWithFuel next env)
-                    (\next -> whnfWith pending next env ctx)
-                    pending
-                    fuel
-                    name
-                    (Maybe.map (\def -> ( def.transparent, def.body )) (lookupDef name env))
-                    (\key -> Dict.get key envData.guards)
-
-            NApp fn arg ->
-                ApplicationHead.spine
-                    (\args next -> whnfNeutralWith args next env ctx)
-                    (\next -> whnfIn next env ctx)
-                    (\next -> evalClosure next env)
-                    (\args next -> whnfWith args next env ctx)
-                    pending
-                    fuel
-                    fn
-                    arg
-                    []
-
-            NRec r ->
-                RecursorHead.head
-                    (\next -> whnfNeutralIn next env ctx)
-                    (\next -> evalRec next env)
-                    (\next -> whnfWith pending next env ctx)
-                    (\next -> convertNoIrrel next env ctx)
-                    (Sorts.base r.indName == "Eq")
-                    fuel
-                    r
-
-            NQuotLift lift ->
-                QuotientHead.head
-                    (\next -> whnfNeutralIn next env ctx)
-                    (\next -> vApp next env)
-                    (\next -> whnfWith pending next env ctx)
-                    fuel
-                    lift
-
-            NQuotSound _ ->
-                Ok ( VNeutral neu, fuel )
-
-            NVar _ ->
-                Ok ( VNeutral neu, fuel )
-
-
-evalRec : Int -> VerifiedEnv -> Recursor.Call -> Result KernelError ( Value, Int )
-evalRec fuel env call =
-    let
-        dispatch =
-            RecursorWork.begin (resolveConstructor env) (\next -> evalWithFuel next env)
-    in
-    runWork dispatch (Work.Pending [] (dispatch fuel call))
+operations : VerifiedEnv -> Production.Operations
+operations ((VerifiedEnv envData) as env) =
+    { definition = \name -> Maybe.map (\def -> ( def.transparent, def.body )) (lookupDef name env)
+    , guards = \key -> Dict.get key envData.guards
+    , equality = \name -> Sorts.base name == "Eq"
+    , compare = \ctx next -> convertNoIrrel next env ctx
+    , classify = \ctx next -> isPropType next env ctx
+    , isProp = isProposition env
+    , describe = levelToString
+    }
 
 
 resolveConstructor : VerifiedEnv -> String -> String -> Maybe Constructor.Metadata
@@ -1795,15 +1698,7 @@ isProposition env name =
 
 conversionServices : VerifiedEnv -> ConversionDispatch.Services
 conversionServices env =
-    { expose = \ctx fuel -> whnfIn fuel env ctx
-    , inferNeutral = \ctx fuel -> inferNeutral fuel env ctx
-    , inferGlobal = \fuel -> inferGlobal fuel env
-    , open = \fuel -> evalClosure fuel env
-    , apply = \fuel -> vApp fuel env
-    , classify = \ctx fuel -> isPropType fuel env ctx
-    , describe = levelToString
-    , isProp = isProposition env
-    }
+    Production.conversion (evalGlobal env) (resolveConstructor env) (typeLookup env) (operations env)
 
 
 convert : Int -> VerifiedEnv -> Ctx -> Value -> Value -> Value -> Result KernelError ()
@@ -2389,89 +2284,39 @@ checkIn =
 the branch runs. Any further lambda belongs to its returned value.
 -}
 checkApplied : Int -> VerifiedEnv -> Ctx -> CheckMode -> Term -> Value -> Result KernelError LinearUsage
-checkApplied applied env ctx mode term expectedTy =
-    isPropType (reductionFuel env) env ctx expectedTy
-        |> Result.andThen
-            (\expIsProp ->
-                let
-                    effectiveMode =
-                        if expIsProp then
-                            ErasedMode
+checkApplied applied env =
+    Checking.check (checkingServices env) applied
 
-                        else
-                            mode
-                in
-                case term of
-                    Lam q name ty body ->
-                        whnfIn (reductionFuel env) env ctx expectedTy
-                            |> Result.andThen
-                                (\( expW, f1 ) ->
-                                    case expW of
-                                        VPi expQ _ dom cod ->
-                                            if q /= expQ then
-                                                Err (QuantityMismatch ("lambda binder '" ++ name ++ "' quantity does not match Pi"))
 
-                                            else
-                                                inferSort env ctx ty
-                                                    |> Result.andThen
-                                                        (\_ ->
-                                                            eval env ctx.envVals ty
-                                                                |> Result.andThen
-                                                                    (\tyVal ->
-                                                                        convertNoIrrel f1 env ctx tyVal dom
-                                                                            |> Result.andThen
-                                                                                (\() ->
-                                                                                    let
-                                                                                        binderLvl =
-                                                                                            ctx.depth
-
-                                                                                        nextCtx =
-                                                                                            extendCtx name q dom Nothing ctx
-                                                                                    in
-                                                                                    evalClosure f1 env cod (VNeutral (NVar ctx.depth))
-                                                                                        |> Result.andThen
-                                                                                            (\( codVal, _ ) ->
-                                                                                                checkApplied (max 0 (applied - 1)) env nextCtx effectiveMode body codVal
-                                                                                                    |> Result.andThen (leaveLambda applied effectiveMode q name binderLvl)
-                                                                                            )
-                                                                                )
-                                                                    )
-                                                        )
-
-                                        _ ->
-                                            Err (ExpectedPi "checking lambda against non-Pi type")
-                                )
-
-                    _ ->
-                        inferIn env ctx effectiveMode term
-                            |> Result.andThen
-                                (\( actualTy, uTerm ) ->
-                                    convertNoIrrel (reductionFuel env) env ctx actualTy expectedTy
-                                        |> Result.map (\() -> uTerm)
-                                )
-            )
+checkingServices : VerifiedEnv -> Checking.Services LinearUsage
+checkingServices env =
+    let
+        fuel =
+            reductionFuel env
+    in
+    { fuel = fuel
+    , infer = inferIn env
+    , expose = whnfIn fuel env
+    , evaluate = eval env
+    , compare = \left -> convertNoIrrel left env
+    , open = \left -> evalClosure left env
+    , classify = isPropType fuel env
+    , leave = leaveLambda
+    }
 
 
 inferSort : VerifiedEnv -> Ctx -> Term -> Result KernelError Level
-inferSort env ctx term =
-    inferIn env ctx ErasedMode term
-        |> Result.andThen
-            (\( ty, _ ) ->
-                whnfIn (reductionFuel env) env ctx ty
-                    |> Result.andThen
-                        (\( tyW, _ ) ->
-                            case tyW of
-                                VSort l ->
-                                    Ok l
-
-                                _ ->
-                                    Err (ExpectedSort "type expression does not have a Sort type")
-                        )
-            )
+inferSort env =
+    Checking.sort (checkingServices env)
 
 
 inferGlobal : Int -> VerifiedEnv -> String -> Result KernelError ( Value, Int )
-inferGlobal fuel ((VerifiedEnv data) as env) =
+inferGlobal fuel env =
+    GlobalType.infer (typeLookup env) (\next -> evalWithFuel next env) fuel
+
+
+typeLookup : VerifiedEnv -> GlobalType.Lookup
+typeLookup ((VerifiedEnv data) as env) =
     let
         constructor name =
             lookupCtor name env
@@ -2491,7 +2336,7 @@ inferGlobal fuel ((VerifiedEnv data) as env) =
             , constructor = constructor
             }
     in
-    GlobalType.infer lookup (\next -> evalWithFuel next env) fuel
+    lookup
 
 
 {-| A stuck application can still have a dependent result type. Keep both
@@ -2499,13 +2344,7 @@ the open environment and the remaining fuel while finding its domain.
 -}
 inferNeutral : Int -> VerifiedEnv -> Ctx -> Neutral -> Result KernelError ( Value, Int )
 inferNeutral fuel env ctx =
-    NeutralType.infer
-        { global = \next -> inferGlobal next env
-        , applyType = \arg state -> BinderConversion.argument (\next -> whnfIn next env ctx) (\next -> evalClosure next env) state arg
-        , applyMany = \next -> vAppMany next env
-        }
-        ctx
-        fuel
+    Production.inferNeutral (evalGlobal env) (resolveConstructor env) (typeLookup env) (operations env) ctx fuel
 
 
 inferRec : VerifiedEnv -> Ctx -> CheckMode -> RecApp -> Result KernelError ( Value, LinearUsage )
@@ -3464,47 +3303,36 @@ checkFactInCtx env entries name ty proof =
         |> Result.andThen (\( ctx, _ ) -> checkProposition env ctx name ty proof)
 
 
+propositionChecks : (env -> VerifiedEnv) -> Registration.Checks env LinearUsage
+propositionChecks wrap =
+    { inferSort = \env -> inferSort (wrap env)
+    , eval = \env -> eval (wrap env)
+    , checkIn = \env -> checkIn (wrap env)
+    }
+
+
 checkProposition : VerifiedEnv -> Ctx -> String -> Term -> Term -> Result KernelError ()
 checkProposition env ctx name ty proof =
-    inferSort env ctx ty
-        |> Result.andThen
-            (\level ->
-                if level /= LProp then
-                    Err (TheoremMustBeProp name)
-
-                else
-                    eval env ctx.envVals ty
-                        |> Result.andThen (checkIn env ctx ErasedMode proof)
-                        |> Result.map (always ())
-            )
+    Registration.proposition (propositionChecks identity) env ctx name ty proof
 
 
 checkTheorem : VerifiedEnv -> String -> Term -> Term -> Result KernelError VerifiedEnv
-checkTheorem ((VerifiedEnv envData) as env) name thmTy proof =
-    if Sorts.reserved name || hasGlobal name env then
-        Err (DuplicateGlobal name)
-
-    else
-        checkProposition env emptyCtx name thmTy proof
-            |> Result.andThen (\() -> Scheme.declare envData.bounds name thmTy proof |> Result.mapError ExpectedSort)
-            |> Result.map
-                (\bounds ->
-                    let
-                        nextQUsers =
-                            if termUsesQuotient envData.quotientUsers thmTy || termUsesQuotient envData.quotientUsers proof then
-                                Set.insert name envData.quotientUsers
-
-                            else
-                                envData.quotientUsers
-                    in
-                    VerifiedEnv
-                        { envData
-                            | bounds = bounds
-                            , theorems = Dict.insert name thmTy envData.theorems
-                            , history = Theorem name thmTy proof :: envData.history
-                            , quotientUsers = nextQUsers
-                        }
-                )
+checkTheorem (VerifiedEnv env) name thmTy proof =
+    Registration.register
+        { reserved = Sorts.reserved
+        , hasGlobal = \key data -> hasGlobal key (VerifiedEnv data)
+        , checks = propositionChecks VerifiedEnv
+        , declare = Scheme.declare
+        , insert = Dict.insert
+        , uses = termUsesQuotient
+        , mark = Set.insert
+        , theorem = Theorem
+        }
+        env
+        name
+        thmTy
+        proof
+        |> Result.map VerifiedEnv
 
 
 termUsesQuotient : Set String -> Term -> Bool
@@ -3561,163 +3389,18 @@ termUsesQuotient qUsers term =
 -- ====== QUOTATION & DE BRUIJN UTILITIES ======
 
 
-type QuoteMode
-    = PreserveGlobals
-    | UnfoldDefinitions
-
-
-type alias Quoted a =
-    Result KernelError ( a, Int )
-
-
+{-| The reader opens a binder at the current level and reads its body
+in the extended context. PreserveGlobals restores the caller's budget,
+while UnfoldDefinitions threads it across the entire result.
+-}
 quote : QuoteMode -> Int -> VerifiedEnv -> Ctx -> Value -> Result KernelError Term
 quote mode fuel env ctx value =
-    quoteWithFuel mode env ctx fuel value |> Result.map Tuple.first
-
-
-{-| In a normal form, unfolding an open definition can duplicate all of
-its branches. Charge that work to one budget across the whole output.
-Reading back an already evaluated term without unfolding definitions
-keeps the kernel's original path bound.
--}
-quoteWithFuel : QuoteMode -> VerifiedEnv -> Ctx -> Quotation.Quote Value
-quoteWithFuel mode env ctx fuel value =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        case mode of
-            PreserveGlobals ->
-                quoteHead mode env ctx (fuel - 1) value
-                    |> Result.map (\( term, _ ) -> ( term, fuel ))
-
-            UnfoldDefinitions ->
-                whnfIn fuel env ctx value
-                    |> Result.andThen
-                        (\( head, remaining ) ->
-                            if remaining <= 0 then
-                                Err OutOfFuel
-
-                            else
-                                quoteHead mode env ctx (remaining - 1) head
-                        )
-
-
-withArgument : Quotation.Quote value -> value -> Quoted (Term -> a) -> Quoted a
-withArgument read value =
-    Result.andThen
-        (\( build, fuel ) ->
-            read fuel value |> Result.map (Tuple.mapFirst build)
-        )
-
-
-quoteHead : QuoteMode -> VerifiedEnv -> Ctx -> Int -> Value -> Quoted Term
-quoteHead mode env ctx fuel val =
-    let
-        read =
-            quoteWithFuel mode env ctx
-
-        binder build q name dom closure =
-            read fuel dom
-                |> Result.andThen
-                    (\( domain, available ) ->
-                        evalClosure available env closure (VNeutral (NVar ctx.depth))
-                            |> Result.andThen
-                                (\( body, left ) ->
-                                    quoteWithFuel mode env (extendCtx name q dom Nothing ctx) left body
-                                        |> Result.map (Tuple.mapFirst (build q name domain))
-                                )
-                    )
-
-        spine name args =
-            Quotation.quoteList read fuel args
-                |> Result.map (Tuple.mapFirst (List.foldl (\a f -> App f a) (Global name)))
-    in
-    case val of
-        VSort l ->
-            Ok ( Sort l, fuel )
-
-        VPi q name dom cod ->
-            binder Pi q name dom cod
-
-        VLam q name ty cl ->
-            binder Lam q name ty cl
-
-        VInd name args ->
-            spine name args
-
-        VCtor name args ->
-            spine name args
-
-        VQuotType a r ->
-            Ok ( QuotType, fuel )
-                |> withArgument read a
-                |> withArgument read r
-
-        VQuotMk a r x ->
-            Ok ( QuotMk, fuel )
-                |> withArgument read a
-                |> withArgument read r
-                |> withArgument read x
-
-        VNeutral neu ->
-            quoteNeutral mode env ctx fuel neu
-
-
-quoteNeutral : QuoteMode -> VerifiedEnv -> Ctx -> Quotation.Quote Neutral
-quoteNeutral mode env ctx fuel neu =
-    if fuel <= 0 then
-        Err OutOfFuel
-
-    else
-        let
-            read =
-                quoteWithFuel mode env ctx
-
-            stuck available head =
-                case mode of
-                    PreserveGlobals ->
-                        quoteNeutral mode env ctx available head
-                            |> Result.map (\( term, _ ) -> ( term, available ))
-
-                    UnfoldDefinitions ->
-                        quoteNeutral mode env ctx available head
-
-            left =
-                fuel - 1
-        in
-        case neu of
-            NVar lvl ->
-                Variable.quote fuel ctx.depth lvl
-                    |> Result.map (\term -> ( term, left ))
-
-            NGlobal name ->
-                Ok ( Global name, left )
-
-            NApp fn arg ->
-                Ok ( App, left )
-                    |> withArgument stuck fn
-                    |> withArgument read arg
-
-            NRec r ->
-                Quotation.quoteRec read stuck left r
-
-            NQuotLift ql ->
-                Ok ( QuotLift, left )
-                    |> withArgument read ql.a
-                    |> withArgument read ql.r
-                    |> withArgument read ql.b
-                    |> withArgument read ql.f
-                    |> withArgument read ql.h
-                    |> withArgument stuck ql.q
-
-            NQuotSound qs ->
-                Ok ( QuotSound, left )
-                    |> withArgument read qs.a
-                    |> withArgument read qs.r
-                    |> withArgument read qs.x
-                    |> withArgument read qs.y
-                    |> withArgument read qs.rxy
+    ReadLoop.quote mode
+        (\scope remaining -> whnfIn remaining env scope)
+        (\remaining -> evalClosure remaining env)
+        ctx
+        fuel
+        value
 
 
 inductiveTypeTerm : IndDecl -> Term

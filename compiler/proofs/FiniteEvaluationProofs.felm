@@ -1,0 +1,640 @@
+module FiniteEvaluationProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow(..), applySound)
+import EvaluationWorkProofs
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.EvaluationWork as Work exposing (Job, begin, issue)
+import FormElm.Kernel.QuotientEvaluation as Quotient exposing (SoundFields)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments as Arguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (Term(..), listGet)
+import FormElm.Kernel.Variable as Variable
+import FormElm.Kernel.Work exposing (Deferred, Instruction(..), Resume, Run, State(..))
+import FuelProofs exposing (strong)
+import QuotientEvaluationProofs exposing (SoundThrough(..), reflexive, resolveSound, using, within)
+import RecursorArgumentsProofs
+import WorkProgressProofs exposing (Runs(..), attachRun, stop)
+import WorkProofs exposing (Answers(..))
+
+
+-- An interpretation supplies only one-step equations. The witness and
+-- the bound on its reply are independent of any such interpretation.
+
+
+interprets : (dispatch : Int -> input -> Instruction input Value) -> (run : Run input Value) -> Prop
+interprets dispatch run =
+    (fuel : Int) -> (job : input) -> Answers input Value run (dispatch fuel job) (run fuel job)
+
+
+bounded : (fuel : Int) -> (reply : Result KernelError ( Value, Int )) -> Prop
+bounded fuel reply =
+    (value : Value) -> (left : Int) -> reply == Ok ( value, left ) -> (left <= fuel) == True
+
+
+type Reached input :
+    (Int -> input -> Instruction input Value) -> Int -> Instruction input Value -> Prop
+    = Witness :
+        (0 dispatch : Int -> input -> Instruction input Value)
+        -> (0 fuel : Int) -> (0 request : Instruction input Value)
+        -> (reply : Result KernelError ( Value, Int ))
+        -> (0 path : Runs input Value dispatch (Pending [] request) reply)
+        -> (0 spent :
+            (value : Value) -> (left : Int) -> reply == Ok ( value, left ) -> (left <= fuel) == True
+           )
+        -> (0 agrees :
+            (run : Run input Value)
+            -> ((n : Int) -> (job : input) -> Answers input Value run (dispatch n job) (run n job))
+            -> (answer : Result KernelError ( Value, Int ))
+            -> Answers input Value run request answer -> reply == answer
+           )
+        -> Reached input dispatch fuel request
+
+
+-- Unpack the direct answer only along the branch the child took.
+
+
+afterChild :
+    (run : Run input output) -> (resume : Resume input output)
+    -> (reply : Result KernelError ( output, Int )) -> (answer : Result KernelError ( output, Int )) -> Prop
+afterChild run resume reply answer =
+    case reply of
+        Err reason ->
+            Err KernelError (Pair output Int) reason == answer
+
+        Ok pair ->
+            Answers input output run (resume (Tuple.first pair) (Tuple.second pair)) answer
+
+
+inspect :
+    (run : Run input output) -> (request : Instruction input output)
+    -> (answer : Result KernelError ( output, Int )) -> Prop
+inspect run request answer =
+    case request of
+        Return reply ->
+            reply == answer
+
+        Enter fuel job ->
+            run fuel job == answer
+
+        Continue resume ->
+            Answers input output run (resume ()) answer
+
+        Child fuel job resume ->
+            afterChild run resume (run fuel job) answer
+
+
+theorem view :
+    Answers input output run request answer
+    -> inspect run request answer
+view plan =
+    by
+        cases plan
+        case Returned _ _ -> refl
+        case Entered _ _ _ -> refl
+        case Continued _ _ _ later -> exact later
+        case Failed eval fuel job resume reason failed ->
+            rewrite failed
+            refl
+
+        case Resumed eval fuel job resume value left answer success later ->
+            rewrite success
+            exact later
+
+
+theorem trace :
+    Reached input dispatch fuel request
+    -> (run : Run input Value) -> interprets dispatch run
+    -> (answer : Result KernelError ( Value, Int ))
+    -> Answers input Value run request answer
+    -> Runs input Value dispatch (Pending [] request) answer
+trace reached =
+    by
+        cases reached
+        case Witness _ _ _ reply path _ agrees ->
+            intro run equations answer plan
+            rewrite <- agrees run equations answer plan
+            exact path
+
+
+theorem finish :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (fuel : Int) -> (reply : Result KernelError ( Value, Int ))
+    -> bounded fuel reply
+    -> Reached input dispatch fuel (Return reply)
+finish dispatch fuel reply spent =
+    by
+        apply Witness input dispatch fuel (Return reply) reply (stop dispatch reply) spent
+        intro run equations answer plan
+        exact (view plan)
+
+
+theorem failure :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (fuel : Int) -> (reason : KernelError)
+    -> Reached input dispatch fuel (Return (Err reason))
+failure dispatch fuel reason =
+    by
+        apply finish dispatch fuel (Err reason)
+        intro value left impossible
+        discriminate impossible
+
+
+theorem success :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (fuel : Int) -> (value : Value) -> (left : Int)
+    -> (left <= fuel) == True
+    -> Reached input dispatch fuel (Return (Ok ( value, left )))
+success dispatch fuel value left spent =
+    by
+        apply finish dispatch fuel (Ok ( value, left ))
+        intro other rest same
+        injection same as pair
+        injection pair as v n
+        rewrite <- n
+        exact spent
+
+
+theorem withReply :
+    Reached input dispatch fuel request
+    -> (0 claim : Prop)
+    -> ((reply : Result KernelError ( Value, Int ))
+        -> Runs input Value dispatch (Pending [] request) reply
+        -> bounded fuel reply
+        -> ((run : Run input Value) -> interprets dispatch run
+            -> (answer : Result KernelError ( Value, Int ))
+            -> Answers input Value run request answer -> reply == answer)
+        -> claim)
+    -> claim
+withReply reached =
+    by
+        cases reached
+        case Witness _ _ _ reply path spent agrees ->
+            intro claim finish
+            exact (finish reply path spent agrees)
+
+
+theorem lower :
+    (0 left : Int) -> (0 fuel : Int) -> (0 limit : Int)
+    -> (left <= fuel) == True -> (fuel < limit) == True -> (left < limit) == True
+lower spent earlier =
+    by omega
+
+
+theorem weaken :
+    (0 left : Int) -> (0 limit : Int)
+    -> (left < limit) == True -> (left <= limit) == True
+weaken earlier =
+    by omega
+
+
+theorem pay :
+    (fuel : Int) -> (fuel - 1 < fuel) == True
+pay fuel =
+    by omega
+
+
+theorem enter :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (limit : Int) -> (fuel : Int) -> (job : input)
+    -> (fuel < limit) == True
+    -> Reached input dispatch fuel (dispatch fuel job)
+    -> Reached input dispatch limit (Enter fuel job)
+enter dispatch limit fuel job earlier child =
+    by
+        apply withReply child (Reached input dispatch limit (Enter fuel job))
+        intro reply path spent agrees
+        let
+            bound : bounded limit reply
+            bound =
+                by
+                    intro value left success
+                    exact (weaken (lower (spent value left success) earlier))
+        in
+        apply
+            Witness input dispatch limit (Enter fuel job) reply
+                (Advance input Value dispatch [] (Enter fuel job) reply path) bound
+        intro run equations answer plan
+        let
+            same : run fuel job == answer
+            same =
+                view plan
+        in
+        rewrite <- same
+        exact (agrees run equations (run fuel job) (equations fuel job))
+
+
+theorem defer :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (limit : Int) -> (resume : Deferred input Value)
+    -> Reached input dispatch limit (resume ())
+    -> Reached input dispatch limit (Continue resume)
+defer dispatch limit resume later =
+    by
+        apply withReply later (Reached input dispatch limit (Continue resume))
+        intro reply path spent agrees
+        apply
+            Witness input dispatch limit (Continue resume) reply
+                (Advance input Value dispatch [] (Continue resume) reply path) spent
+        intro run equations answer plan
+        exact (agrees run equations answer (view plan))
+
+
+-- attachRun places the child below the saved continuation. Failure
+-- discards that frame. Success resumes with precisely the child's fuel.
+
+
+theorem child :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (limit : Int) -> (fuel : Int) -> (job : input) -> (resume : Resume input Value)
+    -> (fuel < limit) == True
+    -> Reached input dispatch fuel (dispatch fuel job)
+    -> ((value : Value) -> (left : Int) -> (left < limit) == True
+        -> Reached input dispatch limit (resume value left))
+    -> Reached input dispatch limit (Child fuel job resume)
+child dispatch limit fuel job resume earlier first later =
+    by
+        apply withReply first (Reached input dispatch limit (Child fuel job resume))
+        intro reply
+        cases reply
+        case Err reason ->
+            intro path spent agrees
+            let
+                failed : Runs input Value dispatch (Pending [] (Child fuel job resume)) (Err reason)
+                failed =
+                    by
+                        apply Advance input Value dispatch [] (Child fuel job resume) (Err reason)
+                        apply attachRun path [ resume ] (Err reason)
+                        apply Advance input Value dispatch [ resume ] (Return (Err reason)) (Err reason)
+                        exact (Stop dispatch (Err reason))
+
+                bound : bounded limit (Err reason)
+                bound =
+                    by
+                        intro value left impossible
+                        discriminate impossible
+            in
+            apply Witness input dispatch limit (Child fuel job resume) (Err reason) failed bound
+            intro run equations answer plan
+            let
+                direct : afterChild run resume (Err reason) answer
+                direct =
+                    by
+                        rewrite agrees run equations (run fuel job) (equations fuel job)
+                        exact (view plan)
+            in
+            exact direct
+
+        case Ok pair ->
+            destruct pair as value left
+            intro path spent agrees
+            let
+                smaller : (left < limit) == True
+                smaller =
+                    lower (spent value left (Refl (Result KernelError ( Value, Int )) (Ok ( value, left )))) earlier
+            in
+            apply withReply (later value left smaller) (Reached input dispatch limit (Child fuel job resume))
+            intro result tail bound finish
+            let
+                resumed : Runs input Value dispatch (Pending [] (Child fuel job resume)) result
+                resumed =
+                    by
+                        apply Advance input Value dispatch [] (Child fuel job resume) result
+                        apply attachRun path [ resume ] result
+                        apply Advance input Value dispatch [ resume ] (Return (Ok ( value, left ))) result
+                        exact tail
+            in
+            apply Witness input dispatch limit (Child fuel job resume) result resumed bound
+            intro run equations answer plan
+            apply finish run equations answer
+            let
+                direct : afterChild run resume (Ok ( value, left )) answer
+                direct =
+                    by
+                        rewrite agrees run equations (run fuel job) (equations fuel job)
+                        exact (view plan)
+            in
+            exact direct
+
+
+-- The induction hypothesis covers only jobs with strictly less fuel.
+-- A job at a nonpositive budget must be discharged independently.
+
+
+type Earlier input : (Int -> input -> Instruction input Value) -> Int -> Prop
+    = Before :
+        (0 dispatch : Int -> input -> Instruction input Value) -> (0 limit : Int)
+        -> (0 prior :
+            (fuel : Int) -> (fuel < limit) == True -> (job : input)
+            -> Reached input dispatch fuel (dispatch fuel job))
+        -> Earlier input dispatch limit
+
+
+theorem previous :
+    Earlier input dispatch limit
+    -> (fuel : Int) -> (fuel < limit) == True -> (job : input)
+    -> Reached input dispatch fuel (dispatch fuel job)
+previous earlier =
+    by
+        cases earlier
+        case Before _ _ prior -> exact prior
+
+
+-- Pass the next instruction to the continuation so that a chain of
+-- fields uses the actual saved functions from Evaluation.dispatch.
+
+
+theorem push :
+    (0 fuel : Int) -> (0 job : input) -> (0 resume : Resume input Value)
+    -> Earlier input dispatch limit
+    -> (fuel < limit) == True
+    -> (0 claim : Prop) -> (Reached input dispatch limit (Child fuel job resume) -> claim)
+    -> ((value : Value) -> (left : Int) -> (left < limit) == True
+        -> (0 next : Prop) -> (Reached input dispatch limit (resume value left) -> next) -> next)
+    -> claim
+push fuel job resume earlier smaller claim done later =
+    done
+        (child dispatch limit fuel job resume smaller (previous earlier fuel smaller job)
+            (\value left lower ->
+                using (Reached input dispatch limit (resume value left)) (later value left lower)))
+
+
+theorem finite :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> ((fuel : Int) -> (fuel <= 0) == True -> (job : input)
+        -> Reached input dispatch fuel (dispatch fuel job))
+    -> ((fuel : Int) -> (0 < fuel) == True -> Earlier input dispatch fuel
+        -> (job : input) -> Reached input dispatch fuel (dispatch fuel job))
+    -> (fuel : Int) -> (job : input)
+    -> Reached input dispatch fuel (dispatch fuel job)
+finite dispatch empty step =
+    by
+        apply strong (\n -> (job : input) -> Reached input dispatch n (dispatch n job)) empty
+        intro fuel positive prior
+        exact (step fuel positive (Before input dispatch fuel prior))
+
+
+-- The external calls inside Return are ordinary functions. Neither
+-- callback is required to be a fixed point or to succeed.
+
+
+admissible : (evaluate : Evaluator) -> Prop
+admissible evaluate =
+    (fuel : Int) -> (env : List Value) -> (term : Term) -> bounded fuel (evaluate fuel env term)
+
+
+reductions : (reduce : Reducer) -> Prop
+reductions reduce =
+    (fuel : Int) -> (call : Call) -> bounded fuel (reduce fuel call)
+
+
+theorem applications :
+    (evaluate : Evaluator) -> admissible evaluate
+    -> (fuel : Int) -> SoundBelow evaluate (\_ _ _ -> TrueProp) fuel
+applications evaluate safe fuel =
+    Smaller evaluate (\_ _ _ -> TrueProp) fuel
+        (\n _ env term value left result -> MkAnd Triv (safe n env term value left result))
+
+
+theorem active :
+    (fuel : Int) -> (0 < fuel) == True -> (fuel <= 0) == False
+active fuel positive =
+    by omega
+
+
+theorem instruction :
+    (dispatch : Int -> Job -> Instruction Job Value)
+    -> (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> admissible evaluate -> reductions reduce
+    -> (fuel : Int) -> (0 < fuel) == True
+    -> Earlier Job dispatch fuel
+    -> (env : List Value) -> (term : Term)
+    -> Reached Job dispatch fuel (begin global evaluate reduce fuel env term)
+instruction dispatch global evaluate reduce safe rule fuel positive earlier env term =
+    by
+        let
+            ready =
+                active fuel positive
+        in
+        apply using (Reached Job dispatch fuel (begin global evaluate reduce fuel env term))
+        intro claim
+        cases term
+        case Var index ->
+            cases listGet index env as found
+            case Nothing ->
+                simp [begin, Evaluation.dispatch, Variable.eval, ready, found]
+                intro done
+                apply done
+                exact (failure dispatch fuel (UnboundVar index))
+            case Just value ->
+                simp [begin, Evaluation.dispatch, Variable.eval, ready, found]
+                intro done
+                apply done
+                exact (success dispatch fuel value fuel (reflexive fuel))
+
+        case Global name ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply done
+            exact (success dispatch fuel (global name) fuel (reflexive fuel))
+
+        case Sort u ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply done
+            exact (success dispatch fuel (VSort u) fuel (reflexive fuel))
+
+        case Pi qty name domain body ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro value left smaller claim done
+            apply done
+            exact (success dispatch fuel (VPi qty name value (Closure env body)) left (weaken smaller))
+
+        case Lam qty name domain body ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro value left smaller claim done
+            apply done
+            exact (success dispatch fuel (VLam qty name value (Closure env body)) left (weaken smaller))
+
+        case App fn arg ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro function f1 first claim done
+            apply push earlier first claim done
+            intro argument f2 second claim done
+            apply done
+            apply finish dispatch fuel (Application.apply evaluate f2 function argument)
+            intro value left result
+            destruct applySound (applications evaluate safe f2) function argument value left result as _ spent
+            exact (within spent (weaken second))
+
+        case Let name ty binding body ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro value left smaller claim done
+            apply done
+            exact
+                enter dispatch fuel left ( value :: env, body ) smaller
+                    (previous earlier left smaller ( value :: env, body ))
+
+        case Rec rec ->
+            simp [begin, Evaluation.dispatch, ready]
+            intro done
+            apply done
+            apply finish dispatch fuel (Arguments.evaluate evaluate reduce (fuel - 1) env rec)
+            intro value left result
+            exact
+                within
+                    (RecursorArgumentsProofs.noGrowth evaluate reduce (fuel - 1) env rec
+                        (\n t v l _ -> safe n env t v l)
+                        (\n call v l _ -> rule n call v l)
+                        value left result)
+                    (weaken (pay fuel))
+
+        case QuotType a r ->
+            simp [begin, Evaluation.dispatch, Quotient.quotientWith, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro domain f1 first claim done
+            apply push earlier first claim done
+            intro relation f2 second claim done
+            apply done
+            exact (success dispatch fuel (VQuotType domain relation) f2 (weaken second))
+
+        case QuotMk a r x ->
+            simp [begin, Evaluation.dispatch, Quotient.constructWith, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro domain f1 first claim done
+            apply push earlier first claim done
+            intro relation f2 second claim done
+            apply push earlier second claim done
+            intro value f3 third claim done
+            apply done
+            exact (success dispatch fuel (VQuotMk domain relation value) f3 (weaken third))
+
+        case QuotLift a r b f h q ->
+            simp [begin, Evaluation.dispatch, Quotient.liftWith, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro domain f1 first claim done
+            apply push earlier first claim done
+            intro relation f2 second claim done
+            apply push earlier second claim done
+            intro target f3 third claim done
+            apply push earlier third claim done
+            intro fn f4 fourth claim done
+            apply push earlier fourth claim done
+            intro proof f5 fifth claim done
+            apply push earlier fifth claim done
+            intro input f6 sixth claim done
+            apply done
+            apply finish dispatch fuel (Quotient.resolve evaluate f6 domain relation target fn proof input)
+            intro value left result
+            let
+                through =
+                    Through evaluate (\_ _ _ -> TrueProp) fuel
+                        (\n _ scope syntax v l evaluated -> MkAnd Triv (safe n scope syntax v l evaluated))
+            in
+            destruct
+                resolveSound through f6 (weaken sixth) domain relation target fn proof input value left result
+                as _ spent
+            exact spent
+
+        case QuotSound a r x y p ->
+            simp [begin, Evaluation.dispatch, Quotient.soundWith, ready]
+            intro done
+            apply push earlier (pay fuel) claim done
+            intro domain f1 first claim done
+            apply push earlier first claim done
+            intro relation f2 second claim done
+            apply push earlier second claim done
+            intro u f3 third claim done
+            apply push earlier third claim done
+            intro v f4 fourth claim done
+            apply push earlier fourth claim done
+            intro proof f5 fifth claim done
+            apply done
+            exact
+                success dispatch fuel (VNeutral (NQuotSound (SoundFields domain relation u v proof)))
+                    f5 (weaken fifth)
+
+
+theorem terms :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> admissible evaluate -> reductions reduce
+    -> (fuel : Int) -> (job : Job)
+    -> Reached Job (issue global evaluate reduce) fuel (issue global evaluate reduce fuel job)
+terms global evaluate reduce safe rule =
+    by
+        let
+            empty :
+                (n : Int) -> (n <= 0) == True -> (job : Job)
+                -> Reached Job (issue global evaluate reduce) n (issue global evaluate reduce n job)
+            empty n exhausted job =
+                by
+                    destruct job as env term
+                    simp [issue, begin, Evaluation.dispatch, exhausted]
+                    exact (failure (issue global evaluate reduce) n OutOfFuel)
+        in
+        apply finite (issue global evaluate reduce) empty
+        intro fuel positive earlier job
+        destruct job as env term
+        exact
+            instruction (issue global evaluate reduce) global evaluate reduce safe rule
+                fuel positive earlier env term
+
+
+theorem executions :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> admissible evaluate -> reductions reduce
+    -> ((n : Int) -> (env : List Value) -> (term : Term)
+        -> evaluate n env term == Evaluation.step global evaluate reduce n env term)
+    -> (fuel : Int) -> (job : Job)
+    -> Runs Job Value (issue global evaluate reduce)
+        (Pending [] (issue global evaluate reduce fuel job)) (Work.run evaluate fuel job)
+executions global evaluate reduce safe rule equation fuel job =
+    by
+        let
+            agrees : interprets (issue global evaluate reduce) (Work.run evaluate)
+            agrees =
+                by
+                    intro n task
+                    destruct task as env term
+                    simp [Work.run, equation n env term]
+                    exact (EvaluationWorkProofs.answers global evaluate reduce n env term)
+        in
+        exact
+            trace (terms global evaluate reduce safe rule fuel job)
+                (Work.run evaluate) agrees (Work.run evaluate fuel job) (agrees fuel job)
+
+
+-- One unit pays for the let. Its binding fails at zero before the
+-- body or any of the older frames can be entered.
+
+
+theorem failedBinding :
+    (global : String -> Value) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (rest : List (Resume Job Value)) -> (env : List Value)
+    -> (name : String) -> (ty : Term) -> (binding : Term) -> (body : Term)
+    -> Runs Job Value (issue global evaluate reduce)
+        (Pending rest (issue global evaluate reduce 1 ( env, Let name ty binding body )))
+        (Err OutOfFuel)
+failedBinding global evaluate reduce rest env name ty binding body =
+    by
+        apply
+            Advance Job Value (issue global evaluate reduce) rest
+                (Child 0 ( env, binding ) (\v left -> Enter left ( v :: env, body ))) (Err OutOfFuel)
+        apply
+            Advance Job Value (issue global evaluate reduce)
+                ((\v left -> Enter left ( v :: env, body )) :: rest) (Return (Err OutOfFuel)) (Err OutOfFuel)
+        exact (Stop (issue global evaluate reduce) (Err OutOfFuel))

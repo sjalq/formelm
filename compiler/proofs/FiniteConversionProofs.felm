@@ -1,0 +1,319 @@
+module FiniteConversionProofs exposing (..)
+
+import ConversionWorkProofs exposing (Answers(..), Runs(..), attachRun, stop)
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..))
+import FormElm.Kernel.ConversionDispatch exposing (Request(..), Services)
+import FormElm.Kernel.ConversionPlan as Plan
+import FormElm.Kernel.ConversionWork exposing (Deferred, Instruction(..), Issue, Resume, State(..), after, onSuccess, recover, retry, wait)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.RecursorHead exposing (mismatch)
+
+
+-- Restrict Enter to a local set of requests. In particular a continuation
+-- must respect the same set even when a mismatch makes it retry.
+-- Both kinds of frame either return immediately or take their one
+-- continuation. This form gives structural induction both subplans.
+
+
+routes : (resume : Resume) -> (later : Instruction) -> Prop
+routes resume later =
+    (0 p : Instruction -> Prop)
+    -> ((reply : Result KernelError Unit) -> p (Return reply))
+    -> p later
+    -> (reply : Result KernelError Unit) -> p (resume reply)
+
+
+type Local : (Request -> Prop) -> Instruction -> Prop
+    = Immediate :
+        (0 allowed : Request -> Prop) -> (reply : Result KernelError Unit)
+        -> Local allowed (Return reply)
+    | Child :
+        (0 allowed : Request -> Prop) -> (job : Request)
+        -> (0 smaller : allowed job)
+        -> Local allowed (Enter job)
+    | Later :
+        (0 allowed : Request -> Prop) -> (resume : Deferred)
+        -> Local allowed (resume ())
+        -> Local allowed (Delay resume)
+    | Both :
+        (0 allowed : Request -> Prop) -> (first : Instruction) -> (resume : Resume)
+        -> (later : Instruction)
+        -> (0 route :
+                (0 p : Instruction -> Prop)
+                -> ((reply : Result KernelError Unit) -> p (Return reply))
+                -> p later
+                -> (reply : Result KernelError Unit) -> p (resume reply)
+           )
+        -> Local allowed first -> Local allowed later
+        -> Local allowed (Wait first resume)
+
+
+type Finite : Issue -> Instruction -> Prop
+    = Completes :
+        (0 issue : Issue) -> (0 current : Instruction) -> (reply : Result KernelError Unit)
+        -> Runs issue (Pending [] current) reply
+        -> Finite issue current
+
+
+theorem immediate :
+    (issue : Issue) -> (reply : Result KernelError Unit) -> Finite issue (Return reply)
+immediate issue reply =
+    Completes issue (Return reply) reply (stop issue reply)
+
+
+theorem witness :
+    Finite issue current -> (0 claim : Prop)
+    -> ((reply : Result KernelError Unit) -> Runs issue (Pending [] current) reply -> claim)
+    -> claim
+witness path =
+    by
+        cases path
+        case Completes _ _ reply run ->
+            intro claim finish
+            exact (finish reply run)
+
+
+theorem finite :
+    Local allowed current
+    -> (issue : Issue) -> ((job : Request) -> allowed job -> Finite issue (issue job))
+    -> Finite issue current
+finite local =
+    by
+        induction local
+        case Immediate _ reply ->
+            intro issue _
+            exact (immediate issue reply)
+
+        case Child _ job smaller ->
+            intro issue runs
+            apply witness (runs job smaller) (Finite issue (Enter job))
+            intro reply path
+            exact (Completes issue (Enter job) reply (Advance issue [] (Enter job) reply path))
+
+        case Later _ resume _ child ->
+            intro issue runs
+            apply witness (child issue runs) (Finite issue (Delay resume))
+            intro reply path
+            exact (Completes issue (Delay resume) reply (Advance issue [] (Delay resume) reply path))
+
+        case Both _ first resume _ route _ _ initial later ->
+            intro issue runs
+            apply witness (initial issue runs) (Finite issue (Wait first resume))
+            intro reply child
+            apply
+                witness
+                    (route (\(current : Instruction) -> Finite issue current) (immediate issue) (later issue runs) reply)
+                    (Finite issue (Wait first resume))
+            intro answer parent
+            apply Completes issue (Wait first resume) answer
+            apply Advance issue [] (Wait first resume) answer
+            apply attachRun child [ resume ] answer
+            exact (Advance issue [ resume ] (Return reply) answer parent)
+
+
+frame : (0 allowed : Request -> Prop) -> (first : Instruction) -> (resume : Resume) -> Prop
+frame allowed first resume =
+    Local allowed first /\ ((reply : Result KernelError Unit) -> Local allowed (resume reply))
+
+
+children : (allowed : Request -> Prop) -> (current : Instruction) -> Prop
+children allowed current =
+    case current of
+        Return _ ->
+            True == True
+
+        Enter request ->
+            allowed request
+
+        Delay resume ->
+            Local allowed (resume ())
+
+        Wait first resume ->
+            frame allowed first resume
+
+
+theorem inspect : Local allowed current -> children allowed current
+inspect local =
+    by
+        cases local
+        case Immediate _ _ -> refl
+        case Child _ _ smaller -> exact smaller
+        case Later _ _ child -> exact child
+        case Both allowed _ _ _ route child later ->
+            exact (MkAnd child (route (\(current : Instruction) -> Local allowed current) (Immediate allowed) later))
+
+
+-- A direct answer can be realized on any stack using only the
+-- executions allowed at this instruction. No global fixed point.
+
+
+theorem schedule :
+    Answers run current reply
+    -> (0 allowed : Request -> Prop) -> Local allowed current
+    -> (issue : Issue)
+    -> ((job : Request) -> allowed job -> Runs issue (Pending [] (issue job)) (run job))
+    -> (rest : List Resume) -> (answer : Result KernelError Unit)
+    -> Runs issue (Pending rest (Return reply)) answer
+    -> Runs issue (Pending rest current) answer
+schedule plan =
+    by
+        induction plan
+        case Returned _ _ -> auto
+        case Entered run job ->
+            intro allowed local issue executions rest answer tail
+            apply Advance issue rest (Enter job) answer
+            exact (attachRun (executions job (inspect local)) rest answer tail)
+
+        case Delayed run resume result _ later ->
+            intro allowed local issue executions rest answer tail
+            apply Advance issue rest (Delay resume) answer
+            exact (later allowed (inspect local) issue executions rest answer tail)
+
+        case Waited run initial resume reply result _ _ child parent ->
+            intro allowed local issue executions rest answer tail
+            destruct inspect local as early late
+            apply Advance issue rest (Wait initial resume) answer
+            apply child allowed early issue executions (resume :: rest) answer
+            apply Advance issue (resume :: rest) (Return reply) answer
+            exact (parent allowed (late reply) issue executions rest answer tail)
+
+
+theorem waiting :
+    (resume : Resume) -> (later : Instruction) -> routes resume later
+    -> Local allowed current -> Local allowed later
+    -> Local allowed (wait resume current)
+waiting resume later route local =
+    by
+        cases local
+        case Immediate allowed reply ->
+            intro rest
+            exact (route (\(current : Instruction) -> Local allowed current) (Immediate allowed) rest reply)
+
+        case Child allowed job smaller ->
+            intro rest
+            exact (Both allowed (Enter job) resume later route (Child allowed job smaller) rest)
+
+        case Later allowed call child ->
+            intro rest
+            exact (Both allowed (Delay call) resume later route (Later allowed call child) rest)
+
+        case Both allowed first next pending choice child afterChild ->
+            intro rest
+            exact
+                Both allowed (Wait first next) resume later route
+                    (Both allowed first next pending choice child afterChild) rest
+
+
+theorem onOk : (resume : Deferred) -> routes (onSuccess resume) (resume ())
+onOk resume =
+    by
+        intro p done later reply
+        cases reply
+        case Err reason -> exact (done (Err reason))
+        case Ok unit ->
+            cases unit
+            case _ -> exact later
+
+
+theorem onMismatch : (resume : Deferred) -> routes (recover resume) (resume ())
+onMismatch resume =
+    by
+        intro p done later reply
+        cases reply
+        case Ok unit ->
+            cases unit
+            case _ -> exact (done (Ok ()))
+
+        case Err reason ->
+            cases mismatch reason as retryable
+            case True ->
+                rewrite retryable
+                exact later
+
+            case False ->
+                rewrite retryable
+                exact (done (Err reason))
+
+
+theorem sequence :
+    (resume : Deferred) -> Local allowed first -> Local allowed (resume ())
+    -> Local allowed (after resume first)
+sequence resume initial later =
+    waiting (onSuccess resume) (resume ()) (onOk resume) initial later
+
+
+theorem fallback :
+    (resume : Deferred) -> Local allowed first -> Local allowed (resume ())
+    -> Local allowed (retry resume first)
+fallback resume initial later =
+    waiting (recover resume) (resume ()) (onMismatch resume) initial later
+
+
+-- Descent fixes the service record, but permits a binder to change
+-- the context and both values. It also permits negative child fuel.
+
+
+type Below : Services -> Int -> Request -> Prop
+    = Smaller :
+        (0 svc : Services) -> (0 ceiling : Int) -> (ctx : Ctx)
+        -> (n : Int) -> (x : Value) -> (y : Value) -> (0 paid : (n < ceiling) == True)
+        -> Below svc ceiling (Request svc ctx n x y)
+
+
+below : (svc : Services) -> (ceiling : Int) -> (job : Request) -> Prop
+below svc ceiling job =
+    Below svc ceiling job
+
+
+theorem call :
+    (svc : Services) -> (ceiling : Int) -> (ctx : Ctx) -> (n : Int)
+    -> (n < ceiling) == True -> (x : Value) -> (y : Value)
+    -> Local (below svc ceiling) (Plan.call svc ctx n x y)
+call svc ceiling ctx n paid x y =
+    Child (below svc ceiling) (Request svc ctx n x y) (Smaller svc ceiling ctx n x y paid)
+
+
+theorem exhausted :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> (fuel <= 0) == True
+    -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx fuel x y))) (Err OutOfFuel)
+exhausted svc ctx fuel x y spent =
+    by
+        simp [Plan.issue, spent]
+        exact (stop Plan.issue (Err OutOfFuel))
+
+
+theorem zero :
+    (svc : Services) -> (ctx : Ctx) -> (x : Value) -> (y : Value)
+    -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx 0 x y))) (Err OutOfFuel)
+zero svc ctx x y =
+    exhausted svc ctx 0 x y (Refl Bool True)
+
+
+theorem sameVariable :
+    (svc : Services) -> (ctx : Ctx)
+    -> Runs Plan.issue
+        (Pending [] (Plan.issue (Request svc ctx 2 (VNeutral (NVar 0)) (VNeutral (NVar 0)))))
+        (Ok ())
+sameVariable svc ctx =
+    stop Plan.issue (Ok ())
+
+
+theorem exposureFailure :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> (reason : KernelError) -> svc.expose ctx fuel x == Err reason
+    -> Runs Plan.issue (Pending [] (Plan.slow svc ctx fuel x y)) (Err reason)
+exposureFailure svc ctx fuel x y reason failed =
+    by
+        simp [Plan.slow, failed]
+        exact (stop Plan.issue (Err reason))
+
+
+theorem mismatchRetries :
+    (svc : Services) -> (ctx : Ctx) -> (reason : KernelError)
+    -> svc.expose ctx 1 (VNeutral (NVar 0)) == Err reason
+    -> Runs Plan.issue
+        (Pending [] (Plan.issue (Request svc ctx 2 (VNeutral (NVar 0)) (VNeutral (NVar 1)))))
+        (Err reason)
+mismatchRetries svc ctx reason failed =
+    exposureFailure svc ctx 1 (VNeutral (NVar 0)) (VNeutral (NVar 1)) reason failed

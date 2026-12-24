@@ -1,6 +1,6 @@
 ---
 status: partial
-remaining: "Prove host-loop correspondence and discharge readback, conversion, typing and registration premises."
+remaining: "Instantiate typed comparison, inference, metadata and collection laws for the production environment and prove initialization."
 updated: 2026-12-24
 ---
 
@@ -69,6 +69,27 @@ its existing traversal. The five fuel examples that passed replay include a succ
 recursor call that spends its last unit. A longer example expanding the
 full iteration width exceeded the independent checker's call stack and
 stays outside the inventory.
+
+## Production call paths
+
+The next 369 statements in 40 suites use 12 newly pinned Elm modules.
+The original 1,847 statements retain their exact types. The [host loop
+proofs](formelm-self-verification.md#production-loops-and-registration)
+remove the finite-run premises for successful execution. Check the next
+interfaces in this order.
+
+1. Use `RegistrationProofs.success` and `CheckingTypingProofs.registrationTyping`
+   on the same old state. Derive closed scope for the claim and proof.
+   Supply this evidence to the theorem insertion step of `ValidStateProofs`.
+2. Instantiate the checking laws with the real context, value and closure
+   representations. Cover every inference query, including lambdas below
+   products, indexed elimination, level instantiation and opaque lookups.
+3. Prove typed comparison from the actual exposure, irrelevance and
+   recursor services. A nonincreasing balance alone cannot justify equality.
+4. Construct a single history view for the concrete tables. Check
+   initialization in declaration order, including definitions after the
+   first theorem. Preserve the raw theorem syntax, guards, universe bounds
+   and quotient dependencies.
 
 ## Follow the dependency graph
 

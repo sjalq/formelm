@@ -1,0 +1,76 @@
+module CallbackBudgetProofs exposing (..)
+
+import ApplicationBudgetProofs exposing (many, opening)
+import ExecutionLoopProofs exposing (termBudget)
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.BinderConversion as Binder
+import FormElm.Kernel.Context exposing (Ctx, Neutral, Value(..))
+import FormElm.Kernel.ExecutionLoop exposing (run)
+import FormElm.Kernel.Executor exposing (Global, Resolve, term)
+import FormElm.Kernel.GlobalType as GlobalType exposing (Lookup)
+import FormElm.Kernel.NeutralType as NeutralType
+import FormElm.Kernel.TypeServices exposing (callbacks)
+import FormElm.Kernel.Unfold exposing (Expose)
+import GlobalTypeProofs
+import NeutralBudgetProofs
+import NeutralTypeProofs
+import TypeSpineProofs exposing (instantiate, within)
+
+
+-- Declaration selection does not spend fuel. Whatever term the tables
+-- select is evaluated in the empty local environment by the actual loop.
+
+
+theorem declaration :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup)
+    -> (n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+    -> GlobalType.infer lookup (term run global resolve) n name == Ok ( ty, left )
+    -> (left <= n) == True
+declaration global resolve lookup n name ty left success =
+    by
+        destruct
+            GlobalTypeProofs.sound lookup (term run global resolve) (\_ _ _ -> TrueProp) n
+                (\syntax value remaining found -> MkAnd Triv (termBudget global resolve n [] syntax value remaining found))
+                name ty left success
+            as _ spent
+        exact spent
+
+
+theorem argument :
+    (global : Global) -> (resolve : Resolve) -> (expose : Expose)
+    -> ((n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+        -> expose n x == Ok ( head, left ) -> (left <= n) == True)
+    -> (n : Int) -> (fnTy : Value) -> (arg : Value) -> (ty : Value) -> (left : Int)
+    -> Binder.argument expose (openClosure (term run global resolve)) ( fnTy, n ) arg == Ok ( ty, left )
+    -> (left <= n) == True
+argument global resolve expose exposure n fnTy arg ty left success =
+    by
+        apply
+            instantiate expose (openClosure (term run global resolve)) fnTy n arg ty left success
+                ((left <= n) == True)
+        intro qty name dom cod remaining exposed opened
+        exact
+            within left remaining n
+                (opening global resolve remaining cod arg ty left opened)
+                (exposure n fnTy (VPi qty name dom cod) remaining exposed)
+
+
+-- Successful inference itself establishes positive entry fuel. The
+-- only external bound still needed is for head exposure in this context.
+
+
+theorem inference :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (expose : Ctx -> Expose)
+    -> ((ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+        -> expose ctx n x == Ok ( head, left ) -> (left <= n) == True)
+    -> (ctx : Ctx) -> (n : Int) -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+    -> NeutralType.infer (callbacks global resolve lookup expose ctx) ctx n fn == Ok ( ty, left )
+    -> (left <= n) == True
+inference global resolve lookup expose exposure ctx n fn ty left success =
+    NeutralBudgetProofs.inference (callbacks global resolve lookup expose ctx)
+        (declaration global resolve lookup)
+        (argument global resolve (expose ctx) (exposure ctx))
+        (many global resolve)
+        ctx fn n
+        (NeutralTypeProofs.positive (callbacks global resolve lookup expose ctx) ctx n fn ty left success)
+        ty left success

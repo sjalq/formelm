@@ -485,6 +485,27 @@ class Checker {
     return def?.transparent && !def.guards?.length && is(def.body, "app") ? def.body : key;
   }
 
+  // One transparent wrapper may select a shared function and supply
+  // some of its arguments. Compare all arguments before evaluating that
+  // function. In particular, reducing a driver on an open state expands
+  // both of its recursive calls at every level.
+  forwards(ctx, key, values, target, expected) {
+    const def = this.globals.get(key);
+    if (!def?.transparent || def.guards?.length || typeof target !== "string") return false;
+    let body = def.body;
+    const bindings = new Map();
+    let used = 0;
+    while (used < values.length && is(body, "lam")) {
+      bindings.set(body[3], values[used++]);
+      body = body[4];
+    }
+    if (!is(body, "app")) return false;
+    const [head, args] = spine(body);
+    if (head !== target || args.length + values.length - used !== expected.length) return false;
+    return args.every((x, i) => this.equal(ctx, replace(x, bindings), expected[i])) &&
+      values.slice(used).every((x, i) => this.equal(ctx, x, expected[args.length + i]));
+  }
+
   equal(ctx, left, right) {
     if (identical(left, right)) return true;
     if (typeof left === "string" && is(right, "app")) left = this.applicationBody(left);
@@ -496,6 +517,7 @@ class Checker {
     if (is(left, "app") && is(right, "app")) {
       const [f, xs] = spine(left), [g, ys] = spine(right);
       if (f === g && xs.length === ys.length && xs.every((x, i) => this.equal(ctx, x, ys[i]))) return true;
+      if (f !== g && (this.forwards(ctx, f, xs, g, ys) || this.forwards(ctx, g, ys, f, xs))) return true;
     }
     const a = this.reduce(ctx, left);
     const b = this.reduce(ctx, right);

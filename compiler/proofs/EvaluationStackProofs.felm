@@ -1,0 +1,327 @@
+module EvaluationStackProofs exposing (..)
+
+import ApplicationProofs exposing (applySound)
+import EvaluationProofs exposing (Evaluated(..), found, paid)
+import ExecutionProofs exposing (Checks, callResult, closed, termResult)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Evaluation exposing (dispatch)
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.EvaluationWork exposing (Job, begin, issue)
+import FormElm.Kernel.ExecutionLoop exposing (step)
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, term)
+import FormElm.Kernel.QuotientEvaluation as Q exposing (SoundFields)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.Term exposing (Term(..), listGet)
+import FormElm.Kernel.Work exposing (Instruction(..), Resume)
+import QuotientEvaluationProofs as Quotient exposing (SoundThrough(..), forApplication, reflexive, returned, using, within)
+import RecursorArgumentsProofs
+import WorkInductionProofs exposing (Returns)
+import WorkLoopProofs
+import WorkResultProofs as Stack
+
+
+-- A local child returns a derivation in its saved environment and
+-- a budget bounded by the amount passed to that child.
+
+
+scopeOf : Job -> List Value
+scopeOf ( env, _ ) =
+    env
+
+
+termOf : Job -> Term
+termOf ( _, syntax ) =
+    syntax
+
+
+spec :
+    (evaluates : List Value -> Term -> Value -> Prop)
+    -> (fuel : Int) -> (job : Job) -> (result : Value) -> (left : Int) -> Prop
+spec evaluates fuel job result left =
+    And (evaluates (scopeOf job) (termOf job) result) (Eq Bool (left <= fuel) True)
+
+
+theorem field :
+    (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 fuel : Int) -> (0 env : List Value) -> (0 syntax : Term)
+    -> (0 resume : Resume Job Value) -> (0 result : Value) -> (0 left : Int)
+    -> (0 limit : Int)
+    -> (fuel <= limit) == True
+    -> Returns Job Value (spec evaluates) (Child fuel ( env, syntax ) resume) result left
+    -> (0 claim : Prop)
+    -> ((part : Value) -> (remaining : Int)
+        -> evaluates env syntax part -> (remaining <= limit) == True
+        -> Returns Job Value (spec evaluates) (resume part remaining) result left
+        -> claim
+       )
+    -> claim
+field evaluates fuel env syntax resume result left limit bounded success claim proceed =
+    by
+        apply Stack.child (spec evaluates) result left fuel ( env, syntax ) resume success claim
+        intro part remaining prior rest
+        destruct prior as derived spent
+        exact (proceed part remaining derived (within spent bounded) rest)
+
+
+-- A child handled by this stack uses the local specification. Calls
+-- inside application, recursor arguments and quotient resolution use
+-- the previously checked executor. No equation identifies the two.
+
+
+theorem instruction :
+    (global : Global) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> ((name : String) -> globals name (global name))
+    -> ((less : Int) -> Checks evaluate reduce evaluates reduces less)
+    -> (fuel : Int) -> (fuel <= 0) == False
+    -> (env : List Value) -> (syntax : Term) -> (result : Value) -> (left : Int)
+    -> Returns Job Value (spec evaluates) (begin global evaluate reduce fuel env syntax) result left
+    -> Evaluated evaluates globals reduces env syntax result /\ (left <= fuel) == True
+instruction global evaluate reduce globals evaluates reduces known prior fuel ready env syntax result left =
+    by
+        let
+            available : (fuel - 1 <= fuel) == True
+            available =
+                paid (reflexive (fuel - 1))
+
+            checked =
+                Through evaluate evaluates fuel (\n _ -> termResult (prior n))
+        in
+        cases syntax
+        case Var index ->
+            simp [begin, dispatch, ready]
+            intro success
+            exact
+                found evaluates globals reduces fuel env index result left ready
+                    (listGet index env) (Refl (Maybe Value) (listGet index env)) (Stack.inspect success)
+
+        case Global name ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply returned (Evaluated evaluates globals reduces env (Global name)) (reflexive fuel) (Stack.returned success)
+            exact (GlobalAt evaluates globals reduces env name (global name) (known name))
+
+        case Sort level ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply returned (Evaluated evaluates globals reduces env (Sort level)) (reflexive fuel) (Stack.returned success)
+            exact (UniverseAt evaluates globals reduces env level)
+
+        case Pi qty name domain codomain ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply
+                field available success
+                    (Evaluated evaluates globals reduces env (Pi qty name domain codomain) result
+                        /\ (left <= fuel) == True)
+            intro value remaining first spent rest
+            apply
+                returned (Evaluated evaluates globals reduces env (Pi qty name domain codomain))
+                    spent (Stack.returned rest)
+            exact (Product evaluates globals reduces env qty name domain codomain value first)
+
+        case Lam qty name ty body ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply
+                field available success
+                    (Evaluated evaluates globals reduces env (Lam qty name ty body) result
+                        /\ (left <= fuel) == True)
+            intro value remaining annotation spent rest
+            apply
+                returned (Evaluated evaluates globals reduces env (Lam qty name ty body))
+                    spent (Stack.returned rest)
+            exact (Lambda evaluates globals reduces env qty name ty body value annotation)
+
+        case App fn arg ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (App fn arg) result /\ (left <= fuel) == True)
+            intro claim finish
+            apply field available success claim
+            intro function f1 first afterFn next
+            apply field afterFn next claim
+            intro argument f2 second afterArg rest
+            destruct
+                applySound (forApplication checked f2 afterArg) function argument result left
+                    (Stack.inspect rest)
+                as applied spent
+            apply finish
+            exact
+                MkAnd
+                    (Application evaluates globals reduces env fn arg function argument result first second applied)
+                    (within spent afterArg)
+
+        case Let name ty binding body ->
+            simp [begin, dispatch, ready]
+            intro success
+            apply
+                field available success
+                    (Evaluated evaluates globals reduces env (Let name ty binding body) result
+                        /\ (left <= fuel) == True)
+            intro value remaining first enough rest
+            let
+                tail : evaluates (value :: env) body result /\ (left <= remaining) == True
+                tail =
+                    Stack.inspect rest
+            in
+            destruct tail as second spent
+            exact
+                MkAnd
+                    (Binding evaluates globals reduces env name ty binding body value result first second)
+                    (within spent enough)
+
+        case Rec rec ->
+            simp [begin, dispatch, ready]
+            intro success
+            destruct
+                RecursorArgumentsProofs.evaluateSound evaluate reduce (fuel - 1) env rec evaluates reduces
+                    (\n t v l _ -> termResult (prior n) env t v l)
+                    (\n request v l _ -> callResult (prior n) request v l)
+                    result left (Stack.inspect success)
+                as derived spent
+            exact (MkAnd (Recursion evaluates globals reduces env rec result derived) (paid spent))
+
+        case QuotType a r ->
+            simp [begin, dispatch, Q.quotientWith, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (QuotType a r) result /\ (left <= fuel) == True)
+            intro claim finish
+            apply field available success claim
+            intro domain f1 first afterA next
+            apply field afterA next claim
+            intro relation f2 second spent rest
+            apply finish
+            apply returned (Evaluated evaluates globals reduces env (QuotType a r)) spent (Stack.returned rest)
+            exact
+                QuotientType evaluates globals reduces env a r (VQuotType domain relation)
+                    (Quotient.Formed evaluates env a r domain relation first second)
+
+        case QuotMk a r x ->
+            simp [begin, dispatch, Q.constructWith, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (QuotMk a r x) result /\ (left <= fuel) == True)
+            intro claim finish
+            apply field available success claim
+            intro domain f1 first afterA next
+            apply field afterA next claim
+            intro relation f2 second afterR third
+            apply field afterR third claim
+            intro value f3 representative spent rest
+            apply finish
+            apply returned (Evaluated evaluates globals reduces env (QuotMk a r x)) spent (Stack.returned rest)
+            exact
+                QuotientMk evaluates globals reduces env a r x (VQuotMk domain relation value)
+                    (Quotient.Constructed evaluates env a r x domain relation value first second representative)
+
+        case QuotLift a r b f h q ->
+            simp [begin, dispatch, Q.liftWith, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (QuotLift a r b f h q) result /\ (left <= fuel) == True)
+            intro claim finish
+            apply field available success claim
+            intro domain f1 typeValue afterA fromR
+            apply field afterA fromR claim
+            intro relation f2 relValue afterR fromB
+            apply field afterR fromB claim
+            intro target f3 targetValue afterB fromF
+            apply field afterB fromF claim
+            intro fn f4 function afterF fromH
+            apply field afterF fromH claim
+            intro proof f5 evidence afterH fromQ
+            apply field afterH fromQ claim
+            intro argument f6 input afterQ rest
+            destruct
+                Quotient.resolveSound checked f6 afterQ domain relation target fn proof argument result left
+                    (Stack.inspect rest)
+                as resolved spent
+            apply finish
+            exact
+                MkAnd
+                    (QuotientLift evaluates globals reduces env a r b f h q result
+                        (Quotient.Lifted evaluates env a r b f h q domain relation target fn proof argument result
+                            typeValue relValue targetValue function evidence input resolved))
+                    spent
+
+        case QuotSound a r x y p ->
+            simp [begin, dispatch, Q.soundWith, ready]
+            intro success
+            apply using (Evaluated evaluates globals reduces env (QuotSound a r x y p) result /\ (left <= fuel) == True)
+            intro claim finish
+            apply field available success claim
+            intro domain f1 typeValue afterA fromR
+            apply field afterA fromR claim
+            intro relation f2 relValue afterR fromX
+            apply field afterR fromX claim
+            intro first f3 xValue afterX fromY
+            apply field afterX fromY claim
+            intro second f4 yValue afterY fromP
+            apply field afterY fromP claim
+            intro proof f5 evidence spent rest
+            apply finish
+            apply returned (Evaluated evaluates globals reduces env (QuotSound a r x y p)) spent (Stack.returned rest)
+            exact
+                QuotientSound evaluates globals reduces env a r x y p
+                    (VNeutral (NQuotSound (SoundFields domain relation first second proof)))
+                    (Quotient.Witness evaluates env a r x y p domain relation first second proof
+                        typeValue relValue xValue yValue evidence)
+
+
+theorem local :
+    (global : Global) -> (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> ((less : Int) -> Checks evaluate reduce evaluates reduces less)
+    -> (fuel : Int) -> (job : Job) -> (result : Value) -> (left : Int)
+    -> Returns Job Value (spec evaluates) (issue global evaluate reduce fuel job) result left
+    -> spec evaluates fuel job result left
+local global resolve globals evaluates reduces rules known evaluate reduce prior fuel job result left =
+    by
+        destruct job as env syntax
+        cases (fuel <= 0) as empty
+        case True ->
+            simp [issue, begin, dispatch, empty]
+            intro success
+            let
+                impossible =
+                    Stack.returned (spec evaluates) result left (Err OutOfFuel) success
+            in
+            discriminate impossible
+
+        case False ->
+            intro success
+            destruct rules as close _
+            destruct
+                instruction global evaluate reduce globals evaluates reduces known prior
+                    fuel empty env syntax result left success
+                as derived spent
+            exact (MkAnd (close env syntax result derived) spent)
+
+
+theorem sound :
+    (global : Global) -> (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (next : Run)
+    -> ((less : Int) -> Checks (term next global resolve) (call next global resolve) evaluates reduces less)
+    -> (fuel : Int) -> (values : List Value) -> (syntax : Term) -> (result : Value) -> (left : Int)
+    -> term (step next) global resolve fuel values syntax == Ok ( result, left )
+    -> evaluates values syntax result /\ (left <= fuel) == True
+sound global resolve globals evaluates reduces rules known next prior fuel values syntax result left =
+    WorkLoopProofs.successful
+        (issue global (term next global resolve) (call next global resolve))
+        (spec evaluates)
+        (local global resolve globals evaluates reduces rules known
+            (term next global resolve) (call next global resolve) prior)
+        fuel ( values, syntax ) result left

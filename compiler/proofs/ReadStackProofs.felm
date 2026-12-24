@@ -1,0 +1,258 @@
+module ReadStackProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Ctx, Neutral, Value)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.ReadWork exposing (Input, Plan, collect, done, read, stuck)
+import FormElm.Kernel.Readback exposing (QuoteMode(..))
+import FormElm.Kernel.Reader exposing (Job(..))
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.Work exposing (Instruction(..), Resume)
+import FormElm.Sequence exposing (append, reverse)
+import QuotationProofs exposing (QuotesList(..))
+import SequenceProofs exposing (appendAssociative, appendEmpty, reverseCons)
+import WorkInductionProofs exposing (Returns)
+import WorkResultProofs as Result
+
+
+-- The common stack carries an invariant for each successful child.
+-- The concrete interpretation uses the two independent readback rules.
+
+
+type Fact
+    = Room Int
+    | ValueAt Value Term
+    | NeutralAt Neutral Term
+
+
+debit : (mode : QuoteMode) -> (fuel : Int) -> (left : Int) -> Prop
+debit mode fuel left =
+    case mode of
+        PreserveGlobals ->
+            left == fuel
+
+        UnfoldDefinitions ->
+            (left < fuel) == True
+
+
+statement :
+    (mode : QuoteMode) -> (valid : Ctx -> Fact -> Prop)
+    -> (fuel : Int) -> (ctx : Ctx) -> (job : Job) -> (term : Term) -> (left : Int)
+    -> Prop
+statement mode valid fuel ctx job term left =
+    case job of
+        ReadValue value ->
+            And (valid ctx (ValueAt value term)) (debit mode fuel left)
+
+        ReadNeutral neutral ->
+            And (valid ctx (NeutralAt neutral term)) (Eq Bool (left < fuel) True)
+
+
+contextOf : Input -> Ctx
+contextOf ( ctx, _ ) =
+    ctx
+
+
+jobOf : Input -> Job
+jobOf ( _, job ) =
+    job
+
+
+spec :
+    (mode : QuoteMode) -> (valid : Ctx -> Fact -> Prop)
+    -> (fuel : Int) -> (input : Input) -> (term : Term) -> (left : Int)
+    -> Prop
+spec mode valid fuel input term left =
+    valid (contextOf input) (Room fuel) -> statement mode valid fuel (contextOf input) (jobOf input) term left
+
+
+allows : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (limit : Int) -> Prop
+allows valid ctx limit =
+    (budget : Int) -> (budget < limit) == True -> valid ctx (Room budget)
+
+
+theorem balance :
+    (mode : QuoteMode) -> (fuel : Int) -> (left : Int)
+    -> debit mode fuel left -> (left <= fuel) == True
+balance mode fuel left =
+    by
+        cases mode
+        case PreserveGlobals ->
+            simp [debit]
+            intro law
+            omega
+
+        case UnfoldDefinitions ->
+            simp [debit]
+            intro law
+            omega
+
+
+theorem failed :
+    (0 rule : Int -> Input -> Term -> Int -> Prop)
+    -> (reason : KernelError) -> (term : Term) -> (left : Int)
+    -> Returns Input Term rule (Return (Err reason)) term left
+    -> (0 goal : Prop) -> goal
+failed rule reason term left success goal =
+    by
+        let
+            impossible =
+                Result.returned rule term left (Err reason) success
+        in
+        discriminate impossible
+
+
+theorem delivered :
+    (0 rule : Int -> Input -> Term -> Int -> Prop)
+    -> (term : Term) -> (fuel : Int) -> (output : Term) -> (left : Int)
+    -> Returns Input Term rule (done term fuel) output left
+    -> term == output /\ fuel == left
+delivered rule term fuel output left success =
+    by
+        let
+            same =
+                Result.returned rule output left (Ok ( term, fuel )) success
+        in
+        injection same as pair
+        injection pair as value budget
+        exact (MkAnd value budget)
+
+
+theorem readValue :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (fuel : Int) -> (v : Value) -> (term : Term) -> (left : Int)
+    -> spec mode valid fuel ( ctx, ReadValue v ) term left
+    -> valid ctx (Room fuel)
+    -> valid ctx (ValueAt v term) /\ debit mode fuel left
+readValue mode valid ctx fuel v term left known =
+    known
+
+
+theorem readNeutral :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (fuel : Int) -> (n : Neutral) -> (term : Term) -> (left : Int)
+    -> spec mode valid fuel ( ctx, ReadNeutral n ) term left
+    -> valid ctx (Room fuel)
+    -> valid ctx (NeutralAt n term) /\ (left < fuel) == True
+readNeutral mode valid ctx fuel n term left known =
+    known
+
+
+theorem argument :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (v : Value) -> (fuel : Int) -> (resume : Resume Input Term)
+    -> (term : Term) -> (left : Int)
+    -> valid ctx (Room fuel)
+    -> Returns Input Term (spec mode valid) (read ctx v fuel resume) term left
+    -> (0 goal : Prop)
+    -> ((part : Term) -> (remaining : Int) -> valid ctx (ValueAt v part)
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid) (resume part remaining) term left
+        -> goal
+       )
+    -> goal
+argument mode valid ctx v fuel resume term left room success goal proceed =
+    by
+        apply Result.child (spec mode valid) term left fuel ( ctx, ReadValue v ) resume success goal
+        intro part remaining prior rest
+        destruct readValue mode valid ctx fuel v part remaining prior room as viewed spent
+        exact (proceed part remaining viewed (balance mode fuel remaining spent) rest)
+
+
+theorem self : (n : Int) -> (n <= n) == True
+self n =
+    by omega
+
+
+theorem weaken : (a : Int) -> (b : Int) -> (a < b) == True -> (a <= b) == True
+weaken a b h =
+    by omega
+
+
+theorem transitive :
+    (a : Int) -> (b : Int) -> (c : Int)
+    -> (a <= b) == True -> (b <= c) == True -> (a <= c) == True
+transitive a b c first second =
+    by omega
+
+
+theorem blocked :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (n : Neutral) -> (fuel : Int) -> (resume : Resume Input Term)
+    -> (term : Term) -> (left : Int)
+    -> valid ctx (Room fuel)
+    -> Returns Input Term (spec mode valid) (stuck mode ctx n fuel resume) term left
+    -> (0 goal : Prop)
+    -> ((part : Term) -> (remaining : Int) -> valid ctx (NeutralAt n part)
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid) (resume part remaining) term left
+        -> goal
+       )
+    -> goal
+blocked mode valid ctx n fuel resume term left room =
+    by
+        cases mode
+        case PreserveGlobals ->
+            intro success goal proceed
+            apply Result.child (spec PreserveGlobals valid) term left fuel ( ctx, ReadNeutral n ) (\part _ -> resume part fuel) success goal
+            intro part remaining prior rest
+            destruct readNeutral PreserveGlobals valid ctx fuel n part remaining prior room as viewed less
+            exact (proceed part fuel viewed (self fuel) rest)
+
+        case UnfoldDefinitions ->
+            intro success goal proceed
+            apply Result.child (spec UnfoldDefinitions valid) term left fuel ( ctx, ReadNeutral n ) resume success goal
+            intro part remaining prior rest
+            destruct readNeutral UnfoldDefinitions valid ctx fuel n part remaining prior room as viewed less
+            exact (proceed part remaining viewed (weaken remaining fuel less) rest)
+
+
+theorem ordered :
+    (prefix : List Term) -> (part : Term) -> (parts : List Term)
+    -> append (reverse prefix) (part :: parts)
+        == append (reverse (part :: prefix)) parts
+ordered prefix part parts =
+    by
+        rewrite reverseCons part prefix
+        rewrite appendAssociative (reverse prefix) [ part ] parts
+        refl
+
+
+theorem collected :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (limit : Int) -> allows valid ctx limit
+    -> (values : List Value)
+    -> (fuel : Int) -> (prefix : List Term) -> (resume : List Term -> Int -> Plan)
+    -> (term : Term) -> (left : Int)
+    -> (fuel < limit) == True
+    -> Returns Input Term (spec mode valid) (collect ctx fuel prefix resume values) term left
+    -> (0 goal : Prop)
+    -> ((parts : List Term) -> (remaining : Int)
+        -> QuotesList (\v t -> valid ctx (ValueAt v t)) values parts
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid) (resume (append (reverse prefix) parts) remaining) term left
+        -> goal
+       )
+    -> goal
+collected mode valid ctx limit smaller values =
+    by
+        induction values
+        case Nil ->
+            intro fuel prefix resume term left _ result goal proceed
+            apply proceed (Nil Term) fuel (NoTerms (\v t -> valid ctx (ValueAt v t))) (self fuel)
+            rewrite appendEmpty (reverse prefix)
+            exact result
+
+        case Cons v rest prior ->
+            intro fuel prefix resume term left enough result goal proceed
+            apply argument mode valid ctx v fuel (\part next -> collect ctx next (part :: prefix) resume rest) term left (smaller fuel enough) result goal
+            intro part next viewed spent more
+            let
+                enoughNext : (next < limit) == True
+                enoughNext =
+                    by omega
+            in
+            apply prior next (part :: prefix) resume term left enoughNext more goal
+            intro suffix remaining tail cost final
+            apply proceed (part :: suffix) remaining (NextTerm (\x t -> valid ctx (ValueAt x t)) v rest part suffix viewed tail) (transitive remaining next fuel cost spent)
+            rewrite ordered prefix part suffix
+            exact final

@@ -1,0 +1,277 @@
+module ReadNeutralStackProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.ReadWork as ReadWork exposing (Input, Plan, collect, done, read, stuck)
+import FormElm.Kernel.Readback exposing (QuoteMode)
+import FormElm.Kernel.Term exposing (RecApp, Term(..))
+import FormElm.Kernel.Variable as Variable
+import NeutralQuotationProofs as NQ
+import QuotationProofs exposing (QuotesList, QuotesRec(..))
+import ReadStackProofs exposing (Fact(..), allows, argument, blocked, collected, delivered, failed, self, spec, transitive)
+import WorkInductionProofs exposing (Returns)
+
+
+-- Each suffix of a constructor receives the previous child's budget.
+-- The parent has already spent one unit, even when a preserved child
+-- returns its entire budget.
+
+
+finishes :
+    (mode : QuoteMode) -> (valid : Ctx -> Fact -> Prop)
+    -> (limit : Int) -> (goal : Term -> Prop) -> (run : Int -> Plan) -> Prop
+finishes mode valid limit goal run =
+    (fuel : Int) -> (fuel <= limit - 1) == True
+    -> (term : Term) -> (left : Int)
+    -> Returns Input Term (spec mode valid) (run fuel) term left
+    -> goal term /\ (left < limit) == True
+
+
+theorem complete :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (limit : Int) -> (0 goal : Term -> Prop)
+    -> (result : Term) -> goal result
+    -> finishes mode valid limit goal (done result)
+complete mode valid limit goal result proof =
+    by
+        intro fuel enough term left success
+        destruct delivered (spec mode valid) result fuel term left success as same kept
+        rewrite <- same
+        rewrite <- kept
+        exact (MkAnd proof (NQ.earlier fuel limit enough))
+
+
+quoted :
+    (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> (locate : Int -> Term -> Prop)
+    -> (neu : Neutral) -> (term : Term) -> Prop
+quoted valid ctx locate neu term =
+    NQ.Quoted locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t)) neu term
+
+
+-- A suffix waits for a partially applied constructor. Its premise
+-- describes what remains to prove about the missing fields. Prepending
+-- one visit moves exactly one argument into that premise.
+
+
+builds :
+    (mode : QuoteMode) -> (valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (limit : Int) -> (goal : Term -> Prop)
+    -> (run : a -> Int -> Plan) -> (law : a -> Prop) -> Prop
+builds mode valid ctx limit goal run law =
+    allows valid ctx limit -> (build : a) -> law build
+    -> finishes mode valid limit goal (run build)
+
+
+theorem end :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (limit : Int) -> (0 goal : Term -> Prop)
+    -> builds mode valid ctx limit goal done goal
+end mode valid ctx limit goal =
+    by
+        intro _
+        exact (complete mode valid limit goal)
+
+
+theorem withValue :
+    (0 a : Type) -> (0 mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (0 ctx : Ctx) -> (0 limit : Int) -> (0 goal : Term -> Prop)
+    -> (0 run : a -> Int -> Plan) -> (0 law : a -> Prop)
+    -> builds mode valid ctx limit goal run law
+    -> (value : Value)
+    -> builds mode valid ctx limit goal
+        (\build fuel -> read ctx value fuel (\part -> run (build part)))
+        (NQ.more (\v t -> valid ctx (ValueAt v t)) value law)
+withValue a mode valid ctx limit goal run law suffix value =
+    by
+        intro room build ready fuel enough term left success
+        apply
+            argument mode valid ctx value fuel (\part -> run (build part)) term left
+                (room fuel (NQ.earlier fuel limit enough)) success (goal term /\ (left < limit) == True)
+        intro part remaining proof spent rest
+        exact
+            suffix room (build part) (ready part proof)
+                remaining (transitive remaining fuel (limit - 1) spent enough) term left rest
+
+
+theorem withNeutral :
+    (0 a : Type) -> (0 mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (0 ctx : Ctx) -> (0 limit : Int) -> (0 goal : Term -> Prop)
+    -> (0 run : a -> Int -> Plan) -> (0 law : a -> Prop)
+    -> builds mode valid ctx limit goal run law
+    -> (neu : Neutral)
+    -> builds mode valid ctx limit goal
+        (\build fuel -> stuck mode ctx neu fuel (\part -> run (build part)))
+        (NQ.more (\n t -> valid ctx (NeutralAt n t)) neu law)
+withNeutral a mode valid ctx limit goal run law suffix neu =
+    by
+        intro room build ready fuel enough term left success
+        apply
+            blocked mode valid ctx neu fuel (\part -> run (build part)) term left
+                (room fuel (NQ.earlier fuel limit enough)) success (goal term /\ (left < limit) == True)
+        intro part remaining proof spent rest
+        exact
+            suffix room (build part) (ready part proof)
+                remaining (transitive remaining fuel (limit - 1) spent enough) term left rest
+
+
+moreFields :
+    (relates : Value -> Term -> Prop) -> (values : List Value)
+    -> (law : a -> Prop) -> (build : List Term -> a) -> Prop
+moreFields relates values law build =
+    (parts : List Term) -> QuotesList relates values parts -> law (build parts)
+
+
+theorem withFields :
+    (0 a : Type) -> (0 mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (0 ctx : Ctx) -> (0 limit : Int) -> (0 goal : Term -> Prop)
+    -> (0 run : a -> Int -> Plan) -> (0 law : a -> Prop)
+    -> builds mode valid ctx limit goal run law
+    -> (values : List Value)
+    -> builds mode valid ctx limit goal
+        (\build fuel -> collect ctx fuel [] (\parts -> run (build parts)) values)
+        (moreFields (\v t -> valid ctx (ValueAt v t)) values law)
+withFields a mode valid ctx limit goal run law suffix values =
+    by
+        intro room build ready fuel enough term left success
+        apply
+            collected mode valid ctx limit room values fuel [] (\parts -> run (build parts)) term left
+                (NQ.earlier fuel limit enough) success (goal term /\ (left < limit) == True)
+        intro parts remaining proof spent rest
+        exact
+            suffix room (build parts) (ready parts proof)
+                remaining (transitive remaining fuel (limit - 1) spent enough) term left rest
+
+
+theorem begin :
+    (0 a : Type) -> (0 mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (0 ctx : Ctx) -> (0 fuel : Int) -> (0 goal : Term -> Prop)
+    -> (0 run : a -> Int -> Plan) -> (0 law : a -> Prop)
+    -> builds mode valid ctx fuel goal run law
+    -> allows valid ctx fuel -> (build : a) -> law build
+    -> (term : Term) -> (left : Int)
+    -> Returns Input Term (spec mode valid) (run build (fuel - 1)) term left
+    -> goal term /\ (left < fuel) == True
+begin a mode valid ctx fuel goal run law suffix room build proof =
+    suffix room build proof (fuel - 1) (self (fuel - 1))
+
+
+-- The budget check precedes every constructor. Variable.quote also
+-- receives the original budget and depth. The parent's debit appears
+-- in the result of the lookup and the first visit to every other node.
+
+
+theorem sound :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (fuel : Int) -> (0 locate : Int -> Term -> Prop)
+    -> allows valid ctx fuel
+    -> ((level : Int) -> (term : Term) -> Variable.quote fuel ctx.depth level == Ok term -> locate level term)
+    -> (neu : Neutral) -> (term : Term) -> (left : Int)
+    -> Returns Input Term (spec mode valid) (ReadWork.neutral mode ctx fuel neu) term left
+    -> NQ.Quoted locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t)) neu term
+        /\ (left < fuel) == True
+sound mode valid ctx fuel locate room find neu =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            rewrite empty
+            intro term left success
+            exact
+                failed (spec mode valid) OutOfFuel term left success
+                    (quoted valid ctx locate neu term /\ (left < fuel) == True)
+
+        case False ->
+            rewrite empty
+            cases neu
+            case NVar level ->
+                cases Variable.quote fuel ctx.depth level as called
+                case Err reason ->
+                    rewrite called
+                    intro term left success
+                    exact
+                        failed (spec mode valid) reason term left success
+                            (quoted valid ctx locate (NVar level) term /\ (left < fuel) == True)
+
+                case Ok part ->
+                    rewrite called
+                    exact
+                        complete mode valid fuel (quoted valid ctx locate (NVar level)) part
+                            (NQ.Index locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                                level part (find level part called))
+                            (fuel - 1) (self (fuel - 1))
+
+            case NGlobal name ->
+                exact
+                    complete mode valid fuel (quoted valid ctx locate (NGlobal name)) (Global name)
+                        (NQ.Named locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t)) name)
+                        (fuel - 1) (self (fuel - 1))
+
+            case NApp fn arg ->
+                let
+                    result =
+                        end mode valid ctx fuel (quoted valid ctx locate (NApp fn arg))
+                in
+                apply begin (withNeutral (withValue result arg) fn) room App
+                intro f head a child
+                exact
+                    NQ.Apply locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                        fn arg f a head child
+
+            case NRec r ->
+                let
+                    result =
+                        end mode valid ctx fuel (quoted valid ctx locate (NRec r))
+
+                    indices =
+                        withFields (withNeutral result r.major) r.indices
+
+                    motive =
+                        withValue (withFields indices r.minors) r.motive
+                in
+                apply
+                    begin (withFields motive r.params) room
+                        (\ps m ms ix t -> Rec (RecApp r.indName r.motiveLevel ps m ms ix t))
+                intro ps params m family ms minors ix positions major head
+                apply
+                    NQ.Recurse locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                        r (Rec (RecApp r.indName r.motiveLevel ps m ms ix major))
+                exact
+                    StuckAt (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                        r ps m ms ix major params family minors positions head
+
+            case NQuotLift record ->
+                destruct record as a b f h q r
+                let
+                    result =
+                        end mode valid ctx fuel
+                            (quoted valid ctx locate (NQuotLift { a = a, r = r, b = b, f = f, h = h, q = q }))
+
+                    proof =
+                        withValue (withNeutral result q) h
+
+                    range =
+                        withValue (withValue proof f) b
+                in
+                apply begin (withValue (withValue range r) a) room QuotLift
+                intro ta domain tr relation tb codomain tf fn th respects tq head
+                exact
+                    NQ.Lift locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                        a r b f h q ta tr tb tf th tq domain relation codomain fn respects head
+
+            case NQuotSound record ->
+                destruct record as a r p x y
+                let
+                    result =
+                        end mode valid ctx fuel
+                            (quoted valid ctx locate (NQuotSound { a = a, r = r, x = x, y = y, rxy = p }))
+
+                    second =
+                        withValue (withValue result p) y
+
+                    relation =
+                        withValue (withValue second x) r
+                in
+                apply begin (withValue relation a) room QuotSound
+                intro ta source tr relates tx first ty other tp proof
+                exact
+                    NQ.Sound locate (\v t -> valid ctx (ValueAt v t)) (\n t -> valid ctx (NeutralAt n t))
+                        a r x y p ta tr tx ty tp source relates first other proof

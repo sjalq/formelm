@@ -1,0 +1,598 @@
+module RecursorStackProofs exposing (..)
+
+import ApplicationProofs exposing (SoundBelow(..), applySound)
+import ConstructorProofs exposing (Dispatched(..))
+import EvaluateListProofs exposing (evaluateSound)
+import ExecutionProofs exposing (Checks, closed, termResult)
+import FieldsProofs exposing (Applied(..))
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Constructor as Constructor
+import FormElm.Kernel.Context exposing (Closure(..), Value(..))
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList as EvaluationList exposing (Evaluator)
+import FormElm.Kernel.ExecutionLoop exposing (step)
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, term)
+import FormElm.Kernel.Fields as Fields
+import FormElm.Kernel.Hypothesis as Hypothesis
+import FormElm.Kernel.Minor as Minor exposing (Branch)
+import FormElm.Kernel.Occurrence exposing (occurs)
+import FormElm.Kernel.Recursor as Recursor exposing (Call, Compute)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.RecursorWork as Work exposing (after, begin)
+import FormElm.Kernel.Selected as Selected
+import FormElm.Kernel.Spine as Spine
+import FormElm.Kernel.Term exposing (Quantity, Term, listGet, shiftAbove)
+import FormElm.Kernel.Work exposing (Instruction(..))
+import HypothesisProofs exposing (AppliedHypothesis(..), needsBody, required)
+import MinorProofs exposing (Computed(..), afterParameters, atIndex, familyEqual, sameName)
+import MinorSoundnessProofs exposing (hypotheses)
+import OccurrenceProofs exposing (correctAt, occurrence)
+import QuotientEvaluationProofs exposing (reflexive, within)
+import RecursorProofs exposing (Reduces)
+import SpineProofs exposing (AppliedMany, applyManySound)
+import WorkInductionProofs exposing (Returns)
+import WorkLoopProofs
+import WorkResultProofs as Result
+
+
+-- External evaluations use the preceding executor layer. A recursive
+-- field instead obtains its own reduction from the current work stack.
+
+
+terms : (evaluate : Evaluator) -> (evaluates : List Value -> Term -> Value -> Prop) -> Prop
+terms evaluate evaluates =
+    (fuel : Int) -> (env : List Value) -> (syntax : Term) -> (result : Value) -> (left : Int)
+    -> evaluate fuel env syntax == Ok ( result, left )
+    -> evaluates env syntax result /\ (left <= fuel) == True
+
+
+spec :
+    (reduces : Call -> Value -> Prop)
+    -> (fuel : Int) -> (request : Call) -> (result : Value) -> (left : Int) -> Prop
+spec reduces fuel request result left =
+    And (reduces request result) (Eq Bool (left <= fuel) True)
+
+
+theorem failed :
+    (0 rule : Int -> Call -> Value -> Int -> Prop)
+    -> (reason : KernelError) -> (result : Value) -> (left : Int)
+    -> Returns Call Value rule (Return (Err reason)) result left
+    -> (0 goal : Prop) -> goal
+failed rule reason result left success goal =
+    by
+        let
+            impossible =
+                Result.returned rule result left (Err reason) success
+        in
+        discriminate impossible
+
+
+theorem continued :
+    (0 rule : Int -> Call -> Value -> Int -> Prop)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (reply : Result KernelError ( Value, Int ))
+    -> (result : Value) -> (left : Int)
+    -> Returns Call Value rule (after resume reply) result left
+    -> (0 goal : Prop)
+    -> ((value : Value) -> (remaining : Int)
+        -> reply == Ok ( value, remaining )
+        -> Returns Call Value rule (resume ( value, remaining )) result left
+        -> goal)
+    -> goal
+continued rule resume reply result left =
+    by
+        cases reply
+        case Err reason ->
+            intro success goal _
+            exact (failed rule reason result left success goal)
+
+        case Ok pair ->
+            destruct pair as value remaining
+            intro success goal proceed
+            exact
+                proceed value remaining
+                    (Refl (Result KernelError ( Value, Int )) (Ok ( value, remaining )))
+                    (Result.inspect success)
+
+
+-- Follow the indices, the child at those indices, then the application
+-- of the partially applied minor to exactly the returned hypothesis.
+
+
+theorem demand :
+    (evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> terms evaluate evaluates
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (request : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> required occurrence fn
+    -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Hypothesis.useWith (after resume) (Child Call Value) evaluate request scope field indices fn fuel)
+        result left
+    -> (0 goal : Prop)
+    -> ((value : Value) -> (remaining : Int)
+        -> AppliedHypothesis evaluates reduces occurrence request scope field indices fn value
+        -> (remaining <= fuel) == True
+        -> Returns Call Value (spec reduces) (resume ( value, remaining )) result left
+        -> goal)
+    -> goal
+demand evaluate evaluates reduces checked resume request scope field indices fn fuel needed result left =
+    by
+        cases EvaluationList.evaluate evaluate fuel scope indices as outcome
+        case Err reason ->
+            simp [Hypothesis.useWith, outcome]
+            intro success goal _
+            exact (failed (spec reduces) reason result left success goal)
+
+        case Ok pair ->
+            destruct pair as values available
+            simp [Hypothesis.useWith, outcome]
+            intro success goal proceed
+            destruct
+                evaluateSound evaluate fuel scope indices evaluates
+                    (\n syntax v rest _ -> checked n scope syntax v rest)
+                    values available outcome
+                as indexed cost
+            apply
+                Result.child (spec reduces) result left available { request | indices = values, major = field }
+                    (\hypothesis remaining -> after resume (Application.apply evaluate remaining fn hypothesis))
+                    success goal
+            intro hypothesis remaining child tail
+            destruct child as reduced spent
+            apply
+                continued (spec reduces) resume (Application.apply evaluate remaining fn hypothesis)
+                    result left tail goal
+            intro value rest applied later
+            destruct
+                applySound (Smaller evaluate evaluates remaining (\n _ -> checked n))
+                    fn hypothesis value rest applied
+                as application final
+            exact
+                proceed value rest
+                    (Supplied evaluates reduces occurrence request scope field indices
+                        fn values hypothesis value
+                        (needsBody occurrence fn needed) indexed reduced application)
+                    (within final (within spent cost)) later
+
+
+-- The unused binder is removed in the lambda's original scope. The
+-- occurrence theorem justifies both choices of the production test.
+
+
+theorem choose :
+    (evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> terms evaluate evaluates
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> (request : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Work.step evaluate request resume scope field indices ( fn, fuel )) result left
+    -> (0 goal : Prop)
+    -> ((value : Value) -> (remaining : Int)
+        -> AppliedHypothesis evaluates reduces occurrence request scope field indices fn value
+        -> (remaining <= fuel) == True
+        -> Returns Call Value (spec reduces) (resume ( value, remaining )) result left
+        -> goal)
+    -> goal
+choose evaluate evaluates reduces checked resume request scope field indices fn fuel result left =
+    by
+        let
+            follow =
+                demand evaluate evaluates reduces checked resume request scope field indices
+        in
+        cases fn
+        case VLam qty name domain closure ->
+            destruct closure as outer body
+            cases (occurs 0 body) as needed
+            case True ->
+                simp [Work.step, Hypothesis.applyWith, needed]
+                exact
+                    follow (VLam qty name domain (Closure outer body)) fuel
+                        (correctAt body True needed) result left
+
+            case False ->
+                cases (fuel <= 0) as empty
+                case True ->
+                    simp [Work.step, Hypothesis.applyWith, needed, empty]
+                    intro success goal _
+                    exact (failed (spec reduces) OutOfFuel result left success goal)
+
+                case False ->
+                    simp [Work.step, Hypothesis.applyWith, needed, empty]
+                    intro success goal proceed
+                    apply
+                        continued (spec reduces) resume (evaluate (fuel - 1) outer (shiftAbove 1 (-1) body))
+                            result left success goal
+                    intro value remaining evaluated later
+                    let
+                        computed :
+                            evaluates outer (shiftAbove 1 (-1) body) value /\ (remaining <= fuel - 1) == True
+                        computed =
+                            checked (fuel - 1) outer (shiftAbove 1 (-1) body) value remaining evaluated
+                    in
+                    destruct computed as weakened spent
+                    let
+                        below : (remaining <= fuel) == True
+                        below =
+                            by omega
+                    in
+                    exact
+                        proceed value remaining
+                            (Omitted evaluates reduces occurrence request scope field indices
+                                qty name domain outer body value (correctAt body False needed) weakened)
+                            below later
+
+        case VSort level -> exact (follow (VSort level) fuel Triv result left)
+        case VPi q name domain closure -> exact (follow (VPi q name domain closure) fuel Triv result left)
+        case VCtor name args -> exact (follow (VCtor name args) fuel Triv result left)
+        case VInd name args -> exact (follow (VInd name args) fuel Triv result left)
+        case VQuotType a r -> exact (follow (VQuotType a r) fuel Triv result left)
+        case VQuotMk a r x -> exact (follow (VQuotMk a r x) fuel Triv result left)
+        case VNeutral neu -> exact (follow (VNeutral neu) fuel Triv result left)
+
+
+-- Every field enters the scope, including a field that needs no
+-- hypothesis. Only the recursive case can resume with a new minor.
+
+
+theorem fields :
+    (evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> terms evaluate evaluates
+    -> (classify : Term -> Maybe (List Term)) -> (family : String) -> (request : Call)
+    -> (args : List ( Quantity, String, Term )) -> (values : List Value) -> (scope : List Value)
+    -> (fn : Value) -> (fuel : Int) -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Fields.applyWith (Return Call Value) classify (Work.step evaluate request)
+            family args values scope ( fn, fuel ))
+        result left
+    -> Applied Value classify
+        (\prior field indices before next ->
+            AppliedHypothesis evaluates reduces occurrence request prior field indices before next)
+        args values scope fn result
+        /\ (left <= fuel) == True
+fields evaluate evaluates reduces checked classify family request args =
+    by
+        induction args
+        case Nil ->
+            intro values scope fn fuel result left
+            cases values
+            case Nil ->
+                intro success
+                let
+                    same =
+                        Result.returned (spec reduces) result left (Ok ( fn, fuel )) success
+                in
+                injection same as pair
+                injection pair as value budget
+                rewrite <- value
+                rewrite <- budget
+                split
+                case Left -> exact (Done scope fn)
+                case Right -> exact (reflexive fuel)
+
+            case Cons _ _ ->
+                intro success
+                let
+                    impossible =
+                        Result.inspect success
+                in
+                discriminate impossible
+
+        case Cons arg more ih ->
+            destruct arg as qty name domain
+            intro values scope fn fuel result left
+            cases values
+            case Nil ->
+                intro success
+                let
+                    impossible =
+                        Result.inspect success
+                in
+                discriminate impossible
+
+            case Cons field rest ->
+                cases classify domain as tested
+                case Nothing ->
+                    simp [Fields.applyWith, tested]
+                    intro success
+                    destruct ih rest (field :: scope) fn fuel result left success as tail spent
+                    split
+                    case Left -> exact (Plain qty name domain more field rest scope fn result tested tail)
+                    case Right -> exact spent
+
+                case Just indices ->
+                    simp [Fields.applyWith, tested]
+                    intro success
+                    apply
+                        choose evaluate evaluates reduces checked
+                            (Fields.applyWith (Return Call Value) classify (Work.step evaluate request)
+                                family more rest (field :: scope))
+                            request scope field indices fn fuel result left success
+                            (Applied Value classify
+                                (\prior item terms before next ->
+                                    AppliedHypothesis evaluates reduces occurrence request
+                                        prior item terms before next)
+                                (( qty, name, domain ) :: more) (field :: rest) scope fn result
+                                /\ (left <= fuel) == True)
+                    intro value remaining applied spent later
+                    destruct ih rest (field :: scope) value remaining result left later as tail bound
+                    split
+                    case Left ->
+                        exact
+                            Recursive qty name domain more field rest scope fn value result indices
+                                tested applied tail
+                    case Right -> exact (within bound spent)
+
+
+-- The initial application and the continuation receive the same fields,
+-- only after checking the constructor's owner and branch ordinal.
+
+
+theorem minor :
+    (0 rule : Int -> Call -> Value -> Int -> Prop)
+    -> (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> ( Value, Int ) -> Instruction Call Value)
+    -> (0 applies : Value -> List Value -> Value -> Prop)
+    -> (0 extends : List Value -> Value -> Value -> Prop)
+    -> (fuel : Int)
+    -> ((fn : Value) -> (values : List Value) -> (partial : Value) -> (remaining : Int)
+        -> applyMany fuel fn values == Ok ( partial, remaining )
+        -> applies fn values partial /\ (remaining <= fuel) == True)
+    -> ((values : List Value) -> (partial : Value) -> (remaining : Int)
+        -> (result : Value) -> (left : Int)
+        -> Returns Call Value rule (resume values ( partial, remaining )) result left
+        -> extends values partial result /\ (left <= remaining) == True)
+    -> (branch : Branch) -> (request : Call) -> (name : String) -> (args : List Value)
+    -> (result : Value) -> (left : Int)
+    -> Returns Call Value rule
+        (Minor.computeWith (Return Call Value) applyMany resume branch fuel request name args)
+        result left
+    -> Computed applies extends branch request args result /\ (left <= fuel) == True
+minor rule applyMany resume applies extends fuel spine recursive branch request name args result left =
+    by
+        cases sameName branch.family request.indName as belongs
+        case False ->
+            rewrite belongs
+            intro success
+            let
+                impossible =
+                    Result.inspect success
+            in
+            discriminate impossible
+
+        case True ->
+            rewrite belongs
+            cases listGet branch.index request.minors as lookup
+            case Nothing ->
+                rewrite lookup
+                intro success
+                let
+                    impossible =
+                        Result.inspect success
+                in
+                discriminate impossible
+
+            case Just fn ->
+                rewrite lookup
+                cases applyMany fuel fn (List.drop branch.parameters args) as first
+                case Err reason ->
+                    rewrite first
+                    intro success
+                    exact
+                        failed rule reason result left success
+                            (Computed applies extends branch request args result /\ (left <= fuel) == True)
+
+                case Ok pair ->
+                    destruct pair as partial remaining
+                    rewrite first
+                    intro success
+                    destruct
+                        spine fn (List.drop branch.parameters args) partial remaining first
+                        as application spent
+                    destruct
+                        recursive (List.drop branch.parameters args) partial remaining result left success
+                        as hypotheses bound
+                    split
+                    case Left ->
+                        exact
+                            Used branch request args fn (List.drop branch.parameters args) partial result
+                                (familyEqual branch.family request.indName belongs)
+                                (atIndex request.minors branch.index fn lookup)
+                                (afterParameters args branch.parameters) application hypotheses
+
+                    case Right -> exact (within bound spent)
+
+
+theorem select :
+    (evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> terms evaluate evaluates
+    -> (branch : Branch) -> (family : String) -> (args : List ( Quantity, String, Term ))
+    -> (fuel : Int) -> (request : Call) -> (name : String) -> (values : List Value)
+    -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Selected.computeWith (Return Call Value) evaluate (Work.step evaluate)
+            branch family args fuel request name values)
+        result left
+    -> Computed
+        (\fn xs value -> AppliedMany evaluates fn xs value)
+        (hypotheses evaluates reduces family branch.parameters args request)
+        branch request values result
+        /\ (left <= fuel) == True
+select evaluate evaluates reduces checked branch family args fuel request name values =
+    by
+        let
+            below =
+                Smaller evaluate evaluates fuel (\n _ -> checked n)
+        in
+        exact
+            minor (spec reduces) (Spine.applyMany (Application.apply evaluate))
+                (\xs ->
+                    Fields.applyWith (Return Call Value) (Direct.classify family branch.parameters)
+                        (Work.step evaluate request) family args xs (List.reverse request.params))
+                (\fn xs value -> AppliedMany evaluates fn xs value)
+                (hypotheses evaluates reduces family branch.parameters args request)
+                fuel
+                (\fn xs -> applyManySound xs evaluate evaluates fuel below fn)
+                (\xs ->
+                    fields evaluate evaluates reduces checked (Direct.classify family branch.parameters)
+                        family request args xs (List.reverse request.params))
+                branch request name values
+
+
+theorem compute :
+    (resolve : Resolve) -> (evaluate : Evaluator)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> terms evaluate evaluates
+    -> (fuel : Int) -> (request : Call) -> (name : String) -> (args : List Value)
+    -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Constructor.computeWith (Return Call Value)
+            (Selected.computeWith (Return Call Value) evaluate (Work.step evaluate))
+            resolve fuel request name args)
+        result left
+    -> Dispatched resolve evaluates reduces request name args result /\ (left <= fuel) == True
+compute resolve evaluate evaluates reduces checked fuel request name args result left =
+    by
+        cases resolve request.indName name as found
+        case Nothing ->
+            simp [Constructor.computeWith, found]
+            intro success
+            exact
+                failed (spec reduces) (UnknownGlobal name) result left success
+                    (Dispatched resolve evaluates reduces request name args result /\ (left <= fuel) == True)
+
+        case Just metadata ->
+            simp [Constructor.computeWith, found]
+            intro success
+            destruct
+                select evaluate evaluates reduces checked metadata.branch metadata.family metadata.arguments
+                    fuel request name args result left success
+                as computed spent
+            split
+            case Left -> exact (Found request name args result metadata found computed)
+            case Right -> exact spent
+
+
+-- A neutral major suspends with the entire original call. A constructor
+-- must account for the initial dispatch unit before selecting a minor.
+
+
+theorem dispatch :
+    (scheduled : Compute (Instruction Call Value))
+    -> (0 computes : Call -> String -> List Value -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> ((fuel : Int) -> (request : Call) -> (name : String) -> (args : List Value)
+        -> (result : Value) -> (left : Int)
+        -> Returns Call Value (spec reduces) (scheduled fuel request name args) result left
+        -> computes request name args result /\ (left <= fuel) == True)
+    -> (fuel : Int) -> (request : Call) -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces)
+        (Recursor.dispatch (Return Call Value) scheduled fuel request) result left
+    -> Reduces computes request result /\ (left <= fuel) == True
+dispatch scheduled computes reduces selectMinor fuel request result left =
+    by
+        cases (fuel <= 0) as empty
+        case True ->
+            simp [Recursor.dispatch, empty]
+            intro success
+            exact
+                failed (spec reduces) OutOfFuel result left success
+                    (Reduces computes request result /\ (left <= fuel) == True)
+
+        case False ->
+            simp [Recursor.dispatch, empty]
+            cases request.major as major
+            case VCtor name args ->
+                rewrite major
+                intro success
+                destruct
+                    selectMinor (fuel - 1) request name args result left success
+                    as selected spent
+                split
+                case Left -> exact (RecursorProofs.Compute computes request name args result major selected)
+                case Right -> omega
+
+            case VNeutral neu ->
+                rewrite major
+                intro success
+                let
+                    same =
+                        Result.inspect success
+                in
+                injection same as pair
+                injection pair as value budget
+                rewrite <- value
+                rewrite <- budget
+                split
+                case Left -> exact (RecursorProofs.Stuck computes request neu major)
+                case Right -> exact (reflexive fuel)
+
+            case _ ->
+                rewrite major
+                intro success
+                let
+                    impossible =
+                        Result.inspect success
+                in
+                discriminate impossible
+
+
+theorem local :
+    (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> ((less : Int) -> Checks evaluate reduce evaluates reduces less)
+    -> (fuel : Int) -> (request : Call) -> (result : Value) -> (left : Int)
+    -> Returns Call Value (spec reduces) (begin resolve evaluate fuel request) result left
+    -> spec reduces fuel request result left
+local resolve globals evaluates reduces rules evaluate reduce prior fuel request result left success =
+    by
+        destruct rules as _ rule
+        let
+            checked : terms evaluate evaluates
+            checked =
+                by
+                    intro available
+                    exact (termResult (prior available))
+        in
+        destruct
+            dispatch
+                (Constructor.computeWith (Return Call Value)
+                    (Selected.computeWith (Return Call Value) evaluate (Work.step evaluate)) resolve)
+                (\job name args value -> Dispatched resolve evaluates reduces job name args value)
+                reduces (compute resolve evaluate evaluates reduces checked)
+                fuel request result left success
+            as derivation spent
+        exact (MkAnd (rule request result derivation) spent)
+
+
+theorem sound :
+    (global : Global) -> (resolve : Resolve)
+    -> (0 globals : String -> Value -> Prop)
+    -> (0 evaluates : List Value -> Term -> Value -> Prop)
+    -> (0 reduces : Call -> Value -> Prop)
+    -> closed resolve globals evaluates reduces
+    -> ((name : String) -> globals name (global name))
+    -> (next : Run)
+    -> ((less : Int) -> Checks (term next global resolve) (call next global resolve) evaluates reduces less)
+    -> (fuel : Int) -> (request : Call) -> (result : Value) -> (left : Int)
+    -> call (step next) global resolve fuel request == Ok ( result, left )
+    -> reduces request result /\ (left <= fuel) == True
+sound global resolve globals evaluates reduces rules known next prior fuel request result left =
+    WorkLoopProofs.successful (begin resolve (term next global resolve)) (spec reduces)
+        (local resolve globals evaluates reduces rules
+            (term next global resolve) (call next global resolve) prior)
+        fuel request result left

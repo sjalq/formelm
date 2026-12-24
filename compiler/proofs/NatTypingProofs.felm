@@ -1,0 +1,264 @@
+module NatTypingProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (..)
+import FormElm.Universe exposing (Normal(..))
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (lift, parallel, rename, single, skip)
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (Forms, Natural(..), Reads(..), functionLevel)
+import TypingProofs exposing (Declares)
+
+
+-- Kernel.initEnv gives LeNat one parameter m and one index n. The
+-- constructor types include m before their fields. In the result of
+-- LeSucc, m and k have both crossed the proof argument h.
+
+
+def leType : Term =
+    Pi QMany "m" (Global "Nat") (Pi QMany "n" (Global "Nat") (Sort LProp))
+
+
+def reflexivityType : Term =
+    Pi QMany "m" (Global "Nat") (App (App (Global "LeNat") (Var 0)) (Var 0))
+
+
+def successorResult : Term =
+    Pi QMany "k" (Global "Nat")
+        (Pi QMany "h" (App (App (Global "LeNat") (Var 1)) (Var 0))
+            (App (App (Global "LeNat") (Var 2)) (App (Global "Succ") (Var 1)))
+        )
+
+
+def successorType : Term =
+    Pi QMany "m" (Global "Nat") successorResult
+
+
+zeroLe : (n : Term) -> Term
+zeroLe n =
+    App (App (Global "LeNat") (Global "Zero")) n
+
+
+def stepBody : Term =
+    App (App (App (Global "LeSucc") (Global "Zero")) (Var 1)) (Var 0)
+
+
+def stepMinor : Term =
+    Lam QMany "k" (Global "Nat") (Lam QMany "ih" (zeroLe (Var 0)) stepBody)
+
+
+def recursor : Term =
+    Rec
+        (RecApp "Nat" LProp [] (Lam QMany "k" (Global "Nat") (zeroLe (Var 0)))
+            [ App (Global "LeRefl") (Global "Zero"), stepMinor ] [] (Var 0)
+        )
+
+
+-- Unlike leNatZero's motive, this motive also mentions a local m
+-- outside the recursor. At the end of the step the context starts
+-- with ih, k, m. Instantiating without weakening would capture m.
+
+
+theorem openStepResult :
+    rename skip
+        (parallel (single (App (Global "Succ") (Var 0)))
+            (rename (lift skip) (App (App (Global "LeNat") (Var 1)) (Var 0)))
+        )
+        == App (App (Global "LeNat") (Var 2)) (App (Global "Succ") (Var 1))
+openStepResult =
+    by refl
+
+
+theorem quantifyNat : Forms (LType 0) LProp LProp
+quantifyNat =
+    functionLevel (LType 0) LProp LProp (UType (Form One [])) UProp
+        (Number 0 One Origin) Proposition Proposition
+
+
+theorem natFormed :
+    (ctx : List Term)
+    -> Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> HasType sig ctx (Global "Nat") (Sort (LType 0))
+natFormed ctx nat =
+    ByConstant sig ctx "Nat" (Sort (LType 0)) Nothing 9007199254740991 nat (Scope.Universe (LType 0))
+
+
+theorem zeroTyped :
+    (ctx : List Term)
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> HasType sig ctx (Global "Zero") (Global "Nat")
+zeroTyped ctx zero =
+    ByConstant sig ctx "Zero" (Global "Nat") Nothing 9007199254740991 zero (Scope.Named "Nat")
+
+
+theorem zeroLeFormed :
+    Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> HasType sig ctx n (Global "Nat")
+    -> HasType sig ctx (zeroLe n) (Sort LProp)
+zeroLeFormed zero le typed =
+    by
+        let
+            closed : Scoped 9007199254740991 0 leType
+            closed =
+                by
+                    simp [leType]
+                    auto
+
+            family =
+                ByConstant sig ctx "LeNat" leType Nothing 9007199254740991 le closed
+
+            applied =
+                ByApplication sig ctx QMany "m" (Global "Nat") (Pi QMany "n" (Global "Nat") (Sort LProp))
+                    (Global "LeNat") (Global "Zero") family (zeroTyped ctx zero)
+        in
+        exact
+            ByApplication sig ctx QMany "n" (Global "Nat") (Sort LProp)
+                (App (Global "LeNat") (Global "Zero")) n applied typed
+
+
+theorem baseTyped :
+    (ctx : List Term)
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> HasType sig ctx (App (Global "LeRefl") (Global "Zero")) (zeroLe (Global "Zero"))
+baseTyped ctx zero reflexive =
+    by
+        let
+            closed : Scoped 9007199254740991 0 reflexivityType
+            closed =
+                by auto
+
+            ctor =
+                ByConstant sig ctx "LeRefl" reflexivityType Nothing 9007199254740991 reflexive closed
+        in
+        exact
+            ByApplication sig ctx QMany "m" (Global "Nat") (App (App (Global "LeNat") (Var 0)) (Var 0))
+                (Global "LeRefl") (Global "Zero") ctor (zeroTyped ctx zero)
+
+
+theorem stepBodyTyped :
+    Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> HasType sig ctx (Var 1) (Global "Nat")
+    -> HasType sig ctx (Var 0) (zeroLe (Var 1))
+    -> HasType sig ctx stepBody (zeroLe (App (Global "Succ") (Var 1)))
+stepBodyTyped zero successor pred ih =
+    by
+        let
+            closed : Scoped 9007199254740991 0 successorType
+            closed =
+                by
+                    simp [successorType, successorResult]
+                    auto
+
+            ctor =
+                ByConstant sig ctx "LeSucc" successorType Nothing 9007199254740991 successor closed
+
+            atZero =
+                ByApplication sig ctx QMany "m" (Global "Nat") successorResult
+                    (Global "LeSucc") (Global "Zero") ctor (zeroTyped ctx zero)
+
+            atPred =
+                ByApplication sig ctx QMany "k" (Global "Nat")
+                    (Pi QMany "h" (zeroLe (Var 0)) (zeroLe (App (Global "Succ") (Var 1))))
+                    (App (Global "LeSucc") (Global "Zero")) (Var 1) atZero pred
+        in
+        exact
+            ByApplication sig ctx QMany "h" (zeroLe (Var 1)) (zeroLe (App (Global "Succ") (Var 2)))
+                (App (App (Global "LeSucc") (Global "Zero")) (Var 1)) (Var 0) atPred ih
+
+
+theorem stepTyped :
+    (ctx : List Term)
+    -> Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> HasType sig ctx stepMinor
+        (Pi QMany "k" (Global "Nat")
+            (Pi QMany "ih" (zeroLe (Var 0)) (zeroLe (App (Global "Succ") (Var 1)))))
+stepTyped ctx nat zero succ le successor =
+    by
+        let
+            index =
+                Newest ctx (Global "Nat")
+
+            premise =
+                zeroLeFormed zero le
+                    (ByVariable sig (Global "Nat" :: ctx) 0 (Global "Nat") index)
+
+            pred =
+                ByVariable sig (zeroLe (Var 0) :: Global "Nat" :: ctx) 1 (Global "Nat")
+                    (Earlier (Global "Nat" :: ctx) 0 (Global "Nat") (zeroLe (Var 0)) index)
+
+            ih =
+                ByVariable sig (zeroLe (Var 0) :: Global "Nat" :: ctx) 0 (zeroLe (Var 1))
+                    (Newest (Global "Nat" :: ctx) (zeroLe (Var 0)))
+
+            closed : Scoped 9007199254740991 0 (Pi QMany "n" (Global "Nat") (Global "Nat"))
+            closed =
+                by auto
+
+            ctor =
+                ByConstant sig (zeroLe (Var 0) :: Global "Nat" :: ctx) "Succ"
+                    (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing 9007199254740991 succ closed
+
+            next =
+                ByApplication sig (zeroLe (Var 0) :: Global "Nat" :: ctx) QMany "n"
+                    (Global "Nat") (Global "Nat") (Global "Succ") (Var 1) ctor pred
+
+            result =
+                zeroLeFormed zero le next
+
+            implies =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+
+            inner =
+                ByAbstraction sig (Global "Nat" :: ctx) QMany "ih" (zeroLe (Var 0))
+                    (zeroLe (App (Global "Succ") (Var 1))) stepBody LProp LProp LProp
+                    premise result implies (stepBodyTyped zero successor pred ih)
+
+            product =
+                ByProduct sig (Global "Nat" :: ctx) QMany "ih" (zeroLe (Var 0))
+                    (zeroLe (App (Global "Succ") (Var 1))) LProp LProp LProp premise result implies
+        in
+        exact
+            ByAbstraction sig ctx QMany "k" (Global "Nat")
+                (Pi QMany "ih" (zeroLe (Var 0)) (zeroLe (App (Global "Succ") (Var 1))))
+                (Lam QMany "ih" (zeroLe (Var 0)) stepBody) (LType 0) LProp LProp
+                (natFormed ctx nat) product quantifyNat inner
+
+
+theorem leNatZeroTyped :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> HasType sig [] (Lam QMany "n" (Global "Nat") recursor)
+        (Pi QMany "n" (Global "Nat") (App (App (Global "LeNat") (Global "Zero")) (Var 0)))
+leNatZeroTyped nat zero succ le reflexive successor =
+    by
+        let
+            major =
+                ByVariable sig [ Global "Nat" ] 0 (Global "Nat") (Newest [] (Global "Nat"))
+
+            motive =
+                zeroLeFormed zero le
+                    (ByVariable sig [ Global "Nat", Global "Nat" ] 0 (Global "Nat")
+                        (Newest [ Global "Nat" ] (Global "Nat")))
+
+            body =
+                ByNatRec sig [ Global "Nat" ] LProp "k" (zeroLe (Var 0)) "k" "ih"
+                    (App (Global "LeRefl") (Global "Zero")) stepMinor (Var 0)
+                    nat zero succ motive (baseTyped [ Global "Nat" ] zero reflexive)
+                    (stepTyped [ Global "Nat" ] nat zero succ le successor) major
+        in
+        exact
+            ByAbstraction sig [] QMany "n" (Global "Nat") (zeroLe (Var 0)) recursor
+                (LType 0) LProp LProp (natFormed [] nat) (zeroLeFormed zero le major) quantifyNat body

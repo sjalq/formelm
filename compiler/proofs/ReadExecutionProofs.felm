@@ -1,0 +1,328 @@
+module ReadExecutionProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.ReadLoop exposing (neutral, quote, value)
+import FormElm.Kernel.ReadWork as Work exposing (Input, issue)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..))
+import FormElm.Kernel.Reader exposing (Job(..))
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.ValueQuotation exposing (Open)
+import ReadNeutralStackProofs as N
+import ReadStackProofs as Stack exposing (Fact(..), debit, spec)
+import ReadValueStackProofs as V
+import ReadbackModeProofs as Mode exposing (AtFuel(..), Debit(..), Fits, NeutralRead(..), ValueRead(..))
+import ReaderProofs exposing (callbacks, rules, scope)
+import VariableProofs
+import WorkInductionProofs exposing (Returns)
+import WorkLoopProofs
+
+
+-- One predicate describes the context available to a suspended request
+-- and the two kinds of evidence that can flow back to its caller.
+
+
+interpret :
+    (safe : Ctx -> Int -> Prop)
+    -> (values : Ctx -> Value -> Term -> Prop) -> (neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> Ctx -> Fact -> Prop
+interpret safe values neutrals ctx fact =
+    case fact of
+        Room fuel ->
+            safe ctx fuel
+
+        ValueAt v t ->
+            values ctx v t
+
+        NeutralAt n t ->
+            neutrals ctx n t
+
+
+theorem account :
+    (mode : QuoteMode) -> (fuel : Int) -> (left : Int)
+    -> debit mode fuel left -> Debit mode fuel left
+account mode fuel left =
+    by
+        cases mode
+        case PreserveGlobals ->
+            simp [debit]
+            intro same
+            rewrite same
+            exact (Restored fuel)
+
+        case UnfoldDefinitions ->
+            intro less
+            exact (Spent fuel left less)
+
+
+theorem local :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 safe : Ctx -> Int -> Prop) -> (0 locate : Ctx -> Int -> Term -> Prop)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> callbacks mode expose open safe exposes opens
+    -> scope safe locate
+    -> rules mode safe locate exposes opens values neutrals
+    -> (fuel : Int) -> (input : Input) -> (term : Term) -> (left : Int)
+    -> Returns Input Term (spec mode (interpret safe values neutrals)) (issue mode expose open fuel input) term left
+    -> spec mode (interpret safe values neutrals) fuel input term left
+local mode expose open safe locate exposes opens values neutrals external covered closed fuel input term left =
+    by
+        destruct external as exposure opening
+        destruct covered as down more
+        destruct more as extend find
+        destruct closed as acceptValue acceptNeutral
+        destruct input as ctx job
+        cases job
+        case ReadValue v ->
+            cases (fuel <= 0) as empty
+            case True ->
+                simp [issue, Work.value, empty]
+                intro success
+                exact
+                    Stack.failed (spec mode (interpret safe values neutrals)) OutOfFuel term left success
+                        (spec mode (interpret safe values neutrals) fuel ( ctx, ReadValue v ) term left)
+
+            case False ->
+                intro success fit
+                let
+                    positive : (0 < fuel) == True
+                    positive =
+                        by omega
+                in
+                destruct
+                    V.sound mode (interpret safe values neutrals) (expose ctx) open ctx fuel (exposes ctx) (opens ctx)
+                        (down ctx fuel fit) (extend ctx fuel fit)
+                        (\unfold -> exposure unfold ctx fuel fit) (opening ctx fuel fit)
+                        v term left success
+                        as viewed spent
+                exact (MkAnd (acceptValue ctx fuel fit positive v term viewed) spent)
+
+        case ReadNeutral n ->
+            cases (fuel <= 0) as empty
+            case True ->
+                simp [issue, Work.neutral, empty]
+                intro success
+                exact
+                    Stack.failed (spec mode (interpret safe values neutrals)) OutOfFuel term left success
+                        (spec mode (interpret safe values neutrals) fuel ( ctx, ReadNeutral n ) term left)
+
+            case False ->
+                intro success fit
+                let
+                    positive : (0 < fuel) == True
+                    positive =
+                        by omega
+                in
+                destruct
+                    N.sound mode (interpret safe values neutrals) ctx fuel (locate ctx)
+                        (down ctx fuel fit) (find ctx fuel fit) n term left success
+                        as viewed less
+                exact (MkAnd (acceptNeutral ctx fuel fit positive n term viewed) less)
+
+
+theorem sound :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 safe : Ctx -> Int -> Prop) -> (0 locate : Ctx -> Int -> Term -> Prop)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> (0 values : Ctx -> Value -> Term -> Prop) -> (0 neutrals : Ctx -> Neutral -> Term -> Prop)
+    -> callbacks mode expose open safe exposes opens
+    -> scope safe locate
+    -> rules mode safe locate exposes opens values neutrals
+    -> (fuel : Int)
+    -> AtFuel mode safe (value mode expose open) (neutral mode expose open) values neutrals fuel
+sound mode expose open safe locate exposes opens values neutrals external covered closed fuel =
+    by
+        let
+            step =
+                local mode expose open safe locate exposes opens values neutrals external covered closed
+
+            valueCase :
+                (ctx : Ctx) -> safe ctx fuel -> (v : Value) -> (t : Term) -> (left : Int)
+                -> value mode expose open ctx fuel v == Ok ( t, left )
+                -> values ctx v t /\ Debit mode fuel left
+            valueCase ctx fit v t left success =
+                by
+                    let
+                        proved =
+                            WorkLoopProofs.successful (issue mode expose open) (spec mode (interpret safe values neutrals)) step fuel ( ctx, ReadValue v )
+                                t left success
+                    in
+                    destruct Stack.readValue mode (interpret safe values neutrals) ctx fuel v t left proved fit as viewed cost
+                    exact (MkAnd viewed (account mode fuel left cost))
+
+            neutralCase :
+                (ctx : Ctx) -> safe ctx fuel -> (n : Neutral) -> (t : Term) -> (left : Int)
+                -> neutral mode expose open ctx fuel n == Ok ( t, left )
+                -> neutrals ctx n t /\ (left < fuel) == True
+            neutralCase ctx fit n t left success =
+                by
+                    let
+                        proved =
+                            WorkLoopProofs.successful (issue mode expose open) (spec mode (interpret safe values neutrals))
+                                step fuel ( ctx, ReadNeutral n ) t left success
+                    in
+                    destruct Stack.readNeutral mode (interpret safe values neutrals) ctx fuel n t left proved fit as viewed cost
+                    exact (MkAnd viewed cost)
+        in
+        exact
+            Together mode safe (value mode expose open) (neutral mode expose open)
+                values neutrals fuel valueCase neutralCase
+
+-- Instantiate the invariant with concrete derivations in all contexts
+-- that have room for the remaining binder levels.
+
+
+theorem readback :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> callbacks mode expose open (\ctx fuel -> Fits ctx fuel) exposes opens
+    -> (fuel : Int)
+    -> AtFuel mode (\ctx k -> Fits ctx k)
+        (value mode expose open) (neutral mode expose open)
+        (\ctx v t -> ValueRead mode exposes opens ctx v t)
+        (\ctx n t -> NeutralRead mode exposes opens ctx n t)
+        fuel
+readback mode expose open exposes opens external =
+    by
+        apply
+            sound mode expose open (\ctx fuel -> Fits ctx fuel)
+                (\ctx level t -> VariableProofs.Quotes ctx level t)
+                exposes opens (\scope x y -> ValueRead mode exposes opens scope x y)
+                (\scope x y -> NeutralRead mode exposes opens scope x y) external
+                (MkAnd Mode.restrict (MkAnd Mode.under Mode.variable))
+        split
+        case Left ->
+            intro ctx fuel fit positive v t viewed
+            exact
+                ValueRule mode exposes opens
+                    (\scope x y -> ValueRead mode exposes opens scope x y)
+                    (\scope x y -> NeutralRead mode exposes opens scope x y)
+                    (\_ _ _ prior -> prior) (\_ _ _ prior -> prior)
+                    ctx v t viewed
+
+        case Right ->
+            intro ctx fuel fit positive n t viewed
+            exact
+                NeutralRule mode exposes opens
+                    (\scope x y -> ValueRead mode exposes opens scope x y)
+                    (\scope x y -> NeutralRead mode exposes opens scope x y)
+                    (\_ _ _ prior -> prior) (\_ _ _ prior -> prior)
+                    ctx n t viewed
+
+
+-- Dropping the syntax invariant leaves fuel accounting for all contexts,
+-- even if their depth is too large to open another binder.
+
+
+theorem budgets :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (mode == UnfoldDefinitions
+        -> (ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+        -> (v : Value) -> (result : Value) -> (remaining : Int)
+        -> expose ctx fuel v == Ok ( result, remaining )
+        -> (remaining <= fuel) == True
+       )
+    -> ((ctx : Ctx) -> (fuel : Int) -> (0 < fuel) == True
+        -> (k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < fuel) == True
+        -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> (remaining <= k) == True
+       )
+    -> (fuel : Int) -> (ctx : Ctx)
+    -> ((v : Value) -> (t : Term) -> (left : Int)
+        -> value mode expose open ctx fuel v == Ok ( t, left )
+        -> Debit mode fuel left
+       )
+        /\ ((n : Neutral) -> (t : Term) -> (left : Int)
+            -> neutral mode expose open ctx fuel n == Ok ( t, left )
+            -> (left < fuel) == True
+           )
+budgets mode expose open exposure opening fuel ctx =
+    by
+        let
+            trivial =
+                Refl Bool True
+
+            external :
+                callbacks mode expose open (\_ _ -> True == True)
+                    (\_ _ _ -> True == True) (\_ _ _ _ -> True == True)
+            external =
+                by
+                    split
+                    case Left ->
+                        intro selected scope amount _ positive v result left success
+                        exact (MkAnd trivial (exposure selected scope amount positive v result left success))
+
+                    case Right ->
+                        intro scope amount _ positive k closure body left less success
+                        exact (MkAnd trivial (opening scope amount positive k closure body left less success))
+
+            anywhere :
+                scope (\_ _ -> True == True) (\_ _ _ -> True == True)
+            anywhere =
+                by
+                    split
+                    case Left -> auto
+                    case Right ->
+                        split
+                        case Left -> auto
+                        case Right -> auto
+
+            both :
+                (k : Int) ->
+                    AtFuel mode (\_ _ -> True == True)
+                        (value mode expose open) (neutral mode expose open)
+                        (\_ _ _ -> True == True) (\_ _ _ -> True == True) k
+            both =
+                by
+                    apply
+                        sound mode expose open
+                            (\_ _ -> True == True) (\_ _ _ -> True == True)
+                            (\_ _ _ -> True == True) (\_ _ _ _ -> True == True)
+                            (\_ _ _ -> True == True) (\_ _ _ -> True == True)
+                            external anywhere
+                    split
+                    case Left -> auto
+                    case Right -> auto
+        in
+        split
+        case Left ->
+            intro v t left success
+            destruct Mode.valueAt (both fuel) ctx trivial v t left success as _ debit
+            exact debit
+
+        case Right ->
+            intro n t left success
+            destruct Mode.neutralAt (both fuel) ctx trivial n t left success as _ less
+            exact less
+
+-- The public operation forgets the residual budget only after a
+-- successful read. The input environment may contain open binders.
+
+
+theorem quoted :
+    (mode : QuoteMode) -> (expose : Ctx -> Expose) -> (open : Open)
+    -> (0 exposes : Ctx -> Value -> Value -> Prop) -> (0 opens : Ctx -> Closure -> Value -> Value -> Prop)
+    -> callbacks mode expose open (\ctx fuel -> Fits ctx fuel) exposes opens
+    -> (ctx : Ctx) -> (fuel : Int) -> Fits ctx fuel -> (v : Value) -> (term : Term)
+    -> quote mode expose open ctx fuel v == Ok term
+    -> ValueRead mode exposes opens ctx v term
+quoted mode expose open exposes opens external ctx fuel fit v term =
+    by
+        cases value mode expose open ctx fuel v as result
+        case Err reason ->
+            simp [quote, result]
+            intro impossible
+            discriminate impossible
+
+        case Ok pair ->
+            destruct pair as t left
+            simp [quote, result]
+            intro success
+            injection success as same
+            rewrite <- same
+            destruct
+                Mode.valueAt (readback mode expose open exposes opens external fuel) ctx fit v t left result
+                as viewed cost
+            exact viewed

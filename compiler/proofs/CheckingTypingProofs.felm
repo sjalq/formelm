@@ -1,0 +1,547 @@
+module CheckingTypingProofs exposing (..)
+
+import CheckingFormationProofs exposing (Formed(..), abstraction, convert, proposition, sortFormed)
+import CheckingProofs as Trace exposing (Compared(..), Prepared(..), Sorted(..))
+import ConversionTypingProofs exposing (HasType)
+import DefinitionEqualityProofs exposing (Equivalent)
+import FormElm.CoreRules exposing (CheckMode(..), ULevel)
+import FormElm.Kernel.Checking exposing (Services, check, sort)
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Term exposing (Level(..), Quantity, Term(..))
+import FormElm.Universe exposing (Normal)
+import RegistrationProofs as Registration
+import SortProofs exposing (Reads)
+import TypingProofs exposing (Binding)
+
+
+-- Inference supplies its own syntax. In particular it knows neither
+-- the expected value nor the type to which checking will convert.
+
+
+type Inferred :
+    List Binding -> List Term -> (Value -> Term -> Prop) -> Term -> Value -> Prop
+    = Found :
+        (sig : List Binding) -> (gamma : List Term) -> (0 represents : Value -> Term -> Prop)
+        -> (term : Term) -> (actual : Value) -> (ty : Term)
+        -> HasType sig gamma term ty
+        -> Formed sig gamma ty
+        -> (0 meaning : represents actual ty)
+        -> Inferred sig gamma represents term actual
+
+
+inference :
+    (svc : Services usage) -> (sig : List Binding)
+    -> (aligned : Ctx -> List Term -> Prop) -> (represents : Ctx -> Value -> Term -> Prop)
+    -> (ctx : Ctx) -> (term : Term) -> Prop
+inference svc sig aligned represents ctx term =
+    (gamma : List Term) -> aligned ctx gamma
+    -> (actual : Value) -> (used : usage)
+    -> svc.infer ctx ErasedMode term == Ok ( actual, used )
+    -> Inferred sig gamma (represents ctx) term actual
+
+
+-- Only non-lambda leaves and the annotations along the lambda prefix
+-- need inference. Descending through a lambda keeps its binder metadata
+-- and the context extension used by production. The domain is a value
+-- supplied by the exposed Pi, not the value of the annotation.
+
+
+type Query : Ctx -> Term -> Ctx -> Term -> Prop
+    = Leaf :
+        (ctx : Ctx) -> (term : Term)
+        -> (0 other :
+                (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+                -> term == Lam q name ty body -> Empty
+           )
+        -> Query ctx term ctx term
+
+    | Annotation :
+        (ctx : Ctx) -> (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+        -> Query ctx (Lam q name ty body) ctx ty
+
+    | Under :
+        (ctx : Ctx) -> (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+        -> (dom : Value) -> (site : Ctx) -> (subject : Term)
+        -> Query (extendCtx name q dom Nothing ctx) body site subject
+        -> Query ctx (Lam q name ty body) site subject
+
+
+queries :
+    (svc : Services usage) -> (sig : List Binding)
+    -> (aligned : Ctx -> List Term -> Prop) -> (represents : Ctx -> Value -> Term -> Prop)
+    -> (ctx : Ctx) -> (term : Term) -> Prop
+queries svc sig aligned represents ctx term =
+    (site : Ctx) -> (subject : Term)
+    -> Query ctx term site subject
+    -> inference svc sig aligned represents site subject
+
+
+-- The two shapes of weak head exposure. A product exposes the syntax
+-- of its domain and the meaning of the closure under a fresh binder.
+-- Its codomain must initially be formed over that exposed domain.
+
+
+type SortHead : List Binding -> Term -> Level -> Prop
+    = Universe :
+        (sig : List Binding) -> (ty : Term) -> (level : Level) -> (meaning : ULevel Normal)
+        -> Reads level meaning
+        -> Equivalent sig ty (Sort level)
+        -> SortHead sig ty level
+
+
+type ProductHead :
+    List Binding -> List Term -> (Value -> Term -> Prop) -> (Closure -> Term -> Prop)
+    -> Term -> Quantity -> String -> Value -> Closure -> Prop
+    = Function :
+        (sig : List Binding) -> (gamma : List Term)
+        -> (0 represents : Value -> Term -> Prop) -> (0 codomain : Closure -> Term -> Prop)
+        -> (ty : Term) -> (q : Quantity) -> (binder : String) -> (dom : Value) -> (cod : Closure)
+        -> (d : Term) -> (b : Term)
+        -> Formed sig gamma d
+        -> Formed sig (d :: gamma) b
+        -> (0 domain : represents dom d)
+        -> (0 result : codomain cod b)
+        -> Equivalent sig (Pi q binder d b) ty
+        -> ProductHead sig gamma represents codomain ty q binder dom cod
+
+
+-- The laws mention individual callbacks on types and context extension.
+-- Opening is restricted to the fresh neutral. Conversion of a context
+-- entry transports formation of the codomain only. The proof of the
+-- checked body comes from induction in this new context.
+
+
+type Laws usage :
+    Services usage -> List Binding -> (Ctx -> List Term -> Prop)
+    -> (Ctx -> Value -> Term -> Prop) -> (Ctx -> Closure -> Term -> Prop) -> Prop
+    = Sound :
+        (0 svc : Services usage) -> (0 sig : List Binding)
+        -> (0 aligned : Ctx -> List Term -> Prop)
+        -> (0 represents : Ctx -> Value -> Term -> Prop)
+        -> (0 codomain : Ctx -> Closure -> Term -> Prop)
+        -> (0 universe :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (value : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx value ty
+                -> (level : Level) -> (left : Int)
+                -> svc.expose ctx value == Ok ( VSort level, left )
+                -> SortHead sig ty level
+           )
+        -> (0 function :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (value : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx value ty
+                -> (q : Quantity) -> (binder : String) -> (dom : Value) -> (cod : Closure) -> (left : Int)
+                -> svc.expose ctx value == Ok ( VPi q binder dom cod, left )
+                -> ProductHead sig gamma (represents ctx) (codomain ctx) ty q binder dom cod
+           )
+        -> (0 evaluate :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (ty : Term) -> Formed sig gamma ty -> (value : Value)
+                -> svc.evaluate ctx.envVals ty == Ok value -> represents ctx value ty
+           )
+        -> (0 compare :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (x : Value) -> (y : Value) -> (a : Term) -> (b : Term)
+                -> Formed sig gamma a -> Formed sig gamma b
+                -> represents ctx x a -> represents ctx y b
+                -> (fuel : Int) -> svc.compare fuel ctx x y == Ok ()
+                -> Equivalent sig a b
+           )
+        -> (0 extend :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (name : String) -> (q : Quantity) -> (dom : Value) -> (d : Term) -> (a : Term)
+                -> Formed sig gamma d -> Formed sig gamma a -> represents ctx dom d
+                -> Equivalent sig a d
+                -> aligned (extendCtx name q dom Nothing ctx) (a :: gamma)
+           )
+        -> (0 change :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (d : Term) -> (a : Term) -> (b : Term)
+                -> Formed sig gamma d -> Formed sig gamma a -> Equivalent sig a d
+                -> Formed sig (d :: gamma) b -> Formed sig (a :: gamma) b
+           )
+        -> (0 open :
+                (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+                -> (name : String) -> (q : Quantity) -> (dom : Value) -> (a : Term)
+                -> aligned (extendCtx name q dom Nothing ctx) (a :: gamma)
+                -> (cod : Closure) -> (b : Term) -> codomain ctx cod b -> Formed sig (a :: gamma) b
+                -> (fuel : Int) -> (value : Value) -> (remaining : Int)
+                -> svc.open fuel cod (VNeutral (NVar ctx.depth)) == Ok ( value, remaining )
+                -> represents (extendCtx name q dom Nothing ctx) value b
+           )
+        -> Laws usage svc sig aligned represents codomain
+
+
+theorem withInferred :
+    Inferred sig gamma represents term actual
+    -> (0 goal : Prop)
+    -> ((ty : Term) -> HasType sig gamma term ty -> Formed sig gamma ty -> represents actual ty -> goal)
+    -> goal
+withInferred evidence =
+    by
+        cases evidence
+        case Found _ _ _ _ _ ty typed formed meaning ->
+            intro goal finish
+            exact (finish ty typed formed meaning)
+
+
+theorem atSort :
+    SortHead sig ty level
+    -> HasType sig gamma term ty -> Formed sig gamma ty
+    -> HasType sig gamma term (Sort level) /\ Formed sig gamma term
+atSort head =
+    by
+        cases head
+        case Universe s a u x known same ->
+            intro typed formed
+            let
+                sorted =
+                    convert typed formed (sortFormed s gamma u x known) same
+            in
+            exact (MkAnd sorted (At s gamma term u x sorted known))
+
+
+theorem exposedSort :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (value : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx value ty
+    -> (level : Level) -> (left : Int)
+    -> svc.expose ctx value == Ok ( VSort level, left )
+    -> SortHead sig ty level
+exposedSort laws =
+    by
+        cases laws
+        case Sound _ _ _ _ _ universe _ _ _ _ _ _ -> exact universe
+
+
+theorem sortedTyping :
+    Sorted usage svc ctx term level
+    -> Laws usage svc sig aligned represents codomain
+    -> (gamma : List Term) -> aligned ctx gamma
+    -> inference svc sig aligned represents ctx term
+    -> HasType sig gamma term (Sort level) /\ Formed sig gamma term
+sortedTyping evidence =
+    by
+        cases evidence
+        case SortedAt run site subject u actual used left inferred exposed ->
+            intro laws gamma linked infer
+            let
+                found : Inferred sig gamma (represents site) subject actual
+                found =
+                    infer gamma linked actual used inferred
+            in
+            apply withInferred found (HasType sig gamma subject (Sort u) /\ Formed sig gamma subject)
+            intro ty typed formed represented
+            exact
+                atSort (exposedSort laws site gamma linked actual ty formed represented u left exposed)
+                    typed formed
+
+
+theorem sortTyping :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (term : Term) -> (level : Level)
+    -> inference svc sig aligned represents ctx term
+    -> sort svc ctx term == Ok level
+    -> HasType sig gamma term (Sort level)
+sortTyping laws ctx gamma linked term level infer success =
+    by
+        destruct
+            sortedTyping (Trace.sortSound svc ctx term level success) laws gamma linked infer
+            as typed _
+        exact typed
+
+
+theorem equalTypes :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (x : Value) -> (y : Value) -> (a : Term) -> (b : Term)
+    -> Formed sig gamma a -> Formed sig gamma b
+    -> represents ctx x a -> represents ctx y b
+    -> (fuel : Int) -> svc.compare fuel ctx x y == Ok ()
+    -> Equivalent sig a b
+equalTypes laws =
+    by
+        cases laws
+        case Sound _ _ _ _ _ _ _ _ compare _ _ _ -> exact compare
+
+
+theorem evaluated :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (ty : Term) -> Formed sig gamma ty -> (value : Value)
+    -> svc.evaluate ctx.envVals ty == Ok value -> represents ctx value ty
+evaluated laws =
+    by
+        cases laws
+        case Sound _ _ _ _ _ _ _ evaluate _ _ _ _ -> exact evaluate
+
+
+theorem comparedTyping :
+    Compared usage svc ctx mode term expected used
+    -> mode == ErasedMode
+    -> Laws usage svc sig aligned represents codomain
+    -> (gamma : List Term) -> aligned ctx gamma
+    -> (ty : Term) -> Formed sig gamma ty -> represents ctx expected ty
+    -> inference svc sig aligned represents ctx term
+    -> HasType sig gamma term ty
+comparedTyping evidence =
+    by
+        cases evidence
+        case ComparedAt run context how subject target original actual inferred compared ->
+            intro erased laws gamma linked ty formed represented infer
+            let
+                known : run.infer context ErasedMode subject == Ok ( actual, original )
+                known =
+                    by
+                        rewrite <- erased
+                        exact inferred
+
+                found : Inferred sig gamma (represents context) subject actual
+                found =
+                    infer gamma linked actual original known
+            in
+            apply withInferred found (HasType sig gamma subject ty)
+            intro a typed source meaning
+            exact
+                convert typed source formed
+                    (equalTypes laws context gamma linked actual target a ty source formed meaning
+                        represented run.fuel compared)
+
+
+theorem withProduct :
+    ProductHead sig gamma represents codomain ty q binder dom cod
+    -> (0 goal : Prop)
+    -> ((d : Term) -> (b : Term)
+        -> Formed sig gamma d -> Formed sig (d :: gamma) b
+        -> represents dom d -> codomain cod b
+        -> Equivalent sig (Pi q binder d b) ty -> goal)
+    -> goal
+withProduct evidence =
+    by
+        cases evidence
+        case Function _ _ _ _ _ _ _ _ _ d b first second domain result same ->
+            intro goal finish
+            exact (finish d b first second domain result same)
+
+
+accepts :
+    (svc : Services usage) -> (sig : List Binding)
+    -> (aligned : Ctx -> List Term -> Prop) -> (represents : Ctx -> Value -> Term -> Prop)
+    -> (ctx : Ctx) -> (term : Term) -> (expected : Value) -> Prop
+accepts svc sig aligned represents ctx term expected =
+    queries svc sig aligned represents ctx term
+    -> (gamma : List Term) -> aligned ctx gamma
+    -> (ty : Term) -> Formed sig gamma ty -> represents ctx expected ty
+    -> HasType sig gamma term ty
+
+
+theorem lambdaAt :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+    -> (target : Value) -> (ty : Term) -> Formed sig gamma ty -> represents ctx target ty
+    -> (binder : String) -> (dom : Value) -> (cod : Closure) -> (left : Int)
+    -> (annotation : Value) -> (bodyType : Value) -> (remaining : Int)
+    -> svc.expose ctx target == Ok ( VPi q binder dom cod, left )
+    -> Formed sig gamma a
+    -> svc.evaluate ctx.envVals a == Ok annotation
+    -> svc.compare left ctx annotation dom == Ok ()
+    -> svc.open left cod (VNeutral (NVar ctx.depth)) == Ok ( bodyType, remaining )
+    -> queries svc sig aligned represents ctx (Lam q name a body)
+    -> accepts svc sig aligned represents (extendCtx name q dom Nothing ctx) body bodyType
+    -> HasType sig gamma (Lam q name a body) ty
+lambdaAt laws =
+    by
+        cases laws
+        case Sound run s valid meaning family _ function evaluate compare extend change open ->
+            intro ctx gamma linked q name a body target ty formed represented
+            intro binder dom cod left annotation bodyType remaining exposed domain computed compared opened
+            intro inputs child
+            apply
+                withProduct (function ctx gamma linked target ty formed represented q binder dom cod left exposed)
+                    (HasType s gamma (Lam q name a body) ty)
+            intro d b first second actual result equivalent
+            let
+                annotated =
+                    evaluate ctx gamma linked a domain annotation computed
+
+                same =
+                    compare ctx gamma linked annotation dom a d domain first annotated actual left compared
+
+                next =
+                    extend ctx gamma linked name q dom d a first domain actual same
+
+                under =
+                    change ctx gamma linked d a b first domain same second
+
+                returned =
+                    open ctx gamma linked name q dom a next cod b result under left bodyType remaining opened
+
+                needed : queries run s valid meaning (extendCtx name q dom Nothing ctx) body
+                needed =
+                    by
+                        intro site subject query
+                        exact
+                            inputs site subject
+                                (Under ctx q name a body dom site subject query)
+
+                inner : HasType s (a :: gamma) body b
+                inner =
+                    child needed (a :: gamma) next b under returned
+            in
+            exact (abstraction q name binder domain under inner formed same equivalent)
+
+
+theorem preparedTyping :
+    Prepared usage svc ctx q name a expected extended bodyType
+    -> Laws usage svc sig aligned represents codomain
+    -> (body : Term)
+    -> accepts svc sig aligned represents extended body bodyType
+    -> accepts svc sig aligned represents ctx (Lam q name a body) expected
+preparedTyping evidence =
+    by
+        cases evidence
+        case PreparedAt run context qty label domain target result binder dom cod left level annotation remaining exposed sorted computed compared opened ->
+            intro laws body child inputs gamma linked ty formed represented
+            destruct
+                sortedTyping sorted laws gamma linked
+                    (inputs context domain (Annotation context qty label domain body))
+                as _ valid
+            exact
+                lambdaAt laws context gamma linked qty label domain body target ty formed represented
+                    binder dom cod left annotation result remaining exposed valid computed compared opened
+                    inputs child
+
+
+theorem leafTyping :
+    Laws usage svc sig aligned represents codomain
+    -> (used : usage) -> Compared usage svc ctx ErasedMode term expected used
+    -> ((q : Quantity) -> (name : String) -> (a : Term) -> (body : Term)
+        -> term == Lam q name a body -> Empty)
+    -> accepts svc sig aligned represents ctx term expected
+leafTyping laws used compared other =
+    by
+        intro inputs gamma linked ty formed represented
+        exact
+            comparedTyping compared (Refl CheckMode ErasedMode) laws gamma linked ty formed represented
+                (inputs ctx term (Leaf ctx term other))
+
+
+-- The induction generalizes both the syntax context and expected
+-- syntax. In particular a recursive lambda may be checked against
+-- the open codomain of a previously exposed dependent product.
+
+
+theorem checkedTyping :
+    Laws usage svc sig aligned represents codomain
+    -> Trace.Checked usage svc applied ctx mode term expected used
+    -> mode == ErasedMode
+    -> accepts svc sig aligned represents ctx term expected
+checkedTyping laws evidence erased =
+    Trace.erasedFold evidence erased
+        (\(prefix : Int) (context : Ctx) (subject : Term) (target : Value) (result : usage) ->
+            accepts svc sig aligned represents context subject target
+        )
+        (\prefix context subject target result prop classified other compared ->
+            leafTyping laws result compared other
+        )
+        (\prefix context q name a body target result prop extended bodyType inner classified prepared child left ->
+            preparedTyping prepared laws body child
+        )
+
+
+theorem checkTyping :
+    Laws usage svc sig aligned represents codomain
+    -> (applied : Int) -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (term : Term) -> (expected : Value) -> (used : usage)
+    -> (ty : Term) -> Formed sig gamma ty -> represents ctx expected ty
+    -> queries svc sig aligned represents ctx term
+    -> check svc applied ctx ErasedMode term expected == Ok used
+    -> HasType sig gamma term ty
+checkTyping laws applied ctx gamma linked term expected used ty formed represented inputs success =
+    by
+        let
+            path : Trace.Checked usage svc applied ctx ErasedMode term expected used
+            path =
+                Trace.checkSound svc applied ctx ErasedMode term expected used success
+
+            accepted : accepts svc sig aligned represents ctx term expected
+            accepted =
+                checkedTyping laws path (Refl CheckMode ErasedMode)
+        in
+        exact (accepted inputs gamma linked ty formed represented)
+
+
+-- Registration uses the empty prefix. The evaluated value witnesses
+-- the original claim, which remains the result type of the proof.
+
+
+theorem checkEvaluated :
+    Laws usage svc sig aligned represents codomain
+    -> (ctx : Ctx) -> (gamma : List Term) -> aligned ctx gamma
+    -> (claim : Term) -> (proof : Term) -> (expected : Value) -> (used : usage)
+    -> HasType sig gamma claim (Sort LProp)
+    -> svc.evaluate ctx.envVals claim == Ok expected
+    -> queries svc sig aligned represents ctx proof
+    -> check svc 0 ctx ErasedMode proof expected == Ok used
+    -> HasType sig gamma proof claim
+checkEvaluated laws ctx gamma linked claim proof expected used typed computed inputs success =
+    by
+        let
+            formed =
+                proposition typed
+
+            represented =
+                evaluated laws ctx gamma linked claim formed expected computed
+        in
+        exact
+            checkTyping laws 0 ctx gamma linked proof expected used claim formed represented inputs success
+
+
+-- Registration.Checked retains exactly the three successes of
+-- Registration.proposition. The equalities below only fix its wiring
+-- to one instance of the checker in the old environment.
+
+
+theorem registrationTyping :
+    Registration.Checked env usage checks before ctx claim proof
+    -> (svc : Services usage)
+    -> checks.inferSort before == sort svc
+    -> checks.eval before == svc.evaluate
+    -> checks.checkIn before == check svc 0
+    -> Laws usage svc sig aligned represents codomain
+    -> (gamma : List Term) -> aligned ctx gamma
+    -> inference svc sig aligned represents ctx claim
+    -> queries svc sig aligned represents ctx proof
+    -> HasType sig gamma claim (Sort LProp) /\ HasType sig gamma proof claim
+registrationTyping evidence =
+    by
+        cases evidence
+        case Registration.Witness run old site statement term expected used sorted computed checked ->
+            intro svc sorting evaluating checking laws gamma linked infer inputs
+            let
+                sortedHere : sort svc site statement == Ok LProp
+                sortedHere =
+                    by
+                        rewrite <- sorting
+                        exact sorted
+
+                evaluatedHere : svc.evaluate site.envVals statement == Ok expected
+                evaluatedHere =
+                    by
+                        rewrite <- evaluating
+                        exact computed
+
+                checkedHere : check svc 0 site ErasedMode term expected == Ok used
+                checkedHere =
+                    by
+                        rewrite <- checking
+                        exact checked
+
+                formed =
+                    sortTyping laws site gamma linked statement LProp infer sortedHere
+            in
+            exact
+                MkAnd formed
+                    (checkEvaluated laws site gamma linked statement term expected used
+                        formed evaluatedHere inputs checkedHere)

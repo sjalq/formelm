@@ -1,0 +1,515 @@
+module CheckingProofs exposing (..)
+
+import BinderConversionProofs exposing (checkedQuantity, different, sameQuantity)
+import FormElm.CoreRules exposing (CheckMode(..))
+import FormElm.Kernel.Checking exposing (Services, check, compareInferred, decrease, effective, prepare, sort)
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Term exposing (Level, Quantity, Term(..))
+
+
+-- Sorting discards usage and the remaining budget, but its witness
+-- retains both results and the mode in which inference ran.
+
+
+type Sorted usage : Services usage -> Ctx -> Term -> Level -> Prop
+    = SortedAt :
+        (svc : Services usage) -> (ctx : Ctx) -> (term : Term) -> (level : Level)
+        -> (ty : Value) -> (used : usage) -> (left : Int)
+        -> (0 inferred : svc.infer ctx ErasedMode term == Ok ( ty, used ))
+        -> (0 exposed : svc.expose ctx ty == Ok ( VSort level, left ))
+        -> Sorted usage svc ctx term level
+
+
+theorem sortSound :
+    (svc : Services usage) -> (ctx : Ctx) -> (term : Term) -> (level : Level)
+    -> sort svc ctx term == Ok level
+    -> Sorted usage svc ctx term level
+sortSound svc ctx term level =
+    by
+        cases svc.infer ctx ErasedMode term as inferred
+        case Err _ ->
+            rewrite inferred
+            intro impossible
+            discriminate impossible
+
+        case Ok result ->
+            destruct result as ty used
+            rewrite inferred
+            cases svc.expose ctx ty as exposed
+            case Err _ ->
+                rewrite exposed
+                intro impossible
+                discriminate impossible
+
+            case Ok output ->
+                destruct output as head left
+                rewrite exposed
+                cases head
+                case VSort actual ->
+                    intro success
+                    injection success as same
+                    rewrite <- same
+                    exact (SortedAt svc ctx term actual ty used left inferred exposed)
+
+                case _ ->
+                    intro impossible
+                    discriminate impossible
+
+
+theorem sortComplete :
+    Sorted usage svc ctx term level
+    -> sort svc ctx term == Ok level
+sortComplete evidence =
+    by
+        cases evidence
+        case SortedAt run context subject result ty used left inferred exposed ->
+            rewrite inferred
+            rewrite exposed
+            refl
+
+
+-- An inferred term is compared with the entire service budget.
+-- Its original usage is returned unchanged.
+
+
+type Compared usage : Services usage -> Ctx -> CheckMode -> Term -> Value -> usage -> Prop
+    = ComparedAt :
+        (svc : Services usage) -> (ctx : Ctx) -> (mode : CheckMode)
+        -> (term : Term) -> (expected : Value) -> (used : usage) -> (actual : Value)
+        -> (0 inferred : svc.infer ctx mode term == Ok ( actual, used ))
+        -> (0 compared : svc.compare svc.fuel ctx actual expected == Ok ())
+        -> Compared usage svc ctx mode term expected used
+
+
+theorem compareSound :
+    (svc : Services usage) -> (ctx : Ctx) -> (mode : CheckMode)
+    -> (term : Term) -> (expected : Value) -> (used : usage)
+    -> compareInferred svc ctx mode term expected == Ok used
+    -> Compared usage svc ctx mode term expected used
+compareSound svc ctx mode term expected used =
+    by
+        cases svc.infer ctx mode term as inferred
+        case Err _ ->
+            rewrite inferred
+            intro impossible
+            discriminate impossible
+
+        case Ok result ->
+            destruct result as actual original
+            rewrite inferred
+            cases svc.compare svc.fuel ctx actual expected as compared
+            case Err _ ->
+                rewrite compared
+                intro impossible
+                discriminate impossible
+
+            case Ok unit ->
+                cases unit
+                case _ ->
+                    rewrite compared
+                    intro success
+                    injection success as same
+                    rewrite <- same
+                    exact (ComparedAt svc ctx mode term expected original actual inferred compared)
+
+
+theorem compareComplete :
+    Compared usage svc ctx mode term expected used
+    -> compareInferred svc ctx mode term expected == Ok used
+compareComplete evidence =
+    by
+        cases evidence
+        case ComparedAt run context how subject target original actual inferred compared ->
+            rewrite inferred
+            rewrite compared
+            refl
+
+
+-- The expected Pi supplies the domain stored in the context. Its
+-- remaining budget serves both comparison and opening, and the old
+-- depth supplies the fresh variable used in the codomain.
+
+
+type Prepared usage :
+    Services usage -> Ctx -> Quantity -> String -> Term -> Value -> Ctx -> Value -> Prop
+    = PreparedAt :
+        (svc : Services usage) -> (ctx : Ctx) -> (q : Quantity) -> (name : String)
+        -> (ty : Term) -> (expected : Value) -> (bodyType : Value)
+        -> (binder : String) -> (dom : Value) -> (cod : Closure) -> (left : Int)
+        -> (level : Level) -> (annotation : Value) -> (remaining : Int)
+        -> (0 exposed : svc.expose ctx expected == Ok ( VPi q binder dom cod, left ))
+        -> Sorted usage svc ctx ty level
+        -> (0 evaluated : svc.evaluate ctx.envVals ty == Ok annotation)
+        -> (0 compared : svc.compare left ctx annotation dom == Ok ())
+        -> (0 opened : svc.open left cod (VNeutral (NVar ctx.depth)) == Ok ( bodyType, remaining ))
+        -> Prepared usage svc ctx q name ty expected (extendCtx name q dom Nothing ctx) bodyType
+
+
+theorem prepareSound :
+    (svc : Services usage) -> (ctx : Ctx) -> (q : Quantity) -> (name : String)
+    -> (ty : Term) -> (expected : Value) -> (extended : Ctx) -> (bodyType : Value)
+    -> prepare svc ctx q name ty expected == Ok ( extended, bodyType )
+    -> Prepared usage svc ctx q name ty expected extended bodyType
+prepareSound svc ctx q name ty expected extended bodyType =
+    by
+        cases svc.expose ctx expected as exposed
+        case Err _ ->
+            rewrite exposed
+            intro impossible
+            discriminate impossible
+
+        case Ok output ->
+            destruct output as head left
+            rewrite exposed
+            cases head
+            case VPi other binder dom cod ->
+                cases different q other as mismatch
+                case True ->
+                    rewrite mismatch
+                    intro impossible
+                    discriminate impossible
+
+                case False ->
+                    rewrite mismatch
+                    let
+                        aligned : svc.expose ctx expected == Ok ( VPi q binder dom cod, left )
+                        aligned =
+                            by
+                                rewrite checkedQuantity q other mismatch
+                                exact exposed
+                    in
+                    cases sort svc ctx ty as sorted
+                    case Err _ ->
+                        rewrite sorted
+                        intro impossible
+                        discriminate impossible
+
+                    case Ok level ->
+                        rewrite sorted
+                        cases svc.evaluate ctx.envVals ty as evaluated
+                        case Err _ ->
+                            rewrite evaluated
+                            intro impossible
+                            discriminate impossible
+
+                        case Ok annotation ->
+                            rewrite evaluated
+                            cases svc.compare left ctx annotation dom as compared
+                            case Err _ ->
+                                rewrite compared
+                                intro impossible
+                                discriminate impossible
+
+                            case Ok unit ->
+                                cases unit
+                                case _ ->
+                                    rewrite compared
+                                    cases svc.open left cod (VNeutral (NVar ctx.depth)) as opened
+                                    case Err _ ->
+                                        rewrite opened
+                                        intro impossible
+                                        discriminate impossible
+
+                                    case Ok result ->
+                                        destruct result as actual remaining
+                                        rewrite opened
+                                        intro success
+                                        injection success as answer
+                                        injection answer as extension same
+                                        rewrite <- extension
+                                        rewrite <- same
+                                        exact
+                                            PreparedAt svc ctx q name ty expected actual binder dom cod left
+                                                level annotation remaining aligned
+                                                (sortSound svc ctx ty level sorted) evaluated compared opened
+
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+
+theorem prepareComplete :
+    Prepared usage svc ctx q name ty expected extended bodyType
+    -> prepare svc ctx q name ty expected == Ok ( extended, bodyType )
+prepareComplete evidence =
+    by
+        cases evidence
+        case PreparedAt run context qty label domain target result binder dom cod left level annotation remaining exposed sorted evaluated compared opened ->
+            rewrite exposed
+            rewrite sameQuantity qty
+            rewrite sortComplete sorted
+            rewrite evaluated
+            rewrite compared
+            rewrite opened
+            refl
+
+
+theorem erasedEffective :
+    (prop : Bool) -> effective ErasedMode prop == ErasedMode
+erasedEffective prop =
+    by induction prop
+
+
+theorem propositionEffective :
+    (mode : CheckMode) -> effective mode True == ErasedMode
+propositionEffective mode =
+    by refl
+
+
+theorem ordinaryEffective :
+    (mode : CheckMode) -> effective mode False == mode
+ordinaryEffective mode =
+    by refl
+
+
+theorem appliedPrefix :
+    (applied : Int) -> (0 < applied) == True -> decrease applied == applied - 1
+appliedPrefix applied =
+    by induction applied
+
+
+theorem returnedLambda :
+    (applied : Int) -> (applied <= 0) == True -> decrease applied == 0
+returnedLambda applied =
+    by induction applied
+
+
+-- Classification happens at every node. The body inherits the
+-- effective mode and the reduced prefix. Leaving that binder uses
+-- the prefix and depth from before the recursive call.
+
+
+type Checked usage :
+    Services usage -> Int -> Ctx -> CheckMode -> Term -> Value -> usage -> Prop
+    = ByInference :
+        (svc : Services usage) -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode)
+        -> (term : Term) -> (expected : Value) -> (used : usage) -> (prop : Bool)
+        -> (0 classified : svc.classify ctx expected == Ok prop)
+        -> (0 other : (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+                -> term == Lam q name ty body -> Empty)
+        -> Compared usage svc ctx (effective mode prop) term expected used
+        -> Checked usage svc applied ctx mode term expected used
+
+    | ByLambda :
+        (svc : Services usage) -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode)
+        -> (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+        -> (expected : Value) -> (used : usage) -> (prop : Bool)
+        -> (extended : Ctx) -> (bodyType : Value) -> (inner : usage)
+        -> (0 classified : svc.classify ctx expected == Ok prop)
+        -> Prepared usage svc ctx q name ty expected extended bodyType
+        -> Checked usage svc (decrease applied) extended (effective mode prop) body bodyType inner
+        -> (0 left : svc.leave applied (effective mode prop) q name ctx.depth inner == Ok used)
+        -> Checked usage svc applied ctx mode (Lam q name ty body) expected used
+
+
+theorem classificationFailed :
+    (svc : Services usage) -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode)
+    -> (term : Term) -> (expected : Value) -> (reason : KernelError)
+    -> svc.classify ctx expected == Err reason
+    -> check svc applied ctx mode term expected == Err reason
+classificationFailed svc applied ctx mode term expected reason failed =
+    by
+        cases term
+        case _ ->
+            rewrite failed
+            refl
+
+
+theorem inferenceStep :
+    (svc : Services usage) -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode)
+    -> (term : Term) -> (expected : Value) -> (prop : Bool)
+    -> svc.classify ctx expected == Ok prop
+    -> ((q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+            -> term == Lam q name ty body -> Empty)
+    -> check svc applied ctx mode term expected
+        == compareInferred svc ctx (effective mode prop) term expected
+inferenceStep svc applied ctx mode term expected prop classified =
+    by
+        cases term
+        case Lam q name ty body ->
+            intro other
+            let
+                impossible =
+                    other q name ty body (Refl Term (Lam q name ty body))
+            in
+            contradiction
+
+        case _ ->
+            intro _
+            rewrite classified
+            refl
+
+
+theorem inferenceSound :
+    (0 svc : Services usage) -> (0 applied : Int) -> (0 ctx : Ctx) -> (0 mode : CheckMode)
+    -> (0 term : Term) -> (0 expected : Value) -> (0 used : usage)
+    -> check svc applied ctx mode term expected == Ok used
+    -> ((q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+            -> term == Lam q name ty body -> Empty)
+    -> Checked usage svc applied ctx mode term expected used
+inferenceSound success other =
+    by
+        cases svc.classify ctx expected as classified
+        case Err reason ->
+            let
+                impossible : Eq (Result KernelError usage) (Err reason) (Ok used)
+                impossible =
+                    by
+                        rewrite <- classificationFailed svc applied ctx mode term expected reason classified
+                        exact success
+            in
+            discriminate impossible
+
+        case Ok prop ->
+            let
+                compared : compareInferred svc ctx (effective mode prop) term expected == Ok used
+                compared =
+                    by
+                        rewrite <- inferenceStep svc applied ctx mode term expected prop classified other
+                        exact success
+            in
+            exact
+                ByInference svc applied ctx mode term expected used prop classified other
+                    (compareSound svc ctx (effective mode prop) term expected used compared)
+
+
+-- Generalize the context, mode, prefix and result over the induction.
+-- Only the induction hypothesis for the lambda body is needed.
+
+
+theorem checkTerm :
+    (svc : Services usage) -> (term : Term)
+    -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode) -> (expected : Value) -> (used : usage)
+    -> check svc applied ctx mode term expected == Ok used
+    -> Checked usage svc applied ctx mode term expected used
+checkTerm svc term =
+    by
+        induction term
+        case Lam q name ty body _ child ->
+            intro applied ctx mode expected used
+            cases svc.classify ctx expected as classified
+            case Err _ ->
+                rewrite classified
+                intro impossible
+                discriminate impossible
+
+            case Ok prop ->
+                rewrite classified
+                cases prepare svc ctx q name ty expected as prepared
+                case Err _ ->
+                    rewrite prepared
+                    intro impossible
+                    discriminate impossible
+
+                case Ok result ->
+                    destruct result as extended bodyType
+                    rewrite prepared
+                    cases check svc (decrease applied) extended (effective mode prop) body bodyType as checked
+                    case Err _ ->
+                        rewrite checked
+                        intro impossible
+                        discriminate impossible
+
+                    case Ok inner ->
+                        rewrite checked
+                        intro left
+                        exact
+                            ByLambda svc applied ctx mode q name ty body expected used prop
+                                extended bodyType inner classified
+                                (prepareSound svc ctx q name ty expected extended bodyType prepared)
+                                (child (decrease applied) extended (effective mode prop) bodyType inner checked)
+                                left
+
+        case _ ->
+            intro applied ctx mode expected used success
+            apply inferenceSound success
+            intro q name ty body impossible
+            discriminate impossible
+
+
+theorem checkSound :
+    (svc : Services usage) -> (applied : Int) -> (ctx : Ctx) -> (mode : CheckMode)
+    -> (term : Term) -> (expected : Value) -> (used : usage)
+    -> check svc applied ctx mode term expected == Ok used
+    -> Checked usage svc applied ctx mode term expected used
+checkSound svc applied ctx mode term expected used =
+    checkTerm svc term applied ctx mode expected used
+
+
+theorem checkComplete :
+    Checked usage svc applied ctx mode term expected used
+    -> check svc applied ctx mode term expected == Ok used
+checkComplete evidence =
+    by
+        induction evidence
+        case ByInference run prefix context how subject target result prop classified other compared ->
+            rewrite inferenceStep run prefix context how subject target prop classified other
+            exact (compareComplete compared)
+
+        case ByLambda run prefix context how qty label domain body target result prop extended bodyType inner classified prepared _ left ih ->
+            rewrite classified
+            rewrite prepareComplete prepared
+            rewrite ih
+            exact left
+
+
+-- In proof mode a client can interpret the whole path using only
+-- erased inference and erased binder exits. The induction hypothesis
+-- is the client's conclusion for the body in the prepared context.
+
+
+theorem staysErased :
+    (mode : CheckMode) -> mode == ErasedMode
+    -> (prop : Bool) -> effective mode prop == ErasedMode
+staysErased mode erased prop =
+    by
+        rewrite erased
+        exact (erasedEffective prop)
+
+
+theorem erasedFold :
+    Checked usage svc applied ctx mode term expected used
+    -> mode == ErasedMode
+    -> (0 proves : Int -> Ctx -> Term -> Value -> usage -> Prop)
+    -> (0 infer :
+            (prefix : Int) -> (context : Ctx) -> (subject : Term)
+            -> (target : Value) -> (result : usage) -> (prop : Bool)
+            -> svc.classify context target == Ok prop
+            -> ((q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+                    -> subject == Lam q name ty body -> Empty)
+            -> Compared usage svc context ErasedMode subject target result
+            -> proves prefix context subject target result
+       )
+    -> (0 lambda :
+            (prefix : Int) -> (context : Ctx)
+            -> (q : Quantity) -> (name : String) -> (ty : Term) -> (body : Term)
+            -> (target : Value) -> (result : usage) -> (prop : Bool)
+            -> (extended : Ctx) -> (bodyType : Value) -> (inner : usage)
+            -> svc.classify context target == Ok prop
+            -> Prepared usage svc context q name ty target extended bodyType
+            -> proves (decrease prefix) extended body bodyType inner
+            -> svc.leave prefix ErasedMode q name context.depth inner == Ok result
+            -> proves prefix context (Lam q name ty body) target result
+       )
+    -> proves applied ctx term expected used
+erasedFold evidence =
+    by
+        induction evidence
+        case ByInference run prefix context how subject target result prop classified other compared ->
+            intro erased proves infer lambda
+            apply infer prefix context subject target result prop classified other
+            rewrite <- staysErased how erased prop
+            exact compared
+
+        case ByLambda run prefix context how qty label domain body target result prop extended bodyType inner classified prepared _ left ih ->
+            intro erased proves infer lambda
+            let
+                inherited =
+                    staysErased how erased prop
+            in
+            apply
+                lambda prefix context qty label domain body target result prop extended bodyType inner
+                    classified prepared (ih inherited proves infer lambda)
+            rewrite <- inherited
+            exact left

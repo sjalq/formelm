@@ -1,0 +1,180 @@
+module ConversionTypingExampleProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..), convertDerives, fromDerives)
+import FormElm.CoreRules exposing (ULevel(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import ParallelProofs exposing (parallel, single)
+import ReductionProofs exposing (Step(..), Steps(..))
+import ScopeProofs as Scope exposing (Scoped)
+import SortProofs exposing (Reads(..), functionLevel, propHasType, smallProduct)
+import TypingProofs exposing (..)
+
+
+-- The proposition and its proof use just the two opaque lookup facts
+-- for the nullary family and its constructor. Their initialization in
+-- the kernel is a separate obligation.
+
+
+theorem truthFormed :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Derives sig [] (Global "TrueProp") (Sort LProp)
+truthFormed truth =
+    Constant sig [] "TrueProp" (Sort LProp) Nothing 9007199254740991 truth (Scope.Universe LProp)
+
+
+appType : Term -> Term
+appType p =
+    App (Lam QMany "P" (Sort LProp) (Var 0)) p
+
+
+theorem betaProposition :
+    Derives sig ctx p (Sort LProp)
+    -> Derives sig ctx (appType p) (Sort LProp)
+betaProposition formed =
+    by
+        let
+            domain =
+                Universe sig ctx LProp (LType 0) propHasType
+
+            body =
+                Variable sig (Sort LProp :: ctx) 0 (Sort LProp) (Newest ctx (Sort LProp))
+
+            fn =
+                Abstract sig ctx QMany "P" (Sort LProp) (Sort LProp) (Var 0)
+                    (LType 0) (LType 0) (LType 0)
+                    domain (weaken (Sort LProp) domain) smallProduct body
+        in
+        exact
+            Apply sig ctx QMany "P" (Sort LProp) (Sort LProp)
+                (Lam QMany "P" (Sort LProp) (Var 0)) p fn formed
+
+
+theorem betaPath :
+    (p : Term)
+    -> Steps (appType p) p
+betaPath p =
+    Then (appType p) p p
+        (Beta QMany "P" (Sort LProp) (Var 0) p) (Done p)
+
+
+theorem betaClaimFormed :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> HasType sig [] (App (Lam QMany "P" (Sort LProp) (Var 0)) (Global "TrueProp")) (Sort LProp)
+betaClaimFormed truth =
+    fromDerives (betaProposition (truthFormed truth))
+
+
+theorem betaClaimTyped :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Declares sig "Triv" (Global "TrueProp") Nothing
+    -> HasType sig [] (Global "Triv") (App (Lam QMany "P" (Sort LProp) (Var 0)) (Global "TrueProp"))
+betaClaimTyped truth triv =
+    by
+        let
+            source =
+                truthFormed truth
+
+            proof =
+                ByConstant sig [] "Triv" (Global "TrueProp") Nothing 9007199254740991
+                    triv (Scope.Named "TrueProp")
+        in
+        exact
+            convertDerives proof source (betaProposition source)
+                (Done (Global "TrueProp")) (betaPath (Global "TrueProp"))
+
+
+theorem betaClaimClosed :
+    Scoped 9007199254740991 0 (App (Lam QMany "P" (Sort LProp) (Var 0)) (Global "TrueProp"))
+betaClaimClosed =
+    by auto
+
+
+theorem betaInMinimalSignature :
+    HasType [ Binding "Triv" (Global "TrueProp") Nothing, Binding "TrueProp" (Sort LProp) Nothing ]
+        [] (Global "Triv") (App (Lam QMany "P" (Sort LProp) (Var 0)) (Global "TrueProp"))
+betaInMinimalSignature =
+    betaClaimTyped
+        (Later [ Binding "TrueProp" (Sort LProp) Nothing ] "TrueProp" (Sort LProp) Nothing
+            (Binding "Triv" (Global "TrueProp") Nothing)
+            (Head [] "TrueProp" (Sort LProp) Nothing)
+        )
+        (Head [ Binding "TrueProp" (Sort LProp) Nothing ] "Triv" (Global "TrueProp") Nothing)
+
+
+-- A function can require the unreduced type at its argument. The
+-- dependent result is instantiated with the original argument.
+
+
+theorem applyAtBetaDomain :
+    Derives sig ctx p (Sort LProp)
+    -> HasType sig ctx x p
+    -> HasType sig ctx fn (Pi q name (appType p) result)
+    -> HasType sig ctx (App fn x) (parallel (single x) result)
+applyAtBetaDomain formed typed function =
+    ByApplication sig ctx q name (appType p) result fn x function
+        (convertDerives typed formed (betaProposition formed) (Done p) (betaPath p))
+
+
+-- In context [P : Prop], bind x at a let expression reducing to P.
+-- The inner let checks x against a beta redex with the same reduct.
+-- Both paths meet at Var 1 under x. The body of the inner let sees
+-- that variable at index 2 until the let substitutes its value.
+
+
+letType : Term -> Term
+letType p =
+    Let "R" (Sort LProp) p (Var 0)
+
+
+theorem letProposition :
+    Derives sig ctx p (Sort LProp)
+    -> Derives sig ctx (letType p) (Sort LProp)
+letProposition formed =
+    Local sig ctx "R" (Sort LProp) (Sort LProp) p (Var 0) (LType 0)
+        (Universe sig ctx LProp (LType 0) propHasType) formed
+        (Variable sig (Sort LProp :: ctx) 0 (Sort LProp) (Newest ctx (Sort LProp)))
+
+
+theorem openConversion :
+    HasType [] [ Sort LProp ]
+        (Lam QMany "x" (letType (Var 0)) (Let "y" (appType (Var 1)) (Var 0) (Var 0)))
+        (Pi QMany "x" (letType (Var 0)) (appType (Var 1)))
+openConversion =
+    by
+        let
+            p =
+                Variable [] [ Sort LProp ] 0 (Sort LProp) (Newest [] (Sort LProp))
+
+            older =
+                weaken (letType (Var 0)) p
+
+            formed =
+                betaProposition older
+
+            x =
+                ByVariable [] [ letType (Var 0), Sort LProp ] 0 (letType (Var 1))
+                    (Newest [ Sort LProp ] (letType (Var 0)))
+
+            left =
+                Then (letType (Var 1)) (Var 1) (Var 1)
+                    (Zeta "R" (Sort LProp) (Var 1) (Var 0)) (Done (Var 1))
+
+            value =
+                convertDerives x (letProposition older) formed left (betaPath (Var 1))
+
+            y =
+                ByVariable [] [ appType (Var 1), letType (Var 0), Sort LProp ] 0 (appType (Var 2))
+                    (Newest [ letType (Var 0), Sort LProp ] (appType (Var 1)))
+
+            body =
+                ByLet [] [ letType (Var 0), Sort LProp ] "y" (appType (Var 1)) (appType (Var 2))
+                    (Var 0) (Var 0) LProp (fromDerives formed) value y
+
+            product =
+                functionLevel LProp LProp LProp UProp UProp Proposition Proposition Proposition
+        in
+        exact
+            ByAbstraction [] [ Sort LProp ] QMany "x" (letType (Var 0)) (appType (Var 1))
+                (Let "y" (appType (Var 1)) (Var 0) (Var 0)) LProp LProp LProp
+                (fromDerives (letProposition p)) (fromDerives formed) product body

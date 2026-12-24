@@ -116,6 +116,8 @@ for (const [name, source, reason] of [
   ["a shadowed name", local.replace("once =", "n ="), /already a local name/],
   ["a missing in", local.replace("\n        in\n", "\n"), /aligned|align/i],
   ["a non-proposition", local.replace("addNatZeroRight n", "True"), /proposition|Prop/],
+  ["a computed local value with guidance", local.replace("addNatZeroRight n", "Succ n"),
+    /Local proof 'once'.*Prop.*'let' binds proofs only.*Inline.*top-level helper/],
   ["a hole after a closing tactic", local + "\n        ?forgotten", /unreachable/],
   ["a trailing case", local + "\n        case Nil -> refl", /outside the proof/],
   ["an unknown rewrite lemma", local.replace("exact finish", "simp [missing]"), /missing/],

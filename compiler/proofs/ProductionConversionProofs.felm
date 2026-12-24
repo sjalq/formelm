@@ -1,0 +1,90 @@
+module ProductionConversionProofs exposing (..)
+
+import ApplicationBudgetProofs as Apply
+import CallbackBudgetProofs as Callback
+import ConversionDescentProofs as Descent exposing (Budget(..))
+import ConversionDispatchProofs as Dispatch
+import ConversionExecutionProofs as Execution
+import ConversionServicesProofs as Service exposing (Fact)
+import ExecutionLoopProofs as Eval
+import ExposureBudgetProofs as Head
+import FiniteConversionProofs exposing (Finite)
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..))
+import FormElm.Kernel.ConversionDispatch as Direct exposing (Request(..))
+import FormElm.Kernel.ConversionLoop as Loop
+import FormElm.Kernel.ConversionPlan as Plan
+import FormElm.Kernel.Executor exposing (Global, Resolve)
+import FormElm.Kernel.GlobalType exposing (Lookup)
+import FormElm.Kernel.ProductionServices exposing (Operations, conversion, expose, heads)
+
+
+-- These bounds hold for any lookup tables, constructor metadata and
+-- external decisions. Returning a successful head after consulting
+-- conversion does not use conversion's result as a fuel balance.
+
+
+theorem exposure :
+    (global : Global) -> (resolve : Resolve) -> (ops : Operations)
+    -> (ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+    -> expose global resolve ops ctx n x == Ok ( head, left )
+    -> (left <= n) == True
+exposure global resolve ops ctx =
+    Head.head (heads global resolve ops ctx)
+        (Eval.termBudget global resolve) (Eval.callBudget global resolve)
+        (Apply.application global resolve) (Apply.opening global resolve)
+
+
+theorem budget :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (ops : Operations)
+    -> Budget (conversion global resolve lookup ops)
+budget global resolve lookup ops =
+    NonIncreasing (conversion global resolve lookup ops)
+        (exposure global resolve ops)
+        (Callback.declaration global resolve lookup)
+        (Callback.inference global resolve lookup (expose global resolve ops) (exposure global resolve ops))
+        (Apply.opening global resolve)
+        (\n fn depth -> Apply.application global resolve n fn (VNeutral (NVar depth)))
+
+
+theorem terminates :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (ops : Operations)
+    -> (n : Int) -> (ctx : Ctx) -> (x : Value) -> (y : Value)
+    -> Finite Plan.issue (Plan.issue (Request (conversion global resolve lookup ops) ctx n x y))
+terminates global resolve lookup ops =
+    Descent.terminates (conversion global resolve lookup ops) (budget global resolve lookup ops)
+
+
+theorem typedTerminates :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (ops : Operations)
+    -> (ctx : Ctx) -> (n : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Finite Plan.issue (Plan.typed (conversion global resolve lookup ops) ctx n ty x y)
+typedTerminates global resolve lookup ops =
+    Descent.typedTerminates (conversion global resolve lookup ops) (budget global resolve lookup ops)
+
+
+-- A finite plan need not establish that its service observations mean
+-- equality. These two theorems require the semantic service laws as well.
+
+
+theorem compared :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (ops : Operations)
+    -> (0 valid : Ctx -> Fact -> Prop)
+    -> Service.Safe (conversion global resolve lookup ops) valid
+    -> ((ctx : Ctx) -> Dispatch.closed valid ctx)
+    -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> Loop.compare (conversion global resolve lookup ops) ctx fuel x y == Ok ()
+    -> Dispatch.equal valid ctx x y
+compared global resolve lookup ops valid safe rules =
+    Execution.compareSound safe rules (budget global resolve lookup ops)
+
+
+theorem converted :
+    (global : Global) -> (resolve : Resolve) -> (lookup : Lookup) -> (ops : Operations)
+    -> (0 valid : Ctx -> Fact -> Prop)
+    -> Service.Safe (conversion global resolve lookup ops) valid
+    -> ((ctx : Ctx) -> Dispatch.closed valid ctx)
+    -> (ctx : Ctx) -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Loop.convert (conversion global resolve lookup ops) ctx fuel ty x y == Ok ()
+    -> Dispatch.converted valid ctx ty x y
+converted global resolve lookup ops valid safe rules =
+    Execution.convertSound safe rules (budget global resolve lookup ops)

@@ -1,0 +1,123 @@
+module NatTypingExampleProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member(..))
+import NatTypingProofs exposing
+    ( leNatZeroTyped, leType, natFormed, quantifyNat, recursor, reflexivityType
+    , stepBody, stepMinor, successorType, zeroLe, zeroLeFormed
+    )
+import ScopeProofs exposing (Scoped)
+import TypingProofs exposing (Binding(..), Declares)
+import ValidStateProofs exposing (Typed(..))
+
+
+-- The statement spells out Kernel.initEnv's leNatZero in full. Typed
+-- supplies the evidence for registering this theorem in the old
+-- signature. Establishing the six lookups in initEnv is separate.
+
+
+theorem leNatZero :
+    Declares sig "Nat" (Sort (LType 0)) Nothing
+    -> Declares sig "Zero" (Global "Nat") Nothing
+    -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    -> Declares sig "LeNat" leType Nothing
+    -> Declares sig "LeRefl" reflexivityType Nothing
+    -> Declares sig "LeSucc" successorType Nothing
+    -> Typed sig
+        (Pi QMany "n" (Global "Nat") (App (App (Global "LeNat") (Global "Zero")) (Var 0)))
+        (Lam QMany "n" (Global "Nat")
+            (Rec
+                (RecApp "Nat" LProp []
+                    (Lam QMany "k" (Global "Nat") (App (App (Global "LeNat") (Global "Zero")) (Var 0)))
+                    [ App (Global "LeRefl") (Global "Zero")
+                    , Lam QMany "k" (Global "Nat")
+                        (Lam QMany "ih" (App (App (Global "LeNat") (Global "Zero")) (Var 0))
+                            (App (App (App (Global "LeSucc") (Global "Zero")) (Var 1)) (Var 0))
+                        )
+                    ]
+                    [] (Var 0)
+                )
+            )
+        )
+leNatZero nat zero succ le reflexive successor =
+    by
+        let
+            closed : Scoped 9007199254740991 0 (Pi QMany "n" (Global "Nat") (zeroLe (Var 0)))
+            closed =
+                by
+                    simp [zeroLe]
+                    auto
+
+            scoped : Scoped 9007199254740991 0 (Lam QMany "n" (Global "Nat") recursor)
+            scoped =
+                by
+                    simp [recursor, stepMinor, stepBody, zeroLe]
+                    auto
+
+            major =
+                ByVariable sig [ Global "Nat" ] 0 (Global "Nat") (Newest [] (Global "Nat"))
+
+            formed =
+                ByProduct sig [] QMany "n" (Global "Nat") (zeroLe (Var 0)) (LType 0) LProp LProp
+                    (natFormed [] nat) (zeroLeFormed zero le major) quantifyNat
+        in
+        exact
+            Derived sig (Pi QMany "n" (Global "Nat") (zeroLe (Var 0))) (Lam QMany "n" (Global "Nat") recursor)
+                closed scoped formed (leNatZeroTyped nat zero succ le reflexive successor)
+
+
+def minimalSignature : List Binding =
+    [ Binding "LeSucc" successorType Nothing
+    , Binding "LeRefl" reflexivityType Nothing
+    , Binding "LeNat" leType Nothing
+    , Binding "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+    , Binding "Zero" (Global "Nat") Nothing
+    , Binding "Nat" (Sort (LType 0)) Nothing
+    ]
+
+
+theorem leNatZeroInMinimalSignature :
+    Typed minimalSignature
+        (Pi QMany "n" (Global "Nat") (zeroLe (Var 0)))
+        (Lam QMany "n" (Global "Nat") recursor)
+leNatZeroInMinimalSignature =
+    by
+        let
+            nat : Declares minimalSignature "Nat" (Sort (LType 0)) Nothing
+            nat =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            zero : Declares minimalSignature "Zero" (Global "Nat") Nothing
+            zero =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            succ : Declares minimalSignature "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+            succ =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            le : Declares minimalSignature "LeNat" leType Nothing
+            le =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            reflexive : Declares minimalSignature "LeRefl" reflexivityType Nothing
+            reflexive =
+                by
+                    simp [minimalSignature]
+                    auto
+
+            successor : Declares minimalSignature "LeSucc" successorType Nothing
+            successor =
+                by
+                    simp [minimalSignature]
+                    auto
+        in
+        exact (leNatZero nat zero succ le reflexive successor)

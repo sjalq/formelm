@@ -1,0 +1,107 @@
+module ExecutionLoopProofs exposing (..)
+
+import FiniteEvaluationProofs as Finite exposing (Reached, admissible, bounded, reductions)
+import FiniteRecursorProofs
+import FormElm.Kernel.Context exposing (Value)
+import FormElm.Kernel.EvaluationWork exposing (issue)
+import FormElm.Kernel.ExecutionLoop exposing (run, step)
+import FormElm.Kernel.Executor exposing (Global, Resolve, Run, call, stop, term)
+import FormElm.Kernel.Recursor exposing (Call)
+import FormElm.Kernel.RecursorWork exposing (begin)
+import FormElm.Kernel.Term exposing (Term)
+import FormElm.Kernel.Work exposing (Instruction)
+import FormElm.Kernel.WorkLoop exposing (execute)
+import IterationProofs
+import WorkLoopProofs
+
+
+-- The finite derivation bounds its own reply. When the physical loop
+-- succeeds, determinism identifies that reply with the value it returned.
+
+
+theorem fromReached :
+    (dispatch : Int -> input -> Instruction input Value)
+    -> (fuel : Int) -> (job : input)
+    -> Reached input dispatch fuel (dispatch fuel job)
+    -> bounded fuel (execute dispatch fuel job)
+fromReached dispatch fuel job reached =
+    by
+        apply Finite.withReply reached (bounded fuel (execute dispatch fuel job))
+        intro reply path spent _ value left success
+        exact
+            spent value left
+                (WorkLoopProofs.agrees dispatch fuel job ( value, left ) success reply path)
+
+
+safe : (global : Global) -> (resolve : Resolve) -> (layer : Run) -> Prop
+safe global resolve layer =
+    admissible (term layer global resolve) /\ reductions (call layer global resolve)
+
+
+theorem stopped :
+    (global : Global) -> (resolve : Resolve) -> safe global resolve stop
+stopped global resolve =
+    by
+        split
+        case Left ->
+            intro fuel values syntax value left impossible
+            discriminate impossible
+
+        case Right ->
+            intro fuel request value left impossible
+            discriminate impossible
+
+
+-- Each stack handles its own recursive jobs. Only the external callbacks
+-- use the bounds proved for the preceding layer.
+
+
+theorem advance :
+    (global : Global) -> (resolve : Resolve) -> (next : Run)
+    -> safe global resolve next -> safe global resolve (step next)
+advance global resolve next prior =
+    by
+        destruct prior as evaluated reduced
+        split
+        case Left ->
+            intro fuel values syntax
+            exact
+                fromReached (issue global (term next global resolve) (call next global resolve))
+                    fuel ( values, syntax )
+                    (Finite.terms global (term next global resolve) (call next global resolve)
+                        evaluated reduced fuel ( values, syntax ))
+
+        case Right ->
+            intro fuel request
+            exact
+                fromReached (begin resolve (term next global resolve)) fuel request
+                    (FiniteRecursorProofs.calls resolve (term next global resolve) evaluated fuel request)
+
+
+theorem bounds :
+    (global : Global) -> (resolve : Resolve) -> safe global resolve run
+bounds global resolve =
+    IterationProofs.closed (safe global resolve) step (advance global resolve)
+        stop (stopped global resolve)
+
+
+theorem termBudget :
+    (global : Global) -> (resolve : Resolve) -> (fuel : Int)
+    -> (values : List Value) -> (syntax : Term) -> (value : Value) -> (left : Int)
+    -> term run global resolve fuel values syntax == Ok ( value, left )
+    -> (left <= fuel) == True
+termBudget global resolve fuel values syntax value left success =
+    by
+        destruct bounds global resolve as evaluated _
+        exact (evaluated fuel values syntax value left success)
+
+
+theorem callBudget :
+    (global : Global) -> (resolve : Resolve) -> (fuel : Int)
+    -> (request : Call) -> (value : Value) -> (left : Int)
+    -> call run global resolve fuel request == Ok ( value, left )
+    -> (left <= fuel) == True
+callBudget global resolve fuel request value left success =
+    by
+        destruct bounds global resolve as _ reduced
+        exact (reduced fuel request value left success)

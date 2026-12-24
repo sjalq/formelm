@@ -695,6 +695,10 @@ product svc run ctx fuel spent q name dom body otherQ target rhs =
                 )
 
 
+-- Splitting on fuel keeps both head functions folded in the case
+-- motives. Unfolding them first copies the whole dispatch into each split.
+
+
 theorem head :
     (svc : Services) -> (run : Run) -> (ctx : Ctx) -> (fuel : Int)
     -> (left : Value) -> (right : Value)
@@ -703,75 +707,77 @@ theorem head :
         (Head.convert (heads svc run ctx) fuel left right)
 head svc run ctx fuel left right =
     by
-        cases (fuel <= 0) as spent
-        case True ->
-            simp [Plan.head, Head.convert, spent]
-            exact (Returned run (Err OutOfFuel))
-
-        case False ->
-            simp [Plan.head, Head.convert, spent]
+        cases fuel
+        case Int.ZeroInt -> exact (Returned run (Err OutOfFuel))
+        case Int.Negative _ -> exact (Returned run (Err OutOfFuel))
+        case Int.Positive k ->
+            let
+                compareLambda =
+                    lambda svc run ctx (Int.Positive k - 1)
+            in
             cases left
             case VLam q name domain body ->
                 cases right
-                case VSort l -> exact (lambda svc run ctx (fuel - 1) q name domain body (VSort l))
-                case VPi r n d c -> exact (lambda svc run ctx (fuel - 1) q name domain body (VPi r n d c))
-                case VLam r n d c -> exact (lambda svc run ctx (fuel - 1) q name domain body (VLam r n d c))
-                case VInd fam xs -> exact (lambda svc run ctx (fuel - 1) q name domain body (VInd fam xs))
-                case VCtor con xs -> exact (lambda svc run ctx (fuel - 1) q name domain body (VCtor con xs))
-                case VQuotType a r -> exact (lambda svc run ctx (fuel - 1) q name domain body (VQuotType a r))
-                case VQuotMk a r x -> exact (lambda svc run ctx (fuel - 1) q name domain body (VQuotMk a r x))
-                case VNeutral x -> exact (lambda svc run ctx (fuel - 1) q name domain body (VNeutral x))
+                case VSort l -> exact (compareLambda q name domain body (VSort l))
+                case VPi r n d c -> exact (compareLambda q name domain body (VPi r n d c))
+                case VLam r n d c -> exact (compareLambda q name domain body (VLam r n d c))
+                case VInd fam xs -> exact (compareLambda q name domain body (VInd fam xs))
+                case VCtor con xs -> exact (compareLambda q name domain body (VCtor con xs))
+                case VQuotType a r -> exact (compareLambda q name domain body (VQuotType a r))
+                case VQuotMk a r x -> exact (compareLambda q name domain body (VQuotMk a r x))
+                case VNeutral x -> exact (compareLambda q name domain body (VNeutral x))
 
             case VSort x ->
                 cases right
                 case VSort y -> exact (Returned run (Head.sorts svc.describe x y))
-                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VSort x))
+                case VLam q name dom body -> exact (compareLambda q name dom body (VSort x))
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VPi q name dom body ->
                 cases right
                 case VPi otherQ _ target rhs ->
-                    exact (product svc run ctx fuel spent q name dom body otherQ target rhs)
+                    exact (product svc run ctx (Int.Positive k) (Refl Bool False) q name dom body otherQ target rhs)
 
                 case VLam qty binder ty rhs ->
-                    exact (lambda svc run ctx (fuel - 1) qty binder ty rhs (VPi q name dom body))
+                    exact (compareLambda qty binder ty rhs (VPi q name dom body))
 
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VInd name xs ->
                 cases right
-                case VInd other ys -> exact (named svc run ctx "inductive" (fuel - 1) name xs other ys)
-                case VLam q label dom body -> exact (lambda svc run ctx (fuel - 1) q label dom body (VInd name xs))
+                case VInd other ys -> exact (named svc run ctx "inductive" (Int.Positive k - 1) name xs other ys)
+                case VLam q label dom body -> exact (compareLambda q label dom body (VInd name xs))
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VCtor name xs ->
                 cases right
-                case VCtor other ys -> exact (named svc run ctx "constructor" (fuel - 1) name xs other ys)
-                case VLam q label dom body -> exact (lambda svc run ctx (fuel - 1) q label dom body (VCtor name xs))
+                case VCtor other ys -> exact (named svc run ctx "constructor" (Int.Positive k - 1) name xs other ys)
+                case VLam q label dom body -> exact (compareLambda q label dom body (VCtor name xs))
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VQuotType a r ->
                 cases right
-                case VQuotType b s -> exact (quotient svc run ctx (fuel - 1) a r b s)
-                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VQuotType a r))
+                case VQuotType b s -> exact (quotient svc run ctx (Int.Positive k - 1) a r b s)
+                case VLam q name dom body -> exact (compareLambda q name dom body (VQuotType a r))
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VQuotMk a r x ->
                 cases right
                 case VQuotMk b s y ->
                     exact
-                        continued (\_ -> Plan.typed svc ctx (fuel - 1) a x y)
-                            (quotient svc run ctx (fuel - 1) a r b s) (typed svc run ctx (fuel - 1) a x y)
+                        continued (\_ -> Plan.typed svc ctx (Int.Positive k - 1) a x y)
+                            (quotient svc run ctx (Int.Positive k - 1) a r b s)
+                            (typed svc run ctx (Int.Positive k - 1) a x y)
 
                 case VLam q name dom body ->
-                    exact (lambda svc run ctx (fuel - 1) q name dom body (VQuotMk a r x))
+                    exact (compareLambda q name dom body (VQuotMk a r x))
 
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
             case VNeutral x ->
                 cases right
-                case VNeutral y -> exact (neutral svc run ctx (fuel - 1) x y)
-                case VLam q name dom body -> exact (lambda svc run ctx (fuel - 1) q name dom body (VNeutral x))
+                case VNeutral y -> exact (neutral svc run ctx (Int.Positive k - 1) x y)
+                case VLam q name dom body -> exact (compareLambda q name dom body (VNeutral x))
                 case _ -> exact (Returned run (Err (TypeMismatch "values are not definitionally equal")))
 
 

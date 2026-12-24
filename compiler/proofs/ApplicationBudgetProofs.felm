@@ -1,0 +1,62 @@
+module ApplicationBudgetProofs exposing (..)
+
+import ApplicationProofs exposing (applySound, openingSound)
+import ExecutionLoopProofs exposing (termBudget)
+import FiniteEvaluationProofs exposing (applications, weaken)
+import FormElm.Kernel.Application exposing (apply, openClosure)
+import FormElm.Kernel.Context exposing (Closure(..), Value)
+import FormElm.Kernel.ExecutionLoop exposing (run)
+import FormElm.Kernel.Executor exposing (Global, Resolve, term)
+import FormElm.Kernel.Spine exposing (applyMany)
+import SpineProofs exposing (applyManySound)
+
+
+-- Every body evaluation here enters the production loop. The smaller
+-- evaluations needed by the application lemmas follow from termBudget
+-- at every fuel, independently of the global and constructor tables.
+
+
+theorem opening :
+    (global : Global) -> (resolve : Resolve)
+    -> (n : Int) -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> openClosure (term run global resolve) n body arg == Ok ( result, left )
+    -> (left <= n) == True
+opening global resolve n body arg result left =
+    by
+        cases body
+        case Closure captured syntax ->
+            intro success
+            destruct
+                openingSound (applications (term run global resolve) (termBudget global resolve) n)
+                    captured syntax arg result left success
+                as _ spent
+            exact (weaken spent)
+
+
+theorem application :
+    (global : Global) -> (resolve : Resolve)
+    -> (n : Int) -> (fn : Value) -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> apply (term run global resolve) n fn arg == Ok ( result, left )
+    -> (left <= n) == True
+application global resolve n fn arg result left success =
+    by
+        destruct
+            applySound (applications (term run global resolve) (termBudget global resolve) n)
+                fn arg result left success
+            as _ spent
+        exact spent
+
+
+theorem many :
+    (global : Global) -> (resolve : Resolve)
+    -> (n : Int) -> (fn : Value) -> (args : List Value) -> (result : Value) -> (left : Int)
+    -> applyMany (apply (term run global resolve)) n fn args == Ok ( result, left )
+    -> (left <= n) == True
+many global resolve n fn args result left success =
+    by
+        destruct
+            applyManySound args (term run global resolve) (\_ _ _ -> TrueProp) n
+                (applications (term run global resolve) (termBudget global resolve) n)
+                fn result left success
+            as _ spent
+        exact spent

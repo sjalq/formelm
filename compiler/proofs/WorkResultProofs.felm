@@ -1,0 +1,81 @@
+module WorkResultProofs exposing (..)
+
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Work exposing (Instruction(..), Resume)
+import WorkInductionProofs exposing (Returns(..))
+
+
+-- A successful request exposes the saved continuation and exactly
+-- the result used to resume it. Return preserves both components.
+
+
+resumes :
+    (spec : Int -> input -> output -> Int -> Prop)
+    -> (fuel : Int) -> (job : input) -> (resume : Resume input output)
+    -> (value : output) -> (left : Int) -> Prop
+resumes spec fuel job resume value left =
+    (0 goal : Prop)
+    -> ((part : output) -> (remaining : Int)
+        -> spec fuel job part remaining
+        -> Returns input output spec (resume part remaining) value left
+        -> goal
+       )
+    -> goal
+
+
+view :
+    (spec : Int -> input -> output -> Int -> Prop)
+    -> (request : Instruction input output) -> (value : output) -> (left : Int)
+    -> Prop
+view spec request value left =
+    case request of
+        Return reply ->
+            reply == Ok ( value, left )
+
+        Enter fuel job ->
+            spec fuel job value left
+
+        Continue resume ->
+            Returns input output spec (resume ()) value left
+
+        Child fuel job resume ->
+            resumes spec fuel job resume value left
+
+
+theorem inspect :
+    Returns input output spec request value left
+    -> view spec request value left
+inspect success =
+    by
+        cases success
+        case ReturnsValue _ _ _ -> refl
+        case ReturnsEnter _ _ _ _ _ known -> exact known
+        case ReturnsContinue _ _ _ _ tail -> exact tail
+        case ReturnsChild _ _ _ _ child remaining _ _ known tail ->
+            intro goal proceed
+            exact (proceed child remaining known tail)
+
+
+theorem returned :
+    (0 spec : Int -> input -> output -> Int -> Prop)
+    -> (0 value : output) -> (0 left : Int) -> (0 reply : Result KernelError ( output, Int ))
+    -> Returns input output spec (Return reply) value left
+    -> reply == Ok ( value, left )
+returned spec value left reply success =
+    inspect success
+
+
+theorem child :
+    (0 spec : Int -> input -> output -> Int -> Prop)
+    -> (0 value : output) -> (0 left : Int)
+    -> (0 fuel : Int) -> (0 job : input) -> (0 resume : Resume input output)
+    -> Returns input output spec (Child fuel job resume) value left
+    -> (0 goal : Prop)
+    -> ((part : output) -> (remaining : Int)
+        -> spec fuel job part remaining
+        -> Returns input output spec (resume part remaining) value left
+        -> goal
+       )
+    -> goal
+child spec value left fuel job resume success =
+    inspect success

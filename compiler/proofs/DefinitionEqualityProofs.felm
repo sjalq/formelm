@@ -1,0 +1,135 @@
+module DefinitionEqualityProofs exposing (..)
+
+import FormElm.Kernel.Term exposing (..)
+import ReductionProofs exposing (Steps)
+import ScopeProofs exposing (Scoped)
+import SignatureProofs exposing (Fresh, Includes, latest, preserveDeclaration)
+import TypingProofs exposing (Binding(..), Declares)
+
+
+-- Only transparent definitions publish a body in the signature.
+-- Proofs and hidden definitions have a type but no visible body.
+
+
+type Delta : List Binding -> String -> Term -> Prop
+    = Unfold :
+        (sig : List Binding) -> (name : String) -> (ty : Term) -> (body : Term)
+        -> Declares sig name ty (Just body)
+        -> Scoped 9007199254740991 0 body
+        -> Delta sig name body
+
+
+theorem hidden :
+    Delta sig name body
+    -> (prior : List Binding) -> (ty : Term)
+    -> sig == Binding name ty Nothing :: prior
+    -> Fresh prior name -> Empty
+hidden visible =
+    by
+        cases visible
+        case Unfold s label a result found _ ->
+            intro prior ty same fresh
+            let
+                entry : Declares (Binding label ty Nothing :: prior) label a (Just result)
+                entry =
+                    by
+                        rewrite <- same
+                        exact found
+
+                unique =
+                    latest label ty Nothing fresh entry
+            in
+            injection unique as key declared impossible
+            discriminate impossible
+
+
+theorem preserveDelta :
+    Delta small name body
+    -> (0 large : List Binding) -> Includes small large
+    -> Delta large name body
+preserveDelta visible =
+    by
+        cases visible
+        case Unfold s label ty result found scoped ->
+            intro large keep
+            exact (Unfold large label ty result (preserveDeclaration keep found) scoped)
+
+
+-- Congruence respects quantities. De Bruijn indices carry binding
+-- identity, so the two printed binder names may differ. Typing must
+-- separately establish that both endpoints are types.
+
+
+type Equivalent : List Binding -> Term -> Term -> Prop
+    = Reduction :
+        (sig : List Binding) -> (a : Term) -> (b : Term)
+        -> Steps a b
+        -> Equivalent sig a b
+
+    | Definition :
+        (sig : List Binding) -> (name : String) -> (body : Term)
+        -> Delta sig name body
+        -> Equivalent sig (Global name) body
+
+    | Reverse :
+        (sig : List Binding) -> (x : Term) -> (y : Term)
+        -> Equivalent sig x y
+        -> Equivalent sig y x
+
+    | Across :
+        (sig : List Binding) -> (x : Term) -> (y : Term) -> (z : Term)
+        -> Equivalent sig x y -> Equivalent sig y z
+        -> Equivalent sig x z
+
+    | Application :
+        (sig : List Binding) -> (f : Term) -> (g : Term) -> (x : Term) -> (y : Term)
+        -> Equivalent sig f g -> Equivalent sig x y
+        -> Equivalent sig (App f x) (App g y)
+
+    | Product :
+        (sig : List Binding) -> (q : Quantity) -> (first : String) -> (second : String)
+        -> (a : Term) -> (b : Term) -> (x : Term) -> (y : Term)
+        -> Equivalent sig a b -> Equivalent sig x y
+        -> Equivalent sig (Pi q first a x) (Pi q second b y)
+
+    | Abstraction :
+        (sig : List Binding) -> (q : Quantity) -> (first : String) -> (second : String)
+        -> (a : Term) -> (b : Term) -> (x : Term) -> (y : Term)
+        -> Equivalent sig a b -> Equivalent sig x y
+        -> Equivalent sig (Lam q first a x) (Lam q second b y)
+
+
+theorem preserve :
+    Equivalent small leftType rightType
+    -> (0 large : List Binding) -> Includes small large
+    -> Equivalent large leftType rightType
+preserve relation =
+    by
+        induction relation
+        case Reduction _ a b path ->
+            intro large _
+            exact (Reduction large a b path)
+
+        case Definition _ name body delta ->
+            intro large keep
+            exact (Definition large name body (preserveDelta delta keep))
+
+        case Reverse _ x y _ ih ->
+            intro large keep
+            exact (Reverse large x y (ih keep))
+
+        case Across _ x y z _ _ left right ->
+            intro large keep
+            exact (Across large x y z (left keep) (right keep))
+
+        case Application _ f g x y _ _ fn arg ->
+            intro large keep
+            exact (Application large f g x y (fn keep) (arg keep))
+
+        case Product _ q first second a b x y _ _ dom body ->
+            intro large keep
+            exact (Product large q first second a b x y (dom keep) (body keep))
+
+        case Abstraction _ q first second a b x y _ _ dom body ->
+            intro large keep
+            exact (Abstraction large q first second a b x y (dom keep) (body keep))

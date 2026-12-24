@@ -298,8 +298,17 @@ runLocal env ctx goal name signature body rest =
 
         checked ( ty, value ) =
             K.checkFactInCtx env ctx.locals name ty value
-                |> Result.mapError K.errorToString
+                |> Result.mapError localError
                 |> Result.map (\() -> ( ty, value ))
+
+        localError reason =
+            case reason of
+                TheoremMustBeProp _ ->
+                    K.errorToString reason
+                        ++ ". Inside 'by', 'let' binds proofs only. Inline a computed value or define a predicate in a top-level helper."
+
+                _ ->
+                    K.errorToString reason
     in
     case findInCtx name ctx of
         Just _ ->

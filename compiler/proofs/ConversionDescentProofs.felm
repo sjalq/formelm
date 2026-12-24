@@ -1,0 +1,1018 @@
+module ConversionDescentProofs exposing (..)
+
+import BinderConversionProofs as Seen exposing (different)
+import ConversionServicesProofs as Service
+import ConversionWorkProofs exposing (Answers, Runs, stop)
+import FiniteConversionProofs as Local exposing (Below(..), Finite(..), Local(..), below, call, fallback, sequence)
+import FormElm.Kernel.BinderConversion as Binder
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.ConversionDispatch as Direct exposing (Request(..), Run, Services, binders)
+import FormElm.Kernel.ConversionPlan as Plan
+import FormElm.Kernel.ConversionWork exposing (Deferred, Instruction(..), State(..), after, retry)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.HeadConversion as Head
+import FormElm.Kernel.Quotation exposing (Stuck)
+import FormElm.Kernel.Term exposing (Level(..), Quantity)
+import FormElm.Kernel.Unfold exposing (Expose)
+import FuelProofs exposing (strong)
+
+
+-- Only successful calls that pass a remainder to another operation
+-- need a bound. The typed fallback keeps its input. Application in
+-- eta conversion only needs this law at the fresh neutral.
+
+
+type Budget : Services -> Prop
+    = NonIncreasing :
+        (0 svc : Services)
+        -> (0 exposure :
+                (ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+                -> svc.expose ctx n x == Ok ( head, left ) -> (left <= n) == True
+           )
+        -> (0 declaration :
+                (n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+                -> svc.inferGlobal n name == Ok ( ty, left ) -> (left <= n) == True
+           )
+        -> (0 inference :
+                (ctx : Ctx) -> (n : Int) -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+                -> svc.inferNeutral ctx n fn == Ok ( ty, left ) -> (left <= n) == True
+           )
+        -> (0 opening :
+                (n : Int) -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+                -> svc.open n body arg == Ok ( result, left ) -> (left <= n) == True
+           )
+        -> (0 application :
+                (n : Int) -> (fn : Value) -> (depth : Int) -> (result : Value) -> (left : Int)
+                -> svc.apply n fn (VNeutral (NVar depth)) == Ok ( result, left ) -> (left <= n) == True
+           )
+        -> Budget svc
+
+
+theorem exposure :
+    Budget svc -> (ctx : Ctx) -> (n : Int) -> (x : Value) -> (head : Value) -> (left : Int)
+    -> svc.expose ctx n x == Ok ( head, left ) -> (left <= n) == True
+exposure budget =
+    by induction budget
+
+
+theorem declaration :
+    Budget svc -> (n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+    -> svc.inferGlobal n name == Ok ( ty, left ) -> (left <= n) == True
+declaration budget =
+    by induction budget
+
+
+theorem inference :
+    Budget svc -> (ctx : Ctx) -> (n : Int) -> (fn : Neutral) -> (ty : Value) -> (left : Int)
+    -> svc.inferNeutral ctx n fn == Ok ( ty, left ) -> (left <= n) == True
+inference budget =
+    by induction budget
+
+
+theorem opening :
+    Budget svc -> (n : Int) -> (body : Closure) -> (arg : Value) -> (result : Value) -> (left : Int)
+    -> svc.open n body arg == Ok ( result, left ) -> (left <= n) == True
+opening budget =
+    by induction budget
+
+
+theorem application :
+    Budget svc -> (n : Int) -> (fn : Value) -> (depth : Int) -> (result : Value) -> (left : Int)
+    -> svc.apply n fn (VNeutral (NVar depth)) == Ok ( result, left ) -> (left <= n) == True
+application budget =
+    by induction budget
+
+
+-- In particular expose cannot pay for a product and restart a
+-- fuel-one comparison of its own domain under another frame.
+
+
+theorem noRefill :
+    Budget svc -> (ctx : Ctx) -> (x : Value) -> (head : Value)
+    -> svc.expose ctx 0 x == Ok ( head, 2 ) -> Empty
+noRefill budget ctx x head found =
+    by
+        let
+            impossible =
+                exposure budget ctx 0 x head 2 found
+        in
+        discriminate impossible
+
+
+theorem lower :
+    (cap : Int) -> (n : Int) -> (left : Int)
+    -> (n < cap) == True -> (left <= n) == True -> (left < cap) == True
+lower cap n left paid spent =
+    by omega
+
+
+theorem debit : (cap : Int) -> (n : Int) -> (n < cap) == True -> (n - 1 < cap) == True
+debit cap n paid =
+    by omega
+
+
+theorem typed :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx) -> (n : Int)
+    -> (n < cap) == True -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Local (below svc cap) (Plan.typed svc ctx n ty x y)
+typed svc cap ctx n paid ty x y =
+    by
+        cases (n <= 0) as spent
+        case True ->
+            simp [Plan.typed, spent]
+            exact (Immediate (below svc cap) (Err OutOfFuel))
+
+        case False ->
+            cases svc.classify ctx n ty as classified
+            case Err reason ->
+                simp [Plan.typed, spent, classified]
+                exact (Immediate (below svc cap) (Err reason))
+
+            case Ok proof ->
+                simp [Plan.typed, spent, classified]
+                cases proof
+                case True -> exact (Immediate (below svc cap) (Ok ()))
+                case False -> exact (call svc cap ctx n paid x y)
+
+
+-- Each visit has to preserve the bound for the next pair. Traversing
+-- the tail is delayed, so no further fuel decrease is needed here.
+
+
+theorem walk :
+    (0 allowed : Request -> Prop) -> (0 valid : state -> Prop)
+    -> (visit : state -> Value -> Value -> (state -> Instruction) -> Instruction)
+    -> (0 visits :
+            (here : state) -> valid here -> (x : Value) -> (y : Value)
+            -> (resume : state -> Instruction)
+            -> ((later : state) -> valid later -> Local allowed (resume later))
+            -> Local allowed (visit here x y resume)
+       )
+    -> (xs : List Value) -> (ys : List Value) -> (current : state)
+    -> valid current -> Local allowed (Plan.walk visit xs ys current)
+walk allowed valid visit visits xs =
+    by
+        induction xs
+        case Nil ->
+            intro ys current _
+            cases ys
+            case Nil -> exact (Immediate allowed (Ok ()))
+            case Cons _ _ -> exact (Immediate allowed (Err (TypeMismatch "argument list length mismatch")))
+
+        case Cons x xr ih ->
+            intro ys current within
+            cases ys
+            case Nil -> exact (Immediate allowed (Err (TypeMismatch "argument list length mismatch")))
+            case Cons y yr ->
+                apply visits current within x y (\later -> Delay (\_ -> Plan.walk visit xr yr later))
+                intro later bounded
+                exact (Later allowed (\_ -> Plan.walk visit xr yr later) (ih yr later bounded))
+
+
+theorem compareOne :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (x : Value) -> (y : Value)
+    -> (resume : Int -> Instruction)
+    -> ((left : Int) -> (left < cap) == True -> Local (below svc cap) (resume left))
+    -> Local (below svc cap) (Plan.compareOne svc ctx n x y resume)
+compareOne svc cap ctx n paid x y resume continue =
+    by
+        apply sequence (\_ -> Plan.paid n resume) (call svc cap ctx n paid x y)
+        cases (n <= 0) as spent
+        case True ->
+            simp [Plan.paid, spent]
+            exact (Immediate (below svc cap) (Err OutOfFuel))
+
+        case False ->
+            simp [Plan.paid, spent]
+            exact (continue (n - 1) (debit cap n paid))
+
+
+theorem list :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (xs : List Value) -> (ys : List Value)
+    -> Local (below svc cap) (Plan.list svc ctx n xs ys)
+list svc cap ctx n paid xs ys =
+    walk (below svc cap) (\(m : Int) -> (m < cap) == True)
+        (Plan.compareOne svc ctx) (compareOne svc cap ctx) xs ys n paid
+
+
+under : (cap : Int) -> (current : ( Value, Int )) -> Prop
+under cap current =
+    case current of
+        ( _, n ) ->
+            (n < cap) == True
+
+
+theorem openAt :
+    (svc : Services) -> Budget svc -> (cap : Int)
+    -> (n : Int) -> (n < cap) == True -> (body : Closure) -> (arg : Value)
+    -> (resume : ( Value, Int ) -> Instruction)
+    -> ((later : ( Value, Int )) -> under cap later -> Local (below svc cap) (resume later))
+    -> Local (below svc cap) (Plan.openAt svc n body arg resume)
+openAt svc budget cap n paid body arg resume continue =
+    by
+        cases svc.open n body arg as opened
+        case Err reason ->
+            simp [Plan.openAt, opened]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok result ->
+            destruct result as ty left
+            simp [Plan.openAt, opened]
+            exact (continue ( ty, left ) (lower cap n left paid (opening budget n body arg ty left opened)))
+
+
+theorem advance :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx) -> (name : String)
+    -> (current : ( Value, Int )) -> under cap current -> (x : Value) -> (y : Value)
+    -> (resume : ( Value, Int ) -> Instruction)
+    -> ((later : ( Value, Int )) -> under cap later -> Local (below svc cap) (resume later))
+    -> Local (below svc cap) (Plan.advance svc ctx name current x y resume)
+advance svc budget cap ctx name current =
+    by
+        destruct current as ty n
+        intro paid x y resume continue
+        cases svc.expose ctx n ty as exposed
+        case Err reason ->
+            simp [Plan.advance, exposed]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok result ->
+            destruct result as fn left
+            let
+                smaller =
+                    lower cap n left paid (exposure budget ctx n ty fn left exposed)
+            in
+            simp [Plan.advance, exposed]
+            cases fn
+            case VPi q binder domain codomain ->
+                exact
+                    sequence (\_ -> Plan.openAt svc left codomain x resume)
+                        (typed svc cap ctx left smaller domain x y)
+                        (openAt svc budget cap left smaller codomain x resume continue)
+
+            case _ -> exact (Immediate (below svc cap) (Err (ExpectedPi ("too many arguments to " ++ name))))
+
+
+theorem spine :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (name : String) -> (xs : List Value) -> (ys : List Value)
+    -> Local (below svc cap) (Plan.spine svc ctx n name xs ys)
+spine svc budget cap ctx n paid name xs ys =
+    by
+        cases svc.inferGlobal n name as found
+        case Err reason ->
+            simp [Plan.spine, found]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok result ->
+            destruct result as ty left
+            simp [Plan.spine, found]
+            exact
+                walk (below svc cap) (under cap) (Plan.advance svc ctx name)
+                    (advance svc budget cap ctx name) xs ys ( ty, left )
+                    (lower cap n left paid (declaration budget n name ty left found))
+
+
+theorem argument :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx) -> (n : Int)
+    -> (n < cap) == True -> (fn : Neutral) -> (x : Value) -> (y : Value)
+    -> Local (below svc cap) (Plan.argument svc ctx n fn x y)
+argument svc budget cap ctx n paid fn x y =
+    by
+        cases svc.inferNeutral ctx n fn as inferred
+        case Err reason ->
+            simp [Plan.argument, inferred]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok output ->
+            destruct output as ty available
+            simp [Plan.argument, inferred]
+            cases svc.expose ctx available ty as exposed
+            case Err reason ->
+                rewrite exposed
+                exact (Immediate (below svc cap) (Err reason))
+
+            case Ok result ->
+                destruct result as head left
+                let
+                    first =
+                        lower cap n available paid (inference budget ctx n fn ty available inferred)
+
+                    second =
+                        lower cap available left first (exposure budget ctx available ty head left exposed)
+                in
+                rewrite exposed
+                cases head
+                case VPi q name domain body -> exact (typed svc cap ctx left second domain x y)
+                case _ -> exact (Immediate (below svc cap) (Err (ExpectedPi "neutral application on non-Pi")))
+
+
+skipMinors : Stuck -> Bool
+skipMinors r =
+    r.motiveLevel == LProp
+
+
+theorem minors :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (r : Stuck) -> (s : Stuck)
+    -> Local (below svc cap) (Plan.minors svc ctx n r s)
+minors svc cap ctx n paid r s =
+    by
+        cases skipMinors r as proof
+        case True ->
+            rewrite proof
+            exact (Immediate (below svc cap) (Ok ()))
+
+        case False ->
+            rewrite proof
+            exact (list svc cap ctx n paid r.minors s.minors)
+
+
+theorem major :
+    (svc : Services) -> (cap : Int) -> (name : String) -> (resume : Deferred)
+    -> Local (below svc cap) (resume ())
+    -> Local (below svc cap) (Plan.major svc name resume)
+major svc cap name resume child =
+    by
+        cases svc.isProp name as proof
+        case True ->
+            simp [Plan.major, proof]
+            exact (Immediate (below svc cap) (Ok ()))
+
+        case False ->
+            simp [Plan.major, proof]
+            exact (Later (below svc cap) resume child)
+
+
+theorem recursor :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (r : Stuck) -> (s : Stuck)
+    -> (first : Instruction) -> Local (below svc cap) first
+    -> Local (below svc cap) (Plan.recursor svc ctx n r s first)
+recursor svc budget cap ctx n paid r s first checked =
+    by
+        let
+            arguments =
+                sequence
+                    (\_ -> Plan.spine svc ctx n r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+                    checked
+                    (spine svc budget cap ctx n paid r.indName (r.params ++ r.indices) (s.params ++ s.indices))
+
+            motive =
+                sequence (\_ -> Plan.call svc ctx n r.motive s.motive) arguments
+                    (call svc cap ctx n paid r.motive s.motive)
+        in
+        exact (sequence (\_ -> Plan.minors svc ctx n r s) motive (minors svc cap ctx n paid r s))
+
+
+differentRecursors : Stuck -> Stuck -> Bool
+differentRecursors r s =
+    r.indName /= s.indName || r.motiveLevel /= s.motiveLevel
+
+
+reject : Bool -> KernelError -> Instruction -> Instruction
+reject bad reason action =
+    if bad then
+        Return (Err reason)
+
+    else
+        action
+
+
+theorem guarded :
+    (bad : Bool) -> (reason : KernelError) -> Local allowed action
+    -> Local allowed (reject bad reason action)
+guarded bad reason action =
+    by
+        cases bad
+        case True -> exact (Immediate allowed (Err reason))
+        case False -> exact action
+
+
+theorem paired :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n <= 0) == False -> (n - 1 < cap) == True
+    -> (r : Stuck) -> (s : Stuck)
+    -> Local (below svc cap) (Plan.neutral svc ctx (n - 1) r.major s.major)
+    -> Local (below svc cap) (Plan.neutral svc ctx n (NRec r) (NRec s))
+paired svc budget cap ctx n available paid r s child =
+    by
+        rewrite available
+        exact
+            guarded (differentRecursors r s) (TypeMismatch "recursor head mismatch")
+                (recursor svc budget cap ctx (n - 1) paid r s
+                    (Plan.major svc r.indName (\_ -> Plan.neutral svc ctx (n - 1) r.major s.major))
+                    (major svc cap r.indName (\_ -> Plan.neutral svc ctx (n - 1) r.major s.major) child)
+                )
+
+
+theorem four :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx) -> (n : Int) -> (n < cap) == True
+    -> (a : Value) -> (aa : Value) -> (b : Value) -> (bb : Value)
+    -> (c : Value) -> (cc : Value) -> (d : Value) -> (dd : Value)
+    -> Local (below svc cap)
+        (after (\_ -> Plan.call svc ctx n d dd)
+            (after (\_ -> Plan.call svc ctx n c cc)
+                (after (\_ -> Plan.call svc ctx n b bb) (Plan.call svc ctx n a aa))
+            )
+        )
+four svc cap ctx n paid a aa b bb c cc d dd =
+    by
+        let
+            pair =
+                sequence (\_ -> Plan.call svc ctx n b bb)
+                    (call svc cap ctx n paid a aa) (call svc cap ctx n paid b bb)
+
+            triple =
+                sequence (\_ -> Plan.call svc ctx n c cc) pair (call svc cap ctx n paid c cc)
+        in
+        exact (sequence (\_ -> Plan.call svc ctx n d dd) triple (call svc cap ctx n paid d dd))
+
+
+-- Neutral descent is independent of the main induction. A major or
+-- application can delay another neutral without going through Enter.
+
+
+neutrals : (svc : Services) -> (cap : Int) -> (ctx : Ctx) -> (fuel : Int) -> Prop
+neutrals svc cap ctx fuel =
+    (x : Neutral) -> (y : Neutral) -> Local (below svc cap) (Plan.neutral svc ctx fuel x y)
+
+
+sameGlobal : String -> String -> Bool
+sameGlobal name other =
+    name == other
+
+
+theorem node :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (fuel : Int) -> (fuel <= 0) == False -> (fuel - 1 < cap) == True
+    -> neutrals svc cap ctx (fuel - 1) -> neutrals svc cap ctx fuel
+node svc budget cap ctx fuel available paid smaller =
+    by
+        intro x y
+        cases x
+        case NVar i ->
+            cases y
+            case NVar j ->
+                rewrite available
+                cases Int.equal i j as same
+                case True ->
+                    rewrite same
+                    exact (Immediate (below svc cap) (Ok ()))
+                case False ->
+                    rewrite same
+                    exact (Immediate (below svc cap) (Err (TypeMismatch "neutral variable mismatch")))
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+        case NGlobal name ->
+            cases y
+            case NGlobal other ->
+                rewrite available
+                cases sameGlobal name other as same
+                case True ->
+                    rewrite same
+                    exact (Immediate (below svc cap) (Ok ()))
+                case False ->
+                    rewrite same
+                    exact (Immediate (below svc cap) (Err (TypeMismatch ("global mismatch: " ++ name ++ " vs " ++ other))))
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+        case NApp f a ->
+            cases y
+            case NApp g b ->
+                rewrite available
+                exact
+                    sequence (\_ -> Plan.argument svc ctx (fuel - 1) f a b)
+                        (Later (below svc cap) (\_ -> Plan.neutral svc ctx (fuel - 1) f g)
+                            (smaller f g)
+                        )
+                        (argument svc budget cap ctx (fuel - 1) paid f a b)
+
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+        case NRec r ->
+            cases y
+            case NRec s ->
+                exact (paired svc budget cap ctx fuel available paid r s (smaller r.major s.major))
+
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+        case NQuotLift a ->
+            cases y
+            case NQuotLift b ->
+                rewrite available
+                exact
+                    sequence (\_ -> Delay (\_ -> Plan.neutral svc ctx (fuel - 1) a.q b.q))
+                        (four svc cap ctx (fuel - 1) paid a.a b.a a.r b.r a.b b.b a.f b.f)
+                        (Later (below svc cap) (\_ -> Plan.neutral svc ctx (fuel - 1) a.q b.q)
+                            (smaller a.q b.q)
+                        )
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+        case NQuotSound a ->
+            cases y
+            case NQuotSound b ->
+                rewrite available
+                exact (four svc cap ctx (fuel - 1) paid a.a b.a a.r b.r a.x b.x a.y b.y)
+
+            case _ ->
+                rewrite available
+                exact (Immediate (below svc cap) (Err (TypeMismatch "neutral mismatch")))
+
+
+boundedNeutrals : (svc : Services) -> (cap : Int) -> (ctx : Ctx) -> (fuel : Int) -> Prop
+boundedNeutrals svc cap ctx fuel =
+    (fuel < cap) == True -> neutrals svc cap ctx fuel
+
+
+theorem depleted :
+    (svc : Services) -> (ctx : Ctx) -> (fuel : Int) -> (x : Neutral) -> (y : Neutral)
+    -> (fuel <= 0) == True -> Plan.neutral svc ctx fuel x y == Return (Err OutOfFuel)
+depleted svc ctx fuel =
+    by induction fuel
+
+
+theorem neutral :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (fuel : Int) -> (fuel < cap) == True -> neutrals svc cap ctx fuel
+neutral svc budget cap ctx fuel =
+    by
+        let
+            base : (n : Int) -> (n <= 0) == True -> boundedNeutrals svc cap ctx n
+            base n spent =
+                by
+                    intro _ x y
+                    rewrite depleted svc ctx n x y spent
+                    exact (Immediate (below svc cap) (Err OutOfFuel))
+
+            grow :
+                (n : Int) -> (0 < n) == True
+                -> ((less : Int) -> (less < n) == True -> boundedNeutrals svc cap ctx less)
+                -> boundedNeutrals svc cap ctx n
+            grow n positive known =
+                by
+                    intro paid
+                    let
+                        available : (n <= 0) == False
+                        available =
+                            by omega
+
+                        decreased : (n - 1 < n) == True
+                        decreased =
+                            by omega
+
+                        within =
+                            debit cap n paid
+                    in
+                    exact (node svc budget cap ctx n available within (known (n - 1) decreased within))
+        in
+        exact (strong (boundedNeutrals svc cap ctx) base grow fuel)
+
+
+-- A domain comparison and both sides of an opening share a smaller
+-- budget. The second side is a closure in the product case and an
+-- application in the eta case.
+
+
+theorem opened :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (right : Expose)
+    -> ((fuel : Int) -> (result : Value) -> (left : Int)
+        -> right fuel (VNeutral (NVar ctx.depth)) == Ok ( result, left ) -> (left <= fuel) == True)
+    -> Local (below svc cap) (Plan.opened svc ctx n q name domain body right)
+opened svc budget cap ctx n paid q name domain body right law =
+    by
+        cases svc.open n body (VNeutral (NVar ctx.depth)) as entered
+        case Err reason ->
+            simp [Plan.opened, entered]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok output ->
+            destruct output as first remaining
+            simp [Plan.opened, entered]
+            cases right remaining (VNeutral (NVar ctx.depth)) as applied
+            case Err reason ->
+                rewrite applied
+                exact (Immediate (below svc cap) (Err reason))
+
+            case Ok result ->
+                destruct result as second left
+                let
+                    within =
+                        lower cap n remaining paid (opening budget n body (VNeutral (NVar ctx.depth)) first remaining entered)
+                in
+                rewrite applied
+                exact
+                    call svc cap (extendCtx name q domain Nothing ctx) left
+                        (lower cap remaining left within (law remaining second left applied)) first second
+
+
+theorem bodies :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (target : Value) -> (right : Expose)
+    -> ((fuel : Int) -> (result : Value) -> (left : Int)
+        -> right fuel (VNeutral (NVar ctx.depth)) == Ok ( result, left ) -> (left <= fuel) == True)
+    -> Local (below svc cap) (Plan.bodies svc ctx n q name domain body target right)
+bodies svc budget cap ctx n paid q name domain body target right law =
+    sequence (\_ -> Plan.opened svc ctx n q name domain body right)
+        (call svc cap ctx n paid domain target)
+        (opened svc budget cap ctx n paid q name domain body right law)
+
+
+-- Project the numerical part of the existing function-head proof.
+-- No semantic facts about declarations or inferred types are needed.
+
+
+theorem functionBound :
+    (svc : Services) -> Budget svc -> (run : Run) -> (ctx : Ctx)
+    -> (n : Int) -> (fn : Value) -> (q : Quantity) -> (dom : Value) -> (left : Int)
+    -> Binder.function (binders svc run ctx) n fn == Ok ( q, dom, left )
+    -> (left <= n) == True
+functionBound svc budget run ctx n fn q dom left found =
+    by
+        let
+            path =
+                Seen.functionSound (binders svc run ctx) n fn q dom left found
+        in
+        destruct
+            Service.expected path (\(here : Ctx) (fact : Service.Fact) -> True == True) ctx
+                (\name ty remaining ok -> MkAnd (Refl Bool True) (declaration budget n name ty remaining ok))
+                (\m _ x head remaining ok -> MkAnd (Refl Bool True) (exposure budget ctx m x head remaining ok))
+                (\m _ body arg result remaining ok -> MkAnd (Refl Bool True) (opening budget m body arg result remaining ok))
+                (\neu ty remaining ok -> MkAnd (Refl Bool True) (inference budget ctx n neu ty remaining ok))
+            as expected spent
+        exact spent
+
+
+theorem lambda :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx) -> (n : Int)
+    -> (n < cap) == True -> (q : Quantity) -> (name : String)
+    -> (domain : Value) -> (body : Closure) -> (other : Value)
+    -> Local (below svc cap) (Plan.lambda svc ctx n q name domain body other)
+lambda svc budget cap ctx n paid q name domain body other =
+    by
+        cases Binder.function (binders svc Direct.run ctx) n other as known
+        case Err reason ->
+            rewrite known
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok output ->
+            destruct output as otherQ target available
+            rewrite known
+            exact
+                guarded (different otherQ q) (QuantityMismatch ("Lambda binder quantity mismatch on '" ++ name ++ "'"))
+                    (bodies svc budget cap ctx available
+                        (lower cap n available paid (functionBound svc budget Direct.run ctx n other otherQ target available known))
+                        q name domain body target
+                        (\remaining fresh -> svc.apply remaining other fresh)
+                        (\remaining -> application budget remaining other ctx.depth)
+                    )
+
+
+theorem product :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (q : Quantity) -> (name : String)
+    -> (dom : Value) -> (body : Closure) -> (otherQ : Quantity) -> (target : Value) -> (rhs : Closure)
+    -> Local (below svc cap)
+        (reject (different q otherQ) (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name ++ "'"))
+            (Plan.bodies svc ctx n q name dom body target (\remaining fresh -> svc.open remaining rhs fresh)))
+product svc budget cap ctx n paid q name dom body otherQ target rhs =
+    guarded (different q otherQ) (QuantityMismatch ("Pi binder quantity mismatch on '" ++ name ++ "'"))
+        (bodies svc budget cap ctx n paid q name dom body target
+            (\remaining fresh -> svc.open remaining rhs fresh)
+            (\remaining -> opening budget remaining rhs (VNeutral (NVar ctx.depth)))
+        )
+
+
+theorem named :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (kind : String) -> (n : Int) -> (n < cap) == True
+    -> (name : String) -> (xs : List Value) -> (other : String) -> (ys : List Value)
+    -> Local (below svc cap) (Plan.named svc ctx kind n name xs other ys)
+named svc budget cap ctx kind n paid name xs other ys =
+    by
+        cases (sameGlobal name other && Int.equal (List.length xs) (List.length ys)) as matched
+        case True ->
+            rewrite matched
+            exact (spine svc budget cap ctx n paid name xs ys)
+
+        case False ->
+            rewrite matched
+            exact (Immediate (below svc cap) (Err (TypeMismatch (kind ++ " mismatch: " ++ name ++ " vs " ++ other))))
+
+
+theorem quotient :
+    (svc : Services) -> (cap : Int) -> (ctx : Ctx) -> (n : Int) -> (n < cap) == True
+    -> (a : Value) -> (r : Value) -> (b : Value) -> (s : Value)
+    -> Local (below svc cap) (Plan.quotient svc ctx n a r b s)
+quotient svc cap ctx n paid a r b s =
+    sequence (\_ -> Plan.call svc ctx n r s) (call svc cap ctx n paid a b) (call svc cap ctx n paid r s)
+
+
+-- Split on the fuel constructor before the two value cases. This
+-- keeps Plan.head folded in each motive in the replay certificate.
+
+
+theorem positiveHead :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx) -> (k : Int.Digits)
+    -> (Int.Positive k - 1 < cap) == True -> (left : Value) -> (right : Value)
+    -> Local (below svc cap) (Plan.head svc ctx (Int.Positive k) left right)
+positiveHead svc budget cap ctx k paid left right =
+    by
+        cases left
+        case VLam q name domain body ->
+            cases right
+            case VSort l -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VSort l))
+            case VPi r n d c -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VPi r n d c))
+            case VLam r n d c -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VLam r n d c))
+            case VInd fam xs -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VInd fam xs))
+            case VCtor con xs -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VCtor con xs))
+            case VQuotType a r -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VQuotType a r))
+            case VQuotMk a r x -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VQuotMk a r x))
+            case VNeutral x -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name domain body (VNeutral x))
+
+        case VSort x ->
+            cases right
+            case VSort y -> exact (Immediate (below svc cap) (Head.sorts svc.describe x y))
+            case VLam q name dom body -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name dom body (VSort x))
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VPi q name dom body ->
+            cases right
+            case VPi otherQ _ target rhs ->
+                exact (product svc budget cap ctx (Int.Positive k - 1) paid q name dom body otherQ target rhs)
+
+            case VLam qty binder ty rhs ->
+                exact (lambda svc budget cap ctx (Int.Positive k - 1) paid qty binder ty rhs (VPi q name dom body))
+
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VInd name xs ->
+            cases right
+            case VInd other ys -> exact (named svc budget cap ctx "inductive" (Int.Positive k - 1) paid name xs other ys)
+            case VLam q label dom body -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q label dom body (VInd name xs))
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VCtor name xs ->
+            cases right
+            case VCtor other ys -> exact (named svc budget cap ctx "constructor" (Int.Positive k - 1) paid name xs other ys)
+            case VLam q label dom body -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q label dom body (VCtor name xs))
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VQuotType a r ->
+            cases right
+            case VQuotType b s -> exact (quotient svc cap ctx (Int.Positive k - 1) paid a r b s)
+            case VLam q name dom body -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name dom body (VQuotType a r))
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VQuotMk a r x ->
+            cases right
+            case VQuotMk b s y ->
+                exact
+                    sequence (\_ -> Plan.typed svc ctx (Int.Positive k - 1) a x y)
+                        (quotient svc cap ctx (Int.Positive k - 1) paid a r b s) (typed svc cap ctx (Int.Positive k - 1) paid a x y)
+
+            case VLam q name dom body ->
+                exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name dom body (VQuotMk a r x))
+
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+        case VNeutral x ->
+            cases right
+            case VNeutral y -> exact (neutral svc budget cap ctx (Int.Positive k - 1) paid x y)
+            case VLam q name dom body -> exact (lambda svc budget cap ctx (Int.Positive k - 1) paid q name dom body (VNeutral x))
+            case _ -> exact (Immediate (below svc cap) (Err (TypeMismatch "values are not definitionally equal")))
+
+
+theorem head :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx) -> (fuel : Int)
+    -> (fuel < cap) == True -> (left : Value) -> (right : Value)
+    -> Local (below svc cap) (Plan.head svc ctx fuel left right)
+head svc budget cap ctx fuel =
+    by
+        cases fuel
+        case Int.ZeroInt ->
+            intro _ _ _
+            exact (Immediate (below svc cap) (Err OutOfFuel))
+
+        case Int.Negative _ ->
+            intro _ _ _
+            exact (Immediate (below svc cap) (Err OutOfFuel))
+
+        case Int.Positive k ->
+            intro within x y
+            exact (positiveHead svc budget cap ctx k (debit cap (Int.Positive k) within) x y)
+
+
+theorem slow :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (x : Value) -> (y : Value)
+    -> Local (below svc cap) (Plan.slow svc ctx n x y)
+slow svc budget cap ctx n paid x y =
+    by
+        cases svc.expose ctx n x as found
+        case Err reason ->
+            simp [Plan.slow, found]
+            exact (Immediate (below svc cap) (Err reason))
+
+        case Ok output ->
+            destruct output as first remaining
+            simp [Plan.slow, found]
+            cases svc.expose ctx remaining y as other
+            case Err reason ->
+                rewrite other
+                exact (Immediate (below svc cap) (Err reason))
+
+            case Ok result ->
+                destruct result as second final
+                let
+                    within =
+                        lower cap n remaining paid (exposure budget ctx n x first remaining found)
+
+                    last =
+                        lower cap remaining final within (exposure budget ctx remaining y second final other)
+                in
+                rewrite other
+                exact (head svc budget cap ctx final last first second)
+
+
+theorem fast :
+    (svc : Services) -> Budget svc -> (cap : Int) -> (ctx : Ctx)
+    -> (n : Int) -> (n < cap) == True -> (x : Neutral) -> (y : Neutral)
+    -> Local (below svc cap)
+        (retry (\_ -> Plan.slow svc ctx n (VNeutral x) (VNeutral y)) (Plan.neutral svc ctx n x y))
+fast svc budget cap ctx n paid x y =
+    fallback (\_ -> Plan.slow svc ctx n (VNeutral x) (VNeutral y))
+        (neutral svc budget cap ctx n paid x y)
+        (slow svc budget cap ctx n paid (VNeutral x) (VNeutral y))
+
+
+theorem issued :
+    (svc : Services) -> Budget svc -> (ctx : Ctx)
+    -> (fuel : Int) -> (left : Value) -> (right : Value)
+    -> Local (below svc fuel) (Plan.issue (Request svc ctx fuel left right))
+issued svc budget ctx fuel left right =
+    by
+        cases (fuel <= 0) as spent
+        case True ->
+            simp [Plan.issue, spent]
+            exact (Immediate (below svc fuel) (Err OutOfFuel))
+
+        case False ->
+            let
+                paid : (fuel - 1 < fuel) == True
+                paid =
+                    by omega
+            in
+            simp [Plan.issue, spent]
+            cases left
+            case VNeutral x ->
+                cases right
+                case VNeutral y -> exact (fast svc budget fuel ctx (fuel - 1) paid x y)
+                case VSort l -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VSort l))
+                case VPi q n d c -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VPi q n d c))
+                case VLam q n d c -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VLam q n d c))
+                case VInd name xs -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VInd name xs))
+                case VCtor name xs -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VCtor name xs))
+                case VQuotType a r -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VQuotType a r))
+                case VQuotMk a r z -> exact (slow svc budget fuel ctx (fuel - 1) paid (VNeutral x) (VQuotMk a r z))
+
+            case VSort l -> exact (slow svc budget fuel ctx (fuel - 1) paid (VSort l) right)
+            case VPi q n d c -> exact (slow svc budget fuel ctx (fuel - 1) paid (VPi q n d c) right)
+            case VLam q n d c -> exact (slow svc budget fuel ctx (fuel - 1) paid (VLam q n d c) right)
+            case VInd name xs -> exact (slow svc budget fuel ctx (fuel - 1) paid (VInd name xs) right)
+            case VCtor name xs -> exact (slow svc budget fuel ctx (fuel - 1) paid (VCtor name xs) right)
+            case VQuotType a r -> exact (slow svc budget fuel ctx (fuel - 1) paid (VQuotType a r) right)
+            case VQuotMk a r z -> exact (slow svc budget fuel ctx (fuel - 1) paid (VQuotMk a r z) right)
+
+
+-- The main induction has no run oracle. Every Enter comes with
+-- the very same service record and an integer below this request.
+
+
+atFuel : (svc : Services) -> (fuel : Int) -> Prop
+atFuel svc fuel =
+    (ctx : Ctx) -> (x : Value) -> (y : Value)
+    -> Finite Plan.issue (Plan.issue (Request svc ctx fuel x y))
+
+
+theorem earlier :
+    Below svc cap job
+    -> ((n : Int) -> (n < cap) == True -> atFuel svc n)
+    -> Finite Plan.issue (Plan.issue job)
+earlier child =
+    by
+        cases child
+        case Smaller _ _ ctx n x y paid ->
+            intro known
+            exact (known n paid ctx x y)
+
+
+theorem terminates :
+    (svc : Services) -> Budget svc -> (fuel : Int) -> atFuel svc fuel
+terminates svc budget fuel =
+    by
+        let
+            base : (n : Int) -> (n <= 0) == True -> atFuel svc n
+            base n spent =
+                by
+                    intro ctx x y
+                    exact
+                        Completes Plan.issue (Plan.issue (Request svc ctx n x y))
+                            (Err OutOfFuel) (Local.exhausted svc ctx n x y spent)
+
+            grow :
+                (n : Int) -> (0 < n) == True
+                -> ((child : Int) -> (child < n) == True -> atFuel svc child)
+                -> atFuel svc n
+            grow n positive known =
+                by
+                    intro ctx x y
+                    apply Local.finite (issued svc budget ctx n x y) Plan.issue
+                    intro job smaller
+                    exact (earlier smaller known)
+        in
+        exact (strong (atFuel svc) base grow fuel)
+
+
+-- A typed fallback has not paid for Enter yet. Use the next
+-- integer as the exclusive bound so an equal-fuel call is covered.
+
+
+theorem typedTerminates :
+    (svc : Services) -> Budget svc -> (ctx : Ctx) -> (n : Int)
+    -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Finite Plan.issue (Plan.typed svc ctx n ty x y)
+typedTerminates svc budget ctx n ty x y =
+    by
+        let
+            within : (n < n + 1) == True
+            within =
+                by omega
+
+            known : (fuel : Int) -> (fuel < n + 1) == True -> atFuel svc fuel
+            known fuel _ =
+                terminates svc budget fuel
+        in
+        apply Local.finite (typed svc (n + 1) ctx n within ty x y) Plan.issue
+        intro job smaller
+        exact (earlier smaller known)
+
+
+-- Supply ConversionPlanProofs.issued at this one request. Child
+-- agreement is required only for the same services below its fuel.
+
+
+theorem supplied :
+    Below svc cap job -> (run : Run)
+    -> ((n : Int) -> (n < cap) == True -> (ctx : Ctx) -> (x : Value) -> (y : Value)
+        -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx n x y))) (run (Request svc ctx n x y)))
+    -> Runs Plan.issue (Pending [] (Plan.issue job)) (run job)
+supplied child =
+    by
+        cases child
+        case Smaller _ _ ctx n x y paid ->
+            intro run known
+            exact (known n paid ctx x y)
+
+
+theorem realize :
+    (svc : Services) -> Budget svc -> (run : Run)
+    -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> Answers run (Plan.issue (Request svc ctx fuel x y)) (Direct.step run (Request svc ctx fuel x y))
+    -> ((n : Int) -> (n < fuel) == True -> (here : Ctx) -> (a : Value) -> (b : Value)
+        -> Runs Plan.issue (Pending [] (Plan.issue (Request svc here n a b))) (run (Request svc here n a b)))
+    -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx fuel x y)))
+        (Direct.step run (Request svc ctx fuel x y))
+realize svc budget run ctx fuel x y plan known =
+    Local.schedule plan (below svc fuel) (issued svc budget ctx fuel x y) Plan.issue
+        (\job smaller -> supplied smaller run known)
+        [] (Direct.step run (Request svc ctx fuel x y))
+        (stop Plan.issue (Direct.step run (Request svc ctx fuel x y)))
+
+
+theorem direct :
+    (svc : Services) -> Budget svc -> (run : Run)
+    -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> Answers run (Plan.issue (Request svc ctx fuel x y)) (Direct.step run (Request svc ctx fuel x y))
+    -> ((n : Int) -> (n < fuel) == True -> (here : Ctx) -> (a : Value) -> (b : Value)
+        -> Runs Plan.issue (Pending [] (Plan.issue (Request svc here n a b))) (run (Request svc here n a b)))
+    -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx fuel x y))) (run (Request svc ctx fuel x y))
+    -> run (Request svc ctx fuel x y) == Direct.step run (Request svc ctx fuel x y)
+direct svc budget run ctx fuel x y plan known current =
+    ConversionWorkProofs.unique current (Direct.step run (Request svc ctx fuel x y))
+        (realize svc budget run ctx fuel x y plan known)

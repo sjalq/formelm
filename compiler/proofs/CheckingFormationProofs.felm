@@ -1,0 +1,209 @@
+module CheckingFormationProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import DefinitionEqualityProofs exposing (Equivalent(..))
+import FormElm.CoreRules exposing (Nat, ULevel(..), natMax)
+import FormElm.Integer exposing (Digits(..))
+import FormElm.Kernel.Term exposing (Level(..), Quantity, Term(..))
+import FormElm.Universe exposing (Normal(..), join, product, successor)
+import NormalizationProofs exposing (associate, read, readJoin, swap)
+import ReductionProofs exposing (Steps(..))
+import SortProofs exposing (Below(..), Reads(..), functionLevel, nextHigher)
+import TypingProofs exposing (Binding)
+import UniverseProofs exposing (natMaxIdempotent)
+
+
+-- A type can be formed in several universes. Retain a reading of one
+-- such level so that conversion can lift both types to a common sort.
+
+
+type Formed : List Binding -> List Term -> Term -> Prop
+    = At :
+        (sig : List Binding) -> (gamma : List Term) -> (ty : Term)
+        -> (level : Level) -> (meaning : ULevel Normal)
+        -> HasType sig gamma ty (Sort level)
+        -> Reads level meaning
+        -> Formed sig gamma ty
+
+
+theorem proposition :
+    HasType sig gamma ty (Sort LProp)
+    -> Formed sig gamma ty
+proposition typed =
+    At sig gamma ty LProp UProp typed Proposition
+
+
+levelOf : ULevel Normal -> Level
+levelOf meaning =
+    case meaning of
+        UProp ->
+            LProp
+
+        UType n ->
+            LSymbolic n
+
+
+theorem readsLevel :
+    (meaning : ULevel Normal) -> Reads (levelOf meaning) meaning
+readsLevel meaning =
+    by
+        cases meaning
+        case UProp -> exact Proposition
+        case UType n -> exact (Symbolic n)
+
+
+theorem sortFormed :
+    (sig : List Binding) -> (gamma : List Term)
+    -> (level : Level) -> (meaning : ULevel Normal)
+    -> Reads level meaning
+    -> Formed sig gamma (Sort level)
+sortFormed sig gamma level meaning known =
+    by
+        let
+            above =
+                readsLevel (successor meaning)
+
+            higher =
+                nextHigher level (levelOf (successor meaning)) meaning known above
+        in
+        exact
+            At sig gamma (Sort level) (levelOf (successor meaning)) (successor meaning)
+                (ByUniverse sig gamma level (levelOf (successor meaning)) higher) above
+
+
+-- Prop can always be lifted to Type 0. For numeric and symbolic
+-- universes the bound is their pointwise maximum at every assignment.
+
+
+bound : ULevel Normal -> Normal
+bound meaning =
+    case meaning of
+        UProp ->
+            Form One []
+
+        UType n ->
+            n
+
+
+theorem dominated :
+    Reads u x
+    -> (upper : Normal)
+    -> ((env : Nat -> Nat) -> natMax (read env (bound x)) (read env upper) == read env upper)
+    -> Below u (LSymbolic upper)
+dominated known =
+    by
+        cases known
+        case Proposition ->
+            intro upper _
+            exact (Bottom (LSymbolic upper) (UType upper) (Symbolic upper))
+
+        case Number i n natural ->
+            intro upper proof
+            exact
+                Included (LType i) (LSymbolic upper) (Form n []) upper
+                    (Number i n natural) (Symbolic upper) proof
+
+        case Symbolic n ->
+            intro upper proof
+            exact (Included (LSymbolic n) (LSymbolic upper) n upper (Symbolic n) (Symbolic upper) proof)
+
+
+theorem leftBound :
+    Reads u x -> (y : ULevel Normal) -> Below u (LSymbolic (join (bound x) (bound y)))
+leftBound known y =
+    by
+        apply dominated known (join (bound x) (bound y))
+        intro env
+        rewrite readJoin env (bound x) (bound y)
+        rewrite <- associate (read env (bound x)) (read env (bound x)) (read env (bound y))
+        rewrite natMaxIdempotent (read env (bound x))
+        refl
+
+
+theorem rightBound :
+    Reads v y -> (x : ULevel Normal) -> Below v (LSymbolic (join (bound x) (bound y)))
+rightBound known x =
+    by
+        apply dominated known (join (bound x) (bound y))
+        intro env
+        rewrite readJoin env (bound x) (bound y)
+        rewrite swap (read env (bound y)) (read env (bound x)) (read env (bound y))
+        rewrite natMaxIdempotent (read env (bound y))
+        refl
+
+
+theorem atLevel :
+    Formed sig gamma ty
+    -> (0 goal : Prop)
+    -> ((u : Level) -> (x : ULevel Normal) -> HasType sig gamma ty (Sort u) -> Reads u x -> goal)
+    -> goal
+atLevel evidence =
+    by
+        cases evidence
+        case At s local a u x typed known ->
+            intro goal finish
+            exact (finish u x typed known)
+
+
+theorem convert :
+    HasType sig gamma term a
+    -> Formed sig gamma a
+    -> Formed sig gamma b
+    -> Equivalent sig a b
+    -> HasType sig gamma term b
+convert typed source target same =
+    by
+        apply atLevel source (HasType sig gamma term b)
+        intro u x first known
+        apply atLevel target (HasType sig gamma term b)
+        intro v y second readTarget
+        exact
+            ByEquality sig gamma term a b (LSymbolic (join (bound x) (bound y))) typed
+                (ByCumulativity sig gamma a u (LSymbolic (join (bound x) (bound y)))
+                    first (leftBound known y))
+                (ByCumulativity sig gamma b v (LSymbolic (join (bound x) (bound y)))
+                    second (rightBound readTarget x))
+                same
+
+
+-- The lambda's own annotation supplies its domain. The expected Pi
+-- can have a different binder name and an equivalent domain. Both
+-- products use the very same dependent codomain under that binder.
+
+
+theorem abstraction :
+    (q : Quantity) -> (name : String) -> (binder : String)
+    -> Formed sig gamma a
+    -> Formed sig (a :: gamma) b
+    -> HasType sig (a :: gamma) body b
+    -> Formed sig gamma ty
+    -> Equivalent sig a d
+    -> Equivalent sig (Pi q binder d b) ty
+    -> HasType sig gamma (Lam q name a body) ty
+abstraction q name binder domain result inner target same exposed =
+    by
+        apply atLevel domain (HasType sig gamma (Lam q name a body) ty)
+        intro u x first known
+        apply atLevel result (HasType sig gamma (Lam q name a body) ty)
+        intro v y second readResult
+        let
+            output =
+                readsLevel (product x y)
+
+            forms =
+                functionLevel u v (levelOf (product x y)) x y known readResult output
+
+            typed =
+                ByAbstraction sig gamma q name a b body u v (levelOf (product x y))
+                    first second forms inner
+
+            formed =
+                At sig gamma (Pi q name a b) (levelOf (product x y)) (product x y)
+                    (ByProduct sig gamma q name a b u v (levelOf (product x y)) first second forms) output
+
+            related =
+                Product sig q name binder a d b b same (Reduction sig b b (Done b))
+        in
+        exact
+            convert typed formed target
+                (Across sig (Pi q name a b) (Pi q binder d b) ty related exposed)

@@ -1,0 +1,226 @@
+module SpineBudgetProofs exposing (..)
+
+import ApplicationHeadProofs as App
+import BudgetProofs exposing (good, keeps)
+import FormElm.Kernel.ApplicationHead exposing (apply, finish, spine, unwind)
+import FormElm.Kernel.Context exposing (Closure, Neutral(..), Value(..))
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Exposure exposing (Run, Services, neutral)
+import FuelProofs exposing (strong)
+import HeadBudgetProofs as Lower
+import SpineHeadProofs as Frames
+
+
+-- A head has the whole pending spine, even when the caller only needs
+-- the outermost constructor. Forcing a single argument resets that spine.
+
+
+within : (next : Run) -> Prop
+within next =
+    (args : List Value) -> (fuel : Int) -> (input : Value) -> (value : Value) -> (left : Int)
+    -> next args fuel input == Ok ( value, left )
+    -> (0 <= left) == True /\ (left <= fuel) == True
+
+
+opens : (svc : Services) -> Prop
+opens svc =
+    (fuel : Int) -> (closure : Closure) -> (arg : Value) -> (value : Value) -> (left : Int)
+    -> svc.open fuel closure arg == Ok ( value, left )
+    -> (left <= fuel) == True
+
+
+spent : (initial : Int) -> (result : Result KernelError ( Value, Int )) -> Prop
+spent initial result =
+    (value : Value) -> (left : Int) -> result == Ok ( value, left )
+    -> (0 <= left) == True /\ (left < initial) == True
+
+
+theorem balance :
+    (next : Run) -> within next
+    -> (args : List Value) -> (n : Int) -> (input : Value) -> (v : Value) -> (left : Int)
+    -> next args n input == Ok ( v, left )
+    -> (0 <= left) == True /\ (left <= n) == True
+balance next prior =
+    by exact prior
+
+
+theorem after :
+    (n : Int) -> (result : Result KernelError ( Value, Int )) -> spent n result
+    -> (value : Value) -> (left : Int) -> result == Ok ( value, left )
+    -> (0 <= left) == True /\ (left < n) == True
+after n result paid =
+    by exact paid
+
+
+theorem positive :
+    (next : Run) -> within next -> (args : List Value) -> keeps Value (next args)
+positive next prior args =
+    by
+        intro n input v k success
+        destruct balance next prior args n input v k success as nonnegative _
+        exact nonnegative
+
+
+theorem smaller :
+    (next : Run) -> within next -> (args : List Value)
+    -> (n : Int) -> (input : Value) -> (v : Value) -> (left : Int)
+    -> next args n input == Ok ( v, left ) -> (left <= n) == True
+smaller next prior args n input v left success =
+    by
+        destruct balance next prior args n input v left success as _ bound
+        exact bound
+
+
+theorem inspected :
+    (next : Run) -> within next -> (args : List Value) -> keeps Neutral (neutral next args)
+inspected next prior args =
+    by
+        intro n fn
+        exact (positive next prior args n (VNeutral fn))
+
+
+theorem starting :
+    (svc : Services) -> opens svc -> (next : Run) -> within next
+    -> (args : List Value) -> (n : Int) -> (0 < n) == True
+    -> (fn : Neutral) -> (arg : Value)
+    -> spent n (apply (neutral next) (next (Nil Value)) svc.open (next args) args n fn arg)
+starting svc safe next prior args n paid fn arg =
+    by
+        intro v left success
+        destruct
+            App.applySound (neutral next) (next (Nil Value)) svc.open (next args)
+                (\_ _ _ -> TrueProp) (\_ _ _ -> TrueProp) (\_ _ _ -> TrueProp)
+                args n
+                (\f _ pending h x k ok -> MkAnd Triv (smaller next prior pending f (VNeutral h) x k ok))
+                (\f _ y x k ok -> MkAnd Triv (smaller next prior (Nil Value) f y x k ok))
+                (\f _ closure y x k ok -> MkAnd Triv (safe f closure y x k ok))
+                (\f _ y x k ok -> MkAnd Triv (smaller next prior args f y x k ok))
+                paid fn arg v left success
+            as _ lower
+        exact
+            MkAnd
+                (Lower.application (neutral next) (next (Nil Value)) svc.open (next args)
+                    (inspected next prior) (positive next prior args) args n paid fn arg v left success)
+                lower
+
+
+theorem finishing :
+    (svc : Services) -> opens svc -> (next : Run) -> within next
+    -> (args : List Value) -> (n : Int) -> (fn : Value) -> (arg : Value) -> (f : Int)
+    -> (0 <= f) == True -> (f < n) == True
+    -> spent n (finish (next (Nil Value)) svc.open (next args) args arg ( fn, f ))
+finishing svc safe next prior args n fn arg f available below =
+    by
+        intro v left success
+        destruct
+            App.finishSound (next (Nil Value)) svc.open (next args)
+                (\_ _ _ -> TrueProp) (\_ _ _ -> TrueProp) args n
+                (\b _ y x k ok -> MkAnd Triv (smaller next prior (Nil Value) b y x k ok))
+                (\b _ closure y x k ok -> MkAnd Triv (safe b closure y x k ok))
+                (\b _ y x k ok -> MkAnd Triv (smaller next prior args b y x k ok))
+                fn arg f below v left success
+            as _ bound
+        split
+        case Left ->
+            exact
+                Lower.applied (next (Nil Value)) svc.open (next args) (positive next prior args)
+                    args arg fn f available v left success
+        case Right -> omega
+
+
+theorem remaining :
+    (svc : Services) -> opens svc -> (next : Run) -> within next
+    -> (n : Int) -> (frames : List ( Value, List Value ))
+    -> (result : Result KernelError ( Value, Int )) -> spent n result
+    -> spent n (unwind (next (Nil Value)) svc.open next frames result)
+remaining svc safe next prior n frames =
+    by
+        induction frames
+        case Nil -> auto
+        case Cons pair more earlier ->
+            destruct pair as arg args
+            intro result initial
+            rewrite Frames.frame (next (Nil Value)) svc.open next args arg more result
+            apply earlier (Result.andThen (finish (next (Nil Value)) svc.open (next args) args arg) result)
+            cases result
+            case Err reason -> exact initial
+            case Ok reply ->
+                destruct reply as fn f
+                destruct after n (Ok ( fn, f )) initial fn f (Refl (Result KernelError ( Value, Int )) (Ok ( fn, f ))) as available below
+                exact (finishing svc safe next prior args n fn arg f available below)
+
+
+climbs : (svc : Services) -> (next : Run) -> (n : Int) -> Prop
+climbs svc next n =
+    (args : List Value) -> (fn : Neutral) -> (arg : Value) -> (frames : List ( Value, List Value ))
+    -> spent n (spine (neutral next) (next (Nil Value)) svc.open next args n fn arg frames)
+
+
+theorem bound :
+    (svc : Services) -> opens svc -> (next : Run) -> within next
+    -> (n : Int) -> climbs svc next n
+bound svc safe next prior =
+    by
+        let
+            empty :
+                (n : Int) -> (n <= 0) == True -> climbs svc next n
+            empty n exhausted =
+                by
+                    intro args fn arg frames v left
+                    rewrite Frames.exhausted (neutral next) (next (Nil Value)) svc.open next args n fn arg frames exhausted
+                    intro impossible
+                    discriminate impossible
+        in
+        apply strong (climbs svc next) empty
+        intro n positiveFuel previous
+        intro args fn arg frames
+        let
+            available : (n <= 0) == False
+            available =
+                by omega
+
+            ordinary :
+                (h : Neutral)
+                -> spent n
+                    (unwind (next (Nil Value)) svc.open next frames
+                        (apply (neutral next) (next (Nil Value)) svc.open (next args) args n h arg))
+            ordinary h =
+                remaining svc safe next prior n frames
+                    (apply (neutral next) (next (Nil Value)) svc.open (next args) args n h arg)
+                    (starting svc safe next prior args n positiveFuel h arg)
+        in
+        cases fn
+        case NApp inner earlier ->
+            intro v left
+            rewrite Frames.descend (neutral next) (next (Nil Value)) svc.open next args n inner earlier arg frames available
+            intro success
+            let
+                less : (n - 1 < n) == True
+                less =
+                    by omega
+            in
+            destruct
+                after (n - 1)
+                    (spine (neutral next) (next (Nil Value)) svc.open next (arg :: args) (n - 1) inner earlier (( arg, args ) :: frames))
+                    (previous (n - 1) less (arg :: args) inner earlier (( arg, args ) :: frames))
+                    v left success
+                as nonnegative lower
+            split
+            case Left -> exact nonnegative
+            case Right -> omega
+
+        case NVar i ->
+            simp [spine, available]
+            exact (ordinary (NVar i))
+        case NGlobal name ->
+            simp [spine, available]
+            exact (ordinary (NGlobal name))
+        case NRec r ->
+            simp [spine, available]
+            exact (ordinary (NRec r))
+        case NQuotLift lift ->
+            simp [spine, available]
+            exact (ordinary (NQuotLift lift))
+        case NQuotSound sound ->
+            simp [spine, available]
+            exact (ordinary (NQuotSound sound))

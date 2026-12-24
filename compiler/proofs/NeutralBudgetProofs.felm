@@ -1,0 +1,102 @@
+module NeutralBudgetProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..), reverseIndex)
+import FormElm.Kernel.NeutralType exposing (Callbacks, infer)
+import FormElm.Kernel.Term exposing (listGet)
+import NeutralTypeProofs as Step
+
+
+-- A variable lookup can only return its input fuel, even in a context
+-- whose depth and entries disagree. Conversion needs this fact for every
+-- context. The stronger semantic inference lemma requires alignment.
+
+
+theorem inference :
+    (cb : Callbacks)
+    -> ((n : Int) -> (name : String) -> (ty : Value) -> (left : Int)
+        -> cb.global n name == Ok ( ty, left ) -> (left <= n) == True)
+    -> ((n : Int) -> (fnTy : Value) -> (arg : Value) -> (ty : Value) -> (left : Int)
+        -> cb.applyType arg ( fnTy, n ) == Ok ( ty, left ) -> (left <= n) == True)
+    -> ((n : Int) -> (fn : Value) -> (args : List Value) -> (ty : Value) -> (left : Int)
+        -> cb.applyMany n fn args == Ok ( ty, left ) -> (left <= n) == True)
+    -> (ctx : Ctx) -> (neu : Neutral) -> (n : Int) -> (0 < n) == True
+    -> (ty : Value) -> (left : Int)
+    -> infer cb ctx n neu == Ok ( ty, left )
+    -> (left <= n) == True
+inference cb declaration argument many ctx neu =
+    by
+        induction neu
+        case NVar level ->
+            intro n positive ty left
+            rewrite Step.variable cb ctx n level
+            rewrite Step.proceed n positive
+            cases listGet (reverseIndex ctx.depth level) ctx.entries as found
+            case Nothing ->
+                rewrite found
+                intro impossible
+                discriminate impossible
+
+            case Just entry ->
+                rewrite found
+                intro success
+                injection success as pair
+                injection pair as same kept
+                omega
+
+        case NGlobal name ->
+            intro n positive ty left
+            rewrite Step.global cb ctx n positive name
+            exact (declaration n name ty left)
+
+        case NApp fn arg ih ->
+            intro n positive ty left
+            rewrite Step.application cb ctx n positive fn arg
+            cases infer cb ctx (n - 1) fn as found
+            case Err _ ->
+                rewrite found
+                intro impossible
+                discriminate impossible
+
+            case Ok pair ->
+                destruct pair as fnTy remaining
+                rewrite found
+                intro success
+                let
+                    entered =
+                        Step.positive cb ctx (n - 1) fn fnTy remaining found
+
+                    head =
+                        ih (n - 1) entered fnTy remaining found
+
+                    body =
+                        argument remaining fnTy arg ty left success
+                in
+                omega
+
+        case NRec rec ->
+            intro n positive ty left
+            rewrite Step.recursor cb ctx n positive rec
+            intro success
+            let
+                used =
+                    many (n - 1) rec.motive (rec.indices ++ [ VNeutral rec.major ]) ty left success
+            in
+            omega
+
+        case NQuotLift record ->
+            destruct record as a b f h q r
+            intro n positive ty left
+            rewrite Step.proceed n positive
+            intro success
+            injection success as pair
+            injection pair as same kept
+            omega
+
+        case NQuotSound record ->
+            destruct record as a r p x y
+            intro n positive ty left
+            rewrite Step.proceed n positive
+            intro success
+            injection success as pair
+            injection pair as same kept
+            omega

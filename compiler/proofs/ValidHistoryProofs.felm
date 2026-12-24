@@ -1,0 +1,314 @@
+module ValidHistoryProofs exposing (..)
+
+import DirectProofs exposing (nameReflexive, namesDiffer, sameName)
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.Term exposing (Term)
+
+
+-- Observe both the stored type and body of a definition. Its replay
+-- event is distinguishable from every theorem and identifies its name.
+
+
+type alias Definitions d h =
+    { read : String -> d -> Maybe ( Bool, Term, Term )
+    , event : h -> Maybe ( String, ( Bool, Term, Term ) )
+    }
+
+
+-- An opaque type and a one-constructor record both occupy names without
+-- supplying definition bodies. Each population preserves the types and
+-- membership of its other entries. The replay event records both types
+-- for a record and only the family type for an opaque declaration.
+
+
+type alias Families i o c h =
+    { family : String -> i -> Maybe Term
+    , opaque : String -> o -> Maybe Term
+    , constructor : String -> c -> Maybe Term
+    , event : h -> Maybe ( String, Term, Maybe ( String, Term ) )
+    }
+
+
+-- The raw theorem table stores the unspecialized statement. Kernel.lookupTheorem
+-- additionally applies Scheme.resolve. Each of the four other populations has
+-- its own membership test. The specification of a scheme gives Nothing for a
+-- monomorphic declaration and Just offsets for its universe parameters.
+
+
+type alias View i o c d b t u h =
+    { inductive : String -> i -> Bool
+    , opaque : String -> o -> Bool
+    , constructor : String -> c -> Bool
+    , definition : String -> d -> Bool
+    , definitions : Definitions d h
+    , families : Families i o c h
+    , raw : String -> t -> Maybe Term
+    , bound : String -> b -> Maybe (List Int)
+    , marked : String -> u -> Bool
+    , decode : h -> Maybe ( String, Term, Term )
+    , protected : String -> Bool
+    , offsets : b -> Term -> Term -> Maybe (List Int)
+    , depends : u -> Term -> Bool
+    }
+
+
+occupied :
+    View i o c d b t u h -> State i o c d g b t u h -> String -> Bool
+occupied view env name =
+    view.inductive name env.inductives
+        || view.opaque name env.opaques
+        || view.constructor name env.ctors
+        || view.definition name env.defs
+
+
+-- Kernel stores history newest first. Decode only theorem entries. In
+-- particular the initial history of checked non-theorem declarations may
+-- be nonempty.
+
+
+source : (h -> Maybe ( String, Term, Term )) -> String -> List h -> Maybe ( Term, Term )
+source decode key history =
+    case history of
+        [] ->
+            Nothing
+
+        entry :: rest ->
+            case decode entry of
+                Nothing ->
+                    source decode key rest
+
+                Just ( name, claim, proof ) ->
+                    if sameName key name then
+                        Just ( claim, proof )
+
+                    else
+                        source decode key rest
+
+
+theorem newest :
+    (decode : h -> Maybe ( String, Term, Term )) -> (entry : h) -> (rest : List h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> decode entry == Just ( name, claim, proof )
+    -> source decode name (entry :: rest) == Just ( claim, proof )
+newest decode entry rest name claim proof event =
+    by
+        rewrite event
+        rewrite nameReflexive name
+        refl
+
+
+theorem older :
+    (decode : h -> Maybe ( String, Term, Term )) -> (entry : h) -> (rest : List h)
+    -> (name : String) -> (claim : Term) -> (proof : Term)
+    -> decode entry == Just ( name, claim, proof )
+    -> (key : String) -> key /= name
+    -> source decode key (entry :: rest) == source decode key rest
+older decode entry rest name claim proof event key other =
+    by
+        rewrite event
+        rewrite namesDiffer key name other
+        refl
+
+
+-- Non-theorems live in the same replay stream. Skipping one retains
+-- the original proof, including when the next entry is also a definition.
+
+
+theorem skip :
+    (decode : h -> Maybe ( String, Term, Term )) -> (entry : h) -> (rest : List h)
+    -> decode entry == Nothing
+    -> (key : String) -> source decode key (entry :: rest) == source decode key rest
+skip decode entry rest event key =
+    by
+        rewrite event
+        refl
+
+
+visible : Bool -> Term -> Maybe Term
+visible transparent body =
+    if transparent then
+        Just body
+
+    else
+        Nothing
+
+
+theorem absentRight :
+    (left : Bool) -> (right : Bool) -> (left || right) == False -> right == False
+absentRight left =
+    by induction left
+
+
+theorem noDefinition :
+    (view : View i o c d b t u h) -> (env : State i o c d g b t u h) -> (key : String)
+    -> occupied view env key == False
+    -> view.definition key env.defs == False
+noDefinition view env key miss =
+    absentRight (view.constructor key env.ctors) (view.definition key env.defs)
+        (absentRight (view.opaque key env.opaques)
+            (view.constructor key env.ctors || view.definition key env.defs)
+            (absentRight (view.inductive key env.inductives)
+                (view.opaque key env.opaques || view.constructor key env.ctors || view.definition key env.defs)
+                miss))
+
+
+type Addition x :
+    (String -> x -> Bool) -> (String -> x -> Maybe Term)
+    -> x -> String -> Term -> x -> Prop
+    = Added :
+        (0 member : String -> x -> Bool) -> (0 lookup : String -> x -> Maybe Term)
+        -> (before : x) -> (name : String) -> (ty : Term) -> (after : x)
+        -> (0 missing : lookup name before == Nothing)
+        -> (0 present : member name after == True)
+        -> (0 stored : lookup name after == Just ty)
+        -> (0 earlier :
+                (key : String) -> key /= name
+                -> member key after == member key before /\ lookup key after == lookup key before
+           )
+        -> Addition x member lookup before name ty after
+
+
+theorem beforeAddition :
+    Addition x member lookup before name ty after
+    -> (key : String) -> member key after == False
+    -> key /= name /\ member key before == False
+beforeAddition change =
+    by
+        cases change
+        case Added member _ old name _ next _ present _ earlier ->
+            intro key missing
+            let
+                other : key /= name
+                other =
+                    by
+                        intro same
+                        let
+                            impossible : True == False
+                            impossible =
+                                by
+                                    rewrite <- present
+                                    rewrite <- same
+                                    exact missing
+                        in
+                        discriminate impossible
+            in
+            destruct earlier key other as unchanged _
+            split
+            case Left -> exact other
+            case Right ->
+                rewrite <- unchanged
+                exact missing
+
+
+theorem absentLeft :
+    (left : Bool) -> (right : Bool) -> (left || right) == False -> left == False
+absentLeft left =
+    by induction left
+
+
+theorem outside :
+    (view : View i o c d b t u h) -> (env : State i o c d g b t u h) -> (key : String)
+    -> occupied view env key == False
+    -> (view.inductive key env.inductives == False /\ view.opaque key env.opaques == False)
+        /\ (view.constructor key env.ctors == False /\ view.definition key env.defs == False)
+outside view env key miss =
+    by
+        let
+            rest =
+                absentRight (view.inductive key env.inductives)
+                    (view.opaque key env.opaques || view.constructor key env.ctors || view.definition key env.defs)
+                    miss
+
+            tail =
+                absentRight (view.opaque key env.opaques)
+                    (view.constructor key env.ctors || view.definition key env.defs)
+                    rest
+        in
+        split
+        case Left ->
+            split
+            case Left ->
+                exact
+                    absentLeft (view.inductive key env.inductives)
+                        (view.opaque key env.opaques || view.constructor key env.ctors || view.definition key env.defs)
+                        miss
+
+            case Right ->
+                exact
+                    absentLeft (view.opaque key env.opaques)
+                        (view.constructor key env.ctors || view.definition key env.defs)
+                        rest
+
+        case Right ->
+            split
+            case Left -> exact (absentLeft (view.constructor key env.ctors) (view.definition key env.defs) tail)
+            case Right -> exact (noDefinition view env key miss)
+
+
+theorem unoccupied :
+    (view : View i o c d b t u h) -> (env : State i o c d g b t u h) -> (key : String)
+    -> view.inductive key env.inductives == False -> view.opaque key env.opaques == False
+    -> view.constructor key env.ctors == False -> view.definition key env.defs == False
+    -> occupied view env key == False
+unoccupied view env key family abstract ctor def =
+    by simp [occupied, family, abstract, ctor, def]
+
+
+-- A theorem event never contributes a definition. The same decoders
+-- apply to every entry, including earlier events.
+
+
+definitionSource :
+    (h -> Maybe ( String, Term, Term ))
+    -> (h -> Maybe ( String, ( Bool, Term, Term ) ))
+    -> String -> List h -> Maybe ( Bool, Term, Term )
+definitionSource decode definition key history =
+    case history of
+        [] ->
+            Nothing
+
+        entry :: rest ->
+            case decode entry of
+                Just _ ->
+                    definitionSource decode definition key rest
+
+                Nothing ->
+                    case definition entry of
+                        Nothing ->
+                            definitionSource decode definition key rest
+
+                        Just ( name, details ) ->
+                            if sameName key name then
+                                Just details
+
+                            else
+                                definitionSource decode definition key rest
+
+
+theorem newestDefinition :
+    (decode : h -> Maybe ( String, Term, Term ))
+    -> (definition : h -> Maybe ( String, ( Bool, Term, Term ) ))
+    -> (entry : h) -> (rest : List h) -> (name : String) -> (details : ( Bool, Term, Term ))
+    -> decode entry == Nothing -> definition entry == Just ( name, details )
+    -> definitionSource decode definition name (entry :: rest) == Just details
+newestDefinition decode definition entry rest name details skipped event =
+    by
+        rewrite skipped
+        rewrite event
+        rewrite nameReflexive name
+        refl
+
+
+theorem olderDefinition :
+    (decode : h -> Maybe ( String, Term, Term ))
+    -> (definition : h -> Maybe ( String, ( Bool, Term, Term ) ))
+    -> (entry : h) -> (rest : List h) -> (name : String) -> (details : ( Bool, Term, Term ))
+    -> decode entry == Nothing -> definition entry == Just ( name, details )
+    -> (key : String) -> key /= name
+    -> definitionSource decode definition key (entry :: rest) == definitionSource decode definition key rest
+olderDefinition decode definition entry rest name details skipped event key other =
+    by
+        rewrite skipped
+        rewrite event
+        rewrite namesDiffer key name other
+        refl

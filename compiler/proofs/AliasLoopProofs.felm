@@ -1,0 +1,370 @@
+module AliasLoopProofs exposing (..)
+
+import DriverProofs
+import FormElm.Kernel.AliasLoop exposing (State(..), advance, finish, forward, step)
+import FormElm.Kernel.Context exposing (Neutral(..), Value(..))
+import FormElm.Kernel.Driver exposing (drive)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList exposing (Evaluator)
+import FormElm.Kernel.GlobalHead exposing (unfold)
+import FormElm.Kernel.Iteration exposing (width)
+import FormElm.Kernel.Term exposing (Term(..))
+import FormElm.Kernel.Unfold exposing (Expose)
+import GlobalHeadProofs as GlobalHead
+import LinearProofs as Linear
+
+
+-- Each link supplies the exact evaluator call and the equation that
+-- ordinary unguarded unfolding satisfies for every continuation.
+
+
+closed :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (property : Int -> Value -> Prop) -> Prop
+closed definition guards evaluate property =
+    (n : Int) -> (name : String) -> (target : String) -> (next : Value) -> (remaining : Int)
+    -> (n <= 0) == False
+    -> definition name == Just ( True, Global target )
+    -> guards name == Nothing
+    -> evaluate (n - 1) [] (Global target) == Ok ( next, remaining )
+    -> ((resume : Expose) -> unfold evaluate resume n (Global target) == resume remaining next)
+    -> property remaining next
+    -> property n (VNeutral (NGlobal name))
+
+
+holds : (property : Int -> Value -> Prop) -> (state : State) -> Prop
+holds property state =
+    case state of
+        Done n input ->
+            property n input
+
+        Seeking result ->
+            case result of
+                Err _ ->
+                    Empty
+
+                Ok pair ->
+                    property (Tuple.second pair) (Tuple.first pair)
+
+
+theorem follow :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (0 property : Int -> Value -> Prop)
+    -> closed definition guards evaluate property
+    -> (n : Int) -> (name : String) -> (target : String)
+    -> (n <= 0) == False
+    -> definition name == Just ( True, Global target )
+    -> guards name == Nothing
+    -> holds property (Seeking (evaluate (n - 1) [] (Global target)))
+    -> property n (VNeutral (NGlobal name))
+follow definition guards evaluate property link n name target positive found none =
+    by
+        cases evaluate (n - 1) [] (Global target) as called
+        case Err _ ->
+            rewrite called
+            intro impossible
+            contradiction
+
+        case Ok pair ->
+            destruct pair as next remaining
+            rewrite called
+            intro later
+            exact
+                link n name target next remaining positive found none called
+                    (\(resume : Expose) ->
+                        GlobalHead.evaluated evaluate resume n (Global target)
+                            next remaining positive called
+                    )
+                    later
+
+
+theorem one :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (0 property : Int -> Value -> Prop)
+    -> closed definition guards evaluate property
+    -> (n : Int) -> (input : Value)
+    -> holds property (step definition guards evaluate n input) -> property n input
+one definition guards evaluate property link n input =
+    by
+        cases input
+        case VNeutral neutral ->
+            cases neutral
+            case NGlobal name ->
+                cases (n <= 0) as empty
+                case True ->
+                    simp [step, empty]
+                    auto
+
+                case False ->
+                    cases definition name as found
+                    case Nothing ->
+                        simp [step, empty, found]
+                        auto
+
+                    case Just pair ->
+                        destruct pair as transparent body
+                        cases transparent
+                        case False ->
+                            simp [step, empty, found]
+                            auto
+
+                        case True ->
+                            cases body
+                            case Global target ->
+                                cases guards name as selected
+                                case Nothing ->
+                                    simp [step, empty, found, selected]
+                                    exact
+                                        follow definition guards evaluate property link
+                                            n name target empty found selected
+
+                                case Just _ ->
+                                    simp [step, empty, found, selected]
+                                    auto
+
+                            case _ ->
+                                simp [step, empty, found]
+                                auto
+
+            case _ -> auto
+
+        case _ -> auto
+
+
+theorem before :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (0 property : Int -> Value -> Prop)
+    -> closed definition guards evaluate property
+    -> (current : State) -> (later : State)
+    -> advance definition guards evaluate current == Just later
+    -> holds property later -> holds property current
+before definition guards evaluate property link current =
+    by
+        cases current
+        case Done _ _ ->
+            intro later impossible
+            discriminate impossible
+
+        case Seeking result ->
+            cases result
+            case Err _ ->
+                intro later impossible
+                discriminate impossible
+
+            case Ok pair ->
+                destruct pair as input n
+                intro later edge
+                injection edge as same
+                rewrite <- same
+                exact (one definition guards evaluate property link n input)
+
+
+theorem fromFinish :
+    (resume : Expose) -> (v : Value) -> (left : Int) -> (0 property : Int -> Value -> Prop)
+    -> ((n : Int) -> (input : Value) -> resume n input == Ok ( v, left ) -> property n input)
+    -> (state : State) -> finish resume state == Ok ( v, left ) -> holds property state
+fromFinish resume v left property suffix state =
+    by
+        cases state
+        case Done n input -> exact (suffix n input)
+        case Seeking result ->
+            cases result
+            case _ ->
+                intro impossible
+                discriminate impossible
+
+
+-- Apply the suffix fact to the actual successful call. The physical
+-- limit and an evaluator error both preclude success.
+
+
+theorem initial :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (v : Value) -> (left : Int) -> (0 property : Int -> Value -> Prop)
+    -> closed definition guards evaluate property
+    -> ((n : Int) -> (input : Value) -> resume n input == Ok ( v, left ) -> property n input)
+    -> (n : Int) -> (input : Value)
+    -> forward definition guards evaluate resume n input == Ok ( v, left )
+    -> holds property (step definition guards evaluate n input)
+initial definition guards evaluate resume v left property link suffix n input =
+    by
+        cases step definition guards evaluate n input as first
+        case Done remaining value ->
+            simp [forward, first]
+            exact (suffix remaining value)
+
+        case Seeking result ->
+            simp [forward, first]
+            intro success
+            exact
+                DriverProofs.fromEnd (holds property) (advance definition guards evaluate)
+                    (before definition guards evaluate property link) (Seeking result)
+                    (fromFinish resume v left property suffix
+                        (drive (advance definition guards evaluate) (Seeking result)) success)
+
+
+theorem lift :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose)
+    -> (v : Value) -> (left : Int) -> (0 property : Int -> Value -> Prop)
+    -> closed definition guards evaluate property
+    -> ((n : Int) -> (input : Value) -> resume n input == Ok ( v, left ) -> property n input)
+    -> (n : Int) -> (input : Value)
+    -> forward definition guards evaluate resume n input == Ok ( v, left )
+    -> property n input
+lift definition guards evaluate resume v left property link suffix n input success =
+    one definition guards evaluate property link n input
+        (initial definition guards evaluate resume v left property link suffix n input success)
+
+
+theorem bounds :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose)
+    -> ((fuel : Int) -> (env : List Value) -> (term : Term) -> (value : Value) -> (remaining : Int)
+        -> evaluate fuel env term == Ok ( value, remaining ) -> (remaining <= fuel) == True
+       )
+    -> ((fuel : Int) -> (arg : Value) -> (value : Value) -> (remaining : Int)
+        -> resume fuel arg == Ok ( value, remaining )
+        -> (0 <= remaining) == True /\ (remaining <= fuel) == True
+       )
+    -> (n : Int) -> (input : Value) -> (v : Value) -> (left : Int)
+    -> forward definition guards evaluate resume n input == Ok ( v, left )
+    -> (0 <= left) == True /\ (left <= n) == True
+bounds definition guards evaluate resume evaluatorLaw resumeLaw n input v left success =
+    by
+        let
+            link :
+                closed definition guards evaluate
+                    (\(fuel : Int) (value : Value) -> (0 <= left) == True /\ (left <= fuel) == True)
+            link =
+                by
+                    intro fuel name target next remaining positive found none called equation later
+                    destruct later as nonnegative upper
+                    let
+                        spent =
+                            evaluatorLaw (fuel - 1) [] (Global target) next remaining called
+                    in
+                    split
+                    case Left -> exact nonnegative
+                    case Right -> omega
+        in
+        exact
+            lift definition guards evaluate resume v left
+                (\(fuel : Int) (value : Value) -> (0 <= left) == True /\ (left <= fuel) == True)
+                link (\(fuel : Int) (arg : Value) -> resumeLaw fuel arg v left) n input success
+
+
+-- The bypass keeps the original input and fuel. Even an empty list
+-- of guard positions is an entry and stays with ordinary dispatch.
+
+
+theorem bypass :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (input : Value)
+    -> step definition guards evaluate n input == Done n input
+    -> forward definition guards evaluate resume n input == resume n input
+bypass definition guards evaluate resume n input stopped =
+    by simp [forward, stopped]
+
+
+theorem exhausted :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (input : Value)
+    -> (n <= 0) == True
+    -> forward definition guards evaluate resume n input == resume n input
+exhausted definition guards evaluate resume n input empty =
+    by
+        apply bypass definition guards evaluate resume n input
+        cases input
+        case VNeutral neutral ->
+            cases neutral
+            case NGlobal _ -> simp [step, empty]
+            case _ -> refl
+
+        case _ -> refl
+
+
+theorem opaque :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (name : String) -> (body : Term)
+    -> definition name == Just ( False, body )
+    -> forward definition guards evaluate resume n (VNeutral (NGlobal name))
+        == resume n (VNeutral (NGlobal name))
+opaque definition guards evaluate resume n name body found =
+    by
+        apply bypass definition guards evaluate resume n (VNeutral (NGlobal name))
+        cases (n <= 0) as empty
+        case True -> simp [step, empty]
+        case False -> simp [step, empty, found]
+
+
+theorem guarded :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (name : String)
+    -> (target : String) -> (positions : List Int)
+    -> definition name == Just ( True, Global target )
+    -> guards name == Just positions
+    -> forward definition guards evaluate resume n (VNeutral (NGlobal name))
+        == resume n (VNeutral (NGlobal name))
+guarded definition guards evaluate resume n name target positions found selected =
+    by
+        apply bypass definition guards evaluate resume n (VNeutral (NGlobal name))
+        cases (n <= 0) as empty
+        case True -> simp [step, empty]
+        case False -> simp [step, empty, found, selected]
+
+
+theorem failed :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (name : String)
+    -> (target : String) -> (reason : KernelError)
+    -> (n <= 0) == False
+    -> definition name == Just ( True, Global target )
+    -> guards name == Nothing
+    -> evaluate (n - 1) [] (Global target) == Err reason
+    -> forward definition guards evaluate resume n (VNeutral (NGlobal name)) == Err reason
+failed definition guards evaluate resume n name target reason positive found none failure =
+    by
+        let
+            terminal : advance definition guards evaluate (Seeking (Err reason)) == Nothing
+            terminal =
+                by refl
+            stopped :
+                drive (advance definition guards evaluate) (Seeking (Err reason))
+                    == Seeking (Err reason)
+            stopped =
+                DriverProofs.terminal (advance definition guards evaluate) width
+                    (Seeking (Err reason)) terminal
+        in
+        simp [forward, step, positive, found, none, failure, stopped, finish]
+
+
+-- The first alias is an ordinary unfold. Its continuation carries
+-- the exact evaluated pair into the driver, including at zero fuel.
+
+
+theorem unguarded :
+    (definition : String -> Maybe ( Bool, Term )) -> (guards : String -> Maybe (List Int))
+    -> (evaluate : Evaluator) -> (resume : Expose) -> (n : Int) -> (name : String)
+    -> (target : String)
+    -> (n <= 0) == False
+    -> definition name == Just ( True, Global target )
+    -> guards name == Nothing
+    -> forward definition guards evaluate resume n (VNeutral (NGlobal name))
+        == unfold evaluate
+            (\(remaining : Int) (value : Value) ->
+                finish resume (drive (advance definition guards evaluate)
+                    (Seeking (Ok ( value, remaining ))))
+            )
+            n (Global target)
+unguarded definition guards evaluate resume n name target positive found none =
+    by
+        cases evaluate (n - 1) [] (Global target) as called
+        case Err reason ->
+            rewrite failed definition guards evaluate resume n name target reason positive found none called
+            simp [unfold, Result.andThen, positive, called]
+
+        case Ok pair ->
+            destruct pair as value remaining
+            simp [forward, step, unfold, Result.andThen, positive, found, none, called]

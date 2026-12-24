@@ -1,0 +1,209 @@
+module ConversionTypingProofs exposing (..)
+
+import DefinitionEqualityProofs as Equality exposing (Equivalent)
+import FormElm.Kernel.Term exposing (..)
+import MembershipProofs exposing (Member)
+import ParallelProofs exposing (lift, parallel, rename, single, skip)
+import ReductionProofs exposing (Steps, preserveSteps)
+import ScopeProofs exposing (Scoped)
+import SignatureProofs exposing (Includes, preserveDeclaration)
+import SortProofs exposing (Below, Forms, Higher)
+import TypingProofs exposing (Binding, Declares, Derives(..))
+
+
+-- Erased typing in a signature and a nearest-first local context.
+-- Every recursive premise can use conversion, including the body of
+-- a binder and the argument substituted into a dependent result.
+-- As in Derives, the validity of the input signature and context is
+-- a separate obligation.
+--
+-- ByNatRec treats the three opaque declarations as the built-in Nat
+-- family. The motive body is written under a single Nat binder. Insert
+-- the predecessor below it, instantiate at Succ predecessor, then cross
+-- the induction hypothesis. The predecessor now has index one and any
+-- outer variables have crossed both branch binders.
+
+
+type HasType : List Binding -> List Term -> Term -> Term -> Prop
+    = ByVariable :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (i : Int) -> (ty : Term)
+        -> Member ctx i ty
+        -> HasType sig ctx (Var i) ty
+
+    | ByConstant :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (name : String) -> (ty : Term) -> (value : Maybe Term) -> (limit : Int)
+        -> Declares sig name ty value
+        -> Scoped limit 0 ty
+        -> HasType sig ctx (Global name) ty
+
+    | ByUniverse :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (u : Level) -> (v : Level)
+        -> Higher u v
+        -> HasType sig ctx (Sort u) (Sort v)
+
+    | ByProduct :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> (u : Level) -> (v : Level) -> (w : Level)
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig (a :: ctx) b (Sort v)
+        -> Forms u v w
+        -> HasType sig ctx (Pi q name a b) (Sort w)
+
+    | ByAbstraction :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term) -> (body : Term)
+        -> (u : Level) -> (v : Level) -> (w : Level)
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig (a :: ctx) b (Sort v)
+        -> Forms u v w
+        -> HasType sig (a :: ctx) body b
+        -> HasType sig ctx (Lam q name a body) (Pi q name a b)
+
+    | ByApplication :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (q : Quantity) -> (name : String) -> (a : Term) -> (b : Term)
+        -> (fn : Term) -> (x : Term)
+        -> HasType sig ctx fn (Pi q name a b)
+        -> HasType sig ctx x a
+        -> HasType sig ctx (App fn x) (parallel (single x) b)
+
+    | ByLet :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (name : String) -> (a : Term) -> (b : Term)
+        -> (x : Term) -> (body : Term) -> (u : Level)
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig ctx x a
+        -> HasType sig (a :: ctx) body b
+        -> HasType sig ctx (Let name a x body) (parallel (single x) b)
+
+    | ByCumulativity :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (ty : Term) -> (u : Level) -> (v : Level)
+        -> HasType sig ctx ty (Sort u)
+        -> Below u v
+        -> HasType sig ctx ty (Sort v)
+
+    | Convert :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (term : Term) -> (a : Term) -> (b : Term) -> (common : Term) -> (u : Level)
+        -> HasType sig ctx term a
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig ctx b (Sort u)
+        -> HasType sig ctx common (Sort u)
+        -> Steps a common
+        -> Steps b common
+        -> HasType sig ctx term b
+
+    | ByEquality :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (term : Term) -> (a : Term) -> (b : Term) -> (u : Level)
+        -> HasType sig ctx term a
+        -> HasType sig ctx a (Sort u)
+        -> HasType sig ctx b (Sort u)
+        -> Equivalent sig a b
+        -> HasType sig ctx term b
+
+    | ByNatRec :
+        (sig : List Binding) -> (ctx : List Term)
+        -> (level : Level) -> (name : String) -> (motive : Term)
+        -> (field : String) -> (ih : String) -> (base : Term) -> (step : Term) -> (major : Term)
+        -> Declares sig "Nat" (Sort (LType 0)) Nothing
+        -> Declares sig "Zero" (Global "Nat") Nothing
+        -> Declares sig "Succ" (Pi QMany "n" (Global "Nat") (Global "Nat")) Nothing
+        -> HasType sig (Global "Nat" :: ctx) motive (Sort level)
+        -> HasType sig ctx base (parallel (single (Global "Zero")) motive)
+        -> HasType sig ctx step
+            (Pi QMany field (Global "Nat")
+                (Pi QMany ih motive
+                    (rename skip (parallel (single (App (Global "Succ") (Var 0))) (rename (lift skip) motive)))
+                )
+            )
+        -> HasType sig ctx major (Global "Nat")
+        -> HasType sig ctx
+            (Rec (RecApp "Nat" level [] (Lam QMany name (Global "Nat") motive) [ base, step ] [] major))
+            (parallel (single major) motive)
+
+
+theorem fromDerives :
+    Derives sig ctx term ty
+    -> HasType sig ctx term ty
+fromDerives derivation =
+    by induction derivation
+
+
+theorem preserveHasType :
+    HasType small ctx term ty
+    -> (0 large : List Binding)
+    -> Includes small large
+    -> HasType large ctx term ty
+preserveHasType typing =
+    by
+        induction typing
+        case ByConstant s local name a value limit declared closed ->
+            intro dest keep
+            exact (ByConstant dest local name a value limit (preserveDeclaration keep declared) closed)
+
+        case ByProduct s local q name a b u v w _ _ forms domain result ->
+            intro dest keep
+            exact (ByProduct dest local q name a b u v w (domain keep) (result keep) forms)
+
+        case ByAbstraction s local q name a b body u v w _ _ forms _ domain result inner ->
+            intro dest keep
+            exact
+                ByAbstraction dest local q name a b body u v w
+                    (domain keep) (result keep) forms (inner keep)
+
+        case ByApplication s local q name a b fn x _ _ fun arg ->
+            intro dest keep
+            exact (ByApplication dest local q name a b fn x (fun keep) (arg keep))
+
+        case ByLet s local name a b x body u _ _ _ domain value inner ->
+            intro dest keep
+            exact (ByLet dest local name a b x body u (domain keep) (value keep) (inner keep))
+
+        case ByCumulativity s local a u v _ below prev ->
+            intro dest keep
+            exact (ByCumulativity dest local a u v (prev keep) below)
+
+        case Convert s local t a b c u _ _ _ _ left right typed source target joined ->
+            intro dest keep
+            exact
+                Convert dest local t a b c u
+                    (typed keep) (source keep) (target keep) (joined keep) left right
+
+        case ByEquality s local t a b u _ _ _ relation typed source target ->
+            intro dest keep
+            exact
+                ByEquality dest local t a b u (typed keep) (source keep) (target keep)
+                    (Equality.preserve relation keep)
+
+        case ByNatRec s local level name motive field ih base step major nat zero succ _ _ _ _ formed first next arg ->
+            intro dest keep
+            exact
+                ByNatRec dest local level name motive field ih base step major
+                    (preserveDeclaration keep nat) (preserveDeclaration keep zero)
+                    (preserveDeclaration keep succ) (formed keep) (first keep) (next keep) (arg keep)
+
+        case _ -> auto
+
+
+-- On the original fragment root beta and zeta preserve typing, so the
+-- source path already supplies the sort of the common reduct. For the
+-- larger judgment Convert requires that evidence explicitly.
+
+
+theorem convertDerives :
+    HasType sig ctx term a
+    -> Derives sig ctx a (Sort u)
+    -> Derives sig ctx b (Sort u)
+    -> Steps a common
+    -> Steps b common
+    -> HasType sig ctx term b
+convertDerives typed source target left right =
+    Convert sig ctx term a b common u typed
+        (fromDerives source) (fromDerives target) (fromDerives (preserveSteps left source))
+        left right

@@ -1,0 +1,279 @@
+module ReadHeadStackProofs exposing (..)
+
+import FormElm.Kernel.Context exposing (Closure, Ctx, Neutral(..), Value(..), extendCtx)
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.ReadWork as ReadWork exposing (Input, Plan, read)
+import FormElm.Kernel.Readback exposing (QuoteMode)
+import FormElm.Kernel.Reader exposing (Job(..))
+import FormElm.Kernel.Term exposing (Quantity, Term(..))
+import FormElm.Kernel.ValueQuotation exposing (Open)
+import FormElm.Kernel.Work exposing (Instruction(..), Resume)
+import QuotationProofs exposing (QuotesList)
+import ReadStackProofs exposing (Fact(..), allows, argument, collected, failed, readNeutral, self, spec, transitive, weaken)
+import ReadbackModeProofs exposing (earlier)
+import ValueQuotationProofs as VQ
+import WorkInductionProofs exposing (Returns)
+import WorkResultProofs as Result
+
+
+-- The second frame propagates a failed opening without queuing a body.
+
+
+afterOpening : Ctx -> (Term -> Term) -> Resume Input Term -> Result KernelError ( Value, Int ) -> Plan
+afterOpening inner wrap resume reply =
+    case reply of
+        Err reason ->
+            Return (Err reason)
+
+        Ok ( body, next ) ->
+            read inner body next (\result remaining -> resume (wrap result) remaining)
+
+
+-- Read the domain in the outer context. The opening receives its
+-- remaining fuel and the old depth. Only the body sees the new entry.
+
+
+theorem binder :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (open : Open) -> (ctx : Ctx) -> (limit : Int) -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> allows valid ctx limit
+    -> ((name : String) -> (q : Quantity) -> (domain : Value) -> (k : Int)
+        -> (k < limit) == True -> valid (extendCtx name q domain Nothing ctx) (Room k)
+       )
+    -> ((k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < limit) == True -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> (fuel : Int) -> (build : Quantity -> String -> Term -> Term -> Term)
+    -> (q : Quantity) -> (name : String) -> (domain : Value) -> (closure : Closure)
+    -> (resume : Resume Input Term) -> (term : Term) -> (left : Int)
+    -> (fuel < limit) == True
+    -> Returns Input Term (spec mode valid)
+        (ReadWork.binder open ctx fuel build q name domain closure resume) term left
+    -> (0 goal : Prop)
+    -> ((annotation : Term) -> (body : Value) -> (result : Term) -> (remaining : Int)
+        -> valid ctx (ValueAt domain annotation)
+        -> opens closure (VNeutral (NVar ctx.depth)) body
+        -> valid (extendCtx name q domain Nothing ctx) (ValueAt body result)
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid) (resume (build q name annotation result) remaining) term left
+        -> goal
+       )
+    -> goal
+binder mode valid open ctx limit opens here under opening fuel build q name domain closure resume term left enough success goal proceed =
+    by
+        apply
+            argument mode valid ctx domain fuel
+                (\annotation available ->
+                    afterOpening (extendCtx name q domain Nothing ctx) (build q name annotation) resume
+                        (open available closure (VNeutral (NVar ctx.depth)))
+                )
+                term left (here fuel enough) success goal
+        intro annotation available typed spent
+        cases open available closure (VNeutral (NVar ctx.depth)) as called
+        case Err reason ->
+            rewrite called
+            intro impossible
+            exact (failed (spec mode valid) reason term left impossible goal)
+
+        case Ok pair ->
+            destruct pair as body next
+            rewrite called
+            intro continued
+            destruct opening available closure body next (earlier spent enough) called as opened cost
+            let
+                bounded =
+                    transitive next available fuel cost spent
+            in
+            apply
+                argument mode valid (extendCtx name q domain Nothing ctx) body next
+                    (\result remaining -> resume (build q name annotation result) remaining)
+                    term left (under name q domain next (earlier bounded enough)) continued goal
+            intro result remaining viewed debit rest
+            exact
+                proceed annotation body result remaining typed opened viewed
+                    (transitive remaining next fuel debit bounded) rest
+
+
+-- Both constructor and family spines fold the terms in argument order.
+
+
+theorem spine :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (ctx : Ctx) -> (limit : Int) -> allows valid ctx limit
+    -> (fuel : Int) -> (name : String) -> (args : List Value)
+    -> (resume : Resume Input Term) -> (term : Term) -> (left : Int)
+    -> (fuel < limit) == True
+    -> Returns Input Term (spec mode valid) (ReadWork.spine ctx fuel name args resume) term left
+    -> (0 goal : Prop)
+    -> ((parts : List Term) -> (remaining : Int)
+        -> QuotesList (\x t -> valid ctx (ValueAt x t)) args parts
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid)
+            (resume (List.foldl (\arg fn -> App fn arg) (Global name) parts) remaining) term left
+        -> goal
+       )
+    -> goal
+spine mode valid ctx limit here fuel name args resume term left enough success goal proceed =
+    collected mode valid ctx limit here args fuel []
+        (\parts remaining -> resume (List.foldl (\arg fn -> App fn arg) (Global name) parts) remaining)
+        term left enough success goal proceed
+
+
+reads : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> Value -> Term -> Prop
+reads valid ctx x t =
+    valid ctx (ValueAt x t)
+
+
+enters : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> String -> Quantity -> Value -> Value -> Term -> Prop
+enters valid ctx name q domain x t =
+    reads valid (extendCtx name q domain Nothing ctx) x t
+
+
+stuck : (valid : Ctx -> Fact -> Prop) -> (ctx : Ctx) -> Neutral -> Term -> Prop
+stuck valid ctx n t =
+    valid ctx (NeutralAt n t)
+
+
+-- The caller already paid for this head. Keep the actual continuation
+-- and the fuel it receives, including for a direct neutral child.
+
+
+theorem sound :
+    (mode : QuoteMode) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (open : Open) -> (ctx : Ctx) -> (limit : Int) -> (0 opens : Closure -> Value -> Value -> Prop)
+    -> allows valid ctx limit
+    -> ((name : String) -> (q : Quantity) -> (domain : Value) -> (k : Int)
+        -> (k < limit) == True -> valid (extendCtx name q domain Nothing ctx) (Room k)
+       )
+    -> ((k : Int) -> (closure : Closure) -> (body : Value) -> (remaining : Int)
+        -> (k < limit) == True -> open k closure (VNeutral (NVar ctx.depth)) == Ok ( body, remaining )
+        -> opens closure (VNeutral (NVar ctx.depth)) body /\ (remaining <= k) == True
+       )
+    -> (fuel : Int) -> (v : Value) -> (resume : Resume Input Term) -> (term : Term) -> (left : Int)
+    -> (fuel < limit) == True
+    -> Returns Input Term (spec mode valid) (ReadWork.head open ctx fuel v resume) term left
+    -> (0 goal : Prop)
+    -> ((part : Term) -> (remaining : Int)
+        -> VQ.Quoted (\x t -> valid ctx (ValueAt x t)) opens
+            (\name q domain x t -> valid (extendCtx name q domain Nothing ctx) (ValueAt x t))
+            (\n t -> valid ctx (NeutralAt n t)) ctx.depth v part
+        -> (remaining <= fuel) == True
+        -> Returns Input Term (spec mode valid) (resume part remaining) term left
+        -> goal
+       )
+    -> goal
+sound mode valid open ctx limit opens here under opening fuel v =
+    by
+        cases v
+        case VSort level ->
+            intro resume term left enough success goal proceed
+            exact
+                proceed (Sort level) fuel
+                    (VQ.Universe (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth level)
+                    (self fuel) success
+
+        case VPi q name domain closure ->
+            intro resume term left enough success goal proceed
+            apply
+                binder mode valid open ctx limit opens here under opening fuel
+                    Pi q name domain closure resume term left enough success goal
+            intro annotation body result remaining typed opened viewed spent rest
+            exact
+                proceed (Pi q name annotation result) remaining
+                    (VQ.Product (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        q name domain closure annotation body result typed opened viewed
+                    )
+                    spent rest
+
+        case VLam q name domain closure ->
+            intro resume term left enough success goal proceed
+            apply
+                binder mode valid open ctx limit opens here under opening fuel
+                    Lam q name domain closure resume term left enough success goal
+            intro annotation body result remaining typed opened viewed spent rest
+            exact
+                proceed (Lam q name annotation result) remaining
+                    (VQ.Lambda (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        q name domain closure annotation body result typed opened viewed
+                    )
+                    spent rest
+
+        case VInd name args ->
+            intro resume term left enough success goal proceed
+            apply spine mode valid ctx limit here fuel name args resume term left enough success goal
+            intro parts remaining viewed spent rest
+            exact
+                proceed (List.foldl (\arg fn -> App fn arg) (Global name) parts) remaining
+                    (VQ.Family (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        name args parts viewed
+                    )
+                    spent rest
+
+        case VCtor name args ->
+            intro resume term left enough success goal proceed
+            apply spine mode valid ctx limit here fuel name args resume term left enough success goal
+            intro parts remaining viewed spent rest
+            exact
+                proceed (List.foldl (\arg fn -> App fn arg) (Global name) parts) remaining
+                    (VQ.Construct (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        name args parts viewed
+                    )
+                    spent rest
+
+        case VQuotType a r ->
+            intro resume term left enough success goal proceed
+            apply
+                argument mode valid ctx a fuel
+                    (\ta first -> read ctx r first (\tr -> resume (QuotType ta tr)))
+                    term left (here fuel enough) success goal
+            intro ta first domain paid more
+            apply
+                argument mode valid ctx r first (\tr -> resume (QuotType ta tr))
+                    term left (here first (earlier paid enough)) more goal
+            intro tr remaining relation cost rest
+            exact
+                proceed (QuotType ta tr) remaining
+                    (VQ.Quotient (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        a r ta tr domain relation
+                    )
+                    (transitive remaining first fuel cost paid) rest
+
+        case VQuotMk a r x ->
+            intro resume term left enough success goal proceed
+            apply
+                argument mode valid ctx a fuel
+                    (\ta first ->
+                        read ctx r first (\tr second -> read ctx x second (\tx -> resume (QuotMk ta tr tx)))
+                    )
+                    term left (here fuel enough) success goal
+            intro ta first domain paid more
+            apply
+                argument mode valid ctx r first
+                    (\tr second -> read ctx x second (\tx -> resume (QuotMk ta tr tx)))
+                    term left (here first (earlier paid enough)) more goal
+            intro tr second relation cost next
+            let
+                bounded =
+                    transitive second first fuel cost paid
+            in
+            apply
+                argument mode valid ctx x second (\tx -> resume (QuotMk ta tr tx))
+                    term left (here second (earlier bounded enough)) next goal
+            intro tx remaining element debit rest
+            exact
+                proceed (QuotMk ta tr tx) remaining
+                    (VQ.Representative (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth
+                        a r x ta tr tx domain relation element
+                    )
+                    (transitive remaining second fuel debit bounded) rest
+
+        case VNeutral n ->
+            intro resume term left enough success goal proceed
+            apply Result.child (spec mode valid) term left fuel ( ctx, ReadNeutral n ) resume success goal
+            intro part remaining prior rest
+            destruct readNeutral mode valid ctx fuel n part remaining prior (here fuel enough) as viewed less
+            exact
+                proceed part remaining
+                    (VQ.Blocked (reads valid ctx) opens (enters valid ctx) (stuck valid ctx) ctx.depth n part viewed)
+                    (weaken remaining fuel less) rest

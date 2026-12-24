@@ -1,0 +1,74 @@
+module AliasTypingProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..))
+import DefinitionEqualityProofs exposing (Delta(..), Equivalent(..), hidden)
+import FormElm.Kernel.Term exposing (..)
+import ScopeProofs as Scope
+import SignatureProofs exposing (Fresh)
+import TypingProofs exposing (Binding(..), Declares(..))
+
+
+-- Conversion may unfold the type of a proof only through a body
+-- visible in the earlier signature. The conclusion keeps the alias.
+
+
+theorem viaAlias :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Declares sig "Triv" (Global "TrueProp") Nothing
+    -> Declares sig "AliasP" (Sort LProp) (Just (Global "TrueProp"))
+    -> HasType sig [] (Global "Triv") (Global "AliasP")
+viaAlias truth triv alias =
+    by
+        let
+            domain =
+                ByConstant sig [] "TrueProp" (Sort LProp) Nothing 9007199254740991 truth (Scope.Universe LProp)
+
+            proof =
+                ByConstant sig [] "Triv" (Global "TrueProp") Nothing 9007199254740991 triv (Scope.Named "TrueProp")
+
+            target =
+                ByConstant sig [] "AliasP" (Sort LProp) (Just (Global "TrueProp"))
+                    9007199254740991 alias (Scope.Universe LProp)
+
+            visible =
+                Unfold sig "AliasP" (Sort LProp) (Global "TrueProp") alias (Scope.Named "TrueProp")
+        in
+        exact
+            ByEquality sig [] (Global "Triv") (Global "TrueProp") (Global "AliasP") LProp
+                proof domain target
+                (Reverse sig (Global "AliasP") (Global "TrueProp")
+                    (Definition sig "AliasP" (Global "TrueProp") visible)
+                )
+
+
+theorem minimal :
+    HasType
+        [ Binding "AliasP" (Sort LProp) (Just (Global "TrueProp"))
+        , Binding "Triv" (Global "TrueProp") Nothing
+        , Binding "TrueProp" (Sort LProp) Nothing
+        ]
+        [] (Global "Triv") (Global "AliasP")
+minimal =
+    viaAlias
+        (Later [ Binding "Triv" (Global "TrueProp") Nothing, Binding "TrueProp" (Sort LProp) Nothing ]
+            "TrueProp" (Sort LProp) Nothing (Binding "AliasP" (Sort LProp) (Just (Global "TrueProp")))
+            (Later [ Binding "TrueProp" (Sort LProp) Nothing ] "TrueProp" (Sort LProp) Nothing
+                (Binding "Triv" (Global "TrueProp") Nothing) (Head [] "TrueProp" (Sort LProp) Nothing)
+            )
+        )
+        (Later [ Binding "Triv" (Global "TrueProp") Nothing, Binding "TrueProp" (Sort LProp) Nothing ]
+            "Triv" (Global "TrueProp") Nothing (Binding "AliasP" (Sort LProp) (Just (Global "TrueProp")))
+            (Head [ Binding "TrueProp" (Sort LProp) Nothing ] "Triv" (Global "TrueProp") Nothing)
+        )
+        (Head [ Binding "Triv" (Global "TrueProp") Nothing, Binding "TrueProp" (Sort LProp) Nothing ]
+            "AliasP" (Sort LProp) (Just (Global "TrueProp"))
+        )
+
+
+theorem noOpaqueStep :
+    (sig : List Binding) -> Fresh sig "AliasP"
+    -> (body : Term)
+    -> Delta (Binding "AliasP" (Sort LProp) Nothing :: sig) "AliasP" body -> Empty
+noOpaqueStep sig fresh body visible =
+    hidden visible sig (Sort LProp)
+        (Refl (List Binding) (Binding "AliasP" (Sort LProp) Nothing :: sig)) fresh

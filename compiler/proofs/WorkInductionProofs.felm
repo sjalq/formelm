@@ -1,0 +1,233 @@
+module WorkInductionProofs exposing (..)
+
+import FormElm.Kernel.Error exposing (KernelError)
+import FormElm.Kernel.Work exposing (Deferred, Instruction(..), Resume, State(..), next)
+import WorkProgressProofs exposing (Runs(..))
+
+
+-- Interpret an instruction using the specification for each successful
+-- subcall. No rule permits an error or requires a call to terminate.
+
+
+type Returns input output :
+    (Int -> input -> output -> Int -> Prop) -> Instruction input output -> output -> Int -> Prop
+    = ReturnsValue :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (value : output) -> (left : Int)
+        -> Returns input output spec (Return (Ok ( value, left ))) value left
+    | ReturnsEnter :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+        -> (0 success : spec fuel job value left)
+        -> Returns input output spec (Enter fuel job) value left
+    | ReturnsContinue :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (resume : Deferred input output) -> (value : output) -> (left : Int)
+        -> Returns input output spec (resume ()) value left
+        -> Returns input output spec (Continue resume) value left
+    | ReturnsChild :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (fuel : Int) -> (job : input) -> (resume : Resume input output)
+        -> (child : output) -> (remaining : Int) -> (value : output) -> (left : Int)
+        -> (0 success : spec fuel job child remaining)
+        -> Returns input output spec (resume child remaining) value left
+        -> Returns input output spec (Child fuel job resume) value left
+
+
+-- The stack records intermediate successes in order. Each parent
+-- receives exactly the value and fuel its child returned.
+
+
+type Delivers input output :
+    (Int -> input -> output -> Int -> Prop) -> List (Resume input output)
+    -> Instruction input output -> output -> Int -> Prop
+    = FinalResult :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (0 request : Instruction input output) -> (0 value : output) -> (0 left : Int)
+        -> (0 result : Returns input output spec request value left)
+        -> Delivers input output spec [] request value left
+    | ResumeFrame :
+        (0 spec : Int -> input -> output -> Int -> Prop)
+        -> (resume : Resume input output) -> (rest : List (Resume input output))
+        -> (0 request : Instruction input output) -> (child : output) -> (remaining : Int)
+        -> (0 value : output) -> (0 left : Int)
+        -> (0 result : Returns input output spec request child remaining)
+        -> Delivers input output spec rest (resume child remaining) value left
+        -> Delivers input output spec (resume :: rest) request value left
+
+
+theorem replace :
+    Delivers input output spec rest request value left
+    -> (prior : Instruction input output)
+    -> ((x : output) -> (n : Int)
+        -> Returns input output spec request x n -> Returns input output spec prior x n
+       )
+    -> Delivers input output spec rest prior value left
+replace stack =
+    by
+        cases stack
+        case FinalResult _ _ x n result ->
+            intro prior change
+            exact (FinalResult (change x n result))
+
+        case ResumeFrame relation resume more _ x n answer remaining result later ->
+            intro prior change
+            exact (ResumeFrame relation resume more prior x n answer remaining (change x n result) later)
+
+
+-- Unwind the innermost frame. For an empty stack this exposes the
+-- result. For a child, discharge its local obligation before folding
+-- the saved continuation into the parent instruction.
+
+
+parent :
+    (spec : Int -> input -> output -> Int -> Prop) -> (resume : Resume input output)
+    -> (more : List (Resume input output)) -> (request : Instruction input output)
+    -> (value : output) -> (left : Int) -> Prop
+parent spec resume more request value left =
+    (fuel : Int) -> (job : input)
+    -> ((x : output) -> (n : Int) -> Returns input output spec request x n -> spec fuel job x n)
+    -> Delivers input output spec more (Child fuel job resume) value left
+
+
+unwind :
+    (spec : Int -> input -> output -> Int -> Prop) -> (rest : List (Resume input output))
+    -> (request : Instruction input output) -> (value : output) -> (left : Int) -> Prop
+unwind spec rest request value left =
+    case rest of
+        [] ->
+            Returns input output spec request value left
+
+        resume :: more ->
+            parent spec resume more request value left
+
+
+theorem collapse :
+    Delivers input output spec rest request value left
+    -> unwind spec rest request value left
+collapse stack =
+    by
+        cases stack
+        case FinalResult _ _ _ _ result -> exact result
+        case ResumeFrame relation resume _ _ child remaining _ _ result later ->
+            intro fuel job local
+            apply replace later (Child fuel job resume)
+            intro x n continuation
+            exact
+                ReturnsChild relation fuel job resume child remaining x n
+                    (local child remaining result) continuation
+
+
+ready :
+    (spec : Int -> input -> output -> Int -> Prop)
+    -> (state : State input output) -> (value : output) -> (left : Int) -> Prop
+ready spec state value left =
+    case state of
+        Finished answer ->
+            answer == Ok ( value, left )
+
+        Pending rest request ->
+            Delivers input output spec rest request value left
+
+
+closed :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (spec : Int -> input -> output -> Int -> Prop) -> Prop
+closed dispatch spec =
+    (fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+    -> Returns input output spec (dispatch fuel job) value left -> spec fuel job value left
+
+
+theorem returnStep :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (spec : Int -> input -> output -> Int -> Prop)
+    -> (rest : List (Resume input output)) -> (reply : Result KernelError ( output, Int ))
+    -> (value : output) -> (left : Int)
+    -> ready spec (next dispatch rest (Return reply)) value left
+    -> Delivers input output spec rest (Return reply) value left
+returnStep dispatch spec rest reply value left =
+    by
+        cases reply
+        case Err reason ->
+            intro impossible
+            discriminate impossible
+
+        case Ok pair ->
+            destruct pair as x n
+            cases rest
+            case Nil ->
+                intro success
+                rewrite success
+                exact (FinalResult (ReturnsValue input output spec value left))
+
+            case Cons resume more ->
+                intro later
+                exact
+                    ResumeFrame spec resume more (Return (Ok ( x, n ))) x n value left
+                        (ReturnsValue input output spec x n) later
+
+
+theorem backward :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (spec : Int -> input -> output -> Int -> Prop) -> closed dispatch spec
+    -> (rest : List (Resume input output)) -> (request : Instruction input output)
+    -> (value : output) -> (left : Int)
+    -> ready spec (next dispatch rest request) value left
+    -> Delivers input output spec rest request value left
+backward dispatch spec local rest request value left =
+    by
+        cases request
+        case Enter fuel job ->
+            intro later
+            apply replace input output spec rest (dispatch fuel job) value left later (Enter fuel job)
+            intro x n result
+            exact (ReturnsEnter input output spec fuel job x n (local fuel job x n result))
+
+        case Continue resume ->
+            intro later
+            apply replace input output spec rest (resume ()) value left later (Continue resume)
+            exact (ReturnsContinue input output spec resume)
+
+        case Child fuel job resume ->
+            intro later
+            exact
+                collapse input output spec (resume :: rest) (dispatch fuel job) value left
+                    later fuel job (local fuel job)
+
+        case Return reply ->
+            exact (returnStep dispatch spec rest reply value left)
+
+
+-- The only induction is on the witnessed run. The induction hypothesis
+-- already covers the state after this transition, including its stack.
+
+
+theorem explain :
+    Runs input output dispatch state outcome
+    -> (spec : Int -> input -> output -> Int -> Prop) -> closed dispatch spec
+    -> (value : output) -> (left : Int)
+    -> outcome == Ok ( value, left ) -> ready spec state value left
+explain run =
+    by
+        induction run
+        case Stop _ _ -> auto
+        case Advance step rest request _ _ later ->
+            intro spec local value left success
+            exact (backward step spec local rest request value left (later spec local value left success))
+
+
+theorem successful :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (spec : Int -> input -> output -> Int -> Prop)
+    -> ((fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+        -> Returns input output spec (dispatch fuel job) value left -> spec fuel job value left
+       )
+    -> (fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+    -> Runs input output dispatch (Pending [] (dispatch fuel job)) (Ok ( value, left ))
+    -> spec fuel job value left
+successful dispatch spec local fuel job value left run =
+    by
+        apply local fuel job value left
+        apply collapse input output spec [] (dispatch fuel job) value left
+        apply explain run spec local value left
+        refl

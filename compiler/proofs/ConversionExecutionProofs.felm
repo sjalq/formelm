@@ -1,0 +1,124 @@
+module ConversionExecutionProofs exposing (..)
+
+import ConversionDescentProofs as Descent exposing (Budget)
+import ConversionDispatchProofs as Dispatch exposing (closed, converted, correct, equal)
+import ConversionLoopProofs exposing (agrees)
+import ConversionPlanProofs exposing (issued)
+import ConversionServicesProofs as Service exposing (Fact)
+import ConversionWorkProofs exposing (Runs)
+import FiniteConversionProofs exposing (exhausted)
+import FormElm.Kernel.Context exposing (Ctx, Value)
+import FormElm.Kernel.ConversionDispatch as Direct exposing (Request(..), Run, Services)
+import FormElm.Kernel.ConversionLoop as Loop
+import FormElm.Kernel.ConversionPlan as Plan
+import FormElm.Kernel.ConversionWork exposing (State(..))
+import FuelProofs exposing (strong)
+import LinearProofs exposing (asBound)
+
+
+-- One direct engine must answer every child, even under a binder or
+-- after retry. Its answers agree with the work loop up to the bound,
+-- including errors. Successful direct answers are sound at any fuel.
+
+
+covers : (svc : Services) -> (bound : Int) -> (run : Run) -> Prop
+covers svc bound run =
+    (n : Int) -> (n <= bound) == True -> (ctx : Ctx) -> (x : Value) -> (y : Value)
+    -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx n x y))) (run (Request svc ctx n x y))
+
+
+type Bounded : Services -> (Ctx -> Fact -> Prop) -> Int -> Prop
+    = Engine :
+        (0 svc : Services) -> (0 valid : Ctx -> Fact -> Prop) -> (0 bound : Int)
+        -> (run : Run) -> (0 sound : correct svc valid run)
+        -> (0 paths :
+                (n : Int) -> (n <= bound) == True -> (ctx : Ctx) -> (x : Value) -> (y : Value)
+                -> Runs Plan.issue (Pending [] (Plan.issue (Request svc ctx n x y)))
+                    (run (Request svc ctx n x y))
+           )
+        -> Bounded svc valid bound
+
+
+theorem witness :
+    Bounded svc valid bound -> (0 claim : Prop)
+    -> ((run : Run) -> correct svc valid run -> covers svc bound run -> claim)
+    -> claim
+witness engine =
+    by
+        cases engine
+        case Engine _ _ _ run sound paths ->
+            intro claim accept
+            exact (accept run sound paths)
+
+
+theorem stopped :
+    (svc : Services) -> (0 valid : Ctx -> Fact -> Prop)
+    -> (bound : Int) -> (bound <= 0) == True
+    -> Bounded svc valid bound
+stopped svc valid bound spent =
+    by
+        apply Engine svc valid bound Direct.stop (Dispatch.stopped svc valid)
+        intro n within ctx x y
+        apply exhausted svc ctx n x y
+        omega
+
+
+theorem advance :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx) -> Budget svc
+    -> (bound : Int) -> Bounded svc valid (bound - 1)
+    -> Bounded svc valid bound
+advance safe rules budget bound prior =
+    by
+        apply witness prior (Bounded svc valid bound)
+        intro run sound paths
+        apply Engine svc valid bound (Direct.step run) (Dispatch.advance safe rules run sound)
+        intro n within ctx x y
+        apply Descent.realize svc budget run ctx n x y (issued svc run ctx n x y)
+        intro child smaller
+        let
+            earlier : (child <= bound - 1) == True
+            earlier =
+                by omega
+        in
+        exact (paths child earlier)
+
+
+theorem bounded :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx) -> Budget svc
+    -> (fuel : Int) -> Bounded svc valid fuel
+bounded safe rules budget =
+    by
+        apply strong (\n -> Bounded svc valid n) (stopped svc valid)
+        intro n _ prior
+        apply advance safe rules budget n
+        apply prior (n - 1)
+        omega
+
+
+-- The driver can run out of transitions. Only a successful execution
+-- identifies the direct answer. We need no estimate of the step count.
+
+
+theorem compareSound :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx) -> Budget svc
+    -> (ctx : Ctx) -> (fuel : Int) -> (x : Value) -> (y : Value)
+    -> Loop.compare svc ctx fuel x y == Ok ()
+    -> equal valid ctx x y
+compareSound safe rules budget ctx fuel x y success =
+    by
+        apply witness (bounded safe rules budget fuel) (equal valid ctx x y)
+        intro run sound paths
+        exact
+            sound ctx fuel x y
+                (agrees (Request svc ctx fuel x y) success (run (Request svc ctx fuel x y))
+                    (paths fuel (asBound fuel fuel (Refl Int fuel)) ctx x y)
+                )
+
+
+theorem convertSound :
+    Service.Safe svc valid -> ((ctx : Ctx) -> closed valid ctx) -> Budget svc
+    -> (ctx : Ctx) -> (fuel : Int) -> (ty : Value) -> (x : Value) -> (y : Value)
+    -> Loop.convert svc ctx fuel ty x y == Ok ()
+    -> converted valid ctx ty x y
+convertSound safe rules budget ctx fuel ty x y success =
+    Dispatch.typedSound safe Loop.execute ctx fuel (compareSound safe rules budget ctx fuel) ty x y success

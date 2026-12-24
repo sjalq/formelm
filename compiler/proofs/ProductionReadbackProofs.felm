@@ -1,0 +1,174 @@
+module ProductionReadbackProofs exposing (..)
+
+import DispatchModelProofs as Dispatch exposing (RawStep(..), syntax)
+import EvaluationMeaningProofs exposing (Interpretation(..), closedRules, lookup, meaning, reduction)
+import EvaluationReadbackProofs exposing (binders)
+import ExecutionProofs
+import ExecutionSoundProofs
+import FormElm.Kernel.ExecutionLoop as ExecutionLoop
+import FormElm.Kernel.Application exposing (openClosure)
+import FormElm.Kernel.Context exposing (Ctx, Neutral(..), Value(..), emptyCtx)
+import FormElm.Kernel.Evaluation as Evaluation
+import FormElm.Kernel.Executor as Executor exposing (Resolve)
+import FormElm.Kernel.Readback exposing (Expose, QuoteMode(..))
+import FormElm.Kernel.ReadLoop as Reader
+import FormElm.Kernel.Term exposing (Term(..))
+import LookupProofs exposing (emptyAligned)
+import MeaningProofs exposing (Body, Computes(..), NeutralMeans, Saved(..), evaluatesBody)
+import ParallelProofs exposing (parallel, parallelIdentity)
+import ReaderMeaningProofs as Meaning
+import ReadbackModeProofs exposing (AtFuel, Fits(..))
+import ReadExecutionProofs
+import VariableProofs
+
+
+-- The stacks used by evalWithFuel and quote share an independent
+-- model of application, recursion, substitution and opening closures.
+
+
+theorem evaluatedBody :
+    Interpretation global resolve step d
+    -> (fuel : Int) -> (env : List Value) -> (term : Term)
+    -> (value : Value) -> (left : Int)
+    -> Executor.term ExecutionLoop.run global resolve fuel env term == Ok ( value, left )
+    -> Body step d env term value /\ (left <= fuel) == True
+evaluatedBody model =
+    by
+        cases model
+        case Model names metadata rule depth computes congruence law quotient accept known ->
+            intro fuel
+            let
+                closed =
+                    closedRules metadata rule depth computes congruence law quotient accept
+
+                both :
+                    (n : Int) -> ExecutionProofs.Checks
+                        (Executor.term ExecutionLoop.run names metadata)
+                        (Executor.call ExecutionLoop.run names metadata)
+                        (meaning rule depth) (reduction computes) n
+                both =
+                    ExecutionSoundProofs.sound names metadata (lookup depth) (meaning rule depth)
+                        (reduction computes) closed known
+            in
+            exact (ExecutionProofs.termResult (both fuel))
+
+
+theorem opened :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> Meaning.bodies (syntax resolve)
+        (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve)
+opened family constructor resolve =
+    by
+        intro d _ _ fuel _ env term v left success
+        exact
+            evaluatedBody (Dispatch.interpretation family constructor resolve (d + 1))
+                fuel (VNeutral (NVar d) :: env) term v left success
+
+
+theorem reader :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (fuel : Int)
+    -> AtFuel PreserveGlobals (\ctx k -> Fits ctx k)
+        (Reader.value PreserveGlobals expose
+            (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve)))
+        (Reader.neutral PreserveGlobals expose
+            (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve)))
+        (Meaning.values (syntax resolve)) (Meaning.neutrals (syntax resolve)) fuel
+reader family constructor resolve expose =
+    by
+        exact
+            ReadExecutionProofs.sound PreserveGlobals expose
+                (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve))
+                (\ctx k -> Fits ctx k) (\ctx l t -> VariableProofs.Quotes ctx l t)
+                Meaning.unchanged (Meaning.opened (syntax resolve)) (Meaning.values (syntax resolve))
+                (Meaning.neutrals (syntax resolve))
+                (Meaning.external (syntax resolve) (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve)
+                    (opened family constructor resolve) expose)
+                (MkAnd ReadbackModeProofs.restrict (MkAnd ReadbackModeProofs.under ReadbackModeProofs.variable))
+                (Meaning.rules (syntax resolve) (binders resolve) (Dispatch.recursors resolve) (Dispatch.quotients resolve))
+
+
+-- The two budgets are independent. Evaluation spends fuel along the
+-- traversal. Preserving globals restores the reader's starting amount.
+
+
+theorem underSaved :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (ctx : Ctx)
+    -> (env : List Value) -> (f : Int -> Term) -> Saved ctx.depth env f
+    -> (fuel : Int) -> (budget : Int) -> Fits ctx budget
+    -> (source : Term) -> (v : Value) -> (left : Int) -> (term : Term) -> (returned : Int)
+    -> Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve fuel env source
+        == Ok ( v, left )
+    -> Reader.value PreserveGlobals expose
+        (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve))
+        ctx budget v == Ok ( term, returned )
+    -> Computes (syntax resolve) (parallel f source) term
+        /\ (left <= fuel) == True /\ returned == budget
+underSaved family constructor resolve expose ctx env f saved fuel budget fit source v left term returned ran quoted =
+    by
+        destruct
+            evaluatedBody (Dispatch.interpretation family constructor resolve ctx.depth) fuel env source v left ran
+            as body bound
+        destruct
+            Meaning.fromValue (syntax resolve) (reader family constructor resolve expose budget)
+                ctx fit v term returned quoted (parallel f source) (evaluatesBody body saved)
+            as computed restored
+        exact (MkAnd computed (MkAnd bound restored))
+
+
+theorem neutral :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose) -> (ctx : Ctx) -> (budget : Int) -> Fits ctx budget
+    -> (n : Neutral) -> (source : Term) -> NeutralMeans ctx.depth n source
+    -> (term : Term) -> (left : Int)
+    -> Reader.neutral PreserveGlobals expose
+        (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve))
+        ctx budget n == Ok ( term, left )
+    -> Computes (syntax resolve) source term /\ (left < budget) == True
+neutral family constructor resolve expose ctx budget fit n source meaning term left success =
+    by
+        exact
+            Meaning.fromNeutral (syntax resolve) (reader family constructor resolve expose budget)
+                ctx fit n term left success source meaning
+
+
+-- At the public return type only the syntax remains. Reconstruct the
+-- successful budgeted read before eliminating the empty substitution.
+
+
+theorem closed :
+    (family : String -> Maybe a) -> (constructor : String -> Maybe b) -> (resolve : Resolve)
+    -> (expose : Ctx -> Expose)
+    -> (fuel : Int) -> (budget : Int) -> (budget <= 9007199254740991) == True
+    -> (source : Term) -> (v : Value) -> (left : Int) -> (term : Term)
+    -> Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve fuel [] source
+        == Ok ( v, left )
+    -> Reader.quote PreserveGlobals expose
+        (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve))
+        emptyCtx budget v == Ok term
+    -> Computes (syntax resolve) source term /\ (left <= fuel) == True
+closed family constructor resolve expose fuel budget room source v left term ran =
+    by
+        cases Reader.value PreserveGlobals expose (openClosure (Executor.term ExecutionLoop.run (Evaluation.lookup family constructor) resolve)) emptyCtx budget v as result
+        case Err reason ->
+            simp [Reader.quote, result]
+            intro impossible
+            discriminate impossible
+
+        case Ok pair ->
+            destruct pair as t returned
+            simp [Reader.quote, result]
+            intro success
+            injection success as same
+            rewrite <- same
+            destruct
+                underSaved family constructor resolve expose emptyCtx (Nil Value) Var (Vacant 0 Var)
+                    fuel budget (Room emptyCtx budget emptyAligned room)
+                    source v left t returned ran result as computed costs
+            destruct costs as bound restored
+            split
+            case Left ->
+                rewrite <- parallelIdentity Var (\i -> Refl Term (Var i)) source
+                exact computed
+            case Right -> exact bound

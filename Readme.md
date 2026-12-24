@@ -153,30 +153,35 @@ uses earlier values to determine later types. The proofs state what
 checking and evaluating each smaller expression must guarantee.
 
 Take `f (g x)`. The evaluator saves the call to `f` while it computes
-`g x`. If that fails, it drops the pending call. The [stack proof](compiler/proofs/WorkProgressProofs.felm)
-and [recursor proof](compiler/proofs/RecursorWorkProofs.felm) connect finite
-runs to direct evaluation, including errors and remaining fuel.
+`g x`. If that fails, it drops the pending call. The [stack proof](compiler/proofs/WorkLoopProofs.felm)
+recovers a finite run from a successful production call. The
+[evaluator proof](compiler/proofs/ExecutionSoundProofs.felm) covers both
+terms and recursive calls under explicit rules for globals and reduction.
 
 For a recursive field `Vec a n`, the [kernel](compiler/proofs/DirectProofs.felm)
 drops the parameter `a` and keeps the index `n`. If a case expression
 is waiting for its input, the evaluator [keeps every branch](compiler/proofs/RecursorProofs.felm).
-[Readback](compiler/proofs/ReadbackProofs.felm) gives each binder a fresh
-variable. The [conversion stack](compiler/proofs/ConversionPlanProofs.felm)
-can retry a comparison after unfolding a definition. Its proof covers
-finite runs and assumes the underlying comparisons follow their rules.
+[Readback](compiler/proofs/ProductionReadbackProofs.felm) gives each binder a
+fresh variable. When it preserves globals, it restores the caller's fuel.
+The [conversion stack](compiler/proofs/ProductionConversionProofs.felm)
+can retry after unfolding a definition. Its callbacks cannot refill the
+budget. The meaning of a successful comparison still depends on their
+semantic rules.
 
-The [typing rules](compiler/proofs/TypingProofs.felm) are independent of
-the checker. [Adding a theorem](compiler/proofs/SignatureProofs.felm)
-keeps earlier proofs valid when the new name is fresh and the claim and
-proof check in the old signature.
+The independent [typing rules](compiler/proofs/ConversionTypingProofs.felm)
+can derive an [unreduced claim](compiler/proofs/ConversionTypingExampleProofs.felm).
+[Registration](compiler/proofs/ValidStateProofs.felm) keeps that original
+claim and earlier declarations. The preservation proof still needs the
+checker to justify the claim and proof in the old environment, plus laws
+for the kernel's tables and metadata.
 
 The [universe proof](compiler/proofs/NormalizationProofs.felm) shows
 that simplifying a level preserves its meaning for every assignment
 of the variables. FormElm [infers the levels](docs/formelm-syntax-todo.md#leave-universe-levels-implicit)
 so `keep : (1 x : a) -> a` works on both `True` and `Bool`.
 
-The build checks **1847 theorems in 123 suites** and independently replays
-their proofs with no declared assumptions. Full kernel correctness and
+The build checks **2216 theorems in 163 suites** and independently replays
+the batch and each suite with no declared assumptions. Full kernel correctness and
 preservation through compilation remain open.
 Explore the [reviewed statements](compiler/proofs/obligations.json),
 [trust boundary](plans/formelm-self-verification.md) and

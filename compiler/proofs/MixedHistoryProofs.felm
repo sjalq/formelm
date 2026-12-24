@@ -1,0 +1,345 @@
+module MixedHistoryProofs exposing (..)
+
+import ConversionTypingProofs exposing (HasType(..), preserveHasType)
+import FormElm.Kernel.Registration exposing (State)
+import FormElm.Kernel.Term exposing (Level(..), Term(..))
+import ScopeProofs as Scope
+import SignatureProofs exposing (Includes, includesBoth, includesEarlier)
+import SortProofs exposing (propHasType)
+import TypingProofs exposing (Binding(..), Declares(..))
+import ValidHistoryProofs exposing (View, definitionSource, newest, occupied, older, source, visible)
+import ValidStateProofs exposing
+    ( Body(..), DefinitionWrite, Typed(..), Valid(..), available, define, definitionHistory
+    , definitionStored, incompatible, opaque, readback, recordedBody
+    )
+
+
+-- Only the local storage laws of the two theorem writes are needed.
+-- In particular neither write assumes typing, validity, or even a
+-- signature. The middle definition uses the same laws as checkDef.
+
+
+type TheoremWrite i o c d g b t u h :
+    View i o c d b t u h -> State i o c d g b t u h
+    -> String -> Term -> Term -> State i o c d g b t u h -> Prop
+    = Insert :
+        (0 view : View i o c d b t u h)
+        -> (env : State i o c d g b t u h)
+        -> (name : String) -> (claim : Term) -> (proof : Term)
+        -> (bounds : b) -> (table : t) -> (users : u) -> (entry : h)
+        -> (0 allowed : view.protected name == False)
+        -> (0 free : occupied view env name == False)
+        -> (0 absent : view.raw name env.theorems == Nothing)
+        -> (0 event : view.decode entry == Just ( name, claim, proof ))
+        -> (0 stored : view.raw name table == Just claim)
+        -> (0 scheme : view.bound name bounds == view.offsets env.bounds claim proof)
+        -> (0 uses : view.marked name users ==
+                (view.depends env.quotientUsers claim || view.depends env.quotientUsers proof))
+        -> (0 earlier :
+                (key : String) -> key /= name
+                -> view.raw key table == view.raw key env.theorems
+                    /\ (view.bound key bounds == view.bound key env.bounds
+                        /\ view.marked key users == view.marked key env.quotientUsers)
+           )
+        -> TheoremWrite i o c d g b t u h view env name claim proof
+            (State env.proofFuel env.inductives env.opaques env.ctors env.defs
+                bounds env.guards table users (entry :: env.history))
+
+
+theorem publish :
+    TheoremWrite i o c d g b t u h view env name claim proof after
+    -> (0 checkedBase : State i o c d g b t u h -> List Binding -> Prop)
+    -> (0 sig : List Binding) -> Valid i o c d g b t u h checkedBase view env sig
+    -> Typed sig claim proof
+    -> Valid i o c d g b t u h checkedBase view after (Binding name claim Nothing :: sig)
+publish change =
+    by
+        cases change
+        case Insert v old name ty term bounds table users entry allowed free absent event stored scheme uses earlier ->
+            intro base s valid typed
+            destruct available valid name free absent as fresh _
+            exact
+                Extend old s name ty term bounds table users entry valid fresh typed
+                    allowed free absent event stored scheme uses earlier
+
+
+theorem firstRead :
+    TheoremWrite i o c d g b t u h view env name claim proof after
+    -> view.raw name after.theorems == Just claim
+        /\ source view.decode name after.history == Just ( claim, proof )
+firstRead change =
+    by
+        cases change
+        case Insert v old name ty term _ _ _ entry _ _ _ event stored _ _ _ ->
+            split
+            case Left -> exact stored
+            case Right -> exact (newest v.decode entry old.history name ty term event)
+
+
+theorem previousRead :
+    TheoremWrite i o c d g b t u h view env name claim proof after
+    -> (key : String) -> (ty : Term) -> (term : Term)
+    -> view.raw key env.theorems == Just ty
+    -> source view.decode key env.history == Just ( ty, term )
+    -> view.raw key after.theorems == Just ty
+        /\ source view.decode key after.history == Just ( ty, term )
+previousRead change =
+    by
+        cases change
+        case Insert v old name claim proof _ _ _ entry _ _ absent event _ _ _ earlier ->
+            intro key ty term found recorded
+            let
+                other : key /= name
+                other =
+                    by
+                        intro same
+                        apply incompatible (v.raw name old.theorems) ty absent
+                        rewrite <- same
+                        exact found
+            in
+            destruct earlier key other as kept _
+            split
+            case Left ->
+                rewrite kept
+                exact found
+
+            case Right ->
+                rewrite older v.decode entry old.history name claim proof event key other
+                exact recorded
+
+
+-- Cite a theorem by its name in a definition, then cite that definition
+-- by name in another theorem. This works even when the definition hides
+-- its body. It does not use conversion or unfolding.
+
+
+theorem cite :
+    Typed sig claim proof
+    -> (name : String) -> (value : Maybe Term)
+    -> Typed (Binding name claim value :: sig) claim (Global name)
+cite typed =
+    by
+        cases typed
+        case Derived s ty _ closed _ formed _ ->
+            intro name value
+            exact
+                Derived (Binding name ty value :: s) ty (Global name) closed (Scope.Named name)
+                    (preserveHasType formed (includesEarlier s (Binding name ty value)))
+                    (ByConstant (Binding name ty value :: s) [] name ty value 9007199254740991
+                        (Head s name ty value) closed)
+
+
+theorem computation :
+    Typed sig claim proof -> Body sig claim proof
+computation typed =
+    by
+        cases typed
+        case Derived s ty term closed local formed checked ->
+            exact (Computation s ty term LProp closed local formed checked)
+
+
+chain : String -> String -> Bool -> String -> Term -> List Binding -> List Binding
+chain first middle transparent last claim sig =
+    Binding last claim Nothing
+        :: Binding middle claim (visible transparent (Global first))
+        :: Binding first claim Nothing
+        :: sig
+
+
+theorem mixed :
+    (0 one : State i o c d g b t u h) -> (0 two : State i o c d g b t u h)
+    -> (0 three : State i o c d g b t u h)
+    -> (0 first : String) -> (0 middle : String) -> (0 transparent : Bool) -> (0 last : String)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> Typed sig claim proof
+    -> TheoremWrite i o c d g b t u h view env first claim proof one
+    -> DefinitionWrite i o c d g b t u h view one middle transparent claim (Global first) two
+    -> TheoremWrite i o c d g b t u h view two last claim (Global middle) three
+    -> Valid i o c d g b t u h checkedBase view three (chain first middle transparent last claim sig)
+mixed valid typed firstWrite definition lastWrite =
+    by
+        let
+            start =
+                publish firstWrite valid typed
+
+            viaFirst =
+                cite typed first Nothing
+
+            next =
+                define start (computation viaFirst) definition
+
+            viaMiddle =
+                cite viaFirst middle (visible transparent (Global first))
+        in
+        exact (publish lastWrite next viaMiddle)
+
+
+theorem retained :
+    (0 one : State i o c d g b t u h) -> (0 two : State i o c d g b t u h)
+    -> (0 three : State i o c d g b t u h)
+    -> (0 first : String) -> (0 middle : String) -> (0 transparent : Bool) -> (0 last : String)
+    -> TheoremWrite i o c d g b t u h view env first claim proof one
+    -> DefinitionWrite i o c d g b t u h view one middle transparent claim (Global first) two
+    -> TheoremWrite i o c d g b t u h view two last claim (Global middle) three
+    -> view.raw first three.theorems == Just claim
+        /\ source view.decode first three.history == Just ( claim, proof )
+retained firstWrite definition lastWrite =
+    by
+        destruct firstRead firstWrite as raw replay
+        destruct definitionHistory definition first as kept history
+        let
+            stored : view.raw first two.theorems == Just claim
+            stored =
+                by
+                    rewrite kept
+                    exact raw
+
+            recorded : source view.decode first two.history == Just ( claim, proof )
+            recorded =
+                by
+                    rewrite history
+                    exact replay
+        in
+        exact (previousRead lastWrite first claim proof stored recorded)
+
+
+theorem observations :
+    (0 one : State i o c d g b t u h) -> (0 two : State i o c d g b t u h)
+    -> (0 three : State i o c d g b t u h)
+    -> (0 first : String) -> (0 middle : String) -> (0 transparent : Bool) -> (0 last : String)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> Typed sig claim proof
+    -> TheoremWrite i o c d g b t u h view env first claim proof one
+    -> DefinitionWrite i o c d g b t u h view one middle transparent claim (Global first) two
+    -> TheoremWrite i o c d g b t u h view two last claim (Global middle) three
+    -> Declares (chain first middle transparent last claim sig) middle claim (visible transparent (Global first))
+        /\ ((ty : Term) -> (body : Term)
+            -> Declares (chain first middle transparent last claim sig) first ty (Just body) -> Empty)
+observations valid typed firstWrite definition lastWrite =
+    by
+        destruct retained firstWrite definition lastWrite as earlier _
+        let
+            result =
+                mixed valid typed firstWrite definition lastWrite
+        in
+        split
+        case Left ->
+            exact
+                Later (Binding middle claim (visible transparent (Global first)) :: Binding first claim Nothing :: sig)
+                    middle claim (visible transparent (Global first)) (Binding last claim Nothing)
+                    (Head (Binding first claim Nothing :: sig) middle claim (visible transparent (Global first)))
+
+        case Right ->
+            exact (opaque (readback result first) claim earlier)
+
+
+theorem preservesSignature :
+    (first : String) -> (middle : String) -> (transparent : Bool) -> (last : String)
+    -> (claim : Term) -> (sig : List Binding)
+    -> Includes sig (chain first middle transparent last claim sig)
+preservesSignature first middle transparent last claim sig =
+    includesBoth
+        (includesBoth
+            (includesEarlier sig (Binding first claim Nothing))
+            (includesEarlier (Binding first claim Nothing :: sig)
+                (Binding middle claim (visible transparent (Global first)))))
+        (includesEarlier
+            (Binding middle claim (visible transparent (Global first)) :: Binding first claim Nothing :: sig)
+            (Binding last claim Nothing))
+
+
+-- The two names here come from Kernel.initEnv's TrueProp declaration.
+-- This supplies a starting point for mixed without asking for a theorem
+-- in the initial history.
+
+
+theorem truth :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Declares sig "Triv" (Global "TrueProp") Nothing
+    -> Typed sig (Global "TrueProp") (Global "Triv")
+truth formed triv =
+    Derived sig (Global "TrueProp") (Global "Triv")
+        (Scope.Named "TrueProp") (Scope.Named "Triv")
+        (ByConstant sig [] "TrueProp" (Sort LProp) Nothing 9007199254740991 formed (Scope.Universe LProp))
+        (ByConstant sig [] "Triv" (Global "TrueProp") Nothing 9007199254740991 triv (Scope.Named "TrueProp"))
+
+
+theorem aliasBody :
+    Declares sig "TrueProp" (Sort LProp) Nothing
+    -> Body sig (Sort LProp) (Global "TrueProp")
+aliasBody formed =
+    Computation sig (Sort LProp) (Global "TrueProp") (LType 0)
+        (Scope.Universe LProp) (Scope.Named "TrueProp")
+        (ByUniverse sig [] LProp (LType 0) propHasType)
+        (ByConstant sig [] "TrueProp" (Sort LProp) Nothing 9007199254740991 formed (Scope.Universe LProp))
+
+
+theorem aliasP :
+    (0 after : State i o c d g b t u h)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> Declares sig "TrueProp" (Sort LProp) Nothing
+    -> DefinitionWrite i o c d g b t u h view env "AliasP" True (Sort LProp) (Global "TrueProp") after
+    -> Valid i o c d g b t u h checkedBase view after
+            (Binding "AliasP" (Sort LProp) (Just (Global "TrueProp")) :: sig)
+        /\ (view.definition "AliasP" after.defs == True
+            /\ view.definitions.read "AliasP" after.defs == Just ( True, Sort LProp, Global "TrueProp" ))
+aliasP valid formed write =
+    by
+        split
+        case Left -> exact (define valid (aliasBody formed) write)
+        case Right -> exact (definitionStored write)
+
+
+theorem opaqueDefinition :
+    (0 after : State i o c d g b t u h)
+    -> Valid i o c d g b t u h checkedBase view env sig
+    -> Body sig ty body
+    -> DefinitionWrite i o c d g b t u h view env name False ty body after
+    -> Valid i o c d g b t u h checkedBase view after (Binding name ty Nothing :: sig)
+        /\ view.definitions.read name after.defs == Just ( False, ty, body )
+opaqueDefinition valid typed write =
+    by
+        destruct definitionStored write as _ stored
+        split
+        case Left -> exact (define valid typed write)
+        case Right -> exact stored
+
+
+theorem keepsDefinitions :
+    TheoremWrite i o c d g b t u h view env name claim proof after
+    -> (key : String)
+    -> view.definitions.read key after.defs == view.definitions.read key env.defs
+        /\ definitionSource view.decode view.definitions.event key after.history
+            == definitionSource view.decode view.definitions.event key env.history
+keepsDefinitions write =
+    by
+        cases write
+        case Insert _ _ _ _ _ _ _ _ _ _ _ _ event _ _ _ _ ->
+            intro key
+            split
+            case Left -> refl
+            case Right ->
+                rewrite event
+                refl
+
+
+theorem middleStored :
+    (0 two : State i o c d g b t u h) -> (0 three : State i o c d g b t u h)
+    -> (0 first : String) -> (0 middle : String) -> (0 transparent : Bool) -> (0 last : String)
+    -> DefinitionWrite i o c d g b t u h view one middle transparent claim (Global first) two
+    -> TheoremWrite i o c d g b t u h view two last claim (Global middle) three
+    -> view.definitions.read middle three.defs == Just ( transparent, claim, Global first )
+        /\ definitionSource view.decode view.definitions.event middle three.history
+            == Just ( transparent, claim, Global first )
+middleStored definition lastWrite =
+    by
+        destruct keepsDefinitions lastWrite middle as kept history
+        destruct definitionStored definition as _ stored
+        split
+        case Left ->
+            rewrite kept
+            exact stored
+
+        case Right ->
+            rewrite history
+            exact (recordedBody definition)

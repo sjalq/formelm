@@ -1,0 +1,103 @@
+module WorkLoopProofs exposing (..)
+
+import DriverProofs exposing (fromEnd)
+import FormElm.Kernel.Driver exposing (drive)
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.Work exposing (Instruction, State(..), next)
+import FormElm.Kernel.WorkLoop exposing (advance, execute, finish, run)
+import WorkInductionProofs exposing (Returns)
+import WorkProgressProofs exposing (Runs(..), unique)
+
+
+theorem before :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (answer : Result KernelError ( output, Int ))
+    -> (current : State input output) -> (later : State input output)
+    -> advance dispatch current == Just later
+    -> Runs input output dispatch later answer
+    -> Runs input output dispatch current answer
+before dispatch answer current =
+    by
+        cases current
+        case Finished _ ->
+            intro later impossible
+            discriminate impossible
+
+        case Pending rest request ->
+            intro later edge
+            injection edge as same
+            rewrite <- same
+            intro path
+            exact (Advance dispatch rest request answer path)
+
+
+-- A pending state at the physical limit fails closed. No assumption
+-- about the number of transitions, dispatch or its callbacks is needed.
+
+
+theorem fromFinish :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (current : State input output) -> (reply : ( output, Int ))
+    -> finish current == Ok reply
+    -> Runs input output dispatch current (Ok reply)
+fromFinish dispatch current reply =
+    by
+        cases current
+        case Finished result ->
+            intro done
+            rewrite <- done
+            exact (Stop dispatch result)
+
+        case Pending _ _ ->
+            intro impossible
+            discriminate impossible
+
+
+theorem finite :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (current : State input output) -> (reply : ( output, Int ))
+    -> run dispatch current == Ok reply
+    -> Runs input output dispatch current (Ok reply)
+finite dispatch current reply success =
+    fromEnd (\state -> Runs input output dispatch state (Ok reply))
+        (advance dispatch) (before dispatch (Ok reply)) current
+        (fromFinish dispatch (drive (advance dispatch) current) reply success)
+
+
+theorem executed :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (fuel : Int) -> (job : input) -> (reply : ( output, Int ))
+    -> execute dispatch fuel job == Ok reply
+    -> Runs input output dispatch (Pending [] (dispatch fuel job)) (Ok reply)
+executed dispatch fuel job reply =
+    finite dispatch (Pending [] (dispatch fuel job)) reply
+
+
+theorem agrees :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (fuel : Int) -> (job : input) -> (reply : ( output, Int ))
+    -> execute dispatch fuel job == Ok reply
+    -> (answer : Result KernelError ( output, Int ))
+    -> Runs input output dispatch (Pending [] (dispatch fuel job)) answer
+    -> answer == Ok reply
+agrees dispatch fuel job reply success answer path =
+    unique path (Ok reply) (executed dispatch fuel job reply success)
+
+
+-- Apply a local rule to the actual loop. Only the successful subcalls
+-- of this execution can supply facts to their parent.
+
+
+theorem successful :
+    (dispatch : Int -> input -> Instruction input output)
+    -> (spec : Int -> input -> output -> Int -> Prop)
+    -> ((fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+        -> Returns input output spec (dispatch fuel job) value left
+        -> spec fuel job value left
+       )
+    -> (fuel : Int) -> (job : input) -> (value : output) -> (left : Int)
+    -> execute dispatch fuel job == Ok ( value, left )
+    -> spec fuel job value left
+successful dispatch spec local fuel job value left success =
+    WorkInductionProofs.successful dispatch spec local fuel job value left
+        (executed dispatch fuel job ( value, left ) success)

@@ -44,6 +44,166 @@ positiveTests =
                 ]
                     |> List.all ((/=) Nothing)
                     |> Expect.equal True
+        , test "a theorem checked by beta conversion keeps its original statement and old environment" <|
+            \_ ->
+                let
+                    name =
+                        "betaClaim"
+
+                    claim argument =
+                        App (Lam QMany "P" (Sort LProp) (Var 0)) (Global argument)
+
+                    proof =
+                        Global "Triv"
+
+                    check env argument =
+                        K.checkTheorem env name (claim argument) proof
+                in
+                case ( K.initEnv, check K.emptyEnv "TrueProp", check K.emptyEnv "Empty" ) of
+                    ( Ok initial, Ok extended, Err (TypeMismatch _) ) ->
+                        Expect.all
+                            [ \_ -> K.lookupTheorem name initial |> Expect.equal Nothing
+                            , \_ -> K.lookupTheorem name extended |> Expect.equal (Just (claim "TrueProp"))
+                            , \_ -> K.lookupDef name extended |> Expect.equal Nothing
+                            , \_ -> K.usesQuotient extended |> Expect.equal False
+                            , \_ ->
+                                K.declarations extended
+                                    |> Expect.equal (K.declarations initial ++ [ K.Theorem name (claim "TrueProp") proof ])
+                            , \_ ->
+                                check extended "Empty"
+                                    |> Result.map (always ())
+                                    |> Expect.equal (Err (DuplicateGlobal name))
+                            , \_ ->
+                                K.checkTheorem initial name (claim "TrueProp") (Global name)
+                                    |> Result.map (always ())
+                                    |> Expect.equal (Err (UnknownGlobal name))
+                            ]
+                            ()
+
+                    ( Err reason, _, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    ( _, Err reason, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    ( _, _, Err reason ) ->
+                        Expect.fail ("Wrong rejection for the empty proposition: " ++ K.errorToString reason)
+
+                    ( _, _, Ok _ ) ->
+                        Expect.fail "Triv incorrectly established the empty proposition"
+        , test "a theorem uses the original alias only when its definition is transparent" <|
+            \_ ->
+                let
+                    alias transparent =
+                        { name = "AliasP", ty = Sort LProp, body = Global "TrueProp", transparent = transparent }
+
+                    claim =
+                        Global "AliasP"
+
+                    proof =
+                        Global "Triv"
+
+                    check env =
+                        K.checkTheorem env "viaAlias" claim proof
+
+                    run initial transparent =
+                        K.checkDef initial (alias transparent)
+                            |> Result.andThen (\env -> Result.map (Tuple.pair env) (check env))
+                in
+                case K.initEnv of
+                    Err reason ->
+                        Expect.fail (K.errorToString reason)
+
+                    Ok initial ->
+                        case ( run initial True, K.checkDef initial (alias False) ) of
+                            ( Ok ( prior, after ), Ok hidden ) ->
+                                Expect.all
+                                    [ \_ -> K.lookupTheorem "viaAlias" prior |> Expect.equal Nothing
+                                    , \_ -> K.lookupTheorem "viaAlias" after |> Expect.equal (Just claim)
+                                    , \_ -> K.lookupDef "AliasP" after |> Expect.equal (Just (alias True))
+                                    , \_ -> K.lookupDef "AliasP" hidden |> Expect.equal (Just (alias False))
+                                    , \_ ->
+                                        K.declarations after
+                                            |> Expect.equal
+                                                (K.declarations initial
+                                                    ++ [ K.Definition (alias True), K.Theorem "viaAlias" claim proof ]
+                                                )
+                                    , \_ ->
+                                        case check hidden of
+                                            Err (TypeMismatch _) ->
+                                                Expect.pass
+
+                                            Err reason ->
+                                                Expect.fail (K.errorToString reason)
+
+                                            Ok _ ->
+                                                Expect.fail "An opaque alias was unfolded"
+                                    ]
+                                    ()
+
+                            ( Err reason, _ ) ->
+                                Expect.fail (K.errorToString reason)
+
+                            ( _, Err reason ) ->
+                                Expect.fail (K.errorToString reason)
+        , test "deep global exposure spends one unit per visible link and stops at an opaque definition" <|
+            \_ ->
+                let
+                    name i =
+                        if i < 0 then
+                            "TrueProp"
+
+                        else
+                            "A" ++ String.fromInt i
+
+                    chain hidden =
+                        List.foldl
+                            (\i ->
+                                Result.andThen
+                                    (\env ->
+                                        K.checkDef env
+                                            { name = name i
+                                            , ty = Sort LProp
+                                            , body = Global (name (i - 1))
+                                            , transparent = i /= hidden
+                                            }
+                                    )
+                            )
+                            K.initEnv
+                            (List.range 0 8191)
+
+                    top =
+                        name 8191
+
+                    expose env fuel =
+                        K.whnf fuel env (VNeutral (NGlobal top))
+
+                    prove env =
+                        K.checkTheorem env "chainProof" (Global top) (Global "Triv")
+                in
+                case ( chain -1, chain 4096 ) of
+                    ( Ok visible, Ok hidden ) ->
+                        Expect.all
+                            [ \_ -> expose visible 8192 |> Expect.equal (Err OutOfFuel)
+                            , \_ -> expose visible 8193 |> Expect.equal (Ok ( VInd "TrueProp" [], 1 ))
+                            , \_ -> expose hidden 4095 |> Expect.equal (Err OutOfFuel)
+                            , \_ -> expose hidden 4097 |> Expect.equal (Ok ( VNeutral (NGlobal (name 4096)), 2 ))
+                            , \_ -> prove visible |> Result.map (K.lookupTheorem "chainProof") |> Expect.equal (Ok (Just (Global top)))
+                            , \_ ->
+                                case prove hidden of
+                                    Err (TypeMismatch _) ->
+                                        Expect.pass
+
+                                    _ ->
+                                        Expect.fail "A hidden link must block conversion to TrueProp"
+                            ]
+                            ()
+
+                    ( Err reason, _ ) ->
+                        Expect.fail (K.errorToString reason)
+
+                    ( _, Err reason ) ->
+                        Expect.fail (K.errorToString reason)
         , fuzz2 (Fuzz.list Fuzz.asciiString) (Fuzz.list (Fuzz.intRange 0 64)) "recursive fields keep their indices in order" <|
             \names variables ->
                 let
@@ -144,6 +304,57 @@ positiveTests =
                 Expect.equal
                     ( Ok (VCtor "Zero" []), Ok 1, Err OutOfFuel )
                     ( K.eval K.emptyEnv [] nested, remaining (depth + 1), remaining depth )
+        , test "readback traverses deep neutral spines and opens every binder in both modes" <|
+            \_ ->
+                let
+                    depth =
+                        8192
+
+                    prop =
+                        Sort LProp
+
+                    scope =
+                        [ ( "outer", QMany, prop ) ]
+
+                    nest wrap base =
+                        List.foldl (\_ body -> wrap body) base (List.range 1 depth)
+
+                    under constructor =
+                        nest (constructor QMany "a" prop) (Var depth)
+
+                    readBack term =
+                        ( K.exposeInCtx K.defaultFuel K.emptyEnv scope term == Ok term
+                        , K.normalizeInCtx K.defaultFuel K.emptyEnv scope term == Ok term
+                        )
+                in
+                List.map readBack
+                    [ nest (\fn -> App fn prop) (Var 0)
+                    , under Lam
+                    , under Pi
+                    ]
+                    |> Expect.equal (List.repeat 3 ( True, True ))
+        , test "readback restores the pre-binder budget only when preserving globals" <|
+            \_ ->
+                let
+                    prop =
+                        Sort LProp
+
+                    scope =
+                        [ ( "outer", QMany, prop ) ]
+
+                    child =
+                        List.foldl (\_ body -> Lam QMany "a" prop body) (Var 7) (List.range 1 7)
+
+                    siblings =
+                        QuotType child child
+
+                    boundary read fuel =
+                        List.map (\n -> read n K.emptyEnv scope siblings) [ fuel - 1, fuel, fuel + 1 ]
+                in
+                -- The siblings share a path budget in exposeInCtx. Normalizing
+                -- the first sibling also consumes the second sibling's fuel.
+                [ boundary K.exposeInCtx 26, boundary K.normalizeInCtx 62 ]
+                    |> Expect.equal (List.repeat 2 [ Err OutOfFuel, Ok siblings, Ok siblings ])
         , test "Vec GADT passes checkInductive" <|
             \_ ->
                 K.checkInductive K.emptyEnv vecDecl

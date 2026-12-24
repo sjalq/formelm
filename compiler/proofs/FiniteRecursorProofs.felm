@@ -1,0 +1,437 @@
+module FiniteRecursorProofs exposing (..)
+
+import ApplicationProofs exposing (applySound)
+import EvaluateListProofs
+import ExecutionProofs
+import ExecutionWorkProofs exposing (RunsBoth(..))
+import FiniteEvaluationProofs as Finite exposing (Earlier, Reached, admissible, applications, failure, lower, success)
+import FormElm.Kernel.Application as Application
+import FormElm.Kernel.Constructor as Constructor exposing (Metadata)
+import FormElm.Kernel.Context exposing (Closure(..), Neutral(..), Value(..))
+import FormElm.Kernel.Direct as Direct
+import FormElm.Kernel.Error exposing (KernelError(..))
+import FormElm.Kernel.EvaluationList as EvaluationList exposing (Evaluator)
+import FormElm.Kernel.Fields as Fields
+import FormElm.Kernel.Hypothesis as Hypothesis
+import FormElm.Kernel.Minor as Minor exposing (Branch)
+import FormElm.Kernel.Occurrence exposing (occurs)
+import FormElm.Kernel.Recursor as Recursor exposing (Call)
+import FormElm.Kernel.RecursorArguments exposing (Reducer)
+import FormElm.Kernel.RecursorWork exposing (after, begin, step)
+import FormElm.Kernel.Selected as Selected
+import FormElm.Kernel.Spine as Spine
+import FormElm.Kernel.Term exposing (Level(..), Quantity, Term, listGet, shiftAbove)
+import FormElm.Kernel.Work exposing (Instruction(..), State(..))
+import QuotientEvaluationProofs exposing (reflexive)
+import RecursorWorkProofs
+import SpineProofs exposing (applyManySound)
+import WorkProgressProofs exposing (Runs, stop)
+
+
+-- Each field starts strictly below the budget of the enclosing call.
+-- A successful application defers the remaining fields. An error
+-- bypasses them even when a parent has saved additional work.
+
+
+theorem continue :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int)
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> ((fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+        -> Reached Call dispatch limit (resume ( fn, fuel )))
+    -> (fuel : Int) -> (fuel < limit) == True
+    -> (reply : Result KernelError ( Value, Int )) -> Finite.bounded fuel reply
+    -> Reached Call dispatch limit (after resume reply)
+continue dispatch limit resume next fuel earlier reply =
+    by
+        cases reply
+        case Err reason ->
+            intro _
+            exact (failure dispatch limit reason)
+        case Ok pair ->
+            destruct pair as fn left
+            intro spent
+            apply Finite.defer dispatch limit (\_ -> resume ( fn, left ))
+            exact
+                next fn left
+                    (lower (spent fn left (Refl (Result KernelError ( Value, Int )) (Ok ( fn, left )))) earlier)
+
+
+theorem demand :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int) -> Earlier Call dispatch limit
+    -> (evaluate : Evaluator) -> admissible evaluate
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> ((fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+        -> Reached Call dispatch limit (resume ( fn, fuel )))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+    -> Reached Call dispatch limit
+        (Hypothesis.useWith (after resume) (Child Call Value) evaluate call scope field indices fn fuel)
+demand dispatch limit prior evaluate safe resume next call scope field indices fn fuel earlier =
+    by
+        cases EvaluationList.evaluate evaluate fuel scope indices as result
+        case Err reason ->
+            simp [Hypothesis.useWith, result]
+            exact (failure dispatch limit reason)
+
+        case Ok pair ->
+            destruct pair as values left
+            let
+                smaller : (left < limit) == True
+                smaller =
+                    lower
+                        (EvaluateListProofs.noGrowth evaluate fuel scope indices
+                            (\n term v l _ -> safe n scope term v l) values left result)
+                        earlier
+            in
+            simp [Hypothesis.useWith, result]
+            apply
+                Finite.child dispatch limit left { call | indices = values, major = field }
+                    (\hypothesis remaining -> after resume (Application.apply evaluate remaining fn hypothesis))
+                    smaller (Finite.previous prior left smaller { call | indices = values, major = field })
+            intro hypothesis remaining below
+            apply
+                continue dispatch limit resume next remaining below
+                    (Application.apply evaluate remaining fn hypothesis)
+            intro value rest applied
+            destruct
+                applySound (applications evaluate safe remaining) fn hypothesis value rest applied
+                as _ spent
+            exact spent
+
+
+-- Only a lambda ignoring its hypothesis can skip the recursive call.
+
+
+theorem choose :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int)
+    -> (evaluate : Evaluator) -> admissible evaluate
+    -> (resume : ( Value, Int ) -> Instruction Call Value)
+    -> ((fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+        -> Reached Call dispatch limit (resume ( fn, fuel )))
+    -> (call : Call) -> (scope : List Value) -> (field : Value) -> (indices : List Term)
+    -> (fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+    -> Reached Call dispatch limit
+        (Hypothesis.useWith (after resume) (Child Call Value) evaluate call scope field indices fn fuel)
+    -> Reached Call dispatch limit (step evaluate call resume scope field indices ( fn, fuel ))
+choose dispatch limit evaluate safe resume next call scope field indices fn fuel earlier =
+    by
+        cases fn
+        case VLam qty name domain closure ->
+            destruct closure as outer body
+            intro requested
+            cases (occurs 0 body) as needed
+            case True ->
+                simp [step, Hypothesis.applyWith, needed]
+                exact requested
+
+            case False ->
+                cases (fuel <= 0) as empty
+                case True ->
+                    simp [step, Hypothesis.applyWith, needed, empty]
+                    exact (failure dispatch limit OutOfFuel)
+
+                case False ->
+                    simp [step, Hypothesis.applyWith, needed, empty]
+                    exact
+                        continue dispatch limit resume next
+                            (fuel - 1) (lower (Finite.weaken (Finite.pay fuel)) earlier)
+                            (evaluate (fuel - 1) outer (shiftAbove 1 (-1) body))
+                            (safe (fuel - 1) outer (shiftAbove 1 (-1) body))
+
+        case _ ->
+            intro requested
+            exact requested
+
+
+theorem fields :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int) -> Earlier Call dispatch limit
+    -> (evaluate : Evaluator) -> admissible evaluate
+    -> (classify : Term -> Maybe (List Term)) -> (family : String) -> (call : Call)
+    -> (args : List ( Quantity, String, Term )) -> (values : List Value) -> (scope : List Value)
+    -> (fn : Value) -> (fuel : Int) -> (fuel < limit) == True
+    -> Reached Call dispatch limit
+        (Fields.applyWith (Return Call Value) classify (step evaluate call) family args values scope ( fn, fuel ))
+fields dispatch limit prior evaluate safe classify family call args =
+    by
+        let
+            reject =
+                failure dispatch limit
+        in
+        induction args
+        case Nil ->
+            intro values scope fn fuel earlier
+            cases values
+            case Nil -> exact (success dispatch limit fn fuel (Finite.weaken earlier))
+            case Cons _ _ -> auto
+
+        case Cons arg more ih ->
+            destruct arg as qty name domain
+            intro values
+            cases values
+            case Nil -> auto
+
+            case Cons value rest ->
+                intro scope fn fuel earlier
+                cases classify domain as tested
+                case Nothing ->
+                    simp [Fields.applyWith, tested]
+                    exact (ih rest (value :: scope) fn fuel earlier)
+
+                case Just indices ->
+                    simp [Fields.applyWith, tested]
+                    apply
+                        choose dispatch limit evaluate safe
+                            (Fields.applyWith (Return Call Value) classify (step evaluate call)
+                                family more rest (value :: scope))
+                            (ih rest (value :: scope)) call scope value indices fn fuel earlier
+                    exact
+                        demand dispatch limit prior evaluate safe
+                            (Fields.applyWith (Return Call Value) classify (step evaluate call)
+                                family more rest (value :: scope))
+                            (ih rest (value :: scope)) call scope value indices fn fuel earlier
+
+
+
+-- Keep the potentially large field continuation opaque while checking
+-- branch ownership, lookup and application of the minor.
+
+
+theorem minor :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int)
+    -> (applyMany : Int -> Value -> List Value -> Result KernelError ( Value, Int ))
+    -> (resume : List Value -> ( Value, Int ) -> Instruction Call Value)
+    -> (fuel : Int)
+    -> ((args : List Value) -> (fn : Value) -> (value : Value) -> (left : Int)
+        -> applyMany fuel fn args == Ok ( value, left )
+        -> Reached Call dispatch limit (resume args ( value, left )))
+    -> (branch : Branch) -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Reached Call dispatch limit
+        (Minor.computeWith (Return Call Value) applyMany resume branch fuel call name args)
+minor dispatch limit applyMany resume fuel applied branch call name args =
+    by
+        let
+            reject =
+                failure dispatch limit
+        in
+        cases RecursorWorkProofs.sameName branch.family call.indName as belongs
+        case False ->
+            rewrite belongs
+            auto
+
+        case True ->
+            rewrite belongs
+            cases listGet branch.index call.minors as lookup
+            case Nothing ->
+                rewrite lookup
+                auto
+
+            case Just fn ->
+                rewrite lookup
+                cases applyMany fuel fn (List.drop branch.parameters args) as result
+                case Err reason ->
+                    rewrite result
+                    exact (failure dispatch limit reason)
+
+                case Ok pair ->
+                    destruct pair as value left
+                    rewrite result
+                    exact (applied (List.drop branch.parameters args) fn value left result)
+
+
+theorem select :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int) -> Earlier Call dispatch limit
+    -> (evaluate : Evaluator) -> admissible evaluate
+    -> (branch : Branch) -> (family : String) -> (arguments : List ( Quantity, String, Term ))
+    -> (fuel : Int) -> (fuel < limit) == True
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Reached Call dispatch limit
+        (Selected.computeWith (Return Call Value) evaluate (step evaluate) branch family arguments fuel call name args)
+select dispatch limit prior evaluate safe branch family arguments fuel earlier call name args =
+    by
+        let
+            applied :
+                (values : List Value) -> (fn : Value) -> (value : Value) -> (left : Int)
+                -> Spine.applyMany (Application.apply evaluate) fuel fn values == Ok ( value, left )
+                -> Reached Call dispatch limit
+                    (Fields.applyWith (Return Call Value) (Direct.classify family branch.parameters)
+                        (step evaluate call) family arguments values (List.reverse call.params) ( value, left ))
+            applied values fn value left result =
+                by
+                    destruct
+                        applyManySound values evaluate (\_ _ _ -> TrueProp) fuel
+                            (applications evaluate safe fuel) fn value left result
+                        as _ spent
+                    exact
+                        fields dispatch limit prior evaluate safe
+                            (Direct.classify family branch.parameters) family call
+                            arguments values (List.reverse call.params) value left (lower spent earlier)
+        in
+        exact
+            minor dispatch limit (Spine.applyMany (Application.apply evaluate))
+                (\values ->
+                    Fields.applyWith (Return Call Value) (Direct.classify family branch.parameters)
+                        (step evaluate call) family arguments values (List.reverse call.params))
+                fuel applied branch call name args
+
+
+theorem compute :
+    (dispatch : Int -> Call -> Instruction Call Value) -> (limit : Int) -> Earlier Call dispatch limit
+    -> (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator) -> admissible evaluate
+    -> (call : Call) -> (name : String) -> (args : List Value)
+    -> Reached Call dispatch limit
+        (Constructor.computeWith (Return Call Value) (Selected.computeWith (Return Call Value) evaluate (step evaluate))
+            resolve (limit - 1) call name args)
+compute dispatch limit prior resolve evaluate safe call name args =
+    by
+        cases resolve call.indName name as found
+        case Nothing ->
+            simp [Constructor.computeWith, found]
+            exact (failure dispatch limit (UnknownGlobal name))
+
+        case Just info ->
+            simp [Constructor.computeWith, found]
+            exact
+                select dispatch limit prior evaluate safe info.branch info.family info.arguments
+                    (limit - 1) (Finite.pay limit) call name args
+
+
+theorem calls :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator)
+    -> admissible evaluate
+    -> (fuel : Int) -> (call : Call)
+    -> Reached Call (begin resolve evaluate) fuel (begin resolve evaluate fuel call)
+calls resolve evaluate safe =
+    by
+        let
+            empty :
+                (fuel : Int) -> (fuel <= 0) == True -> (call : Call)
+                -> Reached Call (begin resolve evaluate) fuel (begin resolve evaluate fuel call)
+            empty fuel exhausted call =
+                by
+                    simp [begin, Recursor.dispatch, exhausted]
+                    exact (failure (begin resolve evaluate) fuel OutOfFuel)
+        in
+        apply Finite.finite (begin resolve evaluate) empty
+        intro fuel positive prior call
+        let
+            ready =
+                Finite.active fuel positive
+
+            reject =
+                failure (begin resolve evaluate) fuel
+        in
+        simp [begin, Recursor.dispatch, ready]
+        cases call.major as major
+        case VCtor name args ->
+            rewrite major
+            exact (compute (begin resolve evaluate) fuel prior resolve evaluate safe call name args)
+
+        case VNeutral neu ->
+            rewrite major
+            exact
+                success (begin resolve evaluate) fuel
+                    (VNeutral
+                        (NRec
+                            { indName = call.indName
+                            , motiveLevel = call.motiveLevel
+                            , params = call.params
+                            , motive = call.motive
+                            , minors = call.minors
+                            , indices = call.indices
+                            , major = neu
+                            }
+                        )
+                    )
+                    fuel (reflexive fuel)
+
+        case _ ->
+            rewrite major
+            auto
+
+
+theorem executions :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> admissible evaluate
+    -> ((n : Int) -> (call : Call)
+        -> reduce n call == Constructor.reduce resolve evaluate reduce n call)
+    -> (fuel : Int) -> (call : Call)
+    -> Runs Call Value (begin resolve evaluate)
+        (Pending [] (begin resolve evaluate fuel call)) (reduce fuel call)
+executions resolve evaluate reduce safe equation fuel call =
+    by
+        let
+            agrees : Finite.interprets (begin resolve evaluate) reduce
+            agrees =
+                by
+                    intro n job
+                    rewrite equation n job
+                    exact (RecursorWorkProofs.answers resolve evaluate reduce n job)
+        in
+        exact
+            Finite.trace (calls resolve evaluate safe fuel call)
+                reduce agrees (reduce fuel call) (agrees fuel call)
+
+
+-- With no fields to traverse, applying the selected minor needs no
+-- further fuel. The last unit was spent dispatching the constructor.
+
+
+theorem lastUnit :
+    (resolve : String -> String -> Maybe Metadata) -> (evaluate : Evaluator)
+    -> resolve "Unit" "TT" == Just (Metadata (Branch "Unit" 0 0) "Unit" [])
+    -> Runs Call Value (begin resolve evaluate)
+        (Pending []
+            (begin resolve evaluate 1
+                (Call "Unit" LProp [] (VSort LProp) [ VSort LProp ] [] (VCtor "TT" []))))
+        (Ok ( VSort LProp, 0 ))
+lastUnit resolve evaluate owned =
+    by
+        simp [begin, Recursor.dispatch, Constructor.computeWith, Call, owned]
+        exact (stop (begin resolve evaluate) (Ok ( VSort LProp, 0 )))
+
+
+-- The direct equations imply both concrete finite loops. Interpret
+-- each successful result in TrueProp to recover its upper fuel bound
+-- without assuming either loop already has an execution.
+
+
+theorem both :
+    (global : String -> Value) -> (resolve : String -> String -> Maybe Metadata)
+    -> (evaluate : Evaluator) -> (reduce : Reducer)
+    -> ExecutionProofs.executes global resolve evaluate reduce
+    -> RunsBoth global resolve evaluate reduce
+both global resolve evaluate reduce program =
+    by
+        let
+            trivial :
+                ExecutionProofs.closed resolve (\_ _ -> TrueProp) (\_ _ _ -> TrueProp) (\_ _ -> TrueProp)
+            trivial =
+                by
+                    split
+                    case Left -> exact (\_ _ _ _ -> Triv)
+                    case Right -> exact (\_ _ _ -> Triv)
+
+            checked =
+                ExecutionProofs.sound global resolve evaluate reduce
+                    (\_ _ -> TrueProp) (\_ _ _ -> TrueProp) (\_ _ -> TrueProp) program
+                    trivial (\_ -> Triv)
+
+            safe : admissible evaluate
+            safe =
+                by
+                    intro fuel env term value left result
+                    destruct ExecutionProofs.termResult (checked fuel) env term value left result as _ spent
+                    exact spent
+
+            rule : Finite.reductions reduce
+            rule =
+                by
+                    intro fuel call value left result
+                    destruct ExecutionProofs.callResult (checked fuel) call value left result as _ spent
+                    exact spent
+        in
+        destruct program as termStep callStep
+        exact
+            Together global resolve evaluate reduce
+                (Finite.executions global evaluate reduce safe rule termStep)
+                (executions resolve evaluate reduce safe callStep)

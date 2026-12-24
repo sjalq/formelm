@@ -142,6 +142,41 @@ reject("a proof of a different proposition", (_, named) => {
   named("erasedVarBlockedInComp")[3] = "Triv";
 }, /Type mismatch/);
 
+test("replay checks every argument of a transparent partial application in both directions", () => {
+  const app = (f, ...xs) => xs.reduce((head, x) => ["app", head, x], f);
+  const lam = body => ["lam", "many", "Bool", body];
+  const pi = body => ["pi", "many", "Bool", body];
+  function certificate(args, transparent, reverse) {
+    const c = getProof("QttSoundnessProofs");
+    const mod = c.modules.at(-1);
+    const target = mod.identity + ":value:target";
+    const forward = mod.identity + ":value:forward";
+    // The opaque target makes each mismatch observable even when its
+    // implementation would discard that argument.
+    const direct = app(target, ...args);
+    const via = app(forward, 0, "False");
+    const [left, right] = reverse ? [direct, via] : [via, direct];
+    const type = pi(app("Eq", "Bool", left, right));
+    c.declarations.push(
+      ["def", target, pi(pi(pi("Bool"))), lam(lam(lam(2))), false],
+      ["def", forward, pi(pi("Bool")), lam(app(target, 0, "True")), transparent],
+      ["theorem", mod.identity + ":value:agrees", type, lam(app("Refl", "Bool", left))]);
+    mod.definitions.push("target", "forward");
+    mod.theorems.push({ name: "agrees", type });
+    mod.through += 3;
+    return c;
+  }
+  for (const reverse of [false, true]) {
+    const exact = [0, "True", "False"];
+    const c = certificate(exact, true, reverse);
+    assert.equal(replay(c), c.declarations.length);
+    assert.throws(() => replay(certificate(exact, false, reverse)), /agrees: Type mismatch/);
+    for (const args of [["True", "True", "False"], [0, "False", "False"], [0, "True", "True"]]) {
+      assert.throws(() => replay(certificate(args, true, reverse)), /agrees: Type mismatch/);
+    }
+  }
+});
+
 reject("a false conclusion even when both copies agree", (cert, named) => {
   const claim = named("erasedVarBlockedInComp");
   claim[2][2] = "True";
