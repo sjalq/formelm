@@ -599,8 +599,9 @@ generateMonoRootOnHeap ctx name targetType revAcc =
 {-| Returns the ops that read element `index` of the list cell, tuple or
 constructor that `subPath` reaches, at `targetType`.
 
-A list cell's index 0 is its head, read at the target type, and any other
-index is its tail. A tuple element is stored unboxed when the ABI type of
+A list cell's index 0 is its head. A Bool head is boxed in the cell
+and unboxed for a Boolean test. Other indices read the tail.
+A tuple element is stored unboxed when the ABI type of
 `resultType` is a primitive. A constructor field's storage comes from the
 shape registry (`lookupCtorFieldInfo`).
 
@@ -700,10 +701,20 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
                 Mono.ListContainer ->
                     if index == 0 then
                         let
-                            ( ctx_, op ) =
-                                Ops.ecoProjectListHead ctx2 resultVar targetType subVar
+                            headType =
+                                if targetType == I1 then
+                                    Types.ecoValue
+
+                                else
+                                    targetType
+
+                            ( ctxHead, projectOp ) =
+                                Ops.ecoProjectListHead ctx2 resultVar headType subVar
+
+                            ( unboxOps, headVar, ctxU ) =
+                                coerceSlotToTarget ctxHead resultVar headType targetType
                         in
-                        ( [ op ], resultVar, ctx_ )
+                        ( projectOp :: unboxOps, headVar, ctxU )
 
                     else
                         let

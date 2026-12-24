@@ -11,11 +11,12 @@ any depth. An op is a violation when:
 
   - it has other than exactly one operand;
   - it has other than exactly one result;
+  - it projects a head at a type other than `!eco.value`, `i64`, `i32` or `f64`;
   - it is an `eco.project.list_tail` whose result type is not `!eco.value`.
 
 Among what is not checked:
 
-  - the type of a head's result, which may be unboxed;
+  - whether the permitted head type matches the source element type;
   - the type of either op's operand;
   - whether a list is ever taken apart by some other operation.
 
@@ -32,6 +33,7 @@ import TestLogic.Generate.CodeGen.Invariants
         , extractResultTypes
         , findOpsNamed
         , isEcoValueType
+        , isUnboxable
         , violationsToExpectation
         )
 import TestLogic.TestPipeline exposing (runToMlir)
@@ -39,7 +41,7 @@ import TestLogic.TestPipeline exposing (runToMlir)
 
 {-| Returns an expectation that every `eco.project.list_head` and
 `eco.project.list_tail` op in the MLIR compiled from `srcModule` has exactly one
-operand and one result, and that each `eco.project.list_tail` result is
+operand and one result, that heads use heap slot types, and that tails are
 `!eco.value`.
 
 The module is compiled with `TestLogic.TestPipeline.runToMlir`. If compilation
@@ -79,9 +81,7 @@ checkListProjection mlirModule =
     headViolations ++ tailViolations
 
 
-{-| Returns a violation when the `eco.project.list_head` op `op` has other than
-one operand or, failing that, other than one result. Its result type is not
-looked at.
+{-| A Boolean is a boxed head. Only `eco.unbox` may read that head as `i1`.
 -}
 checkListHeadOp : MlirOp -> Maybe Violation
 checkListHeadOp op =
@@ -104,6 +104,13 @@ checkListHeadOp op =
             { opId = op.id
             , opName = op.name
             , message = "eco.project.list_head should have exactly 1 result, got " ++ String.fromInt resultCount
+            }
+
+    else if not (List.all (\t -> isEcoValueType t || isUnboxable t) (extractResultTypes op)) then
+        Just
+            { opId = op.id
+            , opName = op.name
+            , message = "eco.project.list_head must read !eco.value, i64, i32 or f64. Unbox a Bool after projection."
             }
 
     else
